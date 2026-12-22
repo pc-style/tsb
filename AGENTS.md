@@ -1,8 +1,8 @@
 # tsb: a TypeScript compiler written in Blood
 
 `tsb` implements TypeScript **7.1.2** in [Blood](https://blood-lang.org) **0.0.19**. The behavioral reference is
-Microsoft's Go compiler at tag `v7.1.2`, checked out by `tools/swarm/setup.sh` at `ref/ts/tsc/internal/`
-(Apache-2.0). The oracle binary is `ref/tsc/node_modules/.bin/tsc`. The brief in one line: serious, compatible,
+Microsoft's Go compiler at tag `v7.1.2`, checked out by `tools/swarm/setup.sh` at `~/ref/ts/tsc/internal/`
+(Apache-2.0). The oracle binary is `~/ref/tsc/node_modules/.bin/tsc`. The brief in one line: serious, compatible,
 fast, honest about what fails. `ARCHITECTURE.md` holds the contracts and `PORTING.md` the Go-to-Blood rules.
 
 ## Rules of the project
@@ -30,6 +30,8 @@ fast, honest about what fails. `ARCHITECTURE.md` holds the contracts and `PORTIN
 - Commit small and often, then run `tools/swarm/land.sh`, which rebases, runs `blood check` and pushes to `main`. Land at
   least every 30 to 40 minutes. A tree that doesn't check never lands.
 - Generated files say so in their first line and name their generator in `tools/gen/`.
+- Keep reference checkouts, corpora and build output outside the repository (`~/ref`, `/tmp`): `blood` loads every file under
+  the package directory and refuses symlinks.
 - Do the work yourself: don't create threads. Your machine is small, so run one build at a time.
 - If fetch or push fails with a sign-in page, run `tools/swarm/auth.sh`.
 - Message the lead (thread `T-01a2a00f-d1e6-76c5-ba66-ae925edaeb8e`, with `send_thread_message`) only when your assignment

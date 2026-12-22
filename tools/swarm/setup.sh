@@ -4,7 +4,6 @@
 set -euo pipefail
 BLOOD_PIN=0.0.19
 TS_PIN=7.1.2
-root="$(cd "$(dirname "$0")/../.." && pwd)"
 command -v clang >/dev/null && command -v ld.lld >/dev/null || {
   sudo apt-get update -qq
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq clang lld >/tmp/apt.log 2>&1
@@ -15,10 +14,10 @@ if ! "$HOME/.blood/bin/blood" --version 2>/dev/null | grep -q "blood $BLOOD_PIN 
 fi
 grep -q '.blood/bin' "$HOME/.bashrc" 2>/dev/null || echo 'export PATH="$HOME/.blood/bin:$PATH"' >> "$HOME/.bashrc"
 sudo ln -sf "$HOME/.blood/bin/blood" /usr/local/bin/blood
-mkdir -p "$root/ref"
-if [ ! -d "$root/ref/ts/.git" ]; then
-  git clone -q --depth 1 --filter=blob:none --sparse -b v$TS_PIN https://github.com/microsoft/TypeScript "$root/ref/ts" 2>/dev/null
-  git -C "$root/ref/ts" sparse-checkout set tsc/internal tsc/cmd tools/scripts/tsc
+mkdir -p "$HOME/ref"
+if [ ! -d "$HOME/ref/ts/.git" ]; then
+  git clone -q --depth 1 --filter=blob:none --sparse -b v$TS_PIN https://github.com/microsoft/TypeScript "$HOME/ref/ts" 2>/dev/null
+  git -C "$HOME/ref/ts" sparse-checkout set tsc/internal tsc/cmd tools/scripts/tsc
 fi
-[ -x "$root/ref/tsc/node_modules/.bin/tsc" ] || npm install --silent --no-audit --no-fund --prefix "$root/ref/tsc" typescript@$TS_PIN
-blood --version; clang --version | head -1; "$root/ref/tsc/node_modules/.bin/tsc" --version
+[ -x "$HOME/ref/tsc/node_modules/.bin/tsc" ] || npm install --silent --no-audit --no-fund --prefix "$HOME/ref/tsc" typescript@$TS_PIN
+blood --version; clang --version | head -1; "$HOME/ref/tsc/node_modules/.bin/tsc" --version
