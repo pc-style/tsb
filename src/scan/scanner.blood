@@ -12,7 +12,7 @@ pub struct Scanner {
     /// The scanner's own copy. A borrowed field would make Blood refuse to call a function parameter with `mut Parser` in a
     /// loop, which is how every list is parsed.
     pub text: Vec<u8>
-    /// Where scanning stops: the text's length, except while a regular expression's body or a JSDoc comment is read.
+    /// Where scanning stops: `state.text_end`, except while a regular expression's body is checked.
     priv end: u64 = 0
     pub language_variant: u32 = LanguageVariantStandard
     /// `.None` means the latest; only the regular expression checks ask.
@@ -23,12 +23,14 @@ pub struct Scanner {
     /// The bytes of values that are not a slice of the source, one after the other.
     priv built: Vec<u8> = []
     pub errors: Vec<ScanError> = []
-    pub comment_directives: Vec<CommentDirective> = []
+    priv directives: Vec<CommentDirective> = []
 }
 
 /// The part of the scanner that changes from token to token.
 @derive(Copy)
 struct ScannerState {
+    /// Where the text ends: its length, or less after `set_end`.
+    text_end: u64
     /// The end of the current token, where the next one is scanned from.
     pos: u64 = 0
     /// The start of the current token, white space and comments before it included.
@@ -41,36 +43,44 @@ struct ScannerState {
     token: Kind = .Unknown
     token_flags: u32 = 0
     /// Nesting of the JSDoc types whose lines may start with an asterisk to skip.
-    skip_jsdoc_leading_asterisks: u32 = 0
+    skip_jsdoc_leading_asterisks: i32 = 0
+    /// Where this text's directives start in `directives`; those before it belong to a text a mark may go back to.
+    directives_start: u64 = 0
 }
 
 /// A point to come back to: `Scanner.mark`.
 @derive(Copy)
-pub struct ScannerMark { priv state: ScannerState, priv built: u64, priv errors: u64, priv comment_directives: u64 }
+pub struct ScannerMark { priv state: ScannerState, priv built: u64, priv errors: u64, priv directives: u64 }
 
 pub fn Scanner.new(text: [u8]) -> Scanner {
-    Scanner { text: text.to_vec(), end: text.len(), state: ScannerState {} }
+    Scanner { text: text.to_vec(), end: text.len(), state: ScannerState { text_end: text.len() } }
 }
 
-/// Starts over on other text, keeping the options.
+/// Starts over on other text, keeping the options. Marks taken before are void.
 pub fn Scanner.set_text(mut s: Scanner, text: [u8]) {
     s.text = text.to_vec()
     s.end = text.len()
-    s.state = ScannerState {}
-    s.comment_directives.clear()
+    s.state = ScannerState { text_end: text.len() }
+    s.built.clear()
+    s.errors.clear()
+    s.directives.clear()
 }
 
-/// Makes the scanner stop at `end`, as if the text ended there, and answers where it stopped before. JSDoc comments are
-/// parsed in place this way: `set_text` would copy the text and forget the comment directives.
+/// Starts over as if the text ended at `end`, without copying it, and answers where it ended before. JSDoc comments are
+/// parsed in place this way. Rewinding to a mark taken before also brings the rest of the text back.
 pub fn Scanner.set_end(mut s: Scanner, end: u32) -> u32 {
     let before = s.end.to_u32()
     s.end = end.to_u64()
+    s.state = ScannerState { text_end: s.end, directives_start: s.directives.len() }
     before
 }
 
-/// The text up to where scanning stops. Whatever searches ahead must search this, not `text`.
+/// The text up to where it currently ends. Whatever searches ahead must search this, not `text`.
 @inline
-fn Scanner.source(s: Scanner) -> [u8] { s.text.view_range(0, s.end) }
+fn Scanner.source(s: Scanner) -> [u8] { s.text.view_range(0, s.state.text_end) }
+
+/// The `@ts-ignore` and `@ts-expect-error` comments scanned so far.
+pub fn Scanner.comment_directives(s: Scanner) -> [CommentDirective] { s.directives.view_of()[s.state.directives_start..] }
 
 @inline
 pub fn Scanner.token(s: Scanner) -> Kind { s.state.token }
@@ -113,16 +123,17 @@ pub fn Scanner.has_preceding_jsdoc_comment(s: Scanner) -> bool { s.has_flag(Toke
 
 @inline
 pub fn Scanner.mark(s: Scanner) -> ScannerMark {
-    ScannerMark { state: s.state, built: s.built.len(), errors: s.errors.len(), comment_directives: s.comment_directives.len() }
+    ScannerMark { state: s.state, built: s.built.len(), errors: s.errors.len(), directives: s.directives.len() }
 }
 
 /// Back to `m`. Errors and comment directives found since then are forgotten.
 @inline
 pub fn Scanner.rewind(mut s: Scanner, m: ScannerMark) {
     s.state = m.state
+    s.end = m.state.text_end
     s.built.truncate(m.built)
     s.errors.truncate(m.errors)
-    s.comment_directives.truncate(m.comment_directives)
+    s.directives.truncate(m.directives)
 }
 
 /// Scans from `pos` next, keeping the current token's kind, value and flags.
@@ -250,7 +261,7 @@ pub fn Scanner.scan(mut s: Scanner) -> Kind {
             '\n' | '\r' => {
                 s.state.token_flags |= TokenFlagsPrecedingLineBreak
                 if s.skip_trivia {
-                    s.state.pos = skip_ascii_white_space(s.text, start + 1)
+                    s.state.pos = skip_ascii_white_space(s.source(), start + 1)
                     continue
                 }
                 s.punctuation(if ch == '\r' && s.char_at(1) == '\n' { 2 } else { 1 }, .NewLineTrivia)
@@ -356,7 +367,7 @@ pub fn Scanner.scan(mut s: Scanner) -> Kind {
             '<' => {
                 let next = s.char_at(1)
                 if next == '<' {
-                    if is_conflict_marker_trivia(s.text, start) {
+                    if is_conflict_marker_trivia(s.source(), start) {
                         s.scan_conflict_marker()
                         if s.skip_trivia { continue }
                     } else if s.char_at(2) == '=' {
@@ -375,7 +386,7 @@ pub fn Scanner.scan(mut s: Scanner) -> Kind {
             '=' => {
                 let next = s.char_at(1)
                 if next == '=' {
-                    if is_conflict_marker_trivia(s.text, start) {
+                    if is_conflict_marker_trivia(s.source(), start) {
                         s.scan_conflict_marker()
                         if s.skip_trivia { continue }
                     } else if s.char_at(2) == '=' {
@@ -390,7 +401,7 @@ pub fn Scanner.scan(mut s: Scanner) -> Kind {
                 }
             }
             '>' => {
-                if s.char_at(1) == '>' && is_conflict_marker_trivia(s.text, start) {
+                if s.char_at(1) == '>' && is_conflict_marker_trivia(s.source(), start) {
                     s.scan_conflict_marker()
                     if s.skip_trivia { continue }
                 } else {
@@ -414,7 +425,7 @@ pub fn Scanner.scan(mut s: Scanner) -> Kind {
             '|' => {
                 let next = s.char_at(1)
                 if next == '|' {
-                    if is_conflict_marker_trivia(s.text, start) {
+                    if is_conflict_marker_trivia(s.source(), start) {
                         s.scan_conflict_marker()
                         if s.skip_trivia { continue }
                     } else if s.char_at(2) == '=' {
@@ -434,7 +445,7 @@ pub fn Scanner.scan(mut s: Scanner) -> Kind {
             '#' => {
                 if s.char_at(1) == '!' {
                     if start == 0 {
-                        s.state.pos = scan_shebang_trivia(s.text, 0)
+                        s.state.pos = scan_shebang_trivia(s.source(), 0)
                         continue
                     }
                     s.error_at(.X_can_only_be_used_at_the_start_of_a_file, start, 2)
@@ -456,7 +467,8 @@ pub fn Scanner.scan(mut s: Scanner) -> Kind {
 
 @inline
 priv fn Scanner.scan_word(mut s: Scanner) {
-    if !scan_ascii_word(s.text, mut s.state) { let _ = s.scan_other() }
+    let end = s.state.text_end
+    if !scan_ascii_word(s.text.view_range(0, end), mut s.state) { let _ = s.scan_other() }
 }
 
 /// Everything that starts with a backslash, a character outside ASCII or one no token starts with. Returns true when it
@@ -470,7 +482,7 @@ priv fn Scanner.scan_other(mut s: Scanner) -> bool {
     let r = s.char_and_size()
     if r.ch == RUNE_ERROR {
         s.error_at(.File_appears_to_be_binary, 0, 0)
-        s.state.pos = s.end
+        s.state.pos = s.state.text_end
         s.state.token = .NonTextFileMarkerTrivia
         return false
     }
@@ -558,7 +570,7 @@ fn has_prefix_at(text: [u8], at: u64, prefix: [u8]) -> bool {
 }
 
 priv fn Scanner.process_comment_directive(mut s: Scanner, start: u64, end: u64, multiline: bool) {
-    let text = s.text
+    let text = s.source()
     let pos = start
     if multiline {
         while pos < end && (text[pos] == ' ' || text[pos] == '\t') { pos += 1 }
@@ -577,7 +589,7 @@ priv fn Scanner.process_comment_directive(mut s: Scanner, start: u64, end: u64, 
     } else {
         return
     }
-    s.comment_directives.push(CommentDirective { pos: start.to_u32(), end: end.to_u32(), kind })
+    s.directives.push(CommentDirective { pos: start.to_u32(), end: end.to_u32(), kind })
 }
 
 /// Appends source text to `built`.

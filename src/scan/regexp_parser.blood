@@ -1,0 +1,848 @@
+// The grammar of regular expression literals: internal/scanner/regexp.go. Every method takes the scanner beside the
+// parser and moves its position; escapes and group names share the scanner's code for strings and identifiers.
+namespace ts
+
+struct RegExpParser {
+    any_unicode_mode: bool
+    unicode_sets_mode: bool
+    /// Whether the literal defines a named group anywhere, which makes `\\k` a reference everywhere.
+    named_capture_groups: bool
+    /// Annex B's looser syntax applies outside the Unicode modes. The reference can also turn it off, but never does.
+    annex_b: bool = true
+    /// Whether the class operand just scanned can match more than one character: "MayContainStrings" in ECMA-262.
+    may_contain_strings: bool = false
+    /// All groups that capture, named or not.
+    number_of_capturing_groups: u64 = 0
+    /// The names of all named groups; elsewhere a name is its index here.
+    group_specifiers: Vec<str> = []
+    group_name_references: Vec<GroupNameReference> = []
+    decimal_escapes: Vec<DecimalEscape> = []
+    /// The names defined so far in each open alternative, innermost last. Two groups may share a name only when they are
+    /// in different alternatives, so that at most one of them takes part in a match.
+    named_capturing_groups: Vec<Vec<u64>> = []
+    /// Outside the Unicode modes a character past U+FFFF counts as two. This is the second one while it's due.
+    pending_low_surrogate: u32 = 0
+}
+
+struct GroupNameReference { pos: u64, end: u64, name: str }
+
+@derive(Copy)
+struct DecimalEscape { pos: u64, end: u64, value: u64 }
+
+/// What a class atom stands for, as far as ranges care.
+@derive(Copy, Eq)
+enum ClassAtom {
+    /// Nothing that can bound a range: a class escape such as `\\d`, a nested class.
+    None
+    /// A single character, or a lone surrogate.
+    Character { ch: u32 }
+    /// More than one character, left behind by an error.
+    Text
+}
+
+@derive(Copy, Eq)
+enum ClassSetOperator { Subtraction, Intersection }
+
+@inline
+fn RegExpParser.any_unicode_mode_or_non_annex_b(p: RegExpParser) -> bool { p.any_unicode_mode || !p.annex_b }
+
+fn RegExpParser.run(mut p: RegExpParser, mut s: Scanner) {
+    p.scan_disjunction(mut s, false)
+    for r in p.group_name_references {
+        if p.group_specifiers.contains(r.name) { continue }
+        s.error_with(.There_is_no_capturing_group_named_0_in_this_regular_expression, r.pos, r.end - r.pos, r.name.clone())
+        s.report_suggestion(r.pos, r.end, suggest(r.name, p.group_specifiers))
+    }
+    for e in p.decimal_escapes {
+        // Annex B reads a number without a group as an octal or an identity escape, but it's most likely a mistake.
+        if e.value <= p.number_of_capturing_groups { continue }
+        if p.number_of_capturing_groups > 0 {
+            s.error_with(
+                .This_backreference_refers_to_a_group_that_does_not_exist_There_are_only_0_capturing_groups_in_this_regular_expression,
+                e.pos,
+                e.end - e.pos,
+                "${p.number_of_capturing_groups}",
+            )
+        } else {
+            s.error_at(.This_backreference_refers_to_a_group_that_does_not_exist_There_are_no_capturing_groups_in_this_regular_expression, e.pos, e.end - e.pos)
+        }
+    }
+}
+
+/// Adds "Did you mean" to the error just reported at the same place, when there is a suggestion.
+priv fn Scanner.report_suggestion(mut s: Scanner, pos: u64, end: u64, move suggestion: Option<str>) {
+    if move suggestion is .Some(name) { s.error_with(.Did_you_mean_0, pos, end - pos, move name) }
+}
+
+/// The candidate that `name` most likely stands for.
+priv fn suggest(name: str, candidates: [str]) -> Option<str> {
+    if get_spelling_suggestion(name, candidates) is .Some(i) { .Some(candidates[i].clone()) } else { .None }
+}
+
+/// `Disjunction ::= Alternative ('|' Alternative)*`
+priv fn RegExpParser.scan_disjunction(mut p: RegExpParser, mut s: Scanner, is_in_group: bool) {
+    // One alternative matches, so their names don't clash with each other. All of them belong to the enclosing
+    // alternative once the group closes: `(?:(?<a>x))(?<a>z)` defines `a` twice.
+    let disjunction_names: Vec<u64> = []
+    loop {
+        p.named_capturing_groups.push([])
+        p.scan_alternative(mut s, is_in_group)
+        let names = p.named_capturing_groups.pop() ?? []
+        disjunction_names.append_copy(names)
+        if s.char() != '|' { break }
+        s.state.pos += 1
+    }
+    let depth = p.named_capturing_groups.len()
+    if is_in_group && depth > 0 { p.named_capturing_groups[depth - 1].append_copy(disjunction_names) }
+}
+
+/// ```text
+/// Alternative ::= Term*
+/// Term ::= Assertion | Atom Quantifier?
+/// Assertion ::= '^' | '$' | '\\b' | '\\B' | '(?=' Disjunction ')' | '(?!' Disjunction ')' | '(?<=' Disjunction ')' | '(?<!' Disjunction ')'
+/// Quantifier ::= ('*' | '+' | '?' | '{' DecimalDigits (',' DecimalDigits?)? '}') '?'?
+/// Atom ::= PatternCharacter | '.' | '\\' AtomEscape | CharacterClass
+///     | '(?<' RegExpIdentifierName '>' Disjunction ')'
+///     | '(?' RegularExpressionFlags ('-' RegularExpressionFlags)? ':' Disjunction ')'
+/// ```
+priv fn RegExpParser.scan_alternative(mut p: RegExpParser, mut s: Scanner, is_in_group: bool) {
+    let strict = p.any_unicode_mode_or_non_annex_b()
+    let is_previous_term_quantifiable = false
+    while s.state.pos < s.end {
+        let start = s.state.pos
+        let ch = s.char()
+        match ch {
+            '^' | '$' => {
+                s.state.pos += 1
+                is_previous_term_quantifiable = false
+            }
+            '\\' => {
+                s.state.pos += 1
+                if s.char() == 'b' || s.char() == 'B' {
+                    s.state.pos += 1
+                    is_previous_term_quantifiable = false
+                } else {
+                    p.scan_atom_escape(mut s)
+                    is_previous_term_quantifiable = true
+                }
+            }
+            '(' => {
+                s.state.pos += 1
+                is_previous_term_quantifiable = p.scan_group_start(mut s)
+                p.scan_disjunction(mut s, true)
+                s.scan_expected_char(')')
+            }
+            '{' => {
+                s.state.pos += 1
+                if !p.scan_braced_quantifier(mut s, start) {
+                    is_previous_term_quantifiable = true
+                    continue
+                }
+                s.finish_quantifier(start, is_previous_term_quantifiable)
+                is_previous_term_quantifiable = false
+            }
+            '*' | '+' | '?' => {
+                s.finish_quantifier(start, is_previous_term_quantifiable)
+                is_previous_term_quantifiable = false
+            }
+            '.' => {
+                s.state.pos += 1
+                is_previous_term_quantifiable = true
+            }
+            '[' => {
+                s.state.pos += 1
+                if p.unicode_sets_mode {
+                    p.scan_class_set_expression(mut s)
+                } else {
+                    p.scan_class_ranges(mut s)
+                    p.pending_low_surrogate = 0
+                }
+                s.scan_expected_char(']')
+                is_previous_term_quantifiable = true
+            }
+            ')' | ']' | '}' => {
+                if ch == ')' && is_in_group { return }
+                if strict || ch == ')' { s.unexpected_char(start, ch) }
+                s.state.pos += 1
+                is_previous_term_quantifiable = true
+            }
+            '/' | '|' => return,
+            _ => {
+                let _ = p.scan_source_character(mut s)
+                is_previous_term_quantifiable = true
+            }
+        }
+    }
+}
+
+/// Scans what makes a group special, with the position past its `(`, and returns whether a quantifier may follow it.
+priv fn RegExpParser.scan_group_start(mut p: RegExpParser, mut s: Scanner) -> bool {
+    if s.char() != '?' {
+        p.number_of_capturing_groups += 1
+        return true
+    }
+    s.state.pos += 1
+    let ch = s.char()
+    if ch == '=' || ch == '!' {
+        s.state.pos += 1
+        // Annex B lets a lookahead repeat.
+        return !p.any_unicode_mode_or_non_annex_b()
+    }
+    if ch == '<' {
+        let group_name_start = s.state.pos
+        s.state.pos += 1
+        if s.char() == '=' || s.char() == '!' {
+            s.state.pos += 1
+            return false
+        }
+        p.scan_group_name(mut s, false)
+        s.scan_expected_char('>')
+        if s.language_version() < .ES2018 {
+            s.error_at(.Named_capturing_groups_are_only_available_when_targeting_ES2018_or_later, group_name_start, s.state.pos - group_name_start)
+        }
+        p.number_of_capturing_groups += 1
+        return true
+    }
+    let flags_start = s.state.pos
+    let set_flags = s.scan_pattern_modifiers(0)
+    if s.char() == '-' {
+        s.state.pos += 1
+        let _ = s.scan_pattern_modifiers(set_flags)
+        if s.state.pos == flags_start + 1 {
+            s.error_at(.Subpattern_flags_must_be_present_when_there_is_a_minus_sign, flags_start, 1)
+        }
+    }
+    // Without flags this is a plain `(?:`.
+    if s.state.pos != flags_start && s.language_version() < .ES2025 {
+        s.error_with(.Regular_expression_pattern_modifiers_are_only_available_when_targeting_0_or_later, flags_start, s.state.pos - flags_start, "es2025")
+    }
+    s.scan_expected_char(':')
+    true
+}
+
+/// Scans `{n}`, `{n,}` or `{n,m}` up to its `}`, with the position past the `{` at `start`. Returns false when the brace
+/// is a plain character instead.
+priv fn RegExpParser.scan_braced_quantifier(mut p: RegExpParser, mut s: Scanner, start: u64) -> bool {
+    let strict = p.any_unicode_mode_or_non_annex_b()
+    let digits_start = s.state.pos
+    s.scan_regexp_digits()
+    let min_end = s.state.pos
+    let has_min = min_end != digits_start
+    if !strict && !has_min { return false }
+    if s.char() == ',' {
+        s.state.pos += 1
+        let max_start = s.state.pos
+        s.scan_regexp_digits()
+        let has_max = s.state.pos != max_start
+        if !has_min {
+            if !has_max && s.char() != '}' {
+                s.unexpected_char(start, '{')
+                return false
+            }
+            s.error_at(.Incomplete_quantifier_Digit_expected, digits_start, 0)
+        } else if has_max && (strict || s.char() == '}')
+            && is_decimal_greater(s.text[digits_start..min_end], s.text[max_start..s.state.pos]) {
+            s.error_at(.Numbers_out_of_order_in_quantifier, digits_start, s.state.pos - digits_start)
+        }
+    } else if !has_min {
+        s.unexpected_char(start, '{')
+        return false
+    }
+    if s.char() != '}' {
+        if !strict { return false }
+        s.error_with(.X_0_expected, s.state.pos, 0, "}")
+        s.state.pos -= 1
+    }
+    true
+}
+
+/// Scans the last character of a quantifier and the `?` that makes it lazy.
+priv fn Scanner.finish_quantifier(mut s: Scanner, start: u64, is_previous_term_quantifiable: bool) {
+    s.state.pos += 1
+    if s.char() == '?' { s.state.pos += 1 }
+    if !is_previous_term_quantifiable {
+        s.error_at(.There_is_nothing_available_for_repetition, start, s.state.pos - start)
+    }
+}
+
+/// Compares decimal digits of any length.
+priv fn is_decimal_greater(a: [u8], b: [u8]) -> bool {
+    let i: u64 = 0
+    while i < a.len() && a[i] == '0' { i += 1 }
+    let j: u64 = 0
+    while j < b.len() && b[j] == '0' { j += 1 }
+    let (x, y) = (a[i..], b[j..])
+    if x.len() != y.len() { return x.len() > y.len() }
+    std.bytes.cmp(x, y) == .Greater
+}
+
+priv fn Scanner.scan_pattern_modifiers(mut s: Scanner, current_flags: u32) -> u32 {
+    let flags = current_flags
+    while s.state.pos < s.end {
+        let r = s.char_and_size()
+        if r.ch == RUNE_ERROR || !is_identifier_part(r.ch) { break }
+        let size = r.size.to_u64()
+        let flag = char_code_to_regexp_flag(r.ch)
+        if flag == 0 {
+            s.error_at(.Unknown_regular_expression_flag, s.state.pos, size)
+        } else if flags & flag != 0 {
+            s.error_at(.Duplicate_regular_expression_flag, s.state.pos, size)
+        } else if flag & REGEXP_FLAGS_MODIFIERS == 0 {
+            s.error_at(.This_regular_expression_flag_cannot_be_toggled_within_a_subpattern, s.state.pos, size)
+        } else {
+            flags |= flag
+        }
+        s.state.pos += size
+    }
+    flags
+}
+
+/// `AtomEscape ::= DecimalEscape | CharacterClassEscape | CharacterEscape | 'k<' RegExpIdentifierName '>'`
+priv fn RegExpParser.scan_atom_escape(mut p: RegExpParser, mut s: Scanner) {
+    let ch = s.char()
+    if ch == 'k' {
+        s.state.pos += 1
+        if s.char() == '<' {
+            s.state.pos += 1
+            p.scan_group_name(mut s, true)
+            s.scan_expected_char('>')
+        } else if p.any_unicode_mode_or_non_annex_b() || p.named_capture_groups {
+            s.error_at(.X_k_must_be_followed_by_a_capturing_group_name_enclosed_in_angle_brackets, s.state.pos - 2, 2)
+        }
+        return
+    }
+    if ch == 'q' && p.unicode_sets_mode {
+        s.state.pos += 1
+        s.error_at(.X_q_is_only_available_inside_character_class, s.state.pos - 2, 2)
+        return
+    }
+    if !p.scan_character_class_escape(mut s) && !p.scan_decimal_escape(mut s) { let _ = p.scan_character_escape(mut s, true) }
+}
+
+/// `DecimalEscape ::= [1-9] [0-9]*`
+priv fn RegExpParser.scan_decimal_escape(mut p: RegExpParser, mut s: Scanner) -> bool {
+    let start = s.state.pos
+    if !is_digit(s.char()) || s.char() == '0' { return false }
+    let value: u64 = 0
+    while is_digit(s.char()) {
+        // More groups than this don't fit in memory.
+        if value < 0x100_0000_0000 { value = value * 10 + (s.char() - '0').to_u64() }
+        s.state.pos += 1
+    }
+    p.decimal_escapes.push(DecimalEscape { pos: start, end: s.state.pos, value })
+    true
+}
+
+/// `CharacterEscape ::= 'c' ControlLetter | IdentityEscape`, or any escape a string may have.
+/// ```text
+/// IdentityEscape ::= '^' | '$' | '/' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+///     | [~AnyUnicodeMode] (any other non-identifier character)
+/// ```
+priv fn RegExpParser.scan_character_escape(mut p: RegExpParser, mut s: Scanner, atom_escape: bool) -> ClassAtom {
+    let ch = s.char()
+    match ch {
+        NO_CHAR => {
+            s.error_at(.Undetermined_character_escape, s.state.pos - 1, 1)
+            .Character('\\')
+        }
+        'c' => {
+            s.state.pos += 1
+            let letter = s.char()
+            if is_ascii_letter(letter) {
+                s.state.pos += 1
+                return .Character(letter & 0x1f)
+            }
+            if p.any_unicode_mode_or_non_annex_b() {
+                s.error_at(.X_c_must_be_followed_by_an_ASCII_letter, s.state.pos - 2, 2)
+            } else if atom_escape {
+                s.state.pos -= 1
+                return .Character('\\')
+            }
+            // At the end of the pattern the reference has a -1 here, which prints as U+FFFD.
+            .Character(if letter == NO_CHAR { RUNE_ERROR } else { letter })
+        }
+        '^' | '$' | '/' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' => {
+            s.state.pos += 1
+            .Character(ch)
+        }
+        _ => {
+            s.state.pos -= 1
+            let flags = ESCAPE_REGULAR_EXPRESSION
+            if p.annex_b { flags |= ESCAPE_ANNEX_B }
+            if p.any_unicode_mode { flags |= ESCAPE_ANY_UNICODE_MODE }
+            if atom_escape { flags |= ESCAPE_ATOM_ESCAPE }
+            let from = s.built.len()
+            s.scan_escape_sequence(flags)
+            let atom = class_atom(s.built.view_of()[from..])
+            s.built.truncate(from)
+            atom
+        }
+    }
+}
+
+priv fn class_atom(text: [u8]) -> ClassAtom {
+    if text.len() == 0 { return .None }
+    let r = decode_js_string_rune(text, 0)
+    if r.size.to_u64() == text.len() { .Character(r.ch) } else { .Text }
+}
+
+/// Scans a group's name, with the position past its `<`.
+priv fn RegExpParser.scan_group_name(mut p: RegExpParser, mut s: Scanner, is_reference: bool) {
+    let start = s.state.pos
+    if !s.scan_identifier(0, .RegExpGroupName) {
+        s.error_at(.Expected_a_capturing_group_name, s.state.pos, 0)
+        return
+    }
+    let end = s.state.pos
+    let name = std.text.from_utf8_lossy(s.token_value())
+    if is_reference {
+        p.group_name_references.push(GroupNameReference { pos: start, end, name: move name })
+        return
+    }
+    let id = p.group_specifiers.find_index { x => x == name }
+    if id is .Some(i) {
+        for scope in p.named_capturing_groups {
+            if scope.contains(i) {
+                s.error_at(.Named_capturing_groups_with_the_same_name_must_be_mutually_exclusive_to_each_other, start, end - start)
+                return
+            }
+        }
+        // The other definition is in another alternative. Below ES2018 the group itself is an error already.
+        if s.language_version() >= .ES2018 && s.language_version() < .ES2025 {
+            s.error_with(.Duplicate_named_capturing_groups_are_only_available_when_targeting_0_or_later, start, end - start, "es2025")
+        }
+    } else {
+        p.group_specifiers.push(move name)
+    }
+    let depth = p.named_capturing_groups.len()
+    if depth > 0 { p.named_capturing_groups[depth - 1].push(id ?? p.group_specifiers.len() - 1) }
+}
+
+@inline
+priv fn Scanner.is_class_content_exit(s: Scanner) -> bool { s.char() == ']' || s.state.pos >= s.end }
+
+/// `ClassRanges ::= '^'? (ClassAtom ('-' ClassAtom)?)*`
+priv fn RegExpParser.scan_class_ranges(mut p: RegExpParser, mut s: Scanner) {
+    let strict = p.any_unicode_mode_or_non_annex_b()
+    p.pending_low_surrogate = 0
+    if s.char() == '^' { s.state.pos += 1 }
+    while !s.is_class_content_exit() {
+        let min_start = s.state.pos
+        let min = p.scan_class_atom(mut s)
+        if s.char() != '-' { continue }
+        s.state.pos += 1
+        if s.is_class_content_exit() { return }
+        if min == .None && strict {
+            s.error_at(.A_character_class_range_must_not_be_bounded_by_another_character_class, min_start, s.state.pos - 1 - min_start)
+        }
+        let max_start = s.state.pos
+        let max = p.scan_class_atom(mut s)
+        if max == .None && strict {
+            s.error_at(.A_character_class_range_must_not_be_bounded_by_another_character_class, max_start, s.state.pos - max_start)
+        } else {
+            // Kept from the reference: a class escape as the upper bound compares as U+FFFD, so `[\\😀-\\d]` is out of order.
+            s.check_range_order(min, if max == .None { .Character(RUNE_ERROR) } else { max }, min_start)
+        }
+    }
+}
+
+priv fn Scanner.check_range_order(mut s: Scanner, min: ClassAtom, max: ClassAtom, start: u64) {
+    if min is .Character(a) && max is .Character(b) && a > b {
+        s.error_at(.Range_out_of_order_in_character_class, start, s.state.pos - start)
+    }
+}
+
+/// `ClassAtom ::= SourceCharacter but not one of '\\' or ']' | '\\' ('b' | '-' | CharacterClassEscape | CharacterEscape)`
+priv fn RegExpParser.scan_class_atom(mut p: RegExpParser, mut s: Scanner) -> ClassAtom {
+    if s.char() != '\\' { return p.scan_source_character(mut s) }
+    s.state.pos += 1
+    let ch = s.char()
+    if ch == 'b' || ch == '-' {
+        s.state.pos += 1
+        return .Character(if ch == 'b' { 8 } else { '-' })
+    }
+    if p.scan_character_class_escape(mut s) { .None } else { p.scan_character_escape(mut s, false) }
+}
+
+/// ```text
+/// ClassSetExpression ::= '^'? (ClassUnion | ClassIntersection | ClassSubtraction)
+/// ClassUnion ::= (ClassSetRange | ClassSetOperand)*
+/// ClassIntersection ::= ClassSetOperand ('&&' ClassSetOperand)+
+/// ClassSubtraction ::= ClassSetOperand ('--' ClassSetOperand)+
+/// ClassSetRange ::= ClassSetCharacter '-' ClassSetCharacter
+/// ```
+/// Leaves in `may_contain_strings` whether the class can match more than one character: a union when any operand can, an
+/// intersection when all can, a subtraction when its first operand can, and a complement never.
+priv fn RegExpParser.scan_class_set_expression(mut p: RegExpParser, mut s: Scanner) {
+    let is_character_complement = false
+    if s.char() == '^' {
+        s.state.pos += 1
+        is_character_complement = true
+    }
+    if s.is_class_content_exit() { return }
+    let start = s.state.pos
+    let operand: ClassAtom = .None
+    if s.is_class_set_operator() {
+        s.error_at(.Expected_a_class_set_operand, s.state.pos, 0)
+        p.may_contain_strings = false
+    } else {
+        operand = p.scan_class_set_operand(mut s)
+    }
+    let expression_may_contain_strings = false
+    let ch = s.char()
+    if ch == '-' {
+        if s.is_doubled('-') {
+            if is_character_complement && p.may_contain_strings { s.negated_strings(start) }
+            expression_may_contain_strings = p.may_contain_strings
+            p.scan_class_set_sub_expression(mut s, .Subtraction)
+            p.may_contain_strings = !is_character_complement && expression_may_contain_strings
+            return
+        }
+    } else if ch == '&' {
+        if s.is_doubled('&') {
+            p.scan_class_set_sub_expression(mut s, .Intersection)
+            if is_character_complement && p.may_contain_strings { s.negated_strings(start) }
+            p.may_contain_strings = !is_character_complement && p.may_contain_strings
+            return
+        }
+    } else {
+        if is_character_complement && p.may_contain_strings { s.negated_strings(start) }
+        expression_may_contain_strings = p.may_contain_strings
+    }
+    while s.state.pos < s.end {
+        let c = s.char()
+        if c == '-' {
+            s.state.pos += 1
+            if s.is_class_content_exit() { break }
+            if s.char() == '-' {
+                s.state.pos += 1
+                start = s.state.pos - 2
+                s.error_at(.Operators_must_not_be_mixed_within_a_character_class_Wrap_it_in_a_nested_class_instead, start, 2)
+                operand = .Text
+                continue
+            }
+            if operand == .None {
+                s.error_at(.A_character_class_range_must_not_be_bounded_by_another_character_class, start, s.state.pos - 1 - start)
+            }
+            let second_start = s.state.pos
+            let second_operand = p.scan_class_set_operand(mut s)
+            if is_character_complement && p.may_contain_strings { s.negated_strings(second_start) }
+            expression_may_contain_strings = expression_may_contain_strings || p.may_contain_strings
+            if second_operand == .None {
+                s.error_at(.A_character_class_range_must_not_be_bounded_by_another_character_class, second_start, s.state.pos - second_start)
+            } else {
+                s.check_range_order(operand, second_operand, start)
+            }
+        } else if c == '&' && s.is_doubled('&') {
+            start = s.state.pos
+            s.state.pos += 2
+            s.error_at(.Operators_must_not_be_mixed_within_a_character_class_Wrap_it_in_a_nested_class_instead, start, 2)
+            if s.char() == '&' {
+                s.unexpected_char(s.state.pos, '&')
+                s.state.pos += 1
+            }
+            operand = .Text
+            continue
+        }
+        if s.is_class_content_exit() { break }
+        start = s.state.pos
+        if s.is_class_set_operator() {
+            s.error_at(.Operators_must_not_be_mixed_within_a_character_class_Wrap_it_in_a_nested_class_instead, start, 2)
+            s.state.pos += 2
+            operand = .Text
+        } else {
+            operand = p.scan_class_set_operand(mut s)
+            if is_character_complement && p.may_contain_strings { s.negated_strings(start) }
+            expression_may_contain_strings = expression_may_contain_strings || p.may_contain_strings
+        }
+    }
+    p.may_contain_strings = !is_character_complement && expression_may_contain_strings
+}
+
+/// Whether the current character is `ch` twice.
+@inline
+priv fn Scanner.is_doubled(s: Scanner, ch: u32) -> bool { s.char() == ch && s.char_at(1) == ch }
+
+@inline
+priv fn Scanner.is_class_set_operator(s: Scanner) -> bool { s.is_doubled('-') || s.is_doubled('&') }
+
+/// Reports that the negated class's operand from `start` to here can match more than one character.
+priv fn Scanner.negated_strings(mut s: Scanner, start: u64) {
+    s.error_at(.Anything_that_would_possibly_match_more_than_a_single_character_is_invalid_inside_a_negated_character_class, start, s.state.pos - start)
+}
+
+/// Reports a character that has to be escaped to stand for itself.
+priv fn Scanner.unexpected_char(mut s: Scanner, pos: u64, ch: u32) {
+    let text = ""
+    text.push_scalar(ch)
+    s.error_with(.Unexpected_0_Did_you_mean_to_escape_it_with_backslash, pos, 1, move text)
+}
+
+/// The operators and operands after the first operand of an intersection or a subtraction.
+priv fn RegExpParser.scan_class_set_sub_expression(mut p: RegExpParser, mut s: Scanner, operator: ClassSetOperator) {
+    let expression_may_contain_strings = p.may_contain_strings
+    while !s.is_class_content_exit() {
+        let ch = s.char()
+        if ch == '-' {
+            s.state.pos += 1
+            if s.char() == '-' {
+                s.state.pos += 1
+                if operator != .Subtraction {
+                    s.error_at(.Operators_must_not_be_mixed_within_a_character_class_Wrap_it_in_a_nested_class_instead, s.state.pos - 2, 2)
+                }
+            } else {
+                s.error_at(.Operators_must_not_be_mixed_within_a_character_class_Wrap_it_in_a_nested_class_instead, s.state.pos - 1, 1)
+            }
+        } else if ch == '&' {
+            s.state.pos += 1
+            if s.char() == '&' {
+                s.state.pos += 1
+                if operator != .Intersection {
+                    s.error_at(.Operators_must_not_be_mixed_within_a_character_class_Wrap_it_in_a_nested_class_instead, s.state.pos - 2, 2)
+                }
+                if s.char() == '&' {
+                    s.unexpected_char(s.state.pos, '&')
+                    s.state.pos += 1
+                }
+            } else {
+                s.unexpected_char(s.state.pos - 1, '&')
+            }
+        } else {
+            s.error_with(.X_0_expected, s.state.pos, 0, if operator == .Subtraction { "--" } else { "&&" })
+        }
+        if s.is_class_content_exit() {
+            s.error_at(.Expected_a_class_set_operand, s.state.pos, 0)
+            break
+        }
+        let _ = p.scan_class_set_operand(mut s)
+        if operator == .Intersection { expression_may_contain_strings = expression_may_contain_strings && p.may_contain_strings }
+    }
+    p.may_contain_strings = expression_may_contain_strings
+}
+
+/// ```text
+/// ClassSetOperand ::= '[' ClassSetExpression ']' | '\\' CharacterClassEscape | '\\q{' ClassStringDisjunctionContents '}'
+///     | ClassSetCharacter
+/// ```
+priv fn RegExpParser.scan_class_set_operand(mut p: RegExpParser, mut s: Scanner) -> ClassAtom {
+    p.may_contain_strings = false
+    let ch = s.char()
+    if ch == '[' {
+        s.state.pos += 1
+        p.scan_class_set_expression(mut s)
+        s.scan_expected_char(']')
+        return .None
+    }
+    if ch == '\\' {
+        s.state.pos += 1
+        if p.scan_character_class_escape(mut s) { return .None }
+        if s.char() == 'q' {
+            s.state.pos += 1
+            if s.char() == '{' {
+                s.state.pos += 1
+                p.scan_class_string_disjunction_contents(mut s)
+                s.scan_expected_char('}')
+                return .None
+            }
+            s.error_at(.X_q_must_be_followed_by_string_alternatives_enclosed_in_braces, s.state.pos - 2, 2)
+            return .Character('q')
+        }
+        s.state.pos -= 1
+    }
+    p.scan_class_set_character(mut s)
+}
+
+/// `ClassStringDisjunctionContents ::= ClassSetCharacter* ('|' ClassSetCharacter*)*`
+priv fn RegExpParser.scan_class_string_disjunction_contents(mut p: RegExpParser, mut s: Scanner) {
+    let character_count: u64 = 0
+    while s.state.pos < s.end {
+        let ch = s.char()
+        if ch == '}' || ch == '|' {
+            if character_count != 1 { p.may_contain_strings = true }
+            if ch == '}' { return }
+            s.state.pos += 1
+            character_count = 0
+        } else {
+            let _ = p.scan_class_set_character(mut s)
+            character_count += 1
+        }
+    }
+}
+
+/// ```text
+/// ClassSetCharacter ::= SourceCharacter -- ClassSetSyntaxCharacter -- ClassSetReservedDoublePunctuator
+///     | '\\' (CharacterEscape | ClassSetReservedPunctuator | 'b')
+/// ```
+priv fn RegExpParser.scan_class_set_character(mut p: RegExpParser, mut s: Scanner) -> ClassAtom {
+    let ch = s.char()
+    if ch == '\\' {
+        s.state.pos += 1
+        let inner = s.char()
+        match inner {
+            'b' => {
+                s.state.pos += 1
+                return .Character(8)
+            }
+            '&' | '-' | '!' | '#' | '%' | ',' | ':' | ';' | '<' | '=' | '>' | '@' | '`' | '~' => {
+                s.state.pos += 1
+                return .Character(inner)
+            }
+            _ => return p.scan_character_escape(mut s, false),
+        }
+    }
+    if s.state.pos + 1 < s.end && ch == s.char_at(1) {
+        match ch {
+            '&' | '!' | '#' | '%' | '*' | '+' | ',' | '.' | ':' | ';' | '<' | '=' | '>' | '?' | '@' | '`' | '~' => {
+                s.error_at(.A_character_class_must_not_contain_a_reserved_double_punctuator_Did_you_mean_to_escape_it_with_backslash, s.state.pos, 2)
+                s.state.pos += 2
+                return .Text
+            }
+            _ => {}
+        }
+    }
+    match ch {
+        '/' | '(' | ')' | '[' | ']' | '{' | '}' | '-' | '|' => {
+            s.unexpected_char(s.state.pos, ch)
+            s.state.pos += 1
+            .Character(ch)
+        }
+        _ => p.scan_source_character(mut s),
+    }
+}
+
+/// ```text
+/// CharacterClassEscape ::= 'd' | 'D' | 's' | 'S' | 'w' | 'W'
+///     | [+AnyUnicodeMode] ('P' | 'p') '{' UnicodePropertyValueExpression '}'
+/// ```
+/// Returns false, without moving, when the escape is none of these.
+priv fn RegExpParser.scan_character_class_escape(mut p: RegExpParser, mut s: Scanner) -> bool {
+    let start = s.state.pos - 1
+    let ch = s.char()
+    match ch {
+        'd' | 'D' | 's' | 'S' | 'w' | 'W' => {
+            s.state.pos += 1
+            return true
+        }
+        'p' | 'P' => {}
+        _ => return false,
+    }
+    if s.char_at(1) != '{' {
+        if !p.any_unicode_mode_or_non_annex_b() { return false }
+        s.state.pos += 1
+        s.error_with(.X_0_must_be_followed_by_a_Unicode_property_value_expression_enclosed_in_braces, start, 2, if ch == 'p' { "p" } else { "P" })
+        return true
+    }
+    s.state.pos += 2
+    p.scan_unicode_property_value_expression(mut s, ch == 'P')
+    s.scan_expected_char('}')
+    if !p.any_unicode_mode {
+        s.error_at(.Unicode_property_value_expressions_are_only_available_when_the_Unicode_u_flag_or_the_Unicode_Sets_v_flag_is_set, start, s.state.pos - start)
+    }
+    true
+}
+
+/// `UnicodePropertyValueExpression ::= UnicodePropertyName '=' UnicodePropertyValue | LoneUnicodePropertyNameOrValue`
+priv fn RegExpParser.scan_unicode_property_value_expression(mut p: RegExpParser, mut s: Scanner, is_character_complement: bool) {
+    let start = s.state.pos
+    let name = s.scan_word_characters()
+    let end = s.state.pos
+    if s.char() == '=' {
+        let property = index_of_name(NON_BINARY_UNICODE_PROPERTIES, name)
+        if start == end {
+            s.error_at(.Expected_a_Unicode_property_name, end, 0)
+        } else if property.is_none() {
+            s.error_at(.Unknown_Unicode_property_name, start, end - start)
+            s.report_suggestion(start, end, suggest(name, NON_BINARY_UNICODE_PROPERTIES))
+        }
+        s.state.pos += 1
+        let value_start = s.state.pos
+        let value = s.scan_word_characters()
+        let value_end = s.state.pos
+        if value_start == value_end {
+            s.error_at(.Expected_a_Unicode_property_value, value_end, 0)
+        } else if property is .Some(i) {
+            if TAKES_GENERAL_CATEGORY[i] {
+                check_unicode_property_value(mut s, value_start, value_end, value, GENERAL_CATEGORY_VALUES)
+            } else {
+                check_unicode_property_value(mut s, value_start, value_end, value, SCRIPT_VALUES)
+            }
+        }
+    } else if start == end {
+        s.error_at(.Expected_a_Unicode_property_name_or_value, end, 0)
+    } else if index_of_name(BINARY_UNICODE_PROPERTIES_OF_STRINGS, name).is_some() {
+        if !p.unicode_sets_mode {
+            s.error_at(.Any_Unicode_property_that_would_possibly_match_more_than_a_single_character_is_only_available_when_1528, start, end - start)
+        } else if is_character_complement {
+            s.negated_strings(start)
+        } else {
+            p.may_contain_strings = true
+        }
+    } else if index_of_name(GENERAL_CATEGORY_VALUES, name).is_none() && index_of_name(BINARY_UNICODE_PROPERTIES, name).is_none() {
+        s.error_at(.Unknown_Unicode_property_name_or_value, start, end - start)
+        let candidates: Vec<str> = []
+        for x in GENERAL_CATEGORY_VALUES { candidates.push(x.clone()) }
+        for x in BINARY_UNICODE_PROPERTIES { candidates.push(x.clone()) }
+        for x in BINARY_UNICODE_PROPERTIES_OF_STRINGS { candidates.push(x.clone()) }
+        s.report_suggestion(start, end, suggest(name, candidates))
+    }
+}
+
+priv fn index_of_name(names: [str], name: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn check_unicode_property_value(mut s: Scanner, start: u64, end: u64, value: str, values: [str]) {
+    if index_of_name(values, value).is_some() { return }
+    s.error_at(.Unknown_Unicode_property_value, start, end - start)
+    s.report_suggestion(start, end, suggest(value, values))
+}
+
+priv fn Scanner.scan_word_characters(mut s: Scanner) -> str {
+    let start = s.state.pos
+    while is_word_character(s.char()) { s.state.pos += 1 }
+    std.text.from_utf8_lossy(s.text[start..s.state.pos])
+}
+
+/// One character of the pattern. Outside the Unicode modes a character past U+FFFF comes as its two surrogates: the
+/// first call answers the high one and stays, the next answers the low one and moves on.
+priv fn RegExpParser.scan_source_character(mut p: RegExpParser, mut s: Scanner) -> ClassAtom {
+    if s.state.pos >= s.end { return .None }
+    let r = s.char_and_size()
+    if !p.any_unicode_mode {
+        if p.pending_low_surrogate != 0 {
+            let low = p.pending_low_surrogate
+            p.pending_low_surrogate = 0
+            s.state.pos += r.size.to_u64()
+            return .Character(low)
+        }
+        if r.ch >= 0x10000 {
+            let (high, low) = code_point_to_surrogate_pair(r.ch)
+            p.pending_low_surrogate = low
+            return .Character(high)
+        }
+    }
+    let first = s.text[s.state.pos]
+    s.state.pos += r.size.to_u64()
+    if r.ch == RUNE_ERROR && r.size == 1 {
+        // A byte that is not UTF-8 stands for the character of its value, or for nothing in the Unicode modes.
+        return if p.any_unicode_mode { .None } else { .Character(first.to_u32()) }
+    }
+    .Character(r.ch)
+}
+
+fn Scanner.scan_expected_char(mut s: Scanner, ch: u32) {
+    if s.char() == ch {
+        s.state.pos += 1
+    } else {
+        let text = ""
+        text.push_scalar(ch)
+        s.error_with(.X_0_expected, s.state.pos, 0, move text)
+    }
+}
+
+priv fn Scanner.scan_regexp_digits(mut s: Scanner) {
+    while is_digit(s.char()) { s.state.pos += 1 }
+}

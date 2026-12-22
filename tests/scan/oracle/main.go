@@ -1,6 +1,6 @@
 // The scanner oracle: drives the reference scanner and writes a trace that tests/scan/replay.blood replays.
 //
-//	scantrace -mode parse|raw|fuzz|regex -o OUT [-seed N] [-count N] FILES...
+//	scantrace -mode parse|raw|fuzz|regex -o OUT [-seed N] [-count N] [-files LIST] [FILES...]
 //
 // parse runs the reference parser over each file (as its own kind, as TSX and as JS), so every re-scan happens where a
 // real parse does it; each regular expression literal is then checked with error reporting at several targets, the way
@@ -128,7 +128,15 @@ func soup(r *rand.Rand) string {
 	return sb.String()
 }
 
+// The reference crashes on a few regular expressions, such as a backslash before U+2028. Those cases are left out.
+func dropCrash(from int) {
+	if r := recover(); r != nil {
+		t.Out = t.Out[:from]
+	}
+}
+
 func fuzz(r *rand.Rand, name, text string, f *ast.NodeFactory) {
+	defer dropCrash(len(t.Out))
 	if r.Intn(3) == 0 {
 		text = soup(r)
 	} else {
@@ -142,6 +150,13 @@ func fuzz(r *rand.Rand, name, text string, f *ast.NodeFactory) {
 	style := r.Intn(4) // 0: tokens, 1: jsx heavy, 2: jsdoc heavy, 3: anything
 	jsdocSkip := false
 	var marks []scanner.ScannerState
+	// A JSDoc comment is scanned as if the text ended with it, and then rewound.
+	var outside *scanner.ScannerState
+	leave := func() {
+		s.SetText(text)
+		s.Rewind(*outside)
+		outside, marks = nil, nil
+	}
 	for range 3*len(text) + 20 {
 		k := s.Token()
 		p := r.Intn(100)
@@ -168,8 +183,11 @@ func fuzz(r *rand.Rand, name, text string, f *ast.NodeFactory) {
 		case k >= ast.KindIdentifier && p < 30:
 			s.ScanJsxIdentifier()
 		}
-		if s.TokenEnd() >= len(text) && s.Token() == ast.KindEndOfFile {
-			break
+		if s.Token() == ast.KindEndOfFile {
+			if outside == nil {
+				break
+			}
+			leave()
 		}
 		q := r.Intn(100)
 		switch {
@@ -187,6 +205,14 @@ func fuzz(r *rand.Rand, name, text string, f *ast.NodeFactory) {
 			t.Positions(f, text, s.TokenFullStart())
 		case q < 12:
 			t.Positions(f, text, s.TokenEnd())
+		case q < 14 && outside == nil:
+			state := s.Mark()
+			outside, marks = &state, nil
+			from := r.Intn(len(text) + 1)
+			s.SetText(text[:from+r.Intn(len(text)-from+1)])
+			s.ResetPos(from)
+		case q < 14:
+			leave()
 		}
 		jsx := style == 1 && q > 40 || style == 3 && q > 80
 		jsdoc := style == 2 && q > 20 || style == 3 && q > 60
@@ -208,7 +234,9 @@ func fuzz(r *rand.Rand, name, text string, f *ast.NodeFactory) {
 		}
 	}
 	t.EndFile()
-	flush()
+	if len(t.Out) > 1<<20 {
+		flush()
+	}
 }
 
 var regexAtoms = []string{
@@ -266,6 +294,7 @@ func genClass(r *rand.Rand, depth int, sb *strings.Builder) {
 }
 
 func regex(r *rand.Rand, i int) {
+	defer dropCrash(len(t.Out))
 	var sb strings.Builder
 	sb.WriteString([]string{"", "x = ", "\n"}[r.Intn(3)])
 	pos := sb.Len()
@@ -291,7 +320,16 @@ func main() {
 	outPath := flag.String("o", "", "trace file")
 	seed := flag.Int64("seed", 1, "random seed (fuzz, regex)")
 	count := flag.Int("count", 1, "cases per file (fuzz) or in total (regex)")
+	list := flag.String("files", "", "a file that names one input per line, besides the arguments")
 	flag.Parse()
+	names := flag.Args()
+	if *list != "" {
+		data, err := os.ReadFile(*list)
+		if err != nil {
+			panic(err)
+		}
+		names = append(names, strings.Fields(string(data))...)
+	}
 	w, err := os.Create(*outPath)
 	if err != nil {
 		panic(err)
@@ -304,7 +342,7 @@ func main() {
 			regex(r, i)
 		}
 	}
-	for _, name := range flag.Args() {
+	for _, name := range names {
 		data, err := os.ReadFile(name)
 		if err != nil {
 			panic(err)
