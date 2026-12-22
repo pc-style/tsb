@@ -146,6 +146,16 @@ for name, d in defs.items():
         kind_roles[x] = [roles[(name, f)] for f, c, _ in fields if c in CHILD]
     factories.append((name, ks, [(f, c) for f, c, fac in listed if fac], len(ks) > 1, flags_mask))
 
+# What makes a file a module, on its node so that node predicates can tell. The binder copies them from `SourceFile`.
+layouts["SourceFile"] += [("ExternalModuleIndicator", "P"), ("CommonJSModuleIndicator", "P")]
+
+# What the reference's accessor answers for kinds that keep the value in another field.
+FALLBACK = {
+    "is_type_only": "a.is_import_clause(n) && (a.phase_modifier(n) is .TypeKeyword)",
+    "ty": "if a.kind(n) is .JSDocParameterTag | .JSDocPropertyTag { a.type_expression(n) } else { NIL }",
+    "question_token": "if a.kind(a.postfix_token(n)) is .QuestionToken { a.postfix_token(n) } else { NIL }",
+}
+
 # ---- kind_gen.blood
 with open(f"{OUT}/kind_gen.blood", "w") as o:
     o.write(HEAD)
@@ -236,7 +246,11 @@ pub fn slot_class(k: Kind, slot: u32) -> u8 { SLOT_CLASS[SLOT_START[k.ix()].to_u
             pos = [i for i, (n, _) in enumerate(layouts.get(k, [])) if ident(n) == f]
             vals.append(pos[0] if pos else 255)
         o.write(table(f"SLOT_{f}", "u8", vals))
-        o.write(f"@inline\npub fn Ast.{f}(a: Ast, n: Node) -> {ty} {{ {dec.format(f'a.slot(n, SLOT_{f}[a.kind(n).ix()])')} }}\n\n")
+        if f in FALLBACK:
+            o.write(f"@inline\npub fn Ast.{f}(a: Ast, n: Node) -> {ty} {{\n    let s = SLOT_{f}[a.kind(n).ix()]\n"
+                    f"    if s != 255 {{ return {dec.format('a.slot(n, s)')} }}\n    {FALLBACK[f]}\n}}\n\n")
+        else:
+            o.write(f"@inline\npub fn Ast.{f}(a: Ast, n: Node) -> {ty} {{ {dec.format(f'a.slot(n, SLOT_{f}[a.kind(n).ix()])')} }}\n\n")
         o.write(f"pub fn Ast.set_{f}(mut a: Ast, n: Node, v: {ty}) {{ a.set_slot(n, SLOT_{f}[a.kind(n).ix()], {enc.format('v')}) }}\n\n")
     for name, ks, params, needs_kind, mask in factories:
         if name in ("Token", "KeywordExpression", "KeywordTypeNode"):
@@ -266,4 +280,7 @@ pub fn slot_class(k: Kind, slot: u32) -> u8 { SLOT_CLASS[SLOT_START[k.ix()].to_u
             seen.add(ks[0])
             nm = name[:-4] if name.endswith("Node") and name != "Node" else name
             o.write(f"@inline\npub fn Ast.is_{snake(name)}(a: Ast, n: Node) -> bool {{ a.kind(n) is .{ks[0]} }}\n\n")
+        elif ks and len(ks) > 1:
+            for k in ks:
+                o.write(f"@inline\npub fn Ast.is_{snake(k)}(a: Ast, n: Node) -> bool {{ a.kind(n) is .{k} }}\n\n")
 print(f"{NK} kinds, {len(field_names)} fields, {len(factories)} factories")
