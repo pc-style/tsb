@@ -64,8 +64,8 @@ loan was live`; so does `if xs[k] is .Some(x) { all.add(x) }`. `for k in 0..xs.l
 
 `std.tasks.par_map` refuses to return one (`no impl of Portable for T1`, without naming the type) even when the field is
 `.None`, and `impl std.Portable` doesn't help. A `const` of one passes `blood check` and fails to build with `unsupported
-const field type`. `Atoms.into_parts` moves the owned fields into a struct without the view, and `Atoms.from_parts` puts them
-back.
+const field type`. `Ast.into_parts` and `Atoms.into_parts` move the owned fields into a struct without the view, and
+`from_parts` puts them back. Reading a shared store from workers, and making overlays on it there, is fine.
 
 ## `replace` on a slice counts as a view of it
 
