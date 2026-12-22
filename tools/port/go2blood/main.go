@@ -121,7 +121,7 @@ func isNodeStruct(t types.Type) bool {
 	if p != "ast" {
 		return false
 	}
-	if n == "Node" || n == "SourceFile" {
+	if n == "Node" || n == "SourceFile" || strings.HasSuffix(n, "Base") {
 		return true
 	}
 	st, ok := t.Underlying().(*types.Struct)
@@ -327,7 +327,7 @@ func tyName(t types.Type, param bool) string {
 	return "TODO_" + t.String()
 }
 
-var typeNames = map[string]string{"NodeFactory": "EmitContext", "Tristate": "Tristate"}
+var typeNames = map[string]string{"NodeFactory": "EmitContext", "Tristate": "Tristate", "Builder": "std.bytes.Bytes"}
 var enumTypes = map[string]string{"Tristate": "TS", "ModuleKind": "ModuleKind", "ScriptTarget": "ScriptTarget", "JsxEmit": "JsxEmit", "NewLineKind": "NewLineKind", "ModuleResolutionKind": "ModuleResolutionKind", "ModuleDetectionKind": "ModuleDetectionKind"}
 
 func isFlagType(name string) bool { return strings.HasSuffix(name, "Flags") || flagTypes[name] }

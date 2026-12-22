@@ -285,10 +285,14 @@ func (g *gen) funcDecl(d *ast.FuncDecl) {
 			ty = tyName(info.Defs[f.Names[0]].Type(), true)
 		}
 		for _, n := range f.Names {
+			m := ""
 			if cls(t) == cStr && atomName(n.Name, false) {
 				ty = "Atom"
 			}
-			ps = append(ps, snake(n.Name)+": "+ty)
+			if cls(t) == cPtr && ty == "std.bytes.Bytes" {
+				m = "mut "
+			}
+			ps = append(ps, m+snake(n.Name)+": "+ty)
 		}
 	}
 	ret := g.results(g.sig)

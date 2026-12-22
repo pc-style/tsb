@@ -425,6 +425,9 @@ func (g *gen) selector(e *ast.SelectorExpr) string {
 	case cSym:
 		return g.at() + ".sym_" + f + "(" + x + ")"
 	case cList:
+		if e.Sel.Name == "NodeList" {
+			return x
+		}
 		if f == "nodes" {
 			return fmt.Sprintf("%s.nodes(%s)", g.at(), x)
 		}
@@ -722,6 +725,9 @@ func (g *gen) args(c *ast.CallExpr) []string {
 			}
 		}
 		x := g.exprT(a, t)
+		if t != nil && cls(t) == cPtr && tyName(t, false) == "std.bytes.Bytes" {
+			x = "mut " + x
+		}
 		if t != nil && cls(t) == cKind {
 			x = shortKind(x)
 		}
@@ -856,7 +862,7 @@ func (g *gen) call(c *ast.CallExpr) string {
 	x := g.expr(s.X)
 	switch cls(xt) {
 	case cNode:
-		if name == "AsNode" || strings.HasPrefix(name, "As") && len(c.Args) == 0 && cls(info.TypeOf(c)) == cNode {
+		if name == "AsNode" || (strings.HasPrefix(name, "As") || strings.HasSuffix(name, "Data")) && len(c.Args) == 0 && cls(info.TypeOf(c)) == cNode {
 			return x
 		}
 		if _, ok := sliceMethods[name]; ok && len(c.Args) == 0 {
@@ -889,6 +895,20 @@ func (g *gen) call(c *ast.CallExpr) string {
 	case cRange:
 		if name == "Pos" || name == "End" {
 			return x + "." + snake(name)
+		}
+	}
+	if recvName(o) == "Builder" && o.Pkg().Path() == "strings" {
+		switch name {
+		case "WriteString":
+			return x + ".push_str(" + as[0] + ")"
+		case "WriteByte":
+			return x + ".push_byte(" + as[0] + ")"
+		case "WriteRune":
+			return "push_rune(mut " + x + ", " + as[0] + ")"
+		case "Grow":
+			return x + ".reserve((" + as[0] + ").to_u64())"
+		case "String":
+			return "take_text(mut " + x + ")"
 		}
 	}
 	if fi := fns[o]; fi != nil {
