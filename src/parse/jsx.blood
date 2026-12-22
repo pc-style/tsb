@@ -1,7 +1,341 @@
-// JSX syntax. Owned by "tsb 08"; this is the entry point the rest of the parser calls.
+// JSX syntax: elements, fragments, attributes, spreads, namespaced names and embedded expressions.
+// Reference: tsc/internal/parser/parser.go, parseJsxElementOrSelfClosingElementOrFragment .. parseJsxClosingFragment.
 namespace ts
 
-/// `top_invalid_node_position` is `NO_POS` outside error recovery, and `opening_tag` nil outside another element.
+/// `top_invalid_node_position` is NO_POS outside the sibling-element recovery; `opening_tag` is the enclosing tag or NIL.
 pub fn Parser.parse_jsx_element_or_self_closing_element_or_fragment(mut p: Parser, in_expression_context: bool, top_invalid_node_position: u32, opening_tag: Node, must_be_unary: bool) -> Node {
-    todo("parseJsxElementOrSelfClosingElementOrFragment")
+    let pos = p.node_pos()
+    let opening = p.parse_jsx_opening_or_self_closing_element_or_opening_fragment(in_expression_context)
+    let kind = p.ast.kind(opening)
+    let result = opening // Nothing else to do for self-closing elements
+    if kind is .JsxOpeningElement {
+        result = p.parse_jsx_element_rest(pos, opening, in_expression_context, opening_tag)
+    } else if kind is .JsxOpeningFragment {
+        let children = p.parse_jsx_children(opening)
+        let closing_fragment = p.parse_jsx_closing_fragment(in_expression_context)
+        let node = p.ast.new_jsx_fragment(opening, children, closing_fragment)
+        result = p.finish_node(node, pos)
+    }
+    // If the user writes the invalid code '<div></div><div></div>' in an expression context (i.e. not wrapped in
+    // an enclosing tag), we'll naively try to parse   ^ this as a 'less than' operator and the remainder of the tag
+    // as garbage, which will cause the formatter to badly mangle the JSX. Perform a speculative parse of a JSX
+    // element if we see a < token so that we can wrap it in a synthetic binary expression so the formatter
+    // does less damage and we can report a better error.
+    // Since JSX elements are invalid < operands anyway, this lookahead parse will only occur in error scenarios
+    // of one sort or another.
+    // If we are in a unary context, we can't do this recovery; the binary expression we return here is not
+    // a valid UnaryExpression and will cause problems later.
+    if must_be_unary || !in_expression_context || p.token != Kind.LessThanToken { return result }
+    let top_bad_pos = if top_invalid_node_position == NO_POS { p.ast.pos(result) } else { top_invalid_node_position }
+    let invalid_element = p.parse_jsx_element_or_self_closing_element_or_fragment(true, top_bad_pos, NIL, false)
+    let invalid_pos = p.ast.pos(invalid_element)
+    let operator_token = p.ast.new_token(Kind.CommaToken)
+    p.ast.set_range(operator_token, invalid_pos, invalid_pos)
+    let start = skip_trivia(p.scanner.text, top_bad_pos)
+    p.parse_error_at(start, p.ast.end(invalid_element), Msg.JSX_expressions_must_have_one_parent_element)
+    let node = p.ast.new_binary_expression(NIL_LIST, result, NIL, operator_token, invalid_element)
+    p.finish_node(node, pos)
+}
+
+/// The source text of a node without the trivia before it; nothing for a missing node.
+fn Parser.text_of_node(p: Parser, node: Node) -> str {
+    if p.ast.node_is_missing(node) { return "" }
+    let start = skip_trivia(p.scanner.text, p.ast.pos(node))
+    std.text.from_utf8_lossy(p.scanner.text[start.to_u64()..p.ast.end(node).to_u64()])
+}
+
+/// Children and closing tag of an element whose opening tag is `opening`.
+fn Parser.parse_jsx_element_rest(mut p: Parser, pos: u32, opening: Node, in_expression_context: bool, opening_tag: Node) -> Node {
+    let children = p.parse_jsx_children(opening)
+    let closing_element = NIL
+    let last_child = p.ast.last(children)
+    if last_child.some() && p.is_mismatched_jsx_child_closed_by(last_child, opening) {
+        // when an unclosed JsxOpeningElement incorrectly parses its parent's JsxClosingElement,
+        // restructure (<div>(...<span>...</div>)) --> (<div>(...<span>...</>)</div>)
+        // (no need to error; the parent will error)
+        let last_opening = p.ast.opening_element(last_child)
+        let last_children = p.ast.children(last_child)
+        let end = p.ast.list_end(last_children)
+        let missing_identifier = p.new_identifier(Atom.EMPTY)
+        p.finish_node_with_end(missing_identifier, end, end)
+        let new_closing_element = p.ast.new_jsx_closing_element(missing_identifier)
+        p.finish_node_with_end(new_closing_element, end, end)
+        let new_last = p.ast.new_jsx_element(last_opening, last_children, new_closing_element)
+        // finishing the node resets the parent pointers left by the discarded element
+        let last_pos = p.ast.pos(last_opening)
+        p.finish_node_with_end(new_last, last_pos, end)
+        closing_element = p.ast.closing_element(last_child)
+        p.ast.set_at(children, p.ast.len(children) - 1, new_last)
+        p.ast.set_list_range(children, p.ast.list_pos(children), end)
+    } else {
+        closing_element = p.parse_jsx_closing_element(opening, in_expression_context)
+        let opening_name = p.ast.tag_name(opening)
+        let closing_name = p.ast.tag_name(closing_element)
+        if !p.ast.tag_names_are_equivalent(opening_name, closing_name) {
+            let text = p.text_of_node(opening_name)
+            if opening_tag.some() && p.ast.kind(opening_tag) is .JsxOpeningElement
+                && p.ast.tag_names_are_equivalent(closing_name, p.ast.tag_name(opening_tag)) {
+                // opening incorrectly matched with its parent's closing -- put error on opening
+                p.parse_error_at(p.ast.pos(opening_name), p.ast.end(opening_name), Msg.JSX_element_0_has_no_corresponding_closing_tag, [text])
+            } else {
+                // other opening/closing mismatches -- put error on closing
+                p.parse_error_at(p.ast.pos(closing_name), p.ast.end(closing_name), Msg.Expected_corresponding_JSX_closing_tag_for_0, [text])
+            }
+        }
+    }
+    let node = p.ast.new_jsx_element(opening, children, closing_element)
+    p.finish_node(node, pos)
+}
+
+/// True when `child` is an element like the span in <div>...(<span></div>): its own closing tag has another name, and
+/// that name is the one `opening_tag` is waiting for.
+fn Parser.is_mismatched_jsx_child_closed_by(p: Parser, child: Node, opening_tag: Node) -> bool {
+    if p.ast.kind(child) != Kind.JsxElement { return false }
+    let child_opening = p.ast.tag_name(p.ast.opening_element(child))
+    let child_closing = p.ast.tag_name(p.ast.closing_element(child))
+    !p.ast.tag_names_are_equivalent(child_opening, child_closing)
+        && p.ast.tag_names_are_equivalent(p.ast.tag_name(opening_tag), child_closing)
+}
+
+fn Parser.parse_jsx_children(mut p: Parser, opening_tag: Node) -> NodeList {
+    let pos = p.node_pos()
+    let save_parsing_contexts = p.parsing_contexts
+    p.parsing_contexts = p.parsing_contexts | (1 << PCJsxChildren)
+    let is_element = p.ast.kind(opening_tag) is .JsxOpeningElement
+    let start = p.scratch.len()
+    while true {
+        // The reference leaves its own current token as it was, which `parse_jsx_text` then sees.
+        let previous_token = p.token
+        let current_token = p.took(p.scanner.re_scan_jsx_token(true))
+        p.token = previous_token
+        let child = p.parse_jsx_child(opening_tag, current_token)
+        if child.nil() { break }
+        p.scratch.push(child)
+        // stop after parsing a mismatched child like <div>...(<span></div>) in order to reattach the </div> higher
+        if is_element && p.is_mismatched_jsx_child_closed_by(child, opening_tag) { break }
+    }
+    p.parsing_contexts = save_parsing_contexts
+    p.list_from_scratch(start, pos, p.node_pos())
+}
+
+fn Parser.parse_jsx_child(mut p: Parser, opening_tag: Node, token: Kind) -> Node {
+    match token {
+        .EndOfFile => {
+            // If we hit EOF, issue the error at the tag that lacks the closing element
+            // rather than at the end of the file (which is useless)
+            if p.ast.kind(opening_tag) is .JsxOpeningFragment {
+                p.parse_error_at(p.ast.pos(opening_tag), p.ast.end(opening_tag), Msg.JSX_fragment_has_no_corresponding_closing_tag)
+            } else {
+                // We want the error span to cover only 'Foo.Bar' in < Foo.Bar >
+                // or to cover only 'Foo' in < Foo >
+                let tag = p.ast.tag_name(opening_tag)
+                let end = p.ast.end(tag)
+                let start = std.num.min(skip_trivia(p.scanner.text, p.ast.pos(tag)), end)
+                let text = p.text_of_node(tag)
+                p.parse_error_at(start, end, Msg.JSX_element_0_has_no_corresponding_closing_tag, [text])
+            }
+            NIL
+        }
+        .LessThanSlashToken | .ConflictMarkerTrivia => NIL
+        .JsxText | .JsxTextAllWhiteSpaces => p.parse_jsx_text()
+        .OpenBraceToken => p.parse_jsx_expression(false)
+        _ => {
+            assert token is .LessThanToken
+            p.parse_jsx_element_or_self_closing_element_or_fragment(false, NO_POS, opening_tag, false)
+        }
+    }
+}
+
+fn Parser.parse_jsx_text(mut p: Parser) -> Node {
+    let pos = p.node_pos()
+    let node = p.ast.new_jsx_text(p.token_value(), p.token is .JsxTextAllWhiteSpaces)
+    p.scan_jsx_text()
+    p.finish_node(node, pos)
+}
+
+fn Parser.parse_jsx_expression(mut p: Parser, in_expression_context: bool) -> Node {
+    let pos = p.node_pos()
+    if !p.parse_expected(Kind.OpenBraceToken) { return NIL }
+    let dot_dot_dot_token = NIL
+    let expression = NIL
+    if p.token != Kind.CloseBraceToken {
+        if !in_expression_context { dot_dot_dot_token = p.parse_optional_token(Kind.DotDotDotToken) }
+        // Only an AssignmentExpression is valid here per the JSX spec,
+        // but we can unambiguously parse a comma sequence and provide
+        // a better error message in grammar checking.
+        expression = p.parse_expression()
+    }
+    if in_expression_context {
+        p.parse_expected(Kind.CloseBraceToken)
+    } else if p.parse_expected_without_advancing(Kind.CloseBraceToken) {
+        p.scan_jsx_text()
+    }
+    let node = p.ast.new_jsx_expression(dot_dot_dot_token, expression)
+    p.finish_node(node, pos)
+}
+
+fn Parser.scan_jsx_text(mut p: Parser) -> Kind {
+    p.took(p.scanner.scan_jsx_token())
+}
+
+fn Parser.scan_jsx_identifier(mut p: Parser) -> Kind {
+    p.took(p.scanner.scan_jsx_identifier())
+}
+
+fn Parser.scan_jsx_attribute_value(mut p: Parser) -> Kind {
+    p.took(p.scanner.scan_jsx_attribute_value())
+}
+
+/// Moves past a tag's `>`: to ordinary tokens in an expression, to JSX text among an element's children.
+fn Parser.advance_past_jsx_tag(mut p: Parser, in_expression_context: bool) {
+    let _ = if in_expression_context { p.next_token() } else { p.scan_jsx_text() }
+}
+
+fn Parser.parse_jsx_closing_element(mut p: Parser, open: Node, in_expression_context: bool) -> Node {
+    let pos = p.node_pos()
+    p.parse_expected(Kind.LessThanSlashToken)
+    let tag_name = p.parse_jsx_element_name()
+    if p.parse_expected_without_advancing(Kind.GreaterThanToken) {
+        // manually advance the scanner in order to look for jsx text inside jsx
+        let is_mismatch = !p.ast.tag_names_are_equivalent(p.ast.tag_name(open), tag_name)
+        p.advance_past_jsx_tag(in_expression_context || is_mismatch)
+    }
+    let node = p.ast.new_jsx_closing_element(tag_name)
+    p.finish_node(node, pos)
+}
+
+fn Parser.parse_jsx_opening_or_self_closing_element_or_opening_fragment(mut p: Parser, in_expression_context: bool) -> Node {
+    let pos = p.node_pos()
+    p.parse_expected(Kind.LessThanToken)
+    if p.token is .GreaterThanToken {
+        // See below for explanation of scan_jsx_text
+        p.scan_jsx_text()
+        let node = p.ast.new_jsx_opening_fragment()
+        return p.finish_node(node, pos)
+    }
+    let tag_name = p.parse_jsx_element_name()
+    let type_arguments = if p.context_flags & NodeFlagsJavaScriptFile == 0 { p.parse_type_arguments() } else { NIL_LIST }
+    let attributes = p.parse_jsx_attributes()
+    if p.token is .GreaterThanToken {
+        // Closing tag, so scan the immediately-following text with the JSX scanning instead
+        // of regular scanning to avoid treating illegal characters (e.g. '#') as immediate
+        // scanning errors
+        p.scan_jsx_text()
+        let node = p.ast.new_jsx_opening_element(tag_name, type_arguments, attributes)
+        return p.finish_node(node, pos)
+    }
+    p.parse_expected(Kind.SlashToken)
+    if p.parse_expected_without_advancing(Kind.GreaterThanToken) { p.advance_past_jsx_tag(in_expression_context) }
+    let node = p.ast.new_jsx_self_closing_element(tag_name, type_arguments, attributes)
+    p.finish_node(node, pos)
+}
+
+fn Parser.parse_jsx_element_name(mut p: Parser) -> Node {
+    let pos = p.node_pos()
+    // JsxElement can have name in the form of
+    //      propertyAccessExpression
+    //      primaryExpression in the form of an identifier and "this" keyword
+    // We can't just simply use parse_left_hand_side_expression_or_higher because then we will start consider class,function etc as a keyword
+    // We only want to consider "this" as a primaryExpression
+    let expression = p.parse_jsx_tag_name()
+    // `a:b.c` is invalid syntax, don't even look for the `.` if we parse `a:b`, and let `parse_jsx_attribute` report "unexpected :" instead.
+    if p.ast.kind(expression) is .JsxNamespacedName { return expression }
+    while p.parse_optional(Kind.DotToken) {
+        let name = p.parse_right_side_of_dot(true, false, false)
+        let node = p.ast.new_property_access_expression(expression, NIL, name, NodeFlagsNone)
+        expression = p.finish_node(node, pos)
+    }
+    expression
+}
+
+fn Parser.parse_jsx_tag_name(mut p: Parser) -> Node {
+    let pos = p.node_pos()
+    p.scan_jsx_identifier()
+    let is_this = p.token is .ThisKeyword
+    let tag_name = p.parse_jsx_identifier_name()
+    if p.parse_optional(Kind.ColonToken) { return p.parse_jsx_namespaced_name_rest(pos, tag_name) }
+    if is_this {
+        let node = p.ast.new_keyword_expression(Kind.ThisKeyword)
+        return p.finish_node(node, pos)
+    }
+    tag_name
+}
+
+/// The name after `namespace:`.
+fn Parser.parse_jsx_namespaced_name_rest(mut p: Parser, pos: u32, ns: Node) -> Node {
+    p.scan_jsx_identifier()
+    let name = p.parse_jsx_identifier_name()
+    let node = p.ast.new_jsx_namespaced_name(ns, name)
+    p.finish_node(node, pos)
+}
+
+fn Parser.parse_jsx_identifier_name(mut p: Parser) -> Node {
+    if p.token is .PrivateIdentifier {
+        // '#' is not a valid JSX identifier character. Consume the private identifier and produce a missing
+        // identifier, as parse_right_side_of_dot does for `<a.#b />`.
+        p.parse_error_at_current_token(Msg.Identifier_expected)
+        p.next_token()
+        return p.create_missing_identifier()
+    }
+    p.parse_identifier_name_error_on_unicode_escape_sequence()
+}
+
+fn Parser.parse_jsx_attributes(mut p: Parser) -> Node {
+    let pos = p.node_pos()
+    let properties = p.parse_list(PCJsxAttributes, Parser.parse_jsx_attribute)
+    let node = p.ast.new_jsx_attributes(properties)
+    p.finish_node(node, pos)
+}
+
+fn Parser.parse_jsx_attribute(mut p: Parser) -> Node {
+    if p.token is .OpenBraceToken { return p.parse_jsx_spread_attribute() }
+    let pos = p.node_pos()
+    let name = p.parse_jsx_attribute_name()
+    let initializer = p.parse_jsx_attribute_value()
+    let node = p.ast.new_jsx_attribute(name, initializer)
+    p.finish_node(node, pos)
+}
+
+fn Parser.parse_jsx_spread_attribute(mut p: Parser) -> Node {
+    let pos = p.node_pos()
+    p.parse_expected(Kind.OpenBraceToken)
+    p.parse_expected(Kind.DotDotDotToken)
+    let expression = p.parse_expression()
+    p.parse_expected(Kind.CloseBraceToken)
+    let node = p.ast.new_jsx_spread_attribute(expression)
+    p.finish_node(node, pos)
+}
+
+fn Parser.parse_jsx_attribute_name(mut p: Parser) -> Node {
+    let pos = p.node_pos()
+    p.scan_jsx_identifier()
+    let attr_name = p.parse_jsx_identifier_name()
+    if p.parse_optional(Kind.ColonToken) { return p.parse_jsx_namespaced_name_rest(pos, attr_name) }
+    attr_name
+}
+
+fn Parser.parse_jsx_attribute_value(mut p: Parser) -> Node {
+    if p.token != Kind.EqualsToken { return NIL }
+    match p.scan_jsx_attribute_value() {
+        .StringLiteral => p.parse_literal_expression()
+        .OpenBraceToken => p.parse_jsx_expression(true)
+        // An attribute value must be a single JsxAttributeValue, so don't allow the sibling-element
+        // recovery to wrap it in a synthetic binary expression.
+        .LessThanToken => p.parse_jsx_element_or_self_closing_element_or_fragment(true, NO_POS, NIL, true)
+        _ => {
+            p.parse_error_at_current_token(Msg.X_or_JSX_element_expected)
+            NIL
+        }
+    }
+}
+
+fn Parser.parse_jsx_closing_fragment(mut p: Parser, in_expression_context: bool) -> Node {
+    let pos = p.node_pos()
+    p.parse_expected(Kind.LessThanSlashToken)
+    if p.parse_expected_with_diagnostic(Kind.GreaterThanToken, Msg.Expected_corresponding_closing_tag_for_JSX_fragment, false) {
+        // manually advance the scanner in order to look for jsx text inside jsx
+        p.advance_past_jsx_tag(in_expression_context)
+    }
+    let node = p.ast.new_jsx_closing_fragment()
+    p.finish_node(node, pos)
 }

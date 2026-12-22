@@ -1,7 +1,1175 @@
-// JSDoc comments. Owned by "tsb 08"; this is the entry point the rest of the parser calls.
+// JSDoc comments: tags, their types and names, and the text between them.
+// Reference: tsc/internal/parser/jsdoc.go.
+//
+// The reference collects comment text as a slice of strings. Every piece is a run of the source, so this file keeps
+// spans and copies the text once, when the JSDocText node is made.
 namespace ts
 
-/// Marks `node` as having the JSDoc that `jsdoc_scanner_info` saw before it, and parses it when that can't wait.
+@derive(Copy, Eq)
+priv enum JSDocState { BeginningOfLine, SawAsterisk, SavingComments, SavingBackticks }
+
+fn JSDocState.is_saving(s: JSDocState) -> bool { s is .SavingComments | .SavingBackticks }
+
+/// A run of the source.
+@derive(Copy)
+priv struct Span { pos: u32, end: u32 }
+
+fn Span.new(pos: u32, end: u32) -> Span { Span { pos, end } }
+fn Span.len(s: Span) -> u32 { s.end - s.pos }
+
+fn Parser.token_span(p: Parser) -> Span { Span.new(p.token_start(), p.scanner.token_end()) }
+
+/// What a nested `@param`, `@property` or `@callback` parameter may be.
+priv const PROPERTY_LIKE_PROPERTY: u32 = 1
+priv const PROPERTY_LIKE_PARAMETER: u32 = 2
+priv const PROPERTY_LIKE_CALLBACK_PARAMETER: u32 = 4
+
+/// Comment text being collected: spans of the source, the column the next one starts at, and the margin to strip
+/// from later lines (-1 until the first text fixes it).
+priv struct JSDocCommentText {
+    parts: Vec<Span>
+    indent: i32
+    margin: i32 = -1
+}
+
+fn JSDocCommentText.push(mut c: JSDocCommentText, text: Span) {
+    if c.margin == -1 { c.margin = c.indent }
+    c.parts.push(text)
+    c.indent += text.len().to_i32()
+}
+
+// ---- Attaching comments to nodes
+
 pub fn Parser.with_jsdoc(mut p: Parser, node: Node, info: u32) {
-    if info & JsdocScannerInfoHasJSDoc != 0 { todo<()>("withJSDoc") }
+    if info & JsdocScannerInfoHasJSDoc == 0 { return }
+    // For TS/TSX files, defer JSDoc parsing to first access, unless the comment
+    // contains @see/@link (needed for unused-identifier checks).
+    // @deprecated is detected via cheap text scan to set PossiblyContainsDeprecatedTag;
+    // callers must confirm via JSDoc lookup.
+    if !p.is_java_script() {
+        p.ast.add_flags(node, NodeFlagsHasJSDoc)
+        if info & JsdocScannerInfoHasDeprecated != 0 { p.ast.add_flags(node, NodeFlagsPossiblyContainsDeprecatedTag) }
+        if info & JsdocScannerInfoHasSeeOrLink == 0 { return }
+        // Fall through to eager parse for @see/@link
+    }
+    // Should only be called once per node
+    p.has_deprecated_tag = false
+    let jsdoc = p.parse_jsdoc_comments_of(node)
+    if jsdoc.len() == 0 { return }
+    p.ast.add_flags(node, NodeFlagsHasJSDoc)
+    if p.has_deprecated_tag {
+        p.has_deprecated_tag = false
+        p.ast.add_flags(node, NodeFlagsPossiblyContainsDeprecatedTag)
+    }
+    if p.is_java_script() { p.reparse_tags(node, jsdoc) }
+    p.add_jsdoc_info(node, jsdoc)
+}
+
+/// Parses the JSDoc comments before `node`, each into a JSDoc node whose parent is `node`.
+fn Parser.parse_jsdoc_comments_of(mut p: Parser, node: Node) -> Vec<Node> {
+    let ranges = p.get_jsdoc_comment_ranges(node)
+    let jsdoc: Vec<Node> = []
+    let pos = p.ast.pos(node)
+    for comment in ranges {
+        let parsed = p.parse_jsdoc_comment(comment.pos, comment.end, pos)
+        if parsed.some() {
+            p.ast.set_parent(parsed, node)
+            jsdoc.push(parsed)
+            pos = p.ast.end(parsed)
+        }
+    }
+    jsdoc
+}
+
+pub fn Parser.parse_jsdoc_type_expression(mut p: Parser, may_omit_braces: bool) -> Node {
+    let pos = p.node_pos()
+    let has_brace = if may_omit_braces { p.parse_optional(Kind.OpenBraceToken) } else { p.parse_expected(Kind.OpenBraceToken) }
+    let t = p.do_in_context(NodeFlagsJSDoc, true, Parser.parse_jsdoc_type)
+    if has_brace { p.parse_expected_jsdoc(Kind.CloseBraceToken) }
+    let node = p.ast.new_jsdoc_type_expression(t)
+    p.finish_node(node, pos)
+}
+
+fn Parser.parse_jsdoc_name_reference(mut p: Parser) -> Node {
+    let pos = p.node_pos()
+    let has_brace = p.parse_optional(Kind.OpenBraceToken)
+    let entity_name = p.parse_jsdoc_link_name()
+    if has_brace { p.parse_expected_jsdoc(Kind.CloseBraceToken) }
+    let full_start = p.scanner.token_full_start()
+    p.scanner.reset_pos(full_start)
+    p.next_token_jsdoc()
+    let node = p.ast.new_jsdoc_name_reference(entity_name)
+    p.finish_node(node, pos)
+}
+
+/// Parses the comment `start..end` of the source into a JSDoc node that starts at `full_start`, or answers NIL when it
+/// is no JSDoc comment. The scanner and parser come back as they were.
+fn Parser.parse_jsdoc_comment(mut p: Parser, start: u32, end: u32, full_start: u32) -> Node {
+    // Check for /** (JSDoc opening part)
+    if !is_jsdoc_like_text(p.scanner.text.view_range(start.to_u64(), end.to_u64())) { return NIL }
+
+    let save_token = p.token
+    let save_context_flags = p.context_flags
+    let save_parsing_contexts = p.parsing_contexts
+    let save_scanner_state = p.scanner.mark()
+    let save_diagnostics_length = p.diagnostics.len()
+    let save_has_parse_error = p.has_parse_error
+    let save_has_await_identifier = p.statement_has_await_identifier
+
+    // initial indent is start+4 to account for leading `/** `
+    let initial_indent = (start + 4 - line_start_before(p.scanner.text, start)).to_i32()
+    // -2 for trailing `*/`
+    let save_end = p.scanner.set_end(end - 2)
+    // +3 for leading `/**`
+    p.scanner.reset_pos(start + 3)
+    p.set_context_flags(NodeFlagsJSDoc, true)
+    p.parsing_contexts = p.parsing_contexts | (1 << PCJSDocComment)
+
+    let comment = p.parse_jsdoc_comment_worker(start, end, full_start, initial_indent)
+    // move jsdoc diagnostics to jsdoc_diagnostics -- for JS files only
+    let is_js = p.context_flags & NodeFlagsJavaScriptFile != 0
+    if is_js {
+        for i in save_diagnostics_length..p.diagnostics.len() {
+            let d = p.diagnostics[i].clone()
+            p.jsdoc_diagnostics.push(move d)
+        }
+    }
+    p.diagnostics.truncate(save_diagnostics_length)
+
+    let _ = p.scanner.set_end(save_end)
+    p.parsing_contexts = save_parsing_contexts
+    p.context_flags = save_context_flags
+    p.scanner.rewind(save_scanner_state)
+    p.token = save_token
+    p.has_parse_error = save_has_parse_error
+    p.statement_has_await_identifier = save_has_await_identifier
+    comment
+}
+
+/// Records `jsdoc` as the comments of `node`, keeping the hosts in increasing order. A second call for a node replaces
+/// what the first one recorded.
+fn Parser.add_jsdoc_info(mut p: Parser, node: Node, jsdoc: [Node]) {
+    let list = p.ast.new_list(jsdoc, 0, 0)
+    let at = p.ast.jsdoc_hosts.len()
+    while at > 0 && p.ast.jsdoc_hosts[at - 1].i > node.i { at -= 1 }
+    if at > 0 && p.ast.jsdoc_hosts[at - 1] == node {
+        p.ast.jsdoc_lists[at - 1] = list
+        return
+    }
+    p.ast.jsdoc_hosts.push(node)
+    p.ast.jsdoc_lists.push(list)
+    let i = p.ast.jsdoc_hosts.len() - 1
+    while i > at {
+        p.ast.jsdoc_hosts[i] = p.ast.jsdoc_hosts[i - 1]
+        p.ast.jsdoc_lists[i] = p.ast.jsdoc_lists[i - 1]
+        i -= 1
+    }
+    p.ast.jsdoc_hosts[at] = node
+    p.ast.jsdoc_lists[at] = list
+}
+
+/// The `/** ... */` comments that belong to `node`, in source order.
+fn Parser.get_jsdoc_comment_ranges(p: Parser, node: Node) -> Vec<CommentRange> {
+    let pos = p.ast.pos(node)
+    let out: Vec<CommentRange> = []
+    match p.ast.kind(node) {
+        .Parameter | .TypeParameter | .FunctionExpression | .ArrowFunction | .ParenthesizedExpression
+        | .VariableDeclaration | .ExportSpecifier => {
+            for c in get_trailing_comment_ranges(p.scanner.text, pos) { out.push(c) }
+        }
+        _ => {}
+    }
+    for c in get_leading_comment_ranges(p.scanner.text, pos) { out.push(c) }
+    out.retain { c => c.end <= p.ast.end(node) && is_jsdoc_like_text(p.scanner.text.view_range(c.pos.to_u64(), c.end.to_u64())) }
+    out
+}
+
+/// Where the line that holds `pos` starts.
+fn line_start_before(text: [u8], pos: u32) -> u32 {
+    let at = pos
+    while at > 0 && text[at.to_u64() - 1] != '\n' { at -= 1 }
+    at
+}
+
+/// The end of `pos..end` without the white space and line breaks at its end.
+fn trim_end_white_space(text: [u8], pos: u32, end: u32) -> u32 {
+    let at = end
+    while at > pos {
+        let r = decode_last_rune(text[pos.to_u64()..at.to_u64()], (at - pos).to_u64())
+        if !is_white_space_like(r.ch) { break }
+        at -= r.size
+    }
+    at
+}
+
+/// `trim_end_white_space` by Go's `unicode.IsSpace`, which counts neither U+200B nor U+FEFF.
+fn trim_end_space(text: [u8], pos: u32, end: u32) -> u32 {
+    let at = end
+    while at > pos {
+        let r = decode_last_rune(text[pos.to_u64()..at.to_u64()], (at - pos).to_u64())
+        if !is_white_space_like(r.ch) || r.ch == 0x200b || r.ch == 0xfeff { break }
+        at -= r.size
+    }
+    at
+}
+
+fn Parser.source_has_prefix_at(p: Parser, pos: u32, prefix: [u8]) -> bool {
+    let at = pos.to_u64()
+    at + prefix.len() <= p.scanner.text.len() && std.bytes.eq(p.scanner.text[at..at + prefix.len()], prefix)
+}
+
+// ---- Comment text
+
+/// `indent` is the number of columns to consider as the margin; it applies to non-first lines only.
+fn Parser.parse_jsdoc_comment_worker(mut p: Parser, start: u32, end: u32, full_start: u32, indent: i32) -> Node {
+    // Initially we can parse out a tag.  We also have seen a starting asterisk.
+    // This is so that /** * @type */ doesn't parse.
+    let state = JSDocState.SawAsterisk
+    let tags: Vec<Node> = []
+    let tags_pos: u32 = 0
+    let tags_end: u32 = 0
+    let comment_parts: Vec<Node> = []
+    let comments = JSDocCommentText { parts: [], indent }
+    let comments_pos = NO_POS
+    let link_end = start
+    let backtick_count: u32 = 0
+    let in_fenced_code_block = false
+
+    p.next_token_jsdoc()
+    while p.parse_optional_jsdoc(Kind.WhitespaceTrivia) {}
+    if p.parse_optional_jsdoc(Kind.NewLineTrivia) {
+        state = .BeginningOfLine
+        comments.indent = 0
+    }
+    while p.token != Kind.EndOfFile {
+        // Detect fenced code blocks by counting consecutive backtick tokens.
+        // Three or more consecutive backticks toggle the fenced code block state.
+        if p.token != Kind.BacktickToken && backtick_count > 0 {
+            if backtick_count >= 3 { in_fenced_code_block = !in_fenced_code_block }
+            backtick_count = 0
+        }
+        let saving = if in_fenced_code_block { JSDocState.SavingBackticks } else { JSDocState.SavingComments }
+        match p.token {
+            .AtToken => {
+                if in_fenced_code_block || !p.scanner.can_follow_jsdoc_at() {
+                    state = saving
+                    comments.push(p.token_span())
+                } else {
+                    p.remove_trailing_whitespace(mut comments.parts)
+                    if comments_pos == NO_POS { comments_pos = p.node_pos() }
+                    let tag = p.parse_tag(tags, comments.indent)
+                    if tags.len() == 0 { tags_pos = p.ast.pos(tag) }
+                    tags.push(tag)
+                    tags_end = p.ast.end(tag)
+                    // NOTE: According to usejsdoc.org, a tag goes to end of line, except the last tag.
+                    // Real-world comments may break this rule, so "BeginningOfLine" will not be a real line beginning
+                    // for malformed examples like `/** @param {string} x @returns {number} the length */`
+                    state = .BeginningOfLine
+                    comments.margin = -1
+                }
+            }
+            .NewLineTrivia => {
+                comments.parts.push(p.token_span())
+                state = .BeginningOfLine
+                comments.indent = 0
+            }
+            .AsteriskToken => {
+                if state == JSDocState.SawAsterisk {
+                    // If we've already seen an asterisk, then we can no longer parse a tag on this line
+                    state = .SavingComments
+                    comments.push(p.token_span())
+                } else {
+                    // Ignore the first asterisk on a line
+                    assert state == JSDocState.BeginningOfLine
+                    state = .SawAsterisk
+                    comments.indent += 1
+                }
+            }
+            .WhitespaceTrivia => {
+                // only collect whitespace if we're already saving comments or have just crossed the comment indent margin
+                assert !state.is_saving()
+                let whitespace = p.token_span()
+                let width = whitespace.len().to_i32()
+                if comments.margin > -1 && comments.indent + width > comments.margin {
+                    let existing_indent = comments.margin - comments.indent
+                    if existing_indent < 0 { existing_indent += width }
+                    if existing_indent < 0 { existing_indent = 0 }
+                    comments.parts.push(Span.new(whitespace.pos + existing_indent.to_u32(), whitespace.end))
+                }
+                comments.indent += width
+            }
+            .BacktickToken => {
+                backtick_count += 1
+                state = if state == JSDocState.SavingBackticks { JSDocState.SavingComments } else { JSDocState.SavingBackticks }
+                comments.push(p.token_span())
+            }
+            .OpenBraceToken => {
+                state = saving
+                let comment_end = p.scanner.token_full_start()
+                let link = if in_fenced_code_block { NIL } else { p.parse_jsdoc_link() }
+                if link.nil() {
+                    comments.push(p.token_span())
+                } else {
+                    if link_end == start { p.remove_leading_newlines(mut comments.parts) }
+                    comment_parts.push(p.new_jsdoc_text(comments.parts, link_end, comment_end))
+                    comment_parts.push(link)
+                    comments.parts.clear()
+                    link_end = p.scanner.token_end()
+                }
+            }
+            _ => {
+                // Anything else is doc comment text. We just save it. Because it
+                // wasn't a tag, we can no longer parse a tag on this line until we hit the next
+                // line break.
+                if state != JSDocState.SavingBackticks { state = saving }
+                comments.push(p.token_span())
+            }
+        }
+        p.next_token_after_jsdoc_text(state)
+    }
+
+    if comments_pos == NO_POS { comments_pos = p.scanner.token_full_start() }
+    if comments.parts.len() > 0 {
+        let last = comments.parts.len() - 1
+        comments.parts[last].end = trim_end_space(p.scanner.text, comments.parts[last].pos, comments.parts[last].end)
+        comment_parts.push(p.new_jsdoc_text(comments.parts, link_end, comments_pos))
+    }
+    let tags_list = if tags.len() > 0 { p.new_node_list(tags_pos, tags_end, tags) } else { NIL_LIST }
+    let comment_list = p.new_node_list(start, comments_pos, comment_parts)
+    let node = p.ast.new_jsdoc(comment_list, tags_list)
+    p.finish_node_with_end(node, full_start, end)
+}
+
+/// Scans on: text runs to the next thing that can end it once text is being saved, single tokens before that.
+fn Parser.next_token_after_jsdoc_text(mut p: Parser, state: JSDocState) {
+    let _ = if state.is_saving() {
+        p.next_jsdoc_comment_text_token(state == JSDocState.SavingBackticks)
+    } else {
+        p.next_token_jsdoc()
+    }
+}
+
+/// A JSDocText node over `pos..end` with the text of `parts`.
+fn Parser.new_jsdoc_text(mut p: Parser, parts: Vec<Span>, pos: u32, end: u32) -> Node {
+    let atom = Atom.EMPTY
+    if parts.len() == 1 {
+        atom = intern_span(mut p.ast.atoms, p.scanner, parts[0])
+    } else {
+        let text = std.bytes.Bytes.new()
+        for part in parts { text.push_bytes(p.source_bytes(part)) }
+        atom = p.ast.atoms.intern(text.view_of())
+    }
+    let node = p.ast.new_jsdoc_text(atom)
+    p.finish_node_with_end(node, pos, end)
+}
+
+/// Takes the parts of the parser as arguments because a slice of `p` can't be lent while `p.a` changes.
+fn intern_span(mut atoms: Atoms, scanner: Scanner, s: Span) -> Atom {
+    atoms.intern(scanner.text.view_range(s.pos.to_u64(), s.end.to_u64()))
+}
+
+fn Parser.source_bytes(p: Parser, s: Span) -> [u8] {
+    p.scanner.text[s.pos.to_u64()..s.end.to_u64()]
+}
+
+fn Parser.remove_leading_newlines(p: Parser, mut parts: Vec<Span>) {
+    let count: u64 = 0
+    while count < parts.len() && p.is_only_newlines(parts[count]) { count += 1 }
+    if count == 0 { return }
+    for i in count..parts.len() { parts[i - count] = parts[i] }
+    parts.truncate(parts.len() - count)
+}
+
+fn Parser.is_only_newlines(p: Parser, part: Span) -> bool {
+    for c in p.source_bytes(part) { if c != '\n' && c != '\r' { return false } }
+    true
+}
+
+/// Drops the blank parts at the end and the white space at the end of the last part left.
+fn Parser.remove_trailing_whitespace(p: Parser, mut parts: Vec<Span>) {
+    while parts.len() > 0 {
+        let last = parts.len() - 1
+        let part = parts[last]
+        let end = trim_end_white_space(p.scanner.text, part.pos, part.end)
+        if end > part.pos {
+            parts[last] = Span.new(part.pos, end)
+            return
+        }
+        parts.truncate(last)
+    }
+}
+
+fn Parser.is_next_nonwhitespace_token_end_of_file(mut p: Parser) -> bool {
+    // We must use infinite lookahead, as there could be any number of newlines :(
+    p.next_token_jsdoc()
+    while p.token is .WhitespaceTrivia || p.token is .NewLineTrivia { p.next_token_jsdoc() }
+    p.token is .EndOfFile
+}
+
+/// Don't skip whitespace prior to EoF (or end of comment) - that shouldn't be included in any node's range
+fn Parser.is_at_trailing_whitespace(mut p: Parser) -> bool {
+    (p.token is .WhitespaceTrivia || p.token is .NewLineTrivia) && p.look_ahead(Parser.is_next_nonwhitespace_token_end_of_file)
+}
+
+fn Parser.skip_whitespace(mut p: Parser) {
+    if p.is_at_trailing_whitespace() { return }
+    while p.token is .WhitespaceTrivia || p.token is .NewLineTrivia { p.next_token_jsdoc() }
+}
+
+/// Skips white space, line breaks and each line's leading asterisk. Answers what it skipped on the last line, or an
+/// empty range when it crossed no line break.
+fn Parser.skip_whitespace_or_asterisk(mut p: Parser) -> Span {
+    let nothing = Span.new(0, 0)
+    if p.is_at_trailing_whitespace() { return nothing }
+    let preceding_line_break = p.scanner.has_preceding_line_break()
+    let seen_line_break = false
+    let line = nothing
+    while preceding_line_break && p.token is .AsteriskToken || p.token is .WhitespaceTrivia || p.token is .NewLineTrivia {
+        let token_range = p.token_span()
+        if p.token is .NewLineTrivia {
+            preceding_line_break = true
+            seen_line_break = true
+            line = Span.new(token_range.end, token_range.end)
+        } else {
+            line.end = token_range.end
+            if p.token is .AsteriskToken { preceding_line_break = false }
+        }
+        p.next_token_jsdoc()
+    }
+    if seen_line_break { line } else { nothing }
+}
+
+// ---- Tags
+
+fn Parser.parse_tag(mut p: Parser, tags: Vec<Node>, margin: i32) -> Node {
+    assert p.token is .AtToken
+    let start = p.token_start()
+    p.next_token_jsdoc()
+    let tag_name = p.parse_jsdoc_identifier_name(Msg.Identifier_expected)
+    let indent_text = p.skip_whitespace_or_asterisk()
+    match p.jsdoc_tag_kind(tag_name) {
+        .JSDocImplementsTag => p.parse_implements_tag(start, tag_name, margin, indent_text)
+        .JSDocAugmentsTag => p.parse_augments_tag(start, tag_name, margin, indent_text)
+        .JSDocDeprecatedTag => {
+            p.has_deprecated_tag = true
+            p.parse_simple_tag(start, .JSDocDeprecatedTag, tag_name, margin, indent_text)
+        }
+        .JSDocThisTag => p.parse_this_tag(start, tag_name, margin, indent_text)
+        .JSDocParameterTag => p.parse_parameter_or_property_tag(start, tag_name, PROPERTY_LIKE_PARAMETER, margin)
+        .JSDocReturnTag => p.parse_return_tag(tags, start, tag_name, margin, indent_text)
+        .JSDocTemplateTag => p.parse_template_tag(start, tag_name, margin, indent_text)
+        .JSDocTypeTag => p.parse_type_tag(tags, start, tag_name, margin, indent_text)
+        .JSDocTypedefTag => p.parse_typedef_tag(start, tag_name, margin, indent_text)
+        .JSDocCallbackTag => p.parse_callback_tag(start, tag_name, margin, indent_text)
+        .JSDocOverloadTag => p.parse_overload_tag(start, tag_name, margin, indent_text)
+        .JSDocSatisfiesTag => p.parse_satisfies_tag(start, tag_name, margin, indent_text)
+        .JSDocSeeTag => p.parse_see_tag(start, tag_name, margin, indent_text)
+        .JSDocThrowsTag => p.parse_throws_tag(start, tag_name, margin, indent_text)
+        .JSDocImportTag => p.parse_import_tag(start, tag_name, margin, indent_text)
+        // `@property` means something only inside a `@typedef`.
+        .JSDocPropertyTag => p.parse_simple_tag(start, .JSDocUnknownTag, tag_name, margin, indent_text)
+        kind => p.parse_simple_tag(start, kind, tag_name, margin, indent_text)
+    }
+}
+
+/// The kind of tag that `@name` starts; `JSDocTag` for a name the compiler gives no meaning.
+fn Parser.jsdoc_tag_kind(p: Parser, name: Node) -> Kind {
+    match p.ast.str(p.ast.text(name)) {
+        "implements" => .JSDocImplementsTag
+        "augments" | "extends" => .JSDocAugmentsTag
+        "public" => .JSDocPublicTag
+        "private" => .JSDocPrivateTag
+        "protected" => .JSDocProtectedTag
+        "readonly" => .JSDocReadonlyTag
+        "override" => .JSDocOverrideTag
+        "deprecated" => .JSDocDeprecatedTag
+        "this" => .JSDocThisTag
+        "arg" | "argument" | "param" => .JSDocParameterTag
+        "prop" | "property" => .JSDocPropertyTag
+        "return" | "returns" => .JSDocReturnTag
+        "template" => .JSDocTemplateTag
+        "type" => .JSDocTypeTag
+        "typedef" => .JSDocTypedefTag
+        "callback" => .JSDocCallbackTag
+        "overload" => .JSDocOverloadTag
+        "satisfies" => .JSDocSatisfiesTag
+        "see" => .JSDocSeeTag
+        "exception" | "throws" => .JSDocThrowsTag
+        "import" => .JSDocImportTag
+        _ => .JSDocUnknownTag
+    }
+}
+
+/// The comment after a tag that starts at `pos`.
+fn Parser.parse_trailing_tag_comments(mut p: Parser, pos: u32, end: u32, margin: i32, indent_text: Span) -> NodeList {
+    // some tags, like typedef and callback, have already parsed their comments earlier
+    let indent = margin
+    if indent_text.len() == 0 { indent += end.to_i32() - pos.to_i32() }
+    let initial_margin = Span.new(indent_text.end, indent_text.end)
+    if indent < indent_text.len().to_i32() { initial_margin.pos = indent_text.pos + indent.to_u32() }
+    p.parse_tag_comments(indent, .Some(initial_margin))
+}
+
+fn Parser.parse_tag_comments(mut p: Parser, indent: i32, initial_margin: Option<Span>) -> NodeList {
+    assert indent >= 0
+    let comments_pos = p.node_pos()
+    let comments = JSDocCommentText { parts: [], indent }
+    let parts: Vec<Node> = []
+    let text_start = comments_pos // the end of the last link, once there is one
+    let state = JSDocState.BeginningOfLine
+    let backtick_count: u32 = 0
+    let in_fenced_code_block = false
+    if initial_margin is .Some(text) {
+        // jump straight to saving comments if there is some initial indentation
+        if text.len() > 0 { comments.push(text) }
+        state = .SawAsterisk
+    }
+    while p.token != Kind.EndOfFile {
+        // Detect fenced code blocks by counting consecutive backtick tokens.
+        // Three or more consecutive backticks toggle the fenced code block state.
+        if p.token != Kind.BacktickToken && backtick_count > 0 {
+            if backtick_count >= 3 { in_fenced_code_block = !in_fenced_code_block }
+            backtick_count = 0
+        }
+        let saving = if in_fenced_code_block { JSDocState.SavingBackticks } else { JSDocState.SavingComments }
+        match p.token {
+            .NewLineTrivia => {
+                state = .BeginningOfLine
+                // don't use push here because we want to keep the margin unchanged
+                comments.parts.push(p.token_span())
+                comments.indent = 0
+            }
+            .AtToken => {
+                if !in_fenced_code_block && p.scanner.can_follow_jsdoc_at() {
+                    let at = p.scanner.token_end() - 1
+                    p.scanner.reset_pos(at)
+                    break
+                }
+                state = saving
+                comments.push(p.token_span())
+            }
+            .WhitespaceTrivia => {
+                assert !state.is_saving()
+                let whitespace = p.token_span()
+                let width = whitespace.len().to_i32()
+                // if the whitespace crosses the margin, take only the whitespace that passes the margin
+                if comments.margin > -1 && comments.indent + width > comments.margin {
+                    let skip = std.num.max(comments.margin - comments.indent, 0)
+                    comments.parts.push(Span.new(whitespace.pos + skip.to_u32(), whitespace.end))
+                    state = saving
+                }
+                comments.indent += width
+            }
+            .OpenBraceToken => {
+                state = saving
+                let comment_end = p.scanner.token_full_start()
+                let link = if in_fenced_code_block { NIL } else { p.parse_jsdoc_link() }
+                if link.nil() {
+                    comments.push(p.token_span())
+                } else {
+                    parts.push(p.new_jsdoc_text(comments.parts, text_start, comment_end))
+                    parts.push(link)
+                    comments.parts.clear()
+                    text_start = p.scanner.token_end()
+                }
+            }
+            .BacktickToken => {
+                backtick_count += 1
+                state = if state == JSDocState.SavingBackticks { JSDocState.SavingComments } else { JSDocState.SavingBackticks }
+                comments.push(p.token_span())
+            }
+            .AsteriskToken if state == JSDocState.BeginningOfLine => {
+                // leading asterisks start recording on the *next* (non-whitespace) token
+                state = .SawAsterisk
+                comments.indent += 1
+            }
+            _ => {
+                // leading identifiers start recording as well
+                if state != JSDocState.SavingBackticks { state = saving }
+                comments.push(p.token_span())
+            }
+        }
+        p.next_token_after_jsdoc_text(state)
+    }
+    p.remove_leading_newlines(mut comments.parts)
+    p.remove_trailing_whitespace(mut comments.parts)
+    if comments.parts.len() > 0 {
+        let end = p.node_pos()
+        parts.push(p.new_jsdoc_text(comments.parts, text_start, end))
+    }
+    if parts.len() == 0 { return NIL_LIST }
+    let end = p.scanner.token_end()
+    p.new_node_list(comments_pos, end, parts)
+}
+
+/// Parses `{@link name text}` from its open brace, or answers NIL and leaves the parser where it was.
+fn Parser.parse_jsdoc_link(mut p: Parser) -> Node {
+    let start = p.scanner.token_end() - 1
+    let state = p.mark()
+    let kind = p.parse_jsdoc_link_prefix()
+    if kind is .Unknown {
+        p.rewind(state)
+        return NIL
+    }
+    p.next_token_jsdoc()
+    // start at token after link, then skip any whitespace
+    p.skip_whitespace()
+    let name = p.parse_jsdoc_link_name()
+    let text = Span.new(p.token_start(), p.token_start())
+    while p.token != Kind.CloseBraceToken && p.token != Kind.NewLineTrivia && p.token != Kind.EndOfFile {
+        text.end = p.scanner.token_end()
+        p.next_token_jsdoc() // Couldn't this be nextTokenCommentJSDoc?
+    }
+    let label = intern_span(mut p.ast.atoms, p.scanner, text)
+    let node = match kind {
+        .JSDocLink => p.ast.new_jsdoc_link(name, label)
+        .JSDocLinkCode => p.ast.new_jsdoc_link_code(name, label)
+        _ => p.ast.new_jsdoc_link_plain(name, label)
+    }
+    let end = p.scanner.token_end()
+    p.finish_node_with_end(node, start, end)
+}
+
+fn Parser.parse_jsdoc_link_name(mut p: Parser) -> Node {
+    if !token_is_identifier_or_keyword(p.token) { return NIL }
+    let pos = p.node_pos()
+    let name = p.parse_identifier_name()
+    while p.parse_optional(Kind.DotToken) {
+        let right = if p.token is .PrivateIdentifier { p.create_missing_identifier() } else { p.parse_identifier_name() }
+        let node = p.ast.new_qualified_name(name, right)
+        name = p.finish_node(node, pos)
+    }
+    while p.token is .PrivateIdentifier {
+        p.scanner.re_scan_hash_token()
+        p.next_token_jsdoc()
+        let right = p.parse_identifier()
+        let node = p.ast.new_qualified_name(name, right)
+        name = p.finish_node(node, pos)
+    }
+    name
+}
+
+/// The kind of link that `{@link`, `{@linkcode` or `{@linkplain` opens, or Unknown.
+fn Parser.parse_jsdoc_link_prefix(mut p: Parser) -> Kind {
+    p.skip_whitespace_or_asterisk()
+    if p.token != .OpenBraceToken || p.next_token_jsdoc() != Kind.AtToken { return Kind.Unknown }
+    if !token_is_identifier_or_keyword(p.next_token_jsdoc()) { return Kind.Unknown }
+    let word = p.scanner.token_value()
+    if std.bytes.eq(word, "link") { return .JSDocLink }
+    if std.bytes.eq(word, "linkcode") { return .JSDocLinkCode }
+    if std.bytes.eq(word, "linkplain") { return .JSDocLinkPlain }
+    .Unknown
+}
+
+fn Parser.next_is_not_jsdoc_link(mut p: Parser) -> bool { p.parse_jsdoc_link_prefix() == Kind.Unknown }
+
+fn Parser.try_parse_type_expression(mut p: Parser) -> Node {
+    p.skip_whitespace_or_asterisk()
+    // An inline link starts the tag's description, not a type annotation.
+    if p.token != .OpenBraceToken || !p.look_ahead(Parser.next_is_not_jsdoc_link) { return NIL }
+    p.parse_jsdoc_type_expression(false)
+}
+
+/// Parses a name like 'foo', '[foo]', '[foo.bar]' or 'foo.bar', and whether it is in brackets.
+fn Parser.parse_bracket_name_in_property_and_param_tag(mut p: Parser, target: u32) -> (Node, bool) {
+    let is_bracketed = p.parse_optional_jsdoc(Kind.OpenBracketToken)
+    if is_bracketed { p.skip_whitespace() }
+    // a markdown-quoted name: `arg` is not legal jsdoc, but occurs in the wild
+    let is_backquoted = p.parse_optional_jsdoc(Kind.BacktickToken)
+    let name = p.parse_jsdoc_entity_name(if target == PROPERTY_LIKE_PARAMETER { Msg.None } else { Msg.Identifier_expected })
+    if is_backquoted { p.parse_expected_token_jsdoc(Kind.BacktickToken) }
+    if is_bracketed {
+        p.skip_whitespace()
+        // May have an optional default, e.g. '[foo = 42]'
+        if p.parse_optional(Kind.EqualsToken) { p.parse_expression() }
+        p.parse_expected(Kind.CloseBracketToken)
+    }
+    (name, is_bracketed)
+}
+
+fn Parser.is_object_or_object_array_type_reference(p: Parser, node: Node) -> bool {
+    match p.ast.kind(node) {
+        .ObjectKeyword => true
+        .ArrayType => p.is_object_or_object_array_type_reference(p.ast.element_type(node))
+        .TypeReference => {
+            let name = p.ast.type_name(node)
+            p.ast.kind(name) is .Identifier && p.ast.str(p.ast.text(name)) == "Object" && p.ast.type_arguments(node).nil()
+        }
+        _ => false
+    }
+}
+
+fn Parser.parse_parameter_or_property_tag(mut p: Parser, start: u32, tag_name: Node, target: u32, indent: i32) -> Node {
+    let type_expression = p.try_parse_type_expression()
+    let is_name_first = type_expression.nil()
+    p.skip_whitespace_or_asterisk()
+    let (name, is_bracketed) = p.parse_bracket_name_in_property_and_param_tag(target)
+    let indent_text = p.skip_whitespace_or_asterisk()
+    if is_name_first { type_expression = p.try_parse_type_expression() }
+    let end = p.node_pos()
+    let comment = p.parse_trailing_tag_comments(start, end, indent, indent_text)
+    let nested_type_literal = p.parse_nested_type_literal(type_expression, name, target, indent)
+    if nested_type_literal.some() {
+        type_expression = nested_type_literal
+        is_name_first = true
+    }
+    let kind = if target == PROPERTY_LIKE_PROPERTY { Kind.JSDocPropertyTag } else { Kind.JSDocParameterTag }
+    let node = p.ast.new_jsdoc_parameter_or_property_tag(kind, tag_name, name, is_bracketed, type_expression, is_name_first, comment)
+    p.finish_node(node, start)
+}
+
+fn Parser.parse_nested_type_literal(mut p: Parser, type_expression: Node, name: Node, target: u32, indent: i32) -> Node {
+    if type_expression.nil() || !p.is_object_or_object_array_type_reference(p.ast.ty(type_expression)) { return NIL }
+    let pos = p.node_pos()
+    let children: Vec<Node> = []
+    while true {
+        let state = p.mark()
+        let child = p.parse_child_parameter_or_property_tag(target, indent, name)
+        if child.nil() {
+            p.rewind(state)
+            break
+        }
+        match p.ast.kind(child) {
+            .JSDocParameterTag | .JSDocPropertyTag => children.push(child)
+            .JSDocTemplateTag => p.report_misplaced_template_tag(child)
+            _ => {}
+        }
+    }
+    if children.len() == 0 { return NIL }
+    let is_array_type = p.ast.kind(p.ast.ty(type_expression)) == Kind.ArrayType
+    let tags = p.ast.new_list(children, 0, 0)
+    let literal = p.ast.new_jsdoc_type_literal(tags, is_array_type)
+    p.finish_node(literal, pos)
+    let node = p.ast.new_jsdoc_type_expression(literal)
+    p.finish_node(node, pos)
+}
+
+fn Parser.report_misplaced_template_tag(mut p: Parser, tag: Node) {
+    let name = p.ast.tag_name(tag)
+    let _ = p.parse_error_at(p.ast.pos(name), p.ast.end(name), Msg.A_JSDoc_template_tag_may_not_follow_a_typedef_callback_or_overload_tag)
+}
+
+/// Reports a second `@type` or `@return` in one comment.
+fn Parser.report_duplicate_tag(mut p: Parser, previous_tags: Vec<Node>, kind: Kind, tag_name: Node) {
+    for tag in previous_tags {
+        if p.ast.kind(tag) == kind {
+            let end = p.token_start()
+            let text = p.ast.str(p.ast.text(tag_name)).to_owned()
+            p.parse_error_at(p.ast.pos(tag_name), end, Msg.X_0_tag_already_specified, [text])
+            return
+        }
+    }
+}
+
+fn Parser.parse_return_tag(mut p: Parser, previous_tags: Vec<Node>, start: u32, tag_name: Node, indent: i32, indent_text: Span) -> Node {
+    p.report_duplicate_tag(previous_tags, Kind.JSDocReturnTag, tag_name)
+    let type_expression = p.try_parse_type_expression()
+    let end = p.node_pos()
+    let comments = p.parse_trailing_tag_comments(start, end, indent, indent_text)
+    let node = p.ast.new_jsdoc_return_tag(tag_name, type_expression, comments)
+    p.finish_node(node, start)
+}
+
+/// Pass indent=-1 to skip parsing trailing comments (as when a type tag is nested in a typedef).
+fn Parser.parse_type_tag(mut p: Parser, previous_tags: Vec<Node>, start: u32, tag_name: Node, indent: i32, indent_text: Span) -> Node {
+    p.report_duplicate_tag(previous_tags, Kind.JSDocTypeTag, tag_name)
+    let type_expression = p.parse_jsdoc_type_expression(true)
+    let comments = NIL_LIST
+    if indent != -1 {
+        let end = p.node_pos()
+        comments = p.parse_trailing_tag_comments(start, end, indent, indent_text)
+    }
+    let node = p.ast.new_jsdoc_type_tag(tag_name, type_expression, comments)
+    p.finish_node(node, start)
+}
+
+fn Parser.parse_see_tag(mut p: Parser, start: u32, tag_name: Node, indent: i32, indent_text: Span) -> Node {
+    let has_name_reference = p.is_identifier() && !p.source_has_prefix_at(p.scanner.token_end(), "://")
+        || p.token is .OpenBraceToken && p.look_ahead(Parser.next_token_is_identifier_or_keyword)
+    let name_expression = if has_name_reference { p.parse_jsdoc_name_reference() } else { NIL }
+    let end = p.node_pos()
+    let comments = p.parse_trailing_tag_comments(start, end, indent, indent_text)
+    let node = p.ast.new_jsdoc_see_tag(tag_name, name_expression, comments)
+    p.finish_node(node, start)
+}
+
+fn Parser.parse_implements_tag(mut p: Parser, start: u32, tag_name: Node, margin: i32, indent_text: Span) -> Node {
+    let class_name = p.parse_jsdoc_heritage_type_reference()
+    let end = p.node_pos()
+    let comments = p.parse_trailing_tag_comments(start, end, margin, indent_text)
+    let node = p.ast.new_jsdoc_implements_tag(tag_name, class_name, comments)
+    p.finish_node(node, start)
+}
+
+fn Parser.parse_augments_tag(mut p: Parser, start: u32, tag_name: Node, margin: i32, indent_text: Span) -> Node {
+    let class_name = p.parse_jsdoc_heritage_type_reference()
+    let end = p.node_pos()
+    let comments = p.parse_trailing_tag_comments(start, end, margin, indent_text)
+    let node = p.ast.new_jsdoc_augments_tag(tag_name, class_name, comments)
+    p.finish_node(node, start)
+}
+
+fn Parser.parse_satisfies_tag(mut p: Parser, start: u32, tag_name: Node, margin: i32, indent_text: Span) -> Node {
+    let type_expression = p.parse_jsdoc_type_expression(false)
+    let end = p.node_pos()
+    let comments = p.parse_trailing_tag_comments(start, end, margin, indent_text)
+    let node = p.ast.new_jsdoc_satisfies_tag(tag_name, type_expression, comments)
+    p.finish_node(node, start)
+}
+
+fn Parser.parse_throws_tag(mut p: Parser, start: u32, tag_name: Node, margin: i32, indent_text: Span) -> Node {
+    let type_expression = p.try_parse_type_expression()
+    let end = p.node_pos()
+    let comments = p.parse_trailing_tag_comments(start, end, margin, indent_text)
+    let node = p.ast.new_jsdoc_throws_tag(tag_name, type_expression, comments)
+    p.finish_node(node, start)
+}
+
+fn Parser.parse_import_tag(mut p: Parser, start: u32, tag_name: Node, margin: i32, indent_text: Span) -> Node {
+    let after_import_tag_pos = p.scanner.token_full_start()
+    let identifier = if p.is_identifier() { p.parse_identifier() } else { NIL }
+    let import_clause = p.try_parse_import_clause(identifier, after_import_tag_pos, Kind.TypeKeyword, true)
+    let module_specifier = p.parse_module_specifier()
+    let attributes = p.try_parse_import_attributes()
+    let end = p.node_pos()
+    let comments = p.parse_trailing_tag_comments(start, end, margin, indent_text)
+    let node = p.ast.new_jsdoc_import_tag(tag_name, import_clause, module_specifier, attributes, comments)
+    p.finish_node(node, start)
+}
+
+fn Parser.parse_jsdoc_heritage_type_reference(mut p: Parser) -> Node {
+    let used_brace = p.parse_optional(Kind.OpenBraceToken)
+    let pos = p.node_pos()
+    let type_name = p.parse_jsdoc_identifier_name(Msg.Identifier_expected)
+    while p.parse_optional(Kind.DotToken) {
+        let name = p.parse_jsdoc_identifier_name(Msg.Identifier_expected)
+        let node = p.ast.new_qualified_name(type_name, name)
+        type_name = p.finish_node(node, pos)
+    }
+    p.scanner.set_skip_jsdoc_leading_asterisks(true)
+    let type_arguments = p.parse_type_arguments()
+    p.scanner.set_skip_jsdoc_leading_asterisks(false)
+    let node = p.ast.new_type_reference_node(type_name, type_arguments)
+    p.finish_node(node, pos)
+    if used_brace {
+        p.skip_whitespace()
+        p.parse_expected(Kind.CloseBraceToken)
+    }
+    node
+}
+
+/// A tag that holds only a comment: `@public`, `@deprecated`, or one the compiler does not know (`kind` JSDocTag).
+fn Parser.parse_simple_tag(mut p: Parser, start: u32, kind: Kind, tag_name: Node, margin: i32, indent_text: Span) -> Node {
+    let end = p.node_pos()
+    let comments = p.parse_trailing_tag_comments(start, end, margin, indent_text)
+    let node = match kind {
+        .JSDocPublicTag => p.ast.new_jsdoc_public_tag(tag_name, comments)
+        .JSDocPrivateTag => p.ast.new_jsdoc_private_tag(tag_name, comments)
+        .JSDocProtectedTag => p.ast.new_jsdoc_protected_tag(tag_name, comments)
+        .JSDocReadonlyTag => p.ast.new_jsdoc_readonly_tag(tag_name, comments)
+        .JSDocOverrideTag => p.ast.new_jsdoc_override_tag(tag_name, comments)
+        .JSDocDeprecatedTag => p.ast.new_jsdoc_deprecated_tag(tag_name, comments)
+        _ => p.ast.new_jsdoc_unknown_tag(tag_name, comments)
+    }
+    p.finish_node(node, start)
+}
+
+fn Parser.parse_this_tag(mut p: Parser, start: u32, tag_name: Node, margin: i32, indent_text: Span) -> Node {
+    let type_expression = p.parse_jsdoc_type_expression(true)
+    p.skip_whitespace()
+    let end = p.node_pos()
+    let comments = p.parse_trailing_tag_comments(start, end, margin, indent_text)
+    let node = p.ast.new_jsdoc_this_tag(tag_name, type_expression, comments)
+    p.finish_node(node, start)
+}
+
+/// A name, or for `a.b.c` a namespace declaration around the rest; NIL when there is no name here.
+fn Parser.parse_jsdoc_type_name_with_namespace(mut p: Parser, nested: bool) -> Node {
+    let start = p.token_start()
+    if !token_is_identifier_or_keyword(p.token) { return NIL }
+    let name = p.parse_jsdoc_identifier_name(Msg.None)
+    if p.parse_optional_jsdoc(Kind.DotToken) {
+        let body = p.parse_jsdoc_type_name_with_namespace(true)
+        let node = p.ast.new_module_declaration(NIL_LIST, Kind.NamespaceKeyword, name, NIL, body)
+        if nested { p.ast.add_flags(node, NodeFlagsNestedNamespace) }
+        return p.finish_node(node, start)
+    }
+    if nested { p.ast.add_flags(name, NodeFlagsIdentifierIsInJSDocNamespace) }
+    name
+}
+
+fn Parser.parse_typedef_tag(mut p: Parser, start: u32, tag_name: Node, indent: i32, indent_text: Span) -> Node {
+    let type_expression = p.try_parse_type_expression()
+    p.skip_whitespace_or_asterisk()
+    let full_name = p.parse_jsdoc_type_name_with_namespace(false)
+    if full_name.nil() { full_name = p.parse_jsdoc_identifier_name(Msg.Identifier_expected) }
+    p.skip_whitespace()
+    let comment = p.parse_tag_comments(indent, .None)
+
+    let end = NO_POS
+    if type_expression.nil() || p.is_object_or_object_array_type_reference(p.ast.ty(type_expression)) {
+        let child_type_tag = NIL
+        let property_tags: Vec<Node> = []
+        let has_children = false
+        while true {
+            let state = p.mark()
+            let child = p.parse_child_parameter_or_property_tag(PROPERTY_LIKE_PROPERTY, indent, NIL)
+            if child.nil() {
+                p.rewind(state)
+                break
+            }
+            has_children = true
+            match p.ast.kind(child) {
+                .JSDocTemplateTag => p.report_misplaced_template_tag(child)
+                .JSDocTypeTag => {
+                    if child_type_tag.nil() { child_type_tag = child } else { p.report_second_typedef_type_tag() }
+                }
+                _ => property_tags.push(child)
+            }
+        }
+        if has_children {
+            let child_type = if child_type_tag.nil() { NIL } else { p.ast.type_expression(child_type_tag) }
+            if child_type.some() && !p.is_object_or_object_array_type_reference(p.ast.ty(child_type)) {
+                type_expression = child_type
+            } else {
+                let is_array_type = type_expression.some() && p.ast.kind(p.ast.ty(type_expression)) == Kind.ArrayType
+                // This differs from Strada but prevents a crash
+                let pos = if property_tags.len() > 0 { p.ast.pos(property_tags[0]) } else { start }
+                let tags = p.ast.new_list(property_tags, 0, 0)
+                let literal = p.ast.new_jsdoc_type_literal(tags, is_array_type)
+                type_expression = p.finish_node(literal, pos)
+            }
+            end = p.ast.end(type_expression)
+        }
+    }
+
+    // Only include the characters between the name end and the next token if a comment was actually parsed out - otherwise it's just whitespace
+    if end == NO_POS { end = if comment.some() { p.node_pos() } else { p.ast.end(full_name) } }
+    if comment.nil() { comment = p.parse_trailing_tag_comments(start, end, indent, indent_text) }
+
+    let node = p.ast.new_jsdoc_typedef_tag(tag_name, type_expression, full_name, comment)
+    // finishing the tag resets the parent an inner type expression parse may have set
+    p.finish_node_with_end(node, start, end)
+}
+
+fn Parser.report_second_typedef_type_tag(mut p: Parser) {
+    if p.parse_error_at_current_token(Msg.A_JSDoc_typedef_comment_may_not_contain_multiple_type_tags) {
+        p.add_related_info(0, 0, Msg.The_tag_was_first_specified_here, [])
+    }
+}
+
+fn Parser.parse_callback_tag_parameters(mut p: Parser, indent: i32) -> NodeList {
+    let parameters: Vec<Node> = []
+    let pos = p.node_pos()
+    while true {
+        let state = p.mark()
+        let child = p.parse_child_parameter_or_property_tag(PROPERTY_LIKE_CALLBACK_PARAMETER, indent, NIL)
+        if child.nil() {
+            p.rewind(state)
+            break
+        }
+        if p.ast.kind(child) is .JSDocTemplateTag { p.report_misplaced_template_tag(child) } else { parameters.push(child) }
+    }
+    let end = p.node_pos()
+    p.new_node_list(pos, end, parameters)
+}
+
+fn Parser.parse_jsdoc_signature(mut p: Parser, start: u32, indent: i32) -> Node {
+    let parameters = p.parse_callback_tag_parameters(indent)
+    let return_tag = NIL
+    let state = p.mark()
+    if p.parse_optional_jsdoc(Kind.AtToken) {
+        let tag = p.parse_tag([], indent)
+        if p.ast.kind(tag) is .JSDocReturnTag { return_tag = tag }
+    }
+    if return_tag.nil() { p.rewind(state) }
+    let node = p.ast.new_jsdoc_signature(NIL_LIST, parameters, return_tag)
+    p.finish_node(node, start)
+}
+
+fn Parser.parse_callback_tag(mut p: Parser, start: u32, tag_name: Node, indent: i32, indent_text: Span) -> Node {
+    let full_name = p.parse_jsdoc_type_name_with_namespace(false)
+    if full_name.nil() { full_name = p.parse_jsdoc_identifier_name(Msg.Identifier_expected) }
+    p.skip_whitespace()
+    let comment = p.parse_tag_comments(indent, .None)
+    let signature_start = p.node_pos()
+    let type_expression = p.parse_jsdoc_signature(signature_start, indent)
+    if comment.nil() {
+        let comment_end = p.node_pos()
+        comment = p.parse_trailing_tag_comments(start, comment_end, indent, indent_text)
+    }
+    let end = if comment.some() { p.node_pos() } else { p.ast.end(type_expression) }
+    let node = p.ast.new_jsdoc_callback_tag(tag_name, type_expression, full_name, comment)
+    p.finish_node_with_end(node, start, end)
+}
+
+fn Parser.parse_overload_tag(mut p: Parser, start: u32, tag_name: Node, indent: i32, indent_text: Span) -> Node {
+    p.skip_whitespace()
+    let comment = p.parse_tag_comments(indent, .None)
+    let type_expression = p.parse_jsdoc_signature(start, indent)
+    if comment.nil() {
+        let comment_end = p.node_pos()
+        comment = p.parse_trailing_tag_comments(start, comment_end, indent, indent_text)
+    }
+    let end = if comment.some() { p.node_pos() } else { p.ast.end(type_expression) }
+    let node = p.ast.new_jsdoc_overload_tag(tag_name, type_expression, comment)
+    p.finish_node_with_end(node, start, end)
+}
+
+fn Parser.texts_equal(p: Parser, a: Node, b: Node) -> bool {
+    if p.ast.kind(a) is .QualifiedName && p.ast.kind(b) is .QualifiedName {
+        return p.ast.text(p.ast.right(a)) == p.ast.text(p.ast.right(b)) && p.texts_equal(p.ast.left(a), p.ast.left(b))
+    }
+    p.ast.kind(a) == p.ast.kind(b) && p.ast.text(a) == p.ast.text(b)
+}
+
+/// The next tag when it belongs to the enclosing tag: a property of `name`, a parameter of a callback, ... NIL when it
+/// does not; the caller rewinds then.
+fn Parser.parse_child_parameter_or_property_tag(mut p: Parser, target: u32, indent: i32, name: Node) -> Node {
+    let can_parse_tag = true
+    let seen_asterisk = false
+    while true {
+        match p.next_token_jsdoc() {
+            .AtToken => {
+                if can_parse_tag && p.scanner.can_follow_jsdoc_at() {
+                    let child = p.try_parse_child_tag(target, indent)
+                    if child.some() && name.some() && !p.is_child_of_name(child, name) { return NIL }
+                    return child
+                }
+                seen_asterisk = false
+            }
+            .NewLineTrivia => {
+                can_parse_tag = true
+                seen_asterisk = false
+            }
+            .AsteriskToken => {
+                if seen_asterisk { can_parse_tag = false }
+                seen_asterisk = true
+            }
+            .Identifier => can_parse_tag = false
+            .EndOfFile => return NIL
+            _ => {}
+        }
+    }
+    NIL
+}
+
+/// False for a parameter or property whose name is not `name.something`.
+fn Parser.is_child_of_name(p: Parser, child: Node, name: Node) -> bool {
+    let kind = p.ast.kind(child)
+    if kind != Kind.JSDocParameterTag && kind != Kind.JSDocPropertyTag { return true }
+    let child_name = p.ast.name(child)
+    if p.ast.node_is_missing(child_name) { return true }
+    p.ast.kind(child_name) != Kind.Identifier && p.texts_equal(name, p.ast.left(child_name))
+}
+
+fn Parser.try_parse_child_tag(mut p: Parser, target: u32, indent: i32) -> Node {
+    assert p.token is .AtToken
+    let start = p.scanner.token_full_start()
+    p.next_token_jsdoc()
+    let tag_name = p.parse_jsdoc_identifier_name(Msg.Identifier_expected)
+    let indent_text = p.skip_whitespace_or_asterisk()
+    let accepted: u32 = 0
+    match p.jsdoc_tag_kind(tag_name) {
+        .JSDocTypeTag => {
+            if target == PROPERTY_LIKE_PROPERTY { return p.parse_type_tag([], start, tag_name, -1, Span.new(0, 0)) }
+        }
+        .JSDocPropertyTag => accepted = PROPERTY_LIKE_PROPERTY
+        .JSDocParameterTag => accepted = PROPERTY_LIKE_PARAMETER | PROPERTY_LIKE_CALLBACK_PARAMETER
+        .JSDocTemplateTag => return p.parse_template_tag(start, tag_name, indent, indent_text)
+        .JSDocThisTag => return p.parse_this_tag(start, tag_name, indent, indent_text)
+        _ => {}
+    }
+    if target & accepted == 0 { return NIL }
+    p.parse_parameter_or_property_tag(start, tag_name, target, indent)
+}
+
+fn Parser.parse_template_tag_type_parameter(mut p: Parser) -> Node {
+    let type_parameter_pos = p.node_pos()
+    let is_bracketed = p.parse_optional_jsdoc(Kind.OpenBracketToken)
+    if is_bracketed { p.skip_whitespace() }
+    let modifiers = p.parse_modifiers_ex(false, true, false)
+    let name = p.parse_jsdoc_identifier_name(Msg.Unexpected_token_A_type_parameter_name_was_expected_without_curly_braces)
+    let default_type = NIL
+    if is_bracketed {
+        p.skip_whitespace()
+        p.parse_expected(Kind.EqualsToken)
+        default_type = p.do_in_context(NodeFlagsJSDoc, true, Parser.parse_jsdoc_type)
+        p.parse_expected(Kind.CloseBracketToken)
+    }
+    if p.ast.node_is_missing(name) { return NIL }
+    let node = p.ast.new_type_parameter_declaration(modifiers, name, NIL, NIL, default_type)
+    p.finish_node(node, type_parameter_pos)
+}
+
+fn Parser.parse_template_tag_type_parameters(mut p: Parser) -> NodeList {
+    let type_parameters: Vec<Node> = []
+    let more = true
+    while more {
+        p.skip_whitespace()
+        let node = p.parse_template_tag_type_parameter()
+        if node.some() { type_parameters.push(node) }
+        p.skip_whitespace_or_asterisk()
+        more = p.parse_optional_jsdoc(Kind.CommaToken)
+    }
+    // The reference leaves this list without a position.
+    p.new_node_list(0, 0, type_parameters)
+}
+
+/// The template tag looks like one of the following:
+///   @template T,U,V
+///   @template {Constraint} T
+///
+/// According to the [closure docs](https://github.com/google/closure-compiler/wiki/Generic-Types#multiple-bounded-template-types):
+///   > Multiple bounded generics cannot be declared on the same line. For the sake of clarity, if multiple templates share the same
+///   > type bound they must be declared on separate lines.
+fn Parser.parse_template_tag(mut p: Parser, start: u32, tag_name: Node, indent: i32, indent_text: Span) -> Node {
+    let constraint = if p.token is .OpenBraceToken { p.parse_jsdoc_type_expression(false) } else { NIL }
+    let type_parameters = p.parse_template_tag_type_parameters()
+    let end = p.node_pos()
+    let comments = p.parse_trailing_tag_comments(start, end, indent, indent_text)
+    let node = p.ast.new_jsdoc_template_tag(tag_name, constraint, type_parameters, comments)
+    p.finish_node(node, start)
+}
+
+// ---- Names
+
+fn Parser.parse_optional_jsdoc(mut p: Parser, t: Kind) -> bool {
+    if p.token != t { return false }
+    p.next_token_jsdoc()
+    true
+}
+
+fn Parser.parse_jsdoc_entity_name(mut p: Parser, message: Msg) -> Node {
+    let entity = p.parse_jsdoc_identifier_name(message)
+    // Note that y[] is accepted as an entity name, but the postfix brackets are not saved for checking.
+    // Technically usejsdoc.org requires them for specifying a property of a type equivalent to Array<{ x: ...}>
+    // but it's not worth it to enforce that restriction.
+    if p.parse_optional(Kind.OpenBracketToken) { p.parse_expected(Kind.CloseBracketToken) }
+    while p.parse_optional(Kind.DotToken) {
+        let name = p.parse_jsdoc_identifier_name(Msg.Identifier_expected)
+        if p.parse_optional(Kind.OpenBracketToken) { p.parse_expected(Kind.CloseBracketToken) }
+        let pos = p.ast.pos(entity)
+        let node = p.ast.new_qualified_name(entity, name)
+        entity = p.finish_node(node, pos)
+    }
+    entity
+}
+
+fn Parser.parse_jsdoc_identifier_name(mut p: Parser, message: Msg) -> Node {
+    if !token_is_identifier_or_keyword(p.token) {
+        if message != Msg.None {
+            p.parse_error_at_current_token(message)
+        } else if is_reserved_word(p.token) {
+            p.parse_error_at_current_token(Msg.Identifier_expected_0_is_a_reserved_word_that_cannot_be_used_here, [std.text.from_utf8_lossy(p.scanner.token_text())])
+        }
+        let pos = p.node_pos()
+        let missing = p.new_identifier(Atom.EMPTY)
+        return p.finish_node(missing, pos)
+    }
+    let pos = p.token_start()
+    let end = p.scanner.token_end()
+    let node = p.new_identifier(p.token_value())
+    p.next_token_jsdoc()
+    p.finish_node_with_end(node, pos, end)
 }
