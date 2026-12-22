@@ -1,0 +1,249 @@
+namespace ts
+
+/// One input of a conformance case, as its baseline lists it.
+pub struct BaselineInput { pub unit_name: str, pub content: Vec<u8> }
+
+const BASELINE_NEW_LINE: str = "\r\n"
+
+/// The contents of a case's `*.errors.txt` (internal/testutil/tsbaseline/error_baseline.go): the plain or pretty
+/// diagnostics, the ones without a file, then every input with the errors marked in place. `inputs` are in the case's
+/// order; diagnostics may come in any order.
+pub fn get_error_baseline<F: DiagFiles>(files: F, inputs: [BaselineInput], diagnostics: [Diagnostic], pretty: bool) -> std.bytes.Bytes {
+    let opts = FormattingOptions { new_line: BASELINE_NEW_LINE }
+    let order: Vec<u32> = Vec.from_fn(diagnostics.len()) { i => i.to_u32() }
+    order.sort_by { a, b => compare_diagnostics(files, diagnostics[a.to_u64()], diagnostics[b.to_u64()]) }
+
+    let top = std.bytes.Bytes.new()
+    for i in 0..order.len() {
+        let d: view Diagnostic = diagnostics[order[i].to_u64()]
+        if pretty {
+            if i > 0 { top.push_str(BASELINE_NEW_LINE) }
+            format_diagnostic_with_color_and_context(mut top, files, d, opts)
+        } else {
+            write_format_diagnostic(mut top, files, d, opts)
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    push_masking_library_lines(mut out, remove_test_path_prefixes(top))
+    out.push_str(BASELINE_NEW_LINE)
+    out.push_str(BASELINE_NEW_LINE)
+
+    // Every line after the first starts by ending the one before it.
+    let body = std.bytes.Bytes.new()
+    for ix in order {
+        let d: view Diagnostic = diagnostics[ix.to_u64()]
+        if !d.has_file() { push_error_text(mut body, files, d, opts) }
+    }
+    for input in inputs {
+        let mine: Vec<u32> = []
+        let name = remove_test_path_prefixes(input.unit_name).into_str_lossy()
+        for ix in order {
+            let d: view Diagnostic = diagnostics[ix.to_u64()]
+            if d.has_file() && is_same_test_path(files.diag_file_name(d.file), name) { mine.push(ix) }
+        }
+        push_marked_input(mut body, files, input.content, name, diagnostics, mine, opts)
+    }
+    out.push_bytes(body)
+    if pretty {
+        let summary = std.bytes.Bytes.new()
+        write_error_summary_text(mut summary, files, diagnostics, opts)
+        out.push_bytes(remove_test_path_prefixes(summary))
+    }
+    out
+}
+
+/// The input's header, then each of its lines with a row of tildes per error on it. An error's message follows the last
+/// line it touches.
+priv fn push_marked_input<F: DiagFiles>(mut body: std.bytes.Bytes, files: F, text: [u8], name: str, diagnostics: [Diagnostic], mine: [u32], opts: FormattingOptions) {
+    start_baseline_line(mut body)
+    body.push_str("==== $name (${mine.len()} errors) ====")
+    // tsc splits lines at LF here but takes their positions from the ECMAScript line starts.
+    let starts = diag_line_starts_of(text)
+    let from: u64 = 0
+    let line_index: u64 = 0
+    while true {
+        let newline = from
+        while newline < text.len() && text[newline] != '\n' { newline += 1 }
+        let is_last = newline == text.len()
+        // One CR belongs to the line's end and tsc trims one more.
+        let to = newline
+        for _ in (if is_last { 1u64 } else { 0u64 })..2 {
+            if to > from && text[to - 1] == '\r' { to -= 1 }
+        }
+        let line: [u8] = text[from..to]
+        let line_start = starts[line_index].to_u64()
+        let next_line_start = if is_last { text.len() } else { starts[line_index + 1].to_u64() }
+        start_baseline_line(mut body)
+        body.push_str("    ")
+        body.push_bytes(line)
+        for ix in mine {
+            let d: view Diagnostic = diagnostics[ix.to_u64()]
+            let start = d.pos.to_u64()
+            let end = d.end.to_u64()
+            if end < line_start || (start >= next_line_start && !is_last) { continue }
+            let squiggle_start = std.num.min(start.saturating_sub(line_start), line.len())
+            let squiggle_end = std.num.max(squiggle_start, std.num.min(end - line_start, line.len()))
+            start_baseline_line(mut body)
+            body.push_str("    ")
+            push_blanked(mut body, line[..squiggle_start])
+            push_repeated(mut body, '~', char_count(line[squiggle_start..squiggle_end]))
+            if is_last || next_line_start > end { push_error_text(mut body, files, d, opts) }
+        }
+        if is_last { break }
+        from = newline + 1
+        line_index += 1
+    }
+}
+
+/// `!!! error TS2322: ...` for each line of the message, then a line per related diagnostic.
+priv fn push_error_text<F: DiagFiles>(mut body: std.bytes.Bytes, files: F, d: Diagnostic, opts: FormattingOptions) {
+    let flat = std.bytes.Bytes.new()
+    write_flattened_diagnostic_message(mut flat, d, BASELINE_NEW_LINE)
+    let message = remove_test_path_prefixes(flat)
+    let text: [u8] = message
+    let from: u64 = 0
+    while from <= text.len() {
+        let newline = from
+        while newline < text.len() && text[newline] != '\n' { newline += 1 }
+        let to = if newline > from && text[newline - 1] == '\r' { newline - 1 } else { newline }
+        if to > from {
+            start_baseline_line(mut body)
+            body.push_str("!!! ")
+            body.push_str(d.category.name())
+            body.push_str(" TS")
+            body.push_i64(d.code().to_i64())
+            body.push_str(": ")
+            body.push_bytes(text[from..to])
+        }
+        from = newline + 1
+    }
+    for info in d.related_information {
+        start_baseline_line(mut body)
+        body.push_str("!!! related TS")
+        body.push_i64(info.code().to_i64())
+        if info.has_file() {
+            body.push_byte(' ')
+            let location = std.bytes.Bytes.new()
+            write_diagnostic_location(mut location, files, info.file, info.pos, opts, false)
+            let shown = remove_test_path_prefixes(location)
+            if is_default_library_file(files.diag_file_name(info.file)) {
+                let shown_text: [u8] = shown
+                let colon = shown_text.len()
+                for _ in 0..2 {
+                    colon -= 1
+                    while shown_text[colon] != ':' { colon -= 1 }
+                }
+                body.push_bytes(shown_text[..colon])
+                body.push_str(":--:--")
+            } else {
+                body.push_bytes(shown)
+            }
+        }
+        body.push_str(": ")
+        write_flattened_diagnostic_message(mut body, info, BASELINE_NEW_LINE)
+    }
+}
+
+priv fn start_baseline_line(mut body: std.bytes.Bytes) {
+    if !body.is_empty() { body.push_str(BASELINE_NEW_LINE) }
+}
+
+const TEST_PATH_PREFIXES: [str; 7] = [
+    "/.ts/", "/.lib/", "/.src/", "bundled:///libs/", "file:///./ts/", "file:///./lib/", "file:///./src/",
+]
+
+/// `text` without the directories the test harness mounts its files under.
+priv fn remove_test_path_prefixes(text: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let taken: u64 = 0
+        if text[i] == '/' || text[i] == 'b' || text[i] == 'f' {
+            for k in 0..TEST_PATH_PREFIXES.len() {
+                if starts_with_at(text, i, TEST_PATH_PREFIXES[k]) {
+                    taken = TEST_PATH_PREFIXES[k].len()
+                    if k >= 4 { out.push_str("file:///") }
+                    break
+                }
+            }
+        }
+        if taken == 0 {
+            out.push_byte(text[i])
+            taken = 1
+        }
+        i += taken
+    }
+    out
+}
+
+/// Copies plain output, replacing the position in `lib.es5.d.ts(12,34)` at the start of a line by `(--,--)`, so that
+/// baselines survive edits to the library files.
+priv fn push_masking_library_lines(mut out: std.bytes.Bytes, text: [u8]) {
+    let from: u64 = 0
+    while from < text.len() {
+        let to = from
+        while to < text.len() && text[to] != '\n' { to += 1 }
+        let line: [u8] = text[from..to]
+        let masked = false
+        if line.len() > 3 && std.text.ascii_lower(line[0]) == 'l' && std.text.ascii_lower(line[1]) == 'i' && std.text.ascii_lower(line[2]) == 'b' {
+            // The pattern is greedy: the last match on the line wins.
+            let i = line.len()
+            while i > 3 && !masked {
+                i -= 1
+                if line[i] != '(' || !std.text.lower(std.text.from_utf8_lossy(line[..i])).ends_with(".d.ts") { continue }
+                let comma = digits_end(line, i + 1)
+                if comma == i + 1 || comma >= line.len() || line[comma] != ',' { continue }
+                let close = digits_end(line, comma + 1)
+                if close == comma + 1 || close >= line.len() || line[close] != ')' { continue }
+                out.push_bytes(line[..i])
+                out.push_str("(--,--)")
+                out.push_bytes(line[close + 1..])
+                masked = true
+            }
+        }
+        if !masked { out.push_bytes(line) }
+        if to < text.len() { out.push_byte('\n') }
+        from = to + 1
+    }
+}
+
+priv fn digits_end(text: [u8], from: u64) -> u64 {
+    let i = from
+    while i < text.len() && text[i] >= '0' && text[i] <= '9' { i += 1 }
+    i
+}
+
+priv fn starts_with_at(text: [u8], at: u64, prefix: [u8]) -> bool {
+    text.len() - at >= prefix.len() && text[at..at + prefix.len()] == prefix
+}
+
+/// Whether a diagnostic's file is the input called `name`, which has no harness prefix any more. Case doesn't count.
+priv fn is_same_test_path(file_name: str, name: str) -> bool {
+    let a = remove_test_path_prefixes(file_name).into_str_lossy()
+    std.text.lower(a) == std.text.lower(name) || std.text.lower(std.path.normalize(a)) == std.text.lower(std.path.normalize(name))
+}
+
+priv fn is_default_library_file(file_name: str) -> bool {
+    let base = file_name.len()
+    while base > 0 && file_name.byte(base - 1) != '/' { base -= 1 }
+    file_name[base..].starts_with("lib.") && file_name.ends_with(".d.ts")
+}
+
+/// One space for each character that isn't white space already.
+priv fn push_blanked(mut out: std.bytes.Bytes, text: [u8]) {
+    for b in text {
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0c {
+            out.push_byte(b)
+        } else if b & 0xc0 != 0x80 {
+            out.push_byte(' ')
+        }
+    }
+}
+
+priv fn char_count(text: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in text {
+        if b & 0xc0 != 0x80 { n += 1 }
+    }
+    n
+}
