@@ -1,0 +1,573 @@
+namespace ts
+
+/// An error at `pos`, `len` bytes long. `args` fill the message's placeholders.
+pub struct ScanError { pub msg: Msg, pub pos: u32, pub len: u32, pub args: Vec<str> }
+
+/// Splits source text into tokens. A token's text and value never allocate: `token_value` is a slice of the source, or
+/// of `built` when escapes, separators or a number's canonical form make it differ from the source.
+///
+/// All offsets are bytes. Errors collect in `errors`; whoever drives the scanner drains it after each call. `mark` and
+/// `rewind` save and restore everything a speculative parse can change.
+pub struct Scanner {
+    pub text: [u8]
+    /// Where scanning stops: the text's length, except while a regular expression's body is checked.
+    priv end: u64 = 0
+    pub language_variant: u32 = LanguageVariantStandard
+    /// `.None` means the latest; only the regular expression checks ask.
+    pub script_target: ScriptTarget = .None
+    /// Whether `scan` passes over white space and comments, or returns them as tokens.
+    pub skip_trivia: bool = true
+    priv state: ScannerState
+    /// The bytes of values that are not a slice of the source, one after the other.
+    priv built: Vec<u8> = []
+    pub errors: Vec<ScanError> = []
+    pub comment_directives: Vec<CommentDirective> = []
+}
+
+/// The part of the scanner that changes from token to token.
+@derive(Copy)
+struct ScannerState {
+    /// The end of the current token, where the next one is scanned from.
+    pos: u64 = 0
+    /// The start of the current token, white space and comments before it included.
+    full_start_pos: u64 = 0
+    token_start: u64 = 0
+    value_start: u64 = 0
+    value_end: u64 = 0
+    /// Whether `value_start` and `value_end` point into `built` instead of `text`.
+    value_built: bool = false
+    token: Kind = .Unknown
+    token_flags: u32 = 0
+    /// Nesting of the JSDoc types whose lines may start with an asterisk to skip.
+    skip_jsdoc_leading_asterisks: u32 = 0
+}
+
+/// A point to come back to: `Scanner.mark`.
+@derive(Copy)
+pub struct ScannerMark { priv state: ScannerState, priv built: u64, priv errors: u64, priv comment_directives: u64 }
+
+pub fn Scanner.new(text: [u8]) -> Scanner {
+    Scanner { text, end: text.len(), state: ScannerState {} }
+}
+
+/// Starts over on other text, keeping the options.
+pub fn Scanner.set_text(mut s: Scanner, text: [u8]) {
+    s.text = text
+    s.end = text.len()
+    s.state = ScannerState {}
+    s.comment_directives.clear()
+}
+
+@inline
+pub fn Scanner.token(s: Scanner) -> Kind { s.state.token }
+
+@inline
+pub fn Scanner.token_flags(s: Scanner) -> u32 { s.state.token_flags }
+
+@inline
+pub fn Scanner.token_full_start(s: Scanner) -> u32 { s.state.full_start_pos.to_u32() }
+
+@inline
+pub fn Scanner.token_start(s: Scanner) -> u32 { s.state.token_start.to_u32() }
+
+@inline
+pub fn Scanner.token_end(s: Scanner) -> u32 { s.state.pos.to_u32() }
+
+/// The token as written.
+@inline
+pub fn Scanner.token_text(s: Scanner) -> [u8] { s.text[s.state.token_start..s.state.pos] }
+
+/// What the token stands for: an identifier or string with its escapes resolved, a number in canonical form. Valid until
+/// the scanner moves on.
+@inline
+pub fn Scanner.token_value(s: Scanner) -> [u8] {
+    if s.state.value_built {
+        s.built.view_range(s.state.value_start, s.state.value_end)
+    } else {
+        s.text[s.state.value_start..s.state.value_end]
+    }
+}
+
+@inline
+pub fn Scanner.has_flag(s: Scanner, flag: u32) -> bool { s.state.token_flags & flag != 0 }
+
+@inline
+pub fn Scanner.has_preceding_line_break(s: Scanner) -> bool { s.has_flag(TokenFlagsPrecedingLineBreak) }
+
+@inline
+pub fn Scanner.has_preceding_jsdoc_comment(s: Scanner) -> bool { s.has_flag(TokenFlagsPrecedingJSDocComment) }
+
+@inline
+pub fn Scanner.mark(s: Scanner) -> ScannerMark {
+    ScannerMark { state: s.state, built: s.built.len(), errors: s.errors.len(), comment_directives: s.comment_directives.len() }
+}
+
+/// Back to `m`. Errors and comment directives found since then are forgotten.
+@inline
+pub fn Scanner.rewind(mut s: Scanner, m: ScannerMark) {
+    s.state = m.state
+    s.built.truncate(m.built)
+    s.errors.truncate(m.errors)
+    s.comment_directives.truncate(m.comment_directives)
+}
+
+/// Scans from `pos` next, keeping the current token's kind, value and flags.
+pub fn Scanner.reset_pos(mut s: Scanner, pos: u32) {
+    s.state.pos = pos.to_u64()
+    s.state.full_start_pos = s.state.pos
+    s.state.token_start = s.state.pos
+}
+
+/// Scans from `pos` next with no current token.
+pub fn Scanner.reset_token_state(mut s: Scanner, pos: u32) {
+    s.reset_pos(pos)
+    s.state.token = .Unknown
+    s.state.token_flags = 0
+    s.state.value_built = false
+    s.state.value_start = 0
+    s.state.value_end = 0
+}
+
+pub fn Scanner.set_skip_jsdoc_leading_asterisks(mut s: Scanner, skip: bool) {
+    if skip { s.state.skip_jsdoc_leading_asterisks += 1 } else { s.state.skip_jsdoc_leading_asterisks -= 1 }
+}
+
+fn Scanner.language_version(s: Scanner) -> ScriptTarget {
+    if s.script_target == .None { SCRIPT_TARGET_LATEST } else { s.script_target }
+}
+
+/// Reports `msg` at the current position with no length.
+@cold
+fn Scanner.error(mut s: Scanner, msg: Msg) { s.error_at(msg, s.state.pos, 0) }
+
+@cold
+fn Scanner.error_at(mut s: Scanner, msg: Msg, pos: u64, len: u64) {
+    s.errors.push(ScanError { msg, pos: pos.to_u32(), len: len.to_u32(), args: [] })
+}
+
+@cold
+fn Scanner.error_with(mut s: Scanner, msg: Msg, pos: u64, len: u64, move arg: str) {
+    s.errors.push(ScanError { msg, pos: pos.to_u32(), len: len.to_u32(), args: [move arg] })
+}
+
+/// The byte at the current position, or `NO_CHAR`. A value from 0x80 up is only the first byte of a character.
+@inline
+fn Scanner.char(s: Scanner) -> u32 {
+    if s.state.pos < s.end { s.text[s.state.pos].to_u32() } else { NO_CHAR }
+}
+
+@inline
+fn Scanner.char_at(s: Scanner, offset: u64) -> u32 {
+    let at = s.state.pos + offset
+    if at < s.end { s.text[at].to_u32() } else { NO_CHAR }
+}
+
+/// The whole character at the current position. Like the reference, this looks past `end`.
+@inline
+fn Scanner.char_and_size(s: Scanner) -> Rune { decode_rune(s.text, s.state.pos) }
+
+/// Ends the token `len` bytes after its start.
+@inline
+priv fn Scanner.punctuation(mut s: Scanner, len: u64, kind: Kind) {
+    s.state.pos = s.state.token_start + len
+    s.state.token = kind
+}
+
+/// Makes the token's value a slice of the source.
+@inline
+fn Scanner.set_value(mut s: Scanner, start: u64, end: u64) {
+    s.state.value_built = false
+    s.state.value_start = start
+    s.state.value_end = end
+}
+
+/// A token value on its way: a slice of the source for as long as nothing but source text went into it.
+@derive(Copy)
+struct ValueBuilder {
+    /// Where the source text not yet copied starts.
+    chunk: u64
+    /// Where the value starts in `built`, once it has to be there.
+    from: u64 = 0
+    built: bool = false
+}
+
+/// Copies the source text since the last copy, up to `end`, so that something else can be appended to `built`.
+fn Scanner.flush_value(mut s: Scanner, mut b: ValueBuilder, end: u64) {
+    if !b.built {
+        b.built = true
+        b.from = s.built.len()
+    }
+    s.push_source(b.chunk, end)
+    b.chunk = end
+}
+
+/// Ends the value with the source text up to `end` and makes it the token's.
+@inline
+fn Scanner.finish_value(mut s: Scanner, b: ValueBuilder, end: u64) {
+    if !b.built {
+        s.set_value(b.chunk, end)
+    } else {
+        s.push_source(b.chunk, end)
+        s.state.value_built = true
+        s.state.value_start = b.from
+        s.state.value_end = s.built.len()
+    }
+}
+
+/// Scans the next token and returns its kind.
+pub fn Scanner.scan(mut s: Scanner) -> Kind {
+    s.state.full_start_pos = s.state.pos
+    s.state.token_flags = 0
+    loop {
+        let start = s.state.pos
+        s.state.token_start = start
+        if start >= s.end {
+            s.state.token = .EndOfFile
+            break
+        }
+        let ch = s.text[start]
+        match ch {
+            '\t' | 0x0b | 0x0c | ' ' => {
+                s.state.pos = start + 1
+                if s.skip_trivia { continue }
+                s.skip_white_space_single_line()
+                s.state.token = .WhitespaceTrivia
+            }
+            '\n' | '\r' => {
+                s.state.token_flags |= TokenFlagsPrecedingLineBreak
+                if s.skip_trivia {
+                    s.state.pos = skip_ascii_white_space(s.text, start + 1)
+                    continue
+                }
+                s.punctuation(if ch == '\r' && s.char_at(1) == '\n' { 2 } else { 1 }, .NewLineTrivia)
+            }
+            'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g' | 'h' | 'i' | 'j' | 'k' | 'l' | 'm' | 'n' | 'o' | 'p' | 'q' | 'r' | 's' | 't' | 'u' | 'v' | 'w' | 'x' | 'y' | 'z' => s.scan_word(),
+            'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'G' | 'H' | 'I' | 'J' | 'K' | 'L' | 'M' | 'N' | 'O' | 'P' | 'Q' | 'R' | 'S' | 'T' | 'U' | 'V' | 'W' | 'X' | 'Y' | 'Z' | '_' | '$' => s.scan_word(),
+            '!' => {
+                if s.char_at(1) != '=' {
+                    s.punctuation(1, .ExclamationToken)
+                } else if s.char_at(2) == '=' {
+                    s.punctuation(3, .ExclamationEqualsEqualsToken)
+                } else {
+                    s.punctuation(2, .ExclamationEqualsToken)
+                }
+            }
+            '"' | '\'' => {
+                s.scan_string(false)
+                s.state.token = .StringLiteral
+            }
+            '`' => { s.state.token = s.scan_template_and_set_token_value(false) }
+            '%' => if s.char_at(1) == '=' { s.punctuation(2, .PercentEqualsToken) } else { s.punctuation(1, .PercentToken) },
+            '&' => {
+                let next = s.char_at(1)
+                if next == '&' {
+                    if s.char_at(2) == '=' { s.punctuation(3, .AmpersandAmpersandEqualsToken) } else { s.punctuation(2, .AmpersandAmpersandToken) }
+                } else if next == '=' {
+                    s.punctuation(2, .AmpersandEqualsToken)
+                } else {
+                    s.punctuation(1, .AmpersandToken)
+                }
+            }
+            '(' => s.punctuation(1, .OpenParenToken),
+            ')' => s.punctuation(1, .CloseParenToken),
+            '*' => {
+                let next = s.char_at(1)
+                if next == '=' {
+                    s.punctuation(2, .AsteriskEqualsToken)
+                } else if next == '*' {
+                    if s.char_at(2) == '=' { s.punctuation(3, .AsteriskAsteriskEqualsToken) } else { s.punctuation(2, .AsteriskAsteriskToken) }
+                } else {
+                    s.state.pos = start + 1
+                    if s.state.skip_jsdoc_leading_asterisks != 0
+                        && s.state.token_flags & TokenFlagsPrecedingJSDocLeadingAsterisks == 0
+                        && s.state.token_flags & TokenFlagsPrecedingLineBreak != 0 {
+                        s.state.token_flags |= TokenFlagsPrecedingJSDocLeadingAsterisks
+                        continue
+                    }
+                    s.state.token = .AsteriskToken
+                }
+            }
+            '+' => {
+                let next = s.char_at(1)
+                if next == '=' {
+                    s.punctuation(2, .PlusEqualsToken)
+                } else if next == '+' {
+                    s.punctuation(2, .PlusPlusToken)
+                } else {
+                    s.punctuation(1, .PlusToken)
+                }
+            }
+            ',' => s.punctuation(1, .CommaToken),
+            '-' => {
+                let next = s.char_at(1)
+                if next == '=' {
+                    s.punctuation(2, .MinusEqualsToken)
+                } else if next == '-' {
+                    s.punctuation(2, .MinusMinusToken)
+                } else {
+                    s.punctuation(1, .MinusToken)
+                }
+            }
+            '.' => {
+                let next = s.char_at(1)
+                if is_digit(next) {
+                    s.state.token = s.scan_number()
+                } else if next == '.' && s.char_at(2) == '.' {
+                    s.punctuation(3, .DotDotDotToken)
+                } else {
+                    s.punctuation(1, .DotToken)
+                }
+            }
+            '/' => {
+                let next = s.char_at(1)
+                if next == '/' {
+                    s.scan_single_line_comment()
+                    if s.skip_trivia { continue }
+                    s.state.token = .SingleLineCommentTrivia
+                } else if next == '*' {
+                    let closed = s.scan_multi_line_comment()
+                    if s.skip_trivia { continue }
+                    if !closed { s.state.token_flags |= TokenFlagsUnterminated }
+                    s.state.token = .MultiLineCommentTrivia
+                } else if next == '=' {
+                    s.punctuation(2, .SlashEqualsToken)
+                } else {
+                    s.punctuation(1, .SlashToken)
+                }
+            }
+            '0' => { s.state.token = s.scan_number_with_specifier() }
+            '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => { s.state.token = s.scan_number() }
+            ':' => s.punctuation(1, .ColonToken),
+            ';' => s.punctuation(1, .SemicolonToken),
+            '<' => {
+                let next = s.char_at(1)
+                if next == '<' {
+                    if is_conflict_marker_trivia(s.text, start) {
+                        s.scan_conflict_marker()
+                        if s.skip_trivia { continue }
+                    } else if s.char_at(2) == '=' {
+                        s.punctuation(3, .LessThanLessThanEqualsToken)
+                    } else {
+                        s.punctuation(2, .LessThanLessThanToken)
+                    }
+                } else if next == '=' {
+                    s.punctuation(2, .LessThanEqualsToken)
+                } else if next == '/' && s.language_variant == LanguageVariantJSX && s.char_at(2) != '*' {
+                    s.punctuation(2, .LessThanSlashToken)
+                } else {
+                    s.punctuation(1, .LessThanToken)
+                }
+            }
+            '=' => {
+                let next = s.char_at(1)
+                if next == '=' {
+                    if is_conflict_marker_trivia(s.text, start) {
+                        s.scan_conflict_marker()
+                        if s.skip_trivia { continue }
+                    } else if s.char_at(2) == '=' {
+                        s.punctuation(3, .EqualsEqualsEqualsToken)
+                    } else {
+                        s.punctuation(2, .EqualsEqualsToken)
+                    }
+                } else if next == '>' {
+                    s.punctuation(2, .EqualsGreaterThanToken)
+                } else {
+                    s.punctuation(1, .EqualsToken)
+                }
+            }
+            '>' => {
+                if s.char_at(1) == '>' && is_conflict_marker_trivia(s.text, start) {
+                    s.scan_conflict_marker()
+                    if s.skip_trivia { continue }
+                } else {
+                    s.punctuation(1, .GreaterThanToken)
+                }
+            }
+            '?' => {
+                let next = s.char_at(1)
+                if next == '.' && !is_digit(s.char_at(2)) {
+                    s.punctuation(2, .QuestionDotToken)
+                } else if next == '?' {
+                    if s.char_at(2) == '=' { s.punctuation(3, .QuestionQuestionEqualsToken) } else { s.punctuation(2, .QuestionQuestionToken) }
+                } else {
+                    s.punctuation(1, .QuestionToken)
+                }
+            }
+            '[' => s.punctuation(1, .OpenBracketToken),
+            ']' => s.punctuation(1, .CloseBracketToken),
+            '^' => if s.char_at(1) == '=' { s.punctuation(2, .CaretEqualsToken) } else { s.punctuation(1, .CaretToken) },
+            '{' => s.punctuation(1, .OpenBraceToken),
+            '|' => {
+                let next = s.char_at(1)
+                if next == '|' {
+                    if is_conflict_marker_trivia(s.text, start) {
+                        s.scan_conflict_marker()
+                        if s.skip_trivia { continue }
+                    } else if s.char_at(2) == '=' {
+                        s.punctuation(3, .BarBarEqualsToken)
+                    } else {
+                        s.punctuation(2, .BarBarToken)
+                    }
+                } else if next == '=' {
+                    s.punctuation(2, .BarEqualsToken)
+                } else {
+                    s.punctuation(1, .BarToken)
+                }
+            }
+            '}' => s.punctuation(1, .CloseBraceToken),
+            '~' => s.punctuation(1, .TildeToken),
+            '@' => s.punctuation(1, .AtToken),
+            '#' => {
+                if s.char_at(1) == '!' {
+                    if start == 0 {
+                        s.state.pos = scan_shebang_trivia(s.text, 0)
+                        continue
+                    }
+                    s.error_at(.X_can_only_be_used_at_the_start_of_a_file, start, 2)
+                    s.punctuation(2, .Unknown)
+                } else {
+                    if !s.scan_identifier(1, .Standard) {
+                        s.error_at(.Invalid_character, s.state.pos - 1, 1)
+                        s.set_value(start, start + 1)
+                    }
+                    s.state.token = .PrivateIdentifier
+                }
+            }
+            _ => if s.scan_other() { continue },
+        }
+        break
+    }
+    s.state.token
+}
+
+@inline
+priv fn Scanner.scan_word(mut s: Scanner) {
+    if !scan_ascii_word(s.text, mut s.state) { let _ = s.scan_other() }
+}
+
+/// Everything that starts with a backslash, a character outside ASCII or one no token starts with. Returns true when it
+/// was trivia to pass over.
+@inline(never)
+priv fn Scanner.scan_other(mut s: Scanner) -> bool {
+    if s.scan_identifier(0, .Standard) {
+        s.state.token = get_identifier_token(s.token_value())
+        return false
+    }
+    let r = s.char_and_size()
+    if r.ch == RUNE_ERROR {
+        s.error_at(.File_appears_to_be_binary, 0, 0)
+        s.state.pos = s.text.len()
+        s.state.token = .NonTextFileMarkerTrivia
+        return false
+    }
+    if r.ch >= 0x80 && is_white_space_single_line(r.ch) {
+        s.state.pos += r.size.to_u64()
+        if r.ch == 0x85 || s.skip_trivia { return true }
+        s.skip_white_space_single_line()
+        s.state.token = .WhitespaceTrivia
+        return false
+    }
+    if is_line_break(r.ch) {
+        s.state.token_flags |= TokenFlagsPrecedingLineBreak
+        s.state.pos += r.size.to_u64()
+        return true
+    }
+    s.error_at(.Invalid_character, s.state.pos, r.size.to_u64())
+    s.state.pos += r.size.to_u64()
+    s.state.token = .Unknown
+    false
+}
+
+priv fn Scanner.skip_white_space_single_line(mut s: Scanner) {
+    loop {
+        let r = s.char_and_size()
+        if !is_white_space_single_line(r.ch) { break }
+        s.state.pos += r.size.to_u64()
+    }
+}
+
+fn Scanner.scan_conflict_marker(mut s: Scanner) {
+    s.error_at(.Merge_conflict_marker_encountered, s.state.pos, MERGE_CONFLICT_MARKER_LENGTH)
+    s.state.pos = scan_conflict_marker_trivia(s.text, s.state.pos)
+    s.state.token = .ConflictMarkerTrivia
+}
+
+priv fn Scanner.scan_single_line_comment(mut s: Scanner) {
+    let start = s.state.token_start
+    s.state.pos = find_line_break(s.text, start + 2)
+    s.process_comment_directive(start, s.state.pos, false)
+}
+
+/// Returns whether the comment was closed.
+priv fn Scanner.scan_multi_line_comment(mut s: Scanner) -> bool {
+    let start = s.state.token_start
+    s.state.pos = start + 2
+    let is_jsdoc = s.char() == '*' && s.char_at(1) != '/'
+    let c = find_comment_end(s.text, start + 2)
+    s.state.pos = c.end
+    if c.last_line_start != 0 { s.state.token_flags |= TokenFlagsPrecedingLineBreak }
+    if is_jsdoc {
+        s.state.token_flags |= TokenFlagsPrecedingJSDocComment
+        s.scan_jsdoc_comment_for_tags(start, c.end)
+    }
+    s.process_comment_directive(if c.last_line_start != 0 { c.last_line_start } else { start }, c.end, true)
+    if !c.closed { s.error(.Asterisk_Slash_expected) }
+    c.closed
+}
+
+/// Records whether the JSDoc comment in `text[start..end]` contains `@deprecated`, `@see` or a kind of `@link`.
+priv fn Scanner.scan_jsdoc_comment_for_tags(mut s: Scanner, start: u64, end: u64) {
+    let comment = s.text[start..end]
+    let at = start - start
+    loop {
+        at = comment.find_byte(at, comment.len(), '@') + 1
+        if at > comment.len() { return }
+        if has_jsdoc_tag(comment, at, b"deprecated") {
+            s.state.token_flags |= TokenFlagsPrecedingJSDocWithDeprecated
+        } else if has_jsdoc_tag(comment, at, b"see") || has_jsdoc_tag(comment, at, b"link") || has_jsdoc_tag(comment, at, b"linkcode") || has_jsdoc_tag(comment, at, b"linkplain") {
+            s.state.token_flags |= TokenFlagsPrecedingJSDocWithSeeOrLink
+        }
+    }
+}
+
+/// Whether `tag` stands at `at`, followed by white space, `}`, `*` or the end.
+priv fn has_jsdoc_tag(comment: [u8], at: u64, tag: [u8]) -> bool {
+    if !has_prefix_at(comment, at, tag) { return false }
+    let after = at + tag.len()
+    if after == comment.len() { return true }
+    let ch = comment[after]
+    ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '}' || ch == '*'
+}
+
+fn has_prefix_at(text: [u8], at: u64, prefix: [u8]) -> bool {
+    at + prefix.len() <= text.len() && std.bytes.eq(text[at..at + prefix.len()], prefix)
+}
+
+priv fn Scanner.process_comment_directive(mut s: Scanner, start: u64, end: u64, multiline: bool) {
+    let text = s.text
+    let pos = start
+    if multiline {
+        while pos < end && (text[pos] == ' ' || text[pos] == '\t') { pos += 1 }
+        while pos < end && (text[pos] == '/' || text[pos] == '*') { pos += 1 }
+    } else {
+        pos += 2
+        while pos < end && text[pos] == '/' { pos += 1 }
+    }
+    while pos < end && (text[pos] == ' ' || text[pos] == '\t') { pos += 1 }
+    if pos >= end || text[pos] != '@' { return }
+    pos += 1
+    let kind: u32 = if has_prefix_at(text, pos, b"ts-expect-error") {
+        CommentDirectiveKindExpectError
+    } else if has_prefix_at(text, pos, b"ts-ignore") {
+        CommentDirectiveKindIgnore
+    } else {
+        return
+    }
+    s.comment_directives.push(CommentDirective { pos: start.to_u32(), end: end.to_u32(), kind })
+}
+
+/// Appends source text to `built`.
+fn Scanner.push_source(mut s: Scanner, start: u64, end: u64) { push_range(mut s.built, s.text, start, end) }
+
+@inline
+priv fn push_range(mut out: Vec<u8>, text: [u8], start: u64, end: u64) { out.push_bytes(text[start..end]) }

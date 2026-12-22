@@ -1,0 +1,319 @@
+namespace ts
+
+// EscapeSequenceScanningFlags
+const ESCAPE_STRING: u32 = 1
+const ESCAPE_REPORT_ERRORS: u32 = 1 << 1
+const ESCAPE_REGULAR_EXPRESSION: u32 = 1 << 2
+const ESCAPE_ANNEX_B: u32 = 1 << 3
+const ESCAPE_ANY_UNICODE_MODE: u32 = 1 << 4
+const ESCAPE_ATOM_ESCAPE: u32 = 1 << 5
+const ESCAPE_REPORT_INVALID_ESCAPE_ERRORS: u32 = ESCAPE_REGULAR_EXPRESSION | ESCAPE_REPORT_ERRORS
+const ESCAPE_ALLOW_EXTENDED_UNICODE_ESCAPE: u32 = ESCAPE_STRING | ESCAPE_ANY_UNICODE_MODE
+
+/// Scans the string at the current quote and sets the token's value. In a JSX attribute only the closing quote is
+/// special: backslashes and line breaks are plain text.
+@inline
+fn Scanner.scan_string(mut s: Scanner, jsx_attribute_string: bool) {
+    let quote = s.text[s.state.pos]
+    if quote == '\'' { s.state.token_flags |= TokenFlagsSingleQuote }
+    let start = s.state.pos + 1
+    let stop = find_string_stop(s.text, start, quote)
+    if stop < s.text.len() && s.text[stop] == quote {
+        s.set_value(start, stop)
+        s.state.pos = stop + 1
+    } else {
+        s.state.pos = stop
+        s.scan_string_rest(start, quote, jsx_attribute_string)
+    }
+}
+
+/// Goes on from the first character of the string's body that is not plain text.
+@inline(never)
+priv fn Scanner.scan_string_rest(mut s: Scanner, start: u64, quote: u8, jsx_attribute_string: bool) {
+    let b = ValueBuilder { chunk: start }
+    loop {
+        let at = s.state.pos
+        let ch = s.char()
+        if ch == quote {
+            s.finish_value(b, at)
+            s.state.pos += 1
+            return
+        }
+        if ch == NO_CHAR || !jsx_attribute_string && ch != '\\' {
+            s.finish_value(b, at)
+            s.state.token_flags |= TokenFlagsUnterminated
+            s.error(.Unterminated_string_literal)
+            return
+        }
+        if jsx_attribute_string {
+            s.state.pos += 1
+        } else {
+            s.flush_value(mut b, at)
+            s.scan_escape_sequence(ESCAPE_STRING | ESCAPE_REPORT_ERRORS)
+            b.chunk = s.state.pos
+        }
+        s.state.pos = find_string_stop(s.text, s.state.pos, quote)
+    }
+}
+
+/// Scans a template up to its end or its next `${`, starting at a backtick or at the `}` that closes a substitution.
+fn Scanner.scan_template_and_set_token_value(mut s: Scanner, should_emit_invalid_escape_error: bool) -> Kind {
+    let started_with_backtick = s.char() == '`'
+    s.state.pos += 1
+    let b = ValueBuilder { chunk: s.state.pos }
+    loop {
+        s.state.pos = find_template_stop(s.text, s.state.pos)
+        let at = s.state.pos
+        let ch = s.char()
+        if ch == NO_CHAR || ch == '`' {
+            s.finish_value(b, at)
+            if ch == '`' {
+                s.state.pos += 1
+            } else {
+                s.state.token_flags |= TokenFlagsUnterminated
+                s.error(.Unterminated_template_literal)
+            }
+            return if started_with_backtick { .NoSubstitutionTemplateLiteral } else { .TemplateTail }
+        }
+        if ch == '$' {
+            if s.char_at(1) == '{' {
+                s.finish_value(b, at)
+                s.state.pos += 2
+                return if started_with_backtick { .TemplateHead } else { .TemplateMiddle }
+            }
+            s.state.pos += 1
+        } else if ch == '\\' {
+            s.flush_value(mut b, at)
+            s.scan_escape_sequence(if should_emit_invalid_escape_error { ESCAPE_STRING | ESCAPE_REPORT_ERRORS } else { ESCAPE_STRING })
+            b.chunk = s.state.pos
+        } else {
+            // A template's value has every CRLF and CR as LF.
+            s.flush_value(mut b, at)
+            s.built.push_byte('\n')
+            s.state.pos += if s.char_at(1) == '\n' { 2 } else { 1 }
+            b.chunk = s.state.pos
+        }
+    }
+}
+
+/// Scans the escape at the current backslash and appends what it stands for to `built`.
+fn Scanner.scan_escape_sequence(mut s: Scanner, flags: u32) {
+    let start = s.state.pos
+    let report_invalid = flags & ESCAPE_REPORT_INVALID_ESCAPE_ERRORS != 0
+    let regular_expression = flags & ESCAPE_REGULAR_EXPRESSION != 0
+    s.state.pos += 1
+    let ch = s.char()
+    if ch == NO_CHAR {
+        s.error(.Unexpected_end_of_text)
+        return
+    }
+    s.state.pos += 1
+    match ch {
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+            // `\0` before anything but a digit is NUL; `\08` is `\0` and `8`.
+            if ch == '0' && !is_digit(s.char()) {
+                s.built.push_byte(0)
+                return
+            }
+            // At most `\377`: `\4` to `\7` take one more digit, the others two.
+            if ch <= '3' && is_octal_digit(s.char()) { s.state.pos += 1 }
+            if is_octal_digit(s.char()) { s.state.pos += 1 }
+            s.state.token_flags |= TokenFlagsContainsInvalidEscape
+            let end = s.state.pos
+            if !report_invalid {
+                s.push_source(start, end)
+                return
+            }
+            let code: u32 = 0
+            for i in start + 1..end { code = code * 8 + (s.text[i] - '0').to_u32() }
+            let hex = ""
+            hex.push("\\x")
+            push_hex_digit(mut hex, code >> 4)
+            push_hex_digit(mut hex, code & 15)
+            let in_class = regular_expression && flags & ESCAPE_ATOM_ESCAPE == 0 && ch != '0'
+            s.error_with(
+                if in_class { .Octal_escape_sequences_and_backreferences_are_not_allowed_in_a_character_class_If_this_was_intended_1536 } else { .Octal_escape_sequences_are_not_allowed_Use_the_syntax_0 },
+                start,
+                end - start,
+                move hex,
+            )
+            push_js_string_rune(mut s.built, code)
+        }
+        '8' | '9' => {
+            s.state.token_flags |= TokenFlagsContainsInvalidEscape
+            if !report_invalid {
+                s.push_source(start, s.state.pos)
+                return
+            }
+            if regular_expression && flags & ESCAPE_ATOM_ESCAPE == 0 {
+                s.error_at(.Decimal_escape_sequences_and_backreferences_are_not_allowed_in_a_character_class, start, 2)
+            } else {
+                s.error_with(.Escape_sequence_0_is_not_allowed, start, 2, if ch == '8' { "\\8" } else { "\\9" })
+            }
+            push_js_string_rune(mut s.built, ch)
+        }
+        'b' => s.built.push_byte(8),
+        't' => s.built.push_byte('\t'),
+        'n' => s.built.push_byte('\n'),
+        'v' => s.built.push_byte(0x0b),
+        'f' => s.built.push_byte(0x0c),
+        'r' => s.built.push_byte('\r'),
+        'u' => s.scan_unicode_escape_sequence(start, flags),
+        'x' => {
+            let value: u32 = 0
+            while s.state.pos < start + 4 {
+                let digit = s.char()
+                if !is_hex_digit(digit) {
+                    s.state.token_flags |= TokenFlagsContainsInvalidEscape
+                    if report_invalid { s.error(.Hexadecimal_digit_expected) }
+                    s.push_source(start, s.state.pos)
+                    return
+                }
+                value = value * 16 + hex_digit_value(digit)
+                s.state.pos += 1
+            }
+            s.state.token_flags |= TokenFlagsHexEscape
+            push_js_string_rune(mut s.built, value)
+        }
+        // A backslash before a line break continues the line and stands for nothing.
+        '\r' => if s.char() == '\n' { s.state.pos += 1 },
+        '\n' => {}
+        _ => {
+            let whole = ch
+            if ch >= 0x80 {
+                let r = decode_rune(s.text, s.state.pos - 1)
+                whole = r.ch
+                s.state.pos += r.size.to_u64() - 1
+            }
+            if whole == 0x2028 || whole == 0x2029 { return }
+            if flags & ESCAPE_ANY_UNICODE_MODE != 0 || regular_expression && flags & ESCAPE_ANNEX_B == 0 && is_identifier_part(whole) {
+                s.error_at(.This_character_cannot_be_escaped_in_a_regular_expression, start, s.state.pos - start)
+            }
+            push_js_string_rune(mut s.built, whole)
+        }
+    }
+}
+
+/// `\uDDDD` and `\u{DDDDDD}`, with the position past the `u`.
+priv fn Scanner.scan_unicode_escape_sequence(mut s: Scanner, start: u64, flags: u32) {
+    let report_invalid = flags & ESCAPE_REPORT_INVALID_ESCAPE_ERRORS != 0
+    let regular_expression = flags & ESCAPE_REGULAR_EXPRESSION != 0
+    let extended = s.char() == '{'
+    s.state.pos -= 2
+    let code_point = s.scan_unicode_escape(report_invalid)
+    if extended && flags & ESCAPE_ALLOW_EXTENDED_UNICODE_ESCAPE == 0 {
+        s.state.token_flags |= TokenFlagsContainsInvalidEscape
+        if report_invalid {
+            s.error_at(.Unicode_escape_sequences_are_only_available_when_the_Unicode_u_flag_or_the_Unicode_Sets_v_flag_is_set, start, s.state.pos - start)
+        }
+    }
+    if code_point == NO_CHAR {
+        s.push_source(start, s.state.pos)
+        return
+    }
+    if is_high_surrogate(code_point) {
+        if !regular_expression {
+            // In a string, a high surrogate and any escaped low surrogate after it are one character, as two adjacent
+            // UTF-16 code units are.
+            let combined = s.scan_low_surrogate_escape(code_point)
+            if combined != NO_CHAR {
+                push_js_string_rune(mut s.built, combined)
+                return
+            }
+        } else if !extended && flags & ESCAPE_ANY_UNICODE_MODE != 0 && s.char() == '\\' && s.char_at(1) == 'u' && s.char_at(2) != '{' {
+            // In a regular expression only two four-digit escapes combine, and only in Unicode mode.
+            let saved_pos = s.state.pos
+            let next = s.scan_unicode_escape(report_invalid)
+            if is_low_surrogate(next) {
+                push_js_string_rune(mut s.built, surrogate_pair_to_code_point(code_point, next))
+                return
+            }
+            s.state.pos = saved_pos
+        }
+    }
+    push_js_string_rune(mut s.built, code_point)
+}
+
+/// Scans the escape at the current `\u` and returns its value, or `NO_CHAR` when it's malformed.
+fn Scanner.scan_unicode_escape(mut s: Scanner, should_emit_invalid_escape_error: bool) -> u32 {
+    s.state.pos += 2
+    let start = s.state.pos
+    let extended = s.char() == '{'
+    let digits: u32 = 0
+    let value: u32 = 0
+    if extended {
+        s.state.pos += 1
+    } else {
+        s.state.token_flags |= TokenFlagsUnicodeEscape
+    }
+    while extended || digits < 4 {
+        let ch = s.char()
+        if !is_hex_digit(ch) { break }
+        // Anything past U+10FFFF is equally wrong.
+        if value <= 0x10ffff { value = value * 16 + hex_digit_value(ch) }
+        digits += 1
+        s.state.pos += 1
+    }
+    if digits == 0 || !extended && digits < 4 {
+        s.state.token_flags |= TokenFlagsContainsInvalidEscape
+        if should_emit_invalid_escape_error { s.error(.Hexadecimal_digit_expected) }
+        return NO_CHAR
+    }
+    if extended {
+        let invalid = value > 0x10ffff
+        if invalid && should_emit_invalid_escape_error {
+            s.error_at(.An_extended_Unicode_escape_value_must_be_between_0x0_and_0x10FFFF_inclusive, start + 1, s.state.pos - start - 1)
+        }
+        let ch = s.char()
+        if ch == '}' {
+            s.state.pos += 1
+        } else {
+            if should_emit_invalid_escape_error {
+                s.error(if ch == NO_CHAR { .Unexpected_end_of_text } else { .Unterminated_Unicode_escape_sequence })
+            }
+            invalid = true
+        }
+        if invalid {
+            s.state.token_flags |= TokenFlagsContainsInvalidEscape
+            return NO_CHAR
+        }
+        s.state.token_flags |= TokenFlagsExtendedUnicodeEscape
+    }
+    value
+}
+
+/// Scans an escaped low surrogate in either form and returns the character it completes `high` to. When there is none,
+/// stays and returns `NO_CHAR`; nothing is reported, because the caller then scans the same text again.
+fn Scanner.scan_low_surrogate_escape(mut s: Scanner, high: u32) -> u32 {
+    if s.char() != '\\' || s.char_at(1) != 'u' { return NO_CHAR }
+    let saved_pos = s.state.pos
+    let saved_token_flags = s.state.token_flags
+    let low = s.scan_unicode_escape(false)
+    if is_low_surrogate(low) { return surrogate_pair_to_code_point(high, low) }
+    s.state.pos = saved_pos
+    s.state.token_flags = saved_token_flags
+    NO_CHAR
+}
+
+fn hex_digit_value(ch: u32) -> u32 { if ch <= '9' { ch - '0' } else { (ch | 0x20) - 'a' + 10 } }
+
+priv fn push_hex_digit(mut out: str, digit: u32) { out.push_char(std.text.Char(if digit < 10 { digit + '0' } else { digit - 10 + 'a' })) }
+
+/// Offset in `contents`, the source between the delimiters of a string or template without substitutions, at which the
+/// first `value_offset` bytes of its value end; `.None` when that is inside an escape or past the end.
+pub fn get_string_literal_source_offset(contents: [u8], value_offset: u64, is_template: bool) -> Option<u64> {
+    let s = Scanner.new(contents)
+    let value: u64 = 0
+    while value < value_offset && s.state.pos < contents.len() {
+        let ch = contents[s.state.pos]
+        if ch == '\\' {
+            let before = s.built.len()
+            s.scan_escape_sequence(ESCAPE_STRING | ESCAPE_REPORT_ERRORS)
+            value += s.built.len() - before
+        } else {
+            s.state.pos += if is_template && ch == '\r' && s.char_at(1) == '\n' { 2 } else { 1 }
+            value += 1
+        }
+    }
+    if value == value_offset { .Some(s.state.pos) } else { .None }
+}

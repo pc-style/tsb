@@ -1,0 +1,340 @@
+namespace ts
+
+/// A number that starts with `0`: hexadecimal, binary, octal or anything `scan_number` takes.
+fn Scanner.scan_number_with_specifier(mut s: Scanner) -> Kind {
+    let radix: u32 = match s.char_at(1) {
+        'x' | 'X' => 16,
+        'b' | 'B' => 2,
+        'o' | 'O' => 8,
+        _ => return s.scan_number(),
+    }
+    let start = s.state.pos
+    s.state.pos += 2
+    let has_digits = s.scan_radix_digits(radix)
+    if !has_digits {
+        s.error(if radix == 16 { .Hexadecimal_digit_expected } else if radix == 2 { .Binary_digit_expected } else { .Octal_digit_expected })
+    }
+    s.state.token_flags |= if radix == 16 { TokenFlagsHexSpecifier } else if radix == 2 { TokenFlagsBinarySpecifier } else { TokenFlagsOctalSpecifier }
+    let end = s.state.pos
+    let digits: Vec<u8> = []
+    for i in start + 2..end {
+        if s.text[i] != '_' { digits.push_byte(s.text[i]) }
+    }
+    if !has_digits { digits.push_byte('0') }
+    let from = s.built.len()
+    let is_bigint = s.char() == 'n'
+    if !is_bigint {
+        push_number(mut s.built, number_from_digits(digits, radix))
+    } else {
+        s.state.pos += 1
+        if radix == 16 {
+            // A hexadecimal bigint keeps its form, in lowercase.
+            s.built.push_bytes(b"0x")
+            for d in digits.view_of() { s.built.push_byte(if d >= 'A' && d <= 'F' { d + 32 } else { d }) }
+        } else {
+            s.built.push_str(big_int_from_digits(digits, radix).to_str())
+        }
+        s.built.push_byte('n')
+    }
+    s.state.value_built = true
+    s.state.value_start = from
+    s.state.value_end = s.built.len()
+    if is_bigint { .BigIntLiteral } else { .NumericLiteral }
+}
+
+/// Moves past digits and separators and returns whether there was a digit.
+priv fn Scanner.scan_radix_digits(mut s: Scanner, radix: u32) -> bool {
+    let any = false
+    let allow_separator = false
+    let is_previous_token_separator = false
+    loop {
+        let ch = s.char()
+        if is_hex_digit(ch) && hex_digit_value(ch) < radix {
+            any = true
+            allow_separator = true
+            is_previous_token_separator = false
+        } else if ch == '_' {
+            s.state.token_flags |= TokenFlagsContainsSeparator
+            if allow_separator {
+                allow_separator = false
+                is_previous_token_separator = true
+            } else {
+                s.error_at(misplaced_separator(is_previous_token_separator), s.state.pos, 1)
+            }
+        } else {
+            break
+        }
+        s.state.pos += 1
+    }
+    if is_previous_token_separator { s.error_at(.Numeric_separators_are_not_allowed_here, s.state.pos - 1, 1) }
+    any
+}
+
+priv fn misplaced_separator(is_previous_token_separator: bool) -> Msg {
+    if is_previous_token_separator { .Multiple_consecutive_numeric_separators_are_not_permitted } else { .Numeric_separators_are_not_allowed_here }
+}
+
+/// Scans the decimal number, or legacy octal one, at the current position and sets the token's value.
+fn Scanner.scan_number(mut s: Scanner) -> Kind {
+    let start = s.state.pos
+    if s.char() == '0' && is_digit(s.char_at(1)) {
+        let is_octal = true
+        s.state.pos += 1
+        while is_digit(s.char()) {
+            if s.char() > '7' { is_octal = false }
+            s.state.pos += 1
+        }
+        if is_octal { return s.finish_legacy_octal(start) }
+        s.state.token_flags |= TokenFlagsContainsLeadingZero
+    } else if s.char() == '0' && s.char_at(1) == '_' {
+        s.state.token_flags |= TokenFlagsContainsSeparator | TokenFlagsContainsInvalidSeparator
+        s.error_at(.Numeric_separators_are_not_allowed_here, start + 1, 1)
+        let _ = s.scan_number_fragment()
+    } else {
+        let _ = s.scan_number_fragment()
+    }
+    let fixed_part_end = s.state.pos
+    if s.char() == '.' {
+        s.state.pos += 1
+        let _ = s.scan_number_fragment()
+    }
+    let end = s.state.pos
+    if s.char() == 'e' || s.char() == 'E' {
+        s.state.pos += 1
+        s.state.token_flags |= TokenFlagsScientific
+        if s.char() == '+' || s.char() == '-' { s.state.pos += 1 }
+        if s.scan_number_fragment() { end = s.state.pos } else { s.error(.Digit_expected) }
+    }
+    if s.has_flag(TokenFlagsContainsLeadingZero) {
+        s.error_at(.Decimals_with_leading_zeros_are_not_allowed, start, s.state.pos - start)
+        s.set_number_value(start, end)
+        return .NumericLiteral
+    }
+    let result: Kind = .NumericLiteral
+    if fixed_part_end == s.state.pos && s.char() == 'n' {
+        s.state.pos += 1
+        s.set_digits_value(start, s.state.pos)
+        result = .BigIntLiteral
+    } else {
+        s.set_number_value(start, end)
+    }
+    if s.char() < 0x80 && !is_identifier_start(s.char()) || !is_identifier_start(s.char_and_size().ch) { return result }
+    s.check_identifier_after_number(start, fixed_part_end, result)
+    result
+}
+
+/// Reports an identifier that touches the number. The identifier becomes the next token, except for an `n` that was
+/// meant to make this one a bigint.
+@inline(never)
+priv fn Scanner.check_identifier_after_number(mut s: Scanner, start: u64, fixed_part_end: u64, result: Kind) {
+    let id_start = s.state.pos
+    let built = s.built.len()
+    let b = ValueBuilder { chunk: id_start }
+    s.scan_identifier_parts(mut b, .Standard)
+    s.built.truncate(built)
+    let id_end = s.state.pos
+    if result != .BigIntLiteral && id_end - id_start == 1 && s.text[id_start] == 'n' {
+        if s.has_flag(TokenFlagsScientific) {
+            s.error_at(.A_bigint_literal_cannot_use_exponential_notation, start, id_end - start)
+            return
+        }
+        if fixed_part_end < id_start {
+            s.error_at(.A_bigint_literal_must_be_an_integer, start, id_end - start)
+            return
+        }
+    }
+    s.error_at(.An_identifier_or_keyword_cannot_immediately_follow_a_numeric_literal, id_start, id_end - id_start)
+    s.state.pos = id_start
+}
+
+/// `0777`, with the position past its digits.
+@inline(never)
+priv fn Scanner.finish_legacy_octal(mut s: Scanner, start: u64) -> Kind {
+    let end = s.state.pos
+    // Like the reference, a value past 63 bits becomes the largest one that fits.
+    let value: u64 = 0
+    for i in start..end {
+        if value > 0x0fff_ffff_ffff_ffff { value = 0x7fff_ffff_ffff_ffff; break }
+        value = value * 8 + (s.text[i] - '0').to_u64()
+    }
+    let from = s.built.len()
+    s.built.push_u64(value)
+    s.state.value_built = true
+    s.state.value_start = from
+    s.state.value_end = s.built.len()
+    s.state.token_flags |= TokenFlagsOctal
+    // `-010` is suggested as `-0o10`. The minus sign is the previous token, still the current one here.
+    let with_minus = s.state.token == .MinusToken
+    let literal = if with_minus { "-0o" } else { "0o" }
+    let shift: u64 = 63
+    while shift != 0 && value >> shift == 0 { shift -= 3 }
+    loop {
+        push_hex_digit(mut literal, (value >> shift & 7).to_u32())
+        if shift == 0 { break }
+        shift -= 3
+    }
+    let error_start = if with_minus { start - 1 } else { start }
+    s.error_with(.Octal_literals_are_not_allowed_Use_the_syntax_0, error_start, end - error_start, move literal)
+    .NumericLiteral
+}
+
+/// Moves past decimal digits and separators and returns whether there was a digit.
+@inline
+priv fn Scanner.scan_number_fragment(mut s: Scanner) -> bool {
+    let start = s.state.pos
+    while is_digit(s.char()) { s.state.pos += 1 }
+    if s.char() == '_' { s.scan_separated_fragment(start) } else { s.state.pos != start }
+}
+
+@inline(never)
+priv fn Scanner.scan_separated_fragment(mut s: Scanner, start: u64) -> bool {
+    let any = s.state.pos != start
+    let allow_separator = any
+    let is_previous_token_separator = false
+    s.state.token_flags |= TokenFlagsContainsSeparator
+    loop {
+        let ch = s.char()
+        if is_digit(ch) {
+            any = true
+            allow_separator = true
+            is_previous_token_separator = false
+        } else if ch == '_' {
+            if allow_separator {
+                allow_separator = false
+                is_previous_token_separator = true
+            } else {
+                s.state.token_flags |= TokenFlagsContainsInvalidSeparator
+                s.error_at(misplaced_separator(is_previous_token_separator), s.state.pos, 1)
+            }
+        } else {
+            break
+        }
+        s.state.pos += 1
+    }
+    if is_previous_token_separator {
+        s.state.token_flags |= TokenFlagsContainsInvalidSeparator
+        s.error_at(.Numeric_separators_are_not_allowed_here, s.state.pos - 1, 1)
+    }
+    any
+}
+
+/// Makes the source text without its separators the token's value.
+priv fn Scanner.set_digits_value(mut s: Scanner, start: u64, end: u64) {
+    if !s.has_flag(TokenFlagsContainsSeparator) {
+        s.set_value(start, end)
+        return
+    }
+    let from = s.built.len()
+    for i in start..end {
+        let b = s.text[i]
+        if b != '_' { s.built.push_byte(b) }
+    }
+    s.state.value_built = true
+    s.state.value_start = from
+    s.state.value_end = s.built.len()
+}
+
+/// Makes the number in the source text the token's value, written the way JavaScript prints it.
+priv fn Scanner.set_number_value(mut s: Scanner, start: u64, end: u64) {
+    // Up to 15 digits without a leading zero are exact and print as they are.
+    if end - start <= 15 && (s.text[start] != '0' || end - start == 1) && is_all_digits(s.text[start..end]) {
+        s.set_value(start, end)
+        return
+    }
+    s.set_digits_value(start, end)
+    let x = parse_decimal(s.token_value())
+    let from = s.built.len()
+    push_number(mut s.built, x)
+    s.state.value_built = true
+    s.state.value_start = from
+    s.state.value_end = s.built.len()
+}
+
+fn is_all_digits(text: [u8]) -> bool {
+    for b in text {
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// The value of a decimal literal without separators: `1`, `.5`, `5.`, `1e3`.
+fn parse_decimal(text: [u8]) -> f64 { std.num.parse_f64_bytes(text) ?? std.f64.NAN }
+
+priv fn big_int_from_digits(digits: [u8], radix: u32) -> std.bigint.BigInt {
+    std.bigint.BigInt.parse_radix(std.text.from_utf8_slice(digits) ?? "0", radix) ?? std.bigint.BigInt.zero()
+}
+
+fn number_from_digits(digits: [u8], radix: u32) -> f64 {
+    let bits: u64 = if radix == 16 { 4 } else if radix == 8 { 3 } else { 1 }
+    if digits.len() * bits > 63 { return big_int_from_digits(digits, radix).to_f64() }
+    let value: u64 = 0
+    for d in digits { value = value << bits | hex_digit_value(d.to_u32()).to_u64() }
+    value.to_f64()
+}
+
+/// Appends `x` as JavaScript's `Number.prototype.toString` prints it (jsnum.Number.String).
+pub fn push_number(mut out: Vec<u8>, x: f64) {
+    if x.is_nan() {
+        out.push_str("NaN")
+        return
+    }
+    if x < 0.0 { out.push_byte('-') }
+    let magnitude = x.abs()
+    if magnitude.is_infinite() {
+        out.push_str("Infinity")
+        return
+    }
+    if magnitude <= 9007199254740991.0 && magnitude.to_u64().to_f64() == magnitude {
+        out.push_u64(magnitude.to_u64())
+        return
+    }
+    // The shortest digits that read back as `x`, from `d.ddde±N` or a plain decimal.
+    let shortest = ""
+    shortest.push_f64_shortest(magnitude)
+    let digits = Vec.with_capacity<u8>(24)
+    let point: i64 = 0
+    let seen_point = false
+    let exponent: i64 = 0
+    let text: [u8] = shortest
+    for i in 0..text.len() {
+        let b = text[i]
+        if b == 'e' {
+            exponent = std.num.parse_i64(shortest[i + 1..]) ?? 0
+            break
+        }
+        if b == '.' {
+            seen_point = true
+        } else {
+            if !seen_point { point += 1 }
+            // Leading zeros only move the point.
+            if b == '0' && digits.len() == 0 { point -= 1 } else { digits.push_byte(b) }
+        }
+    }
+    while digits.len() > 1 && digits.view_of()[digits.len() - 1] == '0' { digits.truncate(digits.len() - 1) }
+    // The value is 0.DIGITS * 10^n.
+    let n = point + exponent
+    let k = digits.len().to_i64()
+    if n > 0 && n <= 21 {
+        if k <= n {
+            out.push_bytes(digits)
+            for _ in k..n { out.push_byte('0') }
+        } else {
+            out.push_bytes(digits.view_of()[..n.to_u64()])
+            out.push_byte('.')
+            out.push_bytes(digits.view_of()[n.to_u64()..])
+        }
+    } else if n > -6 && n <= 0 {
+        out.push_str("0.")
+        for _ in n..0i64 { out.push_byte('0') }
+        out.push_bytes(digits)
+    } else {
+        out.push_bytes(digits.view_of()[..1])
+        if k > 1 {
+            out.push_byte('.')
+            out.push_bytes(digits.view_of()[1..])
+        }
+        out.push_byte('e')
+        out.push_byte(if n > 0 { '+' } else { '-' })
+        out.push_i64((n - 1).abs())
+    }
+}

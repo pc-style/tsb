@@ -1,0 +1,140 @@
+// Kernel: finds the byte that ends a run (white space, identifier, comment, string body) 32 bytes at a time.
+// Reference: tests/scan/oracle/trace.go#Positions
+// Test: tests/scan/run.sh replays the reference scanner's trace over the whole corpus and over fuzzed text
+namespace ts
+
+/// The first position from `at` on that holds no ASCII white space or line break.
+@inline
+fn skip_ascii_white_space(text: [u8], at: u64) -> u64 {
+    let p = at
+    while p + 32 <= text.len() {
+        let v = std.simd.u8x32.load(text, p)
+        let blank = (v == ' ') | std.simd.u8x32.in_range(v, '\t', '\r')
+        let rest: u32 = ~std.simd.boolx32.bitmask(blank)
+        if rest != 0 { return p + rest.trailing_zeros().to_u64() }
+        p += 32
+    }
+    while p < text.len() && (text[p] == ' ' || text[p] >= '\t' && text[p] <= '\r') { p += 1 }
+    p
+}
+
+/// The first position from `at` on that holds no ASCII identifier character.
+@inline
+fn skip_ascii_identifier(text: [u8], at: u64) -> u64 {
+    let p = at
+    while p + 32 <= text.len() {
+        let v = std.simd.u8x32.load(text, p)
+        let letter = std.simd.u8x32.in_range(v | std.simd.u8x32.splat(0x20), 'a', 'z')
+        let rest: u32 = ~std.simd.boolx32.bitmask(letter | std.simd.u8x32.in_range(v, '0', '9') | (v == '_') | (v == '$'))
+        if rest != 0 { return p + rest.trailing_zeros().to_u64() }
+        p += 32
+    }
+    while p < text.len() && is_ascii_identifier_part(text[p]) { p += 1 }
+    p
+}
+
+@inline
+priv fn is_ascii_identifier_part(b: u8) -> bool {
+    b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '$'
+}
+
+/// The first ECMAScript line break from `at` on, or the end.
+@inline
+fn find_line_break(text: [u8], at: u64) -> u64 {
+    let p = at
+    while p + 32 <= text.len() {
+        let v = std.simd.u8x32.load(text, p)
+        let hits: u32 = std.simd.boolx32.bitmask((v == '\n') | (v == '\r') | (v == 0xe2))
+        while hits != 0 {
+            let q = p + hits.trailing_zeros().to_u64()
+            if text[q] != 0xe2 || is_unicode_line_break_at(text, q) { return q }
+            hits &= hits - 1
+        }
+        p += 32
+    }
+    while p < text.len() {
+        if text[p] == '\n' || text[p] == '\r' || is_unicode_line_break_at(text, p) { return p }
+        p += 1
+    }
+    p
+}
+
+/// Whether U+2028 or U+2029 starts at `p`. 0xE2 never continues a character, so no decoding is needed to find one.
+@inline
+fn is_unicode_line_break_at(text: [u8], p: u64) -> bool {
+    text[p] == 0xe2 && p + 2 < text.len() && text[p + 1] == 0x80 && text[p + 2] & 0xfe == 0xa8
+}
+
+/// Where a block comment ends: past its `*/`, or at the end of the text.
+@derive(Copy)
+struct CommentEnd {
+    end: u64
+    /// Past the last line break inside the comment; 0 when it's all on one line.
+    last_line_start: u64
+    closed: bool
+}
+
+/// Reads the rest of a block comment whose `/*` ends at `at`.
+fn find_comment_end(text: [u8], at: u64) -> CommentEnd {
+    let p = at
+    let last_line_start: u64 = 0
+    while p + 33 <= text.len() {
+        let v = std.simd.u8x32.load(text, p)
+        let close: u32 = std.simd.boolx32.bitmask((v == '*') & (std.simd.u8x32.load(text, p + 1) == '/'))
+        let breaks: u32 = std.simd.boolx32.bitmask((v == '\n') | (v == '\r'))
+        let wide: u32 = std.simd.boolx32.bitmask((v == 0xe2))
+        // Line breaks after the closing `*` don't count.
+        if close != 0 {
+            let before: u32 = close ^ (close - 1)
+            breaks &= before
+            wide &= before
+        }
+        if breaks != 0 { last_line_start = p + 32 - breaks.leading_zeros().to_u64() }
+        while wide != 0 {
+            let q = p + wide.trailing_zeros().to_u64()
+            if is_unicode_line_break_at(text, q) && q + 3 > last_line_start { last_line_start = q + 3 }
+            wide &= wide - 1
+        }
+        if close != 0 { return CommentEnd { end: p + close.trailing_zeros().to_u64() + 2, last_line_start, closed: true } }
+        p += 32
+    }
+    while p < text.len() {
+        let b = text[p]
+        if b == '*' && p + 1 < text.len() && text[p + 1] == '/' { return CommentEnd { end: p + 2, last_line_start, closed: true } }
+        p += 1
+        if b == '\n' || b == '\r' {
+            last_line_start = p
+        } else if is_unicode_line_break_at(text, p - 1) {
+            last_line_start = p + 2
+        }
+    }
+    CommentEnd { end: p, last_line_start, closed: false }
+}
+
+/// The first quote, backslash or ASCII line break from `at` on, or the end: what can end a string's plain text.
+@inline
+fn find_string_stop(text: [u8], at: u64, quote: u8) -> u64 {
+    let p = at
+    while p + 32 <= text.len() {
+        let v = std.simd.u8x32.load(text, p)
+        let hits: u32 = std.simd.boolx32.bitmask((v == quote) | (v == '\\') | (v == '\n') | (v == '\r'))
+        if hits != 0 { return p + hits.trailing_zeros().to_u64() }
+        p += 32
+    }
+    while p < text.len() && text[p] != quote && text[p] != '\\' && text[p] != '\n' && text[p] != '\r' { p += 1 }
+    p
+}
+
+/// The first backtick, dollar sign, backslash or carriage return from `at` on, or the end.
+@inline
+fn find_template_stop(text: [u8], at: u64) -> u64 {
+    let p = at
+    while p + 32 <= text.len() {
+        let v = std.simd.u8x32.load(text, p)
+        let hits: u32 = std.simd.boolx32.bitmask((v == '`') | (v == '$') | (v == '\\') | (v == '\r'))
+        if hits != 0 { return p + hits.trailing_zeros().to_u64() }
+        p += 32
+    }
+    while p < text.len() && text[p] != '`' && text[p] != '$' && text[p] != '\\' && text[p] != '\r' { p += 1 }
+    p
+}
