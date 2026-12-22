@@ -1,0 +1,331 @@
+// Lists of statements, members, arguments and the like, and how the parser recovers inside them.
+namespace ts
+
+/// What kind of list is being parsed. The reference's `ParsingContext`, in its order: recovery checks them in turn.
+pub const PCSourceElements: u32 = 0
+pub const PCBlockStatements: u32 = 1
+pub const PCSwitchClauses: u32 = 2
+pub const PCSwitchClauseStatements: u32 = 3
+pub const PCTypeMembers: u32 = 4
+pub const PCClassMembers: u32 = 5
+pub const PCEnumMembers: u32 = 6
+pub const PCHeritageClauseElement: u32 = 7
+pub const PCVariableDeclarations: u32 = 8
+pub const PCObjectBindingElements: u32 = 9
+pub const PCArrayBindingElements: u32 = 10
+pub const PCArgumentExpressions: u32 = 11
+pub const PCObjectLiteralMembers: u32 = 12
+pub const PCJsxAttributes: u32 = 13
+pub const PCJsxChildren: u32 = 14
+pub const PCArrayLiteralMembers: u32 = 15
+pub const PCParameters: u32 = 16
+pub const PCJSDocParameters: u32 = 17
+pub const PCRestProperties: u32 = 18
+pub const PCTypeParameters: u32 = 19
+pub const PCTypeArguments: u32 = 20
+pub const PCTupleElementTypes: u32 = 21
+pub const PCHeritageClauses: u32 = 22
+pub const PCImportOrExportSpecifiers: u32 = 23
+pub const PCImportAttributes: u32 = 24
+pub const PCJSDocComment: u32 = 25
+pub const PCCount: u32 = 26
+
+/// Parses elements onto `scratch` until the list ends; the caller takes them with `list_from_scratch`.
+pub fn Parser.parse_list_elements(mut p: Parser, kind: u32, parse_element: fn(mut Parser) -> Node) {
+    let save_parsing_contexts = p.parsing_contexts
+    p.parsing_contexts |= 1 << kind
+    let outer_reparse_list = std.mem.take(mut p.reparse_list)
+    while !p.is_list_terminator(kind) {
+        if p.is_list_element(kind, false) {
+            let elt = Node { i: parse_element(mut p).i }
+            if p.reparse_list.len() != 0 {
+                for e in std.mem.take(mut p.reparse_list) {
+                    // Propagate @typedef type alias declarations outwards to a context that permits them.
+                    if p.ast.kind(e) is .JSTypeAliasDeclaration | .JSImportDeclaration &&
+                        kind != PCSourceElements && kind != PCBlockStatements {
+                        outer_reparse_list.push(e)
+                    } else {
+                        p.scratch.push(e)
+                    }
+                }
+            }
+            p.scratch.push(elt)
+            continue
+        }
+        if p.abort_parsing_list_or_move_to_next_token(kind) { break }
+    }
+    p.reparse_list = move outer_reparse_list
+    p.parsing_contexts = save_parsing_contexts
+}
+
+pub fn Parser.parse_list(mut p: Parser, kind: u32, parse_element: fn(mut Parser) -> Node) -> NodeList {
+    let pos = p.node_pos()
+    let start = p.scratch.len()
+    p.parse_list_elements(kind, parse_element)
+    p.list_from_scratch(start, pos, p.node_pos())
+}
+
+/// Parses a comma-separated list. Nil when `parse_element` returned nil, which means that the parse failed.
+pub fn Parser.parse_delimited_list(mut p: Parser, kind: u32, parse_element: fn(mut Parser) -> Node) -> NodeList {
+    let pos = p.node_pos()
+    let save_parsing_contexts = p.parsing_contexts
+    p.parsing_contexts |= 1 << kind
+    let start = p.scratch.len()
+    loop {
+        if p.is_list_element(kind, false) {
+            let start_pos = p.node_pos()
+            let element = Node { i: parse_element(mut p).i }
+            if element.nil() {
+                p.parsing_contexts = save_parsing_contexts
+                p.scratch.truncate(start)
+                return NIL_LIST
+            }
+            p.scratch.push(element)
+            // No need to check for a zero length node since we know we parsed a comma
+            if p.parse_optional(.CommaToken) { continue }
+            if p.is_list_terminator(kind) { break }
+            // We didn't get a comma, and the list wasn't terminated, explicitly parse
+            // out a comma so we give a good error message.
+            if kind == PCEnumMembers {
+                p.parse_error_at_current_token(.An_enum_member_name_must_be_followed_by_a_or)
+            } else {
+                p.parse_expected(.CommaToken)
+            }
+            // If the token was a semicolon, and the caller allows that, then skip it and
+            // continue.  This ensures we get back on track and don't result in tons of
+            // parse errors.  For example, this can happen when people do things like use
+            // a semicolon to delimit object literal members.   Note: we'll have already
+            // reported an error when we called parse_expected above.
+            if (kind == PCObjectLiteralMembers || kind == PCImportAttributes) && p.token is .SemicolonToken &&
+                !p.has_preceding_line_break() {
+                p.next_token()
+            }
+            // What we're parsing isn't actually remotely recognizable as a element and we've consumed no tokens whatsoever
+            // Consume a token to advance the parser in some way and avoid an infinite loop
+            // This can happen when we're speculatively parsing parenthesized expressions which we think may be arrow functions,
+            // or when a modifier keyword which is disallowed as a parameter name (ie, `static` in strict mode) is supplied
+            if start_pos == p.node_pos() { p.next_token() }
+            continue
+        }
+        if p.is_list_terminator(kind) || p.abort_parsing_list_or_move_to_next_token(kind) { break }
+    }
+    p.parsing_contexts = save_parsing_contexts
+    p.list_from_scratch(start, pos, p.node_pos())
+}
+
+/// `parse_delimited_list` between two tokens. Without the first one it returns a missing list.
+pub fn Parser.parse_bracketed_list(mut p: Parser, kind: u32, parse_element: fn(mut Parser) -> Node, opening: Kind, closing: Kind) -> NodeList {
+    if p.parse_expected(opening) {
+        let result = p.parse_delimited_list(kind, parse_element)
+        p.parse_expected(closing)
+        return result
+    }
+    p.create_missing_list()
+}
+
+/// Reports what the list expected. Answers whether an enclosing list can go on from the current token; if not, skips it.
+pub fn Parser.abort_parsing_list_or_move_to_next_token(mut p: Parser, kind: u32) -> bool {
+    p.parsing_context_errors(kind)
+    if p.is_in_some_parsing_context() { return true }
+    p.next_token()
+    false
+}
+
+/// True if positioned at element or terminator of the current list or any enclosing list
+pub fn Parser.is_in_some_parsing_context(mut p: Parser) -> bool {
+    // We should be in at least one parsing context, be it SourceElements while parsing
+    // a SourceFile, or JSDocComment when lazily parsing JSDoc.
+    assert p.parsing_contexts != 0
+    for kind in 0..PCCount {
+        if p.parsing_contexts & (1 << kind) != 0 && (p.is_list_element(kind, true) || p.is_list_terminator(kind)) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Parser.parsing_context_errors(mut p: Parser, context: u32) {
+    let _ = match context {
+        PCSourceElements => {
+            if p.token is .DefaultKeyword {
+                p.parse_error_at_current_token_with(.X_0_expected, "export")
+            } else {
+                p.parse_error_at_current_token(.Declaration_or_statement_expected)
+            }
+        }
+        PCBlockStatements => p.parse_error_at_current_token(.Declaration_or_statement_expected),
+        PCSwitchClauses => p.parse_error_at_current_token(.X_case_or_default_expected),
+        PCSwitchClauseStatements => p.parse_error_at_current_token(.Statement_expected),
+        PCRestProperties | PCTypeMembers => p.parse_error_at_current_token(.Property_or_signature_expected),
+        PCClassMembers => {
+            p.parse_error_at_current_token(.Unexpected_token_A_constructor_method_accessor_or_property_was_expected)
+        }
+        PCEnumMembers => p.parse_error_at_current_token(.Enum_member_expected),
+        PCHeritageClauseElement => p.parse_error_at_current_token(.Expression_expected),
+        PCVariableDeclarations => {
+            if is_keyword_kind(p.token) {
+                p.parse_error_at_current_token_with(.X_0_is_not_allowed_as_a_variable_declaration_name, token_to_string(p.token))
+            } else {
+                p.parse_error_at_current_token(.Variable_declaration_expected)
+            }
+        }
+        PCObjectBindingElements => p.parse_error_at_current_token(.Property_destructuring_pattern_expected),
+        PCArrayBindingElements => p.parse_error_at_current_token(.Array_element_destructuring_pattern_expected),
+        PCArgumentExpressions => p.parse_error_at_current_token(.Argument_expression_expected),
+        PCObjectLiteralMembers => p.parse_error_at_current_token(.Property_assignment_expected),
+        PCArrayLiteralMembers => p.parse_error_at_current_token(.Expression_or_comma_expected),
+        PCJSDocParameters => p.parse_error_at_current_token(.Parameter_declaration_expected),
+        PCParameters => {
+            if is_keyword_kind(p.token) {
+                p.parse_error_at_current_token_with(.X_0_is_not_allowed_as_a_parameter_name, token_to_string(p.token))
+            } else {
+                p.parse_error_at_current_token(.Parameter_declaration_expected)
+            }
+        }
+        PCTypeParameters => p.parse_error_at_current_token(.Type_parameter_declaration_expected),
+        PCTypeArguments => p.parse_error_at_current_token(.Type_argument_expected),
+        PCTupleElementTypes => p.parse_error_at_current_token(.Type_expected),
+        PCHeritageClauses => p.parse_error_at_current_token(.Unexpected_token_expected),
+        PCImportOrExportSpecifiers => {
+            if p.token is .FromKeyword {
+                p.parse_error_at_current_token_with(.X_0_expected, "}")
+            } else {
+                p.parse_error_at_current_token(.Identifier_expected)
+            }
+        }
+        PCJsxAttributes | PCJsxChildren | PCJSDocComment => p.parse_error_at_current_token(.Identifier_expected),
+        PCImportAttributes => p.parse_error_at_current_token(.Identifier_or_string_literal_expected),
+        _ => {
+            assert false
+            false
+        },
+    }
+}
+
+pub fn Parser.is_list_element(mut p: Parser, parsing_context: u32, in_error_recovery: bool) -> bool {
+    match parsing_context {
+        PCSourceElements | PCBlockStatements | PCSwitchClauseStatements => {
+            // If we're in error recovery, then we don't want to treat ';' as an empty statement.
+            // The problem is that ';' can show up in far too many contexts, and if we see one
+            // and assume it's a statement, then we may bail out inappropriately from whatever
+            // we're parsing.  For example, if we have a semicolon in the middle of a class, then
+            // we really don't want to assume the class is over and we're on a statement in the
+            // outer module.  We just want to consume and move on.
+            return !(p.token is .SemicolonToken && in_error_recovery) && p.is_start_of_statement()
+        }
+        PCSwitchClauses => return p.token is .CaseKeyword | .DefaultKeyword,
+        PCTypeMembers => return p.look_ahead(Parser.scan_type_member_start),
+        PCClassMembers => {
+            // We allow semicolons as class elements (as specified by ES6) as long as we're
+            // not in error recovery.  If we're in error recovery, we don't want an errant
+            // semicolon to be treated as a class member (since they're almost always used
+            // for statements.
+            return p.look_ahead(Parser.scan_class_member_start) || p.token is .SemicolonToken && !in_error_recovery
+        }
+        PCEnumMembers => {
+            // Include open bracket computed properties. This technically also lets in indexers,
+            // which would be a candidate for improved error reporting.
+            return p.token is .OpenBracketToken || p.is_literal_property_name()
+        }
+        PCObjectLiteralMembers => {
+            match p.token {
+                .OpenBracketToken | .AsteriskToken | .DotDotDotToken | .DotToken => return true,
+                _ => return p.is_literal_property_name(),
+            }
+        }
+        PCRestProperties => return p.is_literal_property_name(),
+        PCObjectBindingElements => {
+            return p.token is .OpenBracketToken | .DotDotDotToken || p.is_literal_property_name()
+        }
+        PCImportAttributes => return p.is_import_attribute_name(),
+        PCHeritageClauseElement => {
+            // If we see `{ ... }` then only consume it as an expression if it is followed by `,` or `{`
+            // That way we won't consume the body of a class in its heritage clause.
+            if p.token is .OpenBraceToken { return p.is_valid_heritage_clause_object_literal() }
+            if !in_error_recovery {
+                return p.is_start_of_left_hand_side_expression() &&
+                    !p.is_heritage_clause_extends_or_implements_keyword()
+            }
+            // If we're in error recovery we tighten up what we're willing to match.
+            // That way we don't treat something like "this" as a valid heritage clause
+            // element during recovery.
+            return p.is_identifier() && !p.is_heritage_clause_extends_or_implements_keyword()
+        }
+        PCVariableDeclarations => return p.is_binding_identifier_or_private_identifier_or_pattern(),
+        PCArrayBindingElements => {
+            return p.token is .CommaToken | .DotDotDotToken ||
+                p.is_binding_identifier_or_private_identifier_or_pattern()
+        }
+        PCTypeParameters => return p.token is .InKeyword | .ConstKeyword || p.is_identifier(),
+        PCArrayLiteralMembers => {
+            // Not an array literal member, but don't want to close the array (see `tests/cases/fourslash/completionsDotInArrayLiteralInObjectLiteral.ts`)
+            if p.token is .CommaToken | .DotToken { return true }
+            return p.token is .DotDotDotToken || p.is_start_of_expression()
+        }
+        PCArgumentExpressions => return p.token is .DotDotDotToken || p.is_start_of_expression(),
+        PCParameters => return p.is_start_of_parameter(false),
+        PCJSDocParameters => return p.is_start_of_parameter(true),
+        PCTypeArguments | PCTupleElementTypes => return p.token is .CommaToken || p.is_start_of_type(false),
+        PCHeritageClauses => return p.is_heritage_clause(),
+        PCImportOrExportSpecifiers => {
+            // bail out if the next token is [FromKeyword StringLiteral].
+            // That means we're in something like `import { from "mod"`. Stop here can give better error message.
+            if p.token is .FromKeyword && p.look_ahead(Parser.next_token_is_token_string_literal) { return false }
+            if p.token is .StringLiteral {
+                return true // For "arbitrary module namespace identifiers"
+            }
+            return token_is_identifier_or_keyword(p.token)
+        }
+        PCJsxAttributes => return token_is_identifier_or_keyword(p.token) || p.token is .OpenBraceToken,
+        PCJsxChildren => return true,
+        PCJSDocComment => return true,
+        _ => {}
+    }
+    assert false
+    false
+}
+
+pub fn Parser.is_list_terminator(mut p: Parser, kind: u32) -> bool {
+    if p.token is .EndOfFile { return true }
+    match kind {
+        PCBlockStatements | PCSwitchClauses | PCTypeMembers | PCClassMembers | PCEnumMembers | PCObjectLiteralMembers
+            | PCObjectBindingElements | PCImportOrExportSpecifiers | PCImportAttributes => {
+            return p.token is .CloseBraceToken
+        }
+        PCSwitchClauseStatements => return p.token is .CloseBraceToken | .CaseKeyword | .DefaultKeyword,
+        PCHeritageClauseElement => return p.token is .OpenBraceToken | .ExtendsKeyword | .ImplementsKeyword,
+        PCVariableDeclarations => {
+            // If we can consume a semicolon (either explicitly, or with ASI), then consider us done
+            // with parsing the list of variable declarators.
+            // In the case where we're parsing the variable declarator of a 'for-in' statement, we
+            // are done if we see an 'in' keyword in front of us. Same with for-of
+            // ERROR RECOVERY TWEAK:
+            // For better error recovery, if we see an '=>' then we just stop immediately.  We've got an
+            // arrow function here and it's going to be very unlikely that we'll resynchronize and get
+            // another variable declaration.
+            return p.can_parse_semicolon() || p.token is .InKeyword | .OfKeyword | .EqualsGreaterThanToken
+        }
+        PCTypeParameters => {
+            // Tokens other than '>' are here for better error recovery
+            return p.token is .GreaterThanToken | .OpenParenToken | .OpenBraceToken | .ExtendsKeyword | .ImplementsKeyword
+        }
+        PCArgumentExpressions => {
+            // Tokens other than ')' are here for better error recovery
+            return p.token is .CloseParenToken | .SemicolonToken
+        }
+        PCArrayLiteralMembers | PCTupleElementTypes | PCArrayBindingElements => return p.token is .CloseBracketToken,
+        PCJSDocParameters | PCParameters | PCRestProperties => {
+            // Tokens other than ')' and ']' (the latter for index signatures) are here for better error recovery
+            return p.token is .CloseParenToken | .CloseBracketToken 
+        }
+        PCTypeArguments => {
+            // All other tokens should cause the type-argument to terminate except comma token
+            return !(p.token is .CommaToken)
+        }
+        PCHeritageClauses => return p.token is .OpenBraceToken | .CloseBraceToken,
+        PCJsxAttributes => return p.token is .GreaterThanToken | .SlashToken,
+        PCJsxChildren => return p.token is .LessThanToken && p.look_ahead(Parser.next_token_is_slash),
+        _ => {}
+    }
+    false
+}

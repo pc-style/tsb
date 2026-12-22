@@ -1,0 +1,371 @@
+// The parser's state and the plumbing under every parse function: tokens, speculation, errors, node lists.
+// Ports the first half of internal/parser/parser.go. The rest of the parser is split by what it parses:
+//   lists, lookahead, names, statements, declarations, modules, expressions, arrows, js_syntax, source_file, pragmas;
+//   types, jsx, jsdoc and reparse.
+namespace ts
+
+/// What `jsdoc_scanner_info` saw before the current token.
+pub const JsdocScannerInfoHasJSDoc: u32 = 1
+pub const JsdocScannerInfoHasDeprecated: u32 = 2
+pub const JsdocScannerInfoHasSeeOrLink: u32 = 4
+
+@derive(Copy)
+pub struct JSDocInfo { pub parent: Node, pub jsdocs: NodeList }
+
+/// The file of a parse error. The program that takes the file in puts the real one there.
+const THIS_FILE: FileId = FileId { i: 0 }
+
+/// Parses one file into `ast`. The scanner owns the source text: a `view` field here would make Blood refuse every callback
+/// that takes `mut Parser`.
+pub struct Parser {
+    pub scanner: Scanner
+    pub ast: Ast
+    pub script_kind: u32
+    pub language_variant: u32
+
+    pub diagnostics: Vec<Diagnostic> = []
+    pub js_diagnostics: Vec<Diagnostic> = []
+    pub jsdoc_diagnostics: Vec<Diagnostic> = []
+
+    pub token: Kind = .Unknown
+    pub source_flags: u32 = 0
+    pub context_flags: u32 = 0
+    /// The lists being parsed, one bit per `ParsingContext`.
+    pub parsing_contexts: u32 = 0
+    pub statement_has_await_identifier: bool = false
+    pub has_deprecated_tag: bool = false
+    /// An error was reported since the last finished node; the next one gets `NodeFlagsThisNodeHasError`.
+    pub has_parse_error: bool = false
+
+    pub identifier_count: u32 = 0
+    /// Token starts where a parenthesized arrow function was tried and ruled out.
+    pub not_parenthesized_arrow: Set<u32> = Set.new()
+    pub jsdoc_infos: Vec<JSDocInfo> = []
+    /// Pairs of statement indices: the ranges to parse again with `await` as a keyword if the file is a module.
+    pub possible_await_spans: Vec<u32> = []
+    /// Declarations made from the JSDoc comments of the statement being parsed.
+    pub reparse_list: Vec<Node> = []
+    pub reparsed_clones: Vec<Node> = []
+    pub common_js_module_indicator: Node = NIL
+    pub jsdoc_has_common_js_construct: bool = false
+
+    /// The elements of every list being parsed, innermost last. A list copies its own to the store when it ends.
+    pub scratch: Vec<Node> = []
+}
+
+/// What `rewind` puts back. Nodes and names made since `mark` stay in the store, unreachable.
+@derive(Copy)
+pub struct ParserState {
+    scanner: ScannerMark
+    token: Kind
+    context_flags: u32
+    diagnostics_len: u64
+    js_diagnostics_len: u64
+    jsdoc_infos_len: u64
+    reparsed_clones_len: u64
+    statement_has_await_identifier: bool
+    has_parse_error: bool
+    common_js_module_indicator: Node
+    jsdoc_has_common_js_construct: bool
+}
+
+pub fn get_language_variant(script_kind: u32) -> u32 {
+    match script_kind {
+        ScriptKindTSX | ScriptKindJSX | ScriptKindJS | ScriptKindJSON => LanguageVariantJSX,
+        _ => LanguageVariantStandard,
+    }
+}
+
+pub fn Parser.new(text: [u8], script_kind: u32) -> Parser {
+    let language_variant = get_language_variant(script_kind)
+    let scanner = Scanner.new(text)
+    scanner.language_variant = language_variant
+    Parser {
+        scanner: move scanner,
+        ast: Ast.new(),
+        script_kind,
+        language_variant,
+        context_flags: match script_kind {
+            ScriptKindJS | ScriptKindJSX => NodeFlagsJavaScriptFile,
+            ScriptKindJSON => NodeFlagsJavaScriptFile | NodeFlagsJsonFile,
+            _ => NodeFlagsNone,
+        },
+    }
+}
+
+@inline
+pub fn Parser.is_java_script(p: Parser) -> bool { p.script_kind is ScriptKindJS | ScriptKindJSX }
+
+// ---- Errors
+
+/// Reports an error unless the last one starts at the same place; answers whether it did.
+pub fn Parser.parse_error_at_with(mut p: Parser, pos: u32, end: u32, msg: Msg, move args: Vec<str>) -> bool {
+    let n = p.diagnostics.len()
+    let fresh = n == 0 || p.diagnostics[n - 1].pos != pos
+    if fresh { p.diagnostics.push(new_diagnostic(THIS_FILE, pos, end, msg, move args)) }
+    p.has_parse_error = true
+    fresh
+}
+
+pub fn Parser.parse_error_at(mut p: Parser, pos: u32, end: u32, msg: Msg) -> bool {
+    p.parse_error_at_with(pos, end, msg, [])
+}
+
+pub fn Parser.parse_error_at_current_token(mut p: Parser, msg: Msg) -> bool {
+    p.parse_error_at_with(p.token_start(), p.scanner.token_end(), msg, [])
+}
+
+/// `parse_error_at_current_token` for a message with one placeholder.
+pub fn Parser.parse_error_at_current_token_with(mut p: Parser, msg: Msg, arg: str) -> bool {
+    p.parse_error_at_with(p.token_start(), p.scanner.token_end(), msg, [arg.clone()])
+}
+
+/// `'{0}' expected.`
+pub fn Parser.parse_error_expected(mut p: Parser, kind: Kind) -> bool {
+    p.parse_error_at_current_token_with(.X_0_expected, token_to_string(kind))
+}
+
+/// Reports an error over a node without its leading trivia.
+pub fn Parser.parse_error_at_node(mut p: Parser, n: Node, msg: Msg) -> bool {
+    p.parse_error_at(skip_trivia(p.scanner.text, p.ast.pos(n)), p.ast.end(n), msg)
+}
+
+/// Moves the errors the scanner met to the parser's own list.
+@cold
+priv fn Parser.take_scan_errors(mut p: Parser) {
+    for e in std.mem.take(mut p.scanner.errors) { p.parse_error_at_with(e.pos, e.pos + e.len, e.msg, e.args.clone()) }
+}
+
+// ---- Tokens
+
+/// Records what the scanner just did: its token and its errors.
+@inline
+priv fn Parser.took(mut p: Parser, token: Kind) -> Kind {
+    if p.scanner.errors.len() != 0 { p.take_scan_errors() }
+    p.token = token
+    token
+}
+
+pub fn Parser.next_token(mut p: Parser) -> Kind {
+    if is_keyword_kind(p.token) && p.scanner.has_flag(TokenFlagsUnicodeEscape | TokenFlagsExtendedUnicodeEscape) {
+        p.parse_error_at_current_token(.Keywords_cannot_contain_escape_characters)
+    }
+    p.took(p.scanner.scan())
+}
+
+pub fn Parser.next_token_without_check(mut p: Parser) -> Kind { p.took(p.scanner.scan()) }
+pub fn Parser.next_token_jsdoc(mut p: Parser) -> Kind { p.took(p.scanner.scan_jsdoc_token()) }
+pub fn Parser.next_jsdoc_comment_text_token(mut p: Parser, in_backticks: bool) -> Kind {
+    p.took(p.scanner.scan_jsdoc_comment_text_token(in_backticks))
+}
+pub fn Parser.re_scan_less_than_token(mut p: Parser) -> Kind { p.took(p.scanner.re_scan_less_than_token()) }
+pub fn Parser.re_scan_greater_than_token(mut p: Parser) -> Kind {
+    // Every binary operator check comes through here, and only `>` can change.
+    if p.token == .GreaterThanToken { p.took(p.scanner.re_scan_greater_than_token()) } else { p.token }
+}
+pub fn Parser.re_scan_slash_token(mut p: Parser) -> Kind { p.took(p.scanner.re_scan_slash_token(false)) }
+pub fn Parser.re_scan_template_token(mut p: Parser, is_tagged_template: bool) -> Kind {
+    p.took(p.scanner.re_scan_template_token(is_tagged_template))
+}
+
+/// Start of the current token including its leading trivia: where a node that begins here starts.
+@inline
+pub fn Parser.node_pos(p: Parser) -> u32 { p.scanner.token_full_start() }
+/// Start of the current token's own text.
+@inline
+pub fn Parser.token_start(p: Parser) -> u32 { p.scanner.token_start() }
+@inline
+pub fn Parser.has_preceding_line_break(p: Parser) -> bool { p.scanner.has_preceding_line_break() }
+
+/// Which kinds of JSDoc comment stand before the current token; `with_jsdoc` takes the answer.
+pub fn Parser.jsdoc_scanner_info(p: Parser) -> u32 {
+    if !p.scanner.has_preceding_jsdoc_comment() { return 0 }
+    JsdocScannerInfoHasJSDoc |
+        (if p.scanner.has_flag(TokenFlagsPrecedingJSDocWithDeprecated) { JsdocScannerInfoHasDeprecated } else { 0 }) |
+        (if p.scanner.has_flag(TokenFlagsPrecedingJSDocWithSeeOrLink) { JsdocScannerInfoHasSeeOrLink } else { 0 })
+}
+
+/// The current token's value (its text with escapes resolved) as a name.
+pub fn Parser.token_value(mut p: Parser) -> Atom { intern_token_value(mut p.ast.atoms, p.scanner) }
+
+@inline
+priv fn intern_token_value(mut atoms: Atoms, scanner: Scanner) -> Atom { atoms.intern(scanner.token_value()) }
+
+pub fn Parser.parse_optional(mut p: Parser, token: Kind) -> bool {
+    if p.token == token {
+        p.next_token()
+        return true
+    }
+    false
+}
+
+pub fn Parser.parse_expected(mut p: Parser, kind: Kind) -> bool {
+    p.parse_expected_with_diagnostic(kind, .None, true)
+}
+
+pub fn Parser.parse_expected_without_advancing(mut p: Parser, kind: Kind) -> bool {
+    p.parse_expected_with_diagnostic(kind, .None, false)
+}
+
+/// Reports `message`, or `'{0}' expected.` when it's `.None`.
+pub fn Parser.parse_expected_with_diagnostic(mut p: Parser, kind: Kind, message: Msg, should_advance: bool) -> bool {
+    if p.token == kind {
+        if should_advance { p.next_token() }
+        return true
+    }
+    if message is .None { p.parse_error_expected(kind) } else { p.parse_error_at_current_token(message) }
+    false
+}
+
+pub fn Parser.parse_expected_matching_brackets(mut p: Parser, open_kind: Kind, close_kind: Kind, open_parsed: bool, open_position: u32) {
+    if p.token == close_kind {
+        p.next_token()
+        return
+    }
+    if p.parse_error_expected(close_kind) && open_parsed { p.relate_open_bracket(open_kind, close_kind, open_position) }
+}
+
+/// Points the last error at the bracket whose partner is missing.
+pub fn Parser.relate_open_bracket(mut p: Parser, open_kind: Kind, close_kind: Kind, open_position: u32) {
+    let args: Vec<str> = [token_to_string(open_kind), token_to_string(close_kind)]
+    let msg: Msg = .The_parser_expected_to_find_a_1_to_match_the_0_token_here
+    p.diagnostics[p.diagnostics.len() - 1].add_related_info(new_diagnostic(THIS_FILE, open_position, open_position, msg, move args))
+}
+
+pub fn Parser.parse_expected_jsdoc(mut p: Parser, kind: Kind) -> bool {
+    if p.token == kind {
+        p.next_token_jsdoc()
+        return true
+    }
+    p.parse_error_expected(kind)
+    false
+}
+
+pub fn Parser.parse_token_node(mut p: Parser) -> Node {
+    let pos = p.node_pos()
+    let kind = p.token
+    p.next_token()
+    p.finish_node(p.ast.new_token(kind), pos)
+}
+
+/// The current token as a node if it's `kind`, else nil.
+pub fn Parser.parse_optional_token(mut p: Parser, kind: Kind) -> Node {
+    if p.token == kind { p.parse_token_node() } else { NIL }
+}
+
+pub fn Parser.parse_expected_token(mut p: Parser, kind: Kind) -> Node {
+    if p.token == kind { return p.parse_token_node() }
+    p.parse_error_expected(kind)
+    p.finish_node(p.ast.new_token(kind), p.node_pos())
+}
+
+/// Unlike `parse_expected_token`, takes only punctuation and keywords; the scanner stays in the mode the caller chose.
+pub fn Parser.parse_expected_token_jsdoc(mut p: Parser, kind: Kind) -> Node { p.parse_expected_token(kind) }
+pub fn Parser.parse_optional_token_jsdoc(mut p: Parser, kind: Kind) -> Node { p.parse_optional_token(kind) }
+
+// ---- Speculation
+
+pub fn Parser.mark(p: Parser) -> ParserState {
+    ParserState {
+        scanner: p.scanner.mark(),
+        token: p.token,
+        context_flags: p.context_flags,
+        diagnostics_len: p.diagnostics.len(),
+        js_diagnostics_len: p.js_diagnostics.len(),
+        jsdoc_infos_len: p.jsdoc_infos.len(),
+        reparsed_clones_len: p.reparsed_clones.len(),
+        statement_has_await_identifier: p.statement_has_await_identifier,
+        has_parse_error: p.has_parse_error,
+        common_js_module_indicator: p.common_js_module_indicator,
+        jsdoc_has_common_js_construct: p.jsdoc_has_common_js_construct,
+    }
+}
+
+pub fn Parser.rewind(mut p: Parser, state: ParserState) {
+    p.scanner.rewind(state.scanner)
+    p.token = state.token
+    p.context_flags = state.context_flags
+    p.diagnostics.truncate(state.diagnostics_len)
+    p.js_diagnostics.truncate(state.js_diagnostics_len)
+    p.jsdoc_infos.truncate(state.jsdoc_infos_len)
+    p.reparsed_clones.truncate(state.reparsed_clones_len)
+    p.statement_has_await_identifier = state.statement_has_await_identifier
+    p.has_parse_error = state.has_parse_error
+    p.common_js_module_indicator = state.common_js_module_indicator
+    p.jsdoc_has_common_js_construct = state.jsdoc_has_common_js_construct
+}
+
+/// Runs `callback` and forgets everything it did but its answer.
+pub fn Parser.look_ahead(mut p: Parser, callback: fn(mut Parser) -> bool) -> bool {
+    let state = p.mark()
+    let result = callback(mut p)
+    p.rewind(state)
+    result
+}
+
+// ---- Context flags
+
+@inline
+pub fn Parser.set_context_flags(mut p: Parser, flags: u32, value: bool) {
+    p.context_flags = if value { p.context_flags | flags } else { p.context_flags & ~flags }
+}
+
+/// Runs `f` with `flags` set or cleared.
+pub fn Parser.do_in_context(mut p: Parser, flags: u32, value: bool, f: fn(mut Parser) -> Node) -> Node {
+    let save_context_flags = p.context_flags
+    p.set_context_flags(flags, value)
+    let result = f(mut p)
+    p.context_flags = save_context_flags
+    result
+}
+
+@inline
+pub fn Parser.in_yield_context(p: Parser) -> bool { p.context_flags & NodeFlagsYieldContext != 0 }
+@inline
+pub fn Parser.in_disallow_in_context(p: Parser) -> bool { p.context_flags & NodeFlagsDisallowInContext != 0 }
+@inline
+pub fn Parser.in_disallow_conditional_types_context(p: Parser) -> bool {
+    p.context_flags & NodeFlagsDisallowConditionalTypesContext != 0
+}
+@inline
+pub fn Parser.in_decorator_context(p: Parser) -> bool { p.context_flags & NodeFlagsDecoratorContext != 0 }
+@inline
+pub fn Parser.in_await_context(p: Parser) -> bool { p.context_flags & NodeFlagsAwaitContext != 0 }
+
+// ---- Nodes
+
+/// Ends a node before the current token and makes it the parent of its children.
+pub fn Parser.finish_node(mut p: Parser, node: Node, pos: u32) -> Node { p.finish_node_with_end(node, pos, p.node_pos()) }
+
+pub fn Parser.finish_node_with_end(mut p: Parser, node: Node, pos: u32, end: u32) -> Node {
+    p.ast.set_range(node, pos, end)
+    p.ast.add_flags(node, p.context_flags)
+    if p.has_parse_error {
+        p.ast.add_flags(node, NodeFlagsThisNodeHasError)
+        p.has_parse_error = false
+    }
+    p.ast.adopt_children(node)
+    node
+}
+
+/// Makes a list of the scratch elements from `start` on and takes them off the scratch stack.
+pub fn Parser.list_from_scratch(mut p: Parser, start: u64, pos: u32, end: u32) -> NodeList {
+    let scratch = std.mem.take(mut p.scratch)
+    let l = p.ast.new_list(scratch[start..], pos, end)
+    scratch.truncate(start)
+    p.scratch = move scratch
+    l
+}
+
+pub fn Parser.new_node_list(mut p: Parser, pos: u32, end: u32, nodes: [Node]) -> NodeList { p.ast.new_list(nodes, pos, end) }
+
+pub fn Parser.parse_empty_node_list(mut p: Parser) -> NodeList { p.ast.new_list([], p.node_pos(), p.node_pos()) }
+
+/// An empty list that stands for one whose opening token wasn't there. Its spare capacity tells it apart.
+pub fn Parser.create_missing_list(mut p: Parser) -> NodeList {
+    p.ast.new_list_with_capacity(1, p.node_pos(), p.node_pos())
+}
+
+pub fn Ast.is_missing_node_list(a: Ast, l: NodeList) -> bool {
+    l.some() && a.len(l) == 0 && a.lists[l.i - a.list_lo] == 1
+}
