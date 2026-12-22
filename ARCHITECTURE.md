@@ -1,0 +1,67 @@
+# Architecture
+
+tsb ports the semantics of Microsoft's TypeScript 7.1.2 compiler onto flat, handle-based stores. The reference builds a
+graph of heap objects; tsb keeps every node, symbol, type and signature as a row in a column store, named by a `u32`.
+That gives small records, cheap copies, no reference counting, and a program that can be shared between threads as is.
+
+## The pipeline
+
+1. **Load.** Read and decode files, in parallel, through the `ts.vfs` service. No compiler code touches the OS directly.
+2. **Parse and bind.** One task per file scans, parses and binds into that file's own `Ast` (nodes, lists, symbols, symbol
+   tables, flow nodes, atoms) plus a `SourceFile` with the facts about it. Nothing is shared, so there are no locks.
+3. **Merge.** `Ast.absorb` appends each file's columns to the program's `Ast` in program order and shifts the handles.
+   After this the `Program` never changes. Node handles are unique across the program, and each file owns a
+   consecutive range of them, so `Program.file_of` is a binary search.
+4. **Check.** N checkers share a `view Program`. Each has its own `Ast.over(program.ast)` overlay for synthetic nodes,
+   transient symbols and new names, and its own types, signatures and caches. Files are assigned to checkers as in
+   the reference. No type crosses from one checker to another.
+5. **Emit.** Transforms add nodes to an overlay of their own and the printer writes text.
+
+## Handles
+
+`Node`, `NodeList`, `Symbol`, `SymbolTable`, `FlowNode`, `FlowList`, `Atom`, `Type`, `Signature`, `Mapper` and the pooled
+lists are structs around one `u32` (`.i`). They are `Copy`; comparing them is identity, like comparing pointers in the
+reference. **Handle 0 is nil**, and every accessor reads zero, nil or empty through it, so the reference's nil checks
+become `x.nil()`. A nil list and an empty list are different handles, as they are in the reference.
+
+An overlay store owns the handles from its `lo` upward and reads anything lower from the store beneath. Writing to a
+handle that the overlay doesn't own is an index underflow, which traps.
+
+## Files marked "contract"
+
+The lead owns these. Additions are welcome; changes to what exists go through the lead.
+
+| File | What it fixes |
+|---|---|
+| `src/ast/ast.blood` | The store: nodes, lists, symbols, symbol tables, flow, overlays, merging |
+| `src/ast/node_gen.blood`, `kind_gen.blood` | Accessors, setters, factories and slot tables per kind (`tools/gen/ast.py`) |
+| `src/ast/flags_gen.blood`, `src/check/flags_gen.blood` | The reference's constants (`tools/gen/flags.py`) |
+| `src/ast/source_file.blood` | `SourceFile`, `ParsedFile`, `Program` |
+| `src/check/checker.blood`, `src/check/types.blood` | The `Checker` struct, type and signature records, pools, caches |
+
+## Nodes
+
+A node has a kind, flags, a range, a parent, and fields. Fields sit in consecutive slots of `Ast.extra`: children first
+in visit order, then values, then the binder's fields. `SLOT_<field>` maps a kind to that field's slot, so
+`a.expression(n)` works for any kind and gives nil when the kind has no such field. Because the layout is a table, visiting
+children, shifting handles and setting parents are each one loop, not one function per kind.
+
+Children are visited with `let it = a.child_cursor(n)` and `a.next_child(mut it)`. The cursor holds no borrow, so the loop body
+may change the store or the checker.
+
+## Namespaces
+
+The compiler proper is one namespace, `ts`, because Blood resolves bare names only within a namespace and the reference's
+packages refer to each other constantly. Subsystems with a narrow interface have their own: `ts.vfs`, `ts.module`, `ts.config`,
+`ts.cli`, `ts.lsp`, `ts.testrunner`. They write `ts.Node`, `ts.Kind` and so on.
+
+| Directory | Contents |
+|---|---|
+| `src/core/`, `src/text/` | Containers; atoms, paths, positions, number formatting |
+| `src/diag/` | Messages, `Diagnostic`, rendering |
+| `src/scan/`, `src/parse/`, `src/bind/` | Scanner, parser, binder and flow graph |
+| `src/ast/` | The store, node predicates and other AST utilities (`util_*.blood`) |
+| `src/check/` | The checker |
+| `src/print/`, `src/transform/`, `src/sourcemap/` | Printer, transforms, source maps |
+| `src/vfs/`, `src/module/`, `src/config/`, `src/program/` | Files, module resolution, options, program construction |
+| `src/cli/`, `src/lsp/`, `src/testrunner/` | The command line, the language server, the conformance runner |

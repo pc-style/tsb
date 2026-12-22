@@ -1,0 +1,820 @@
+// The compiler's core store. CONTRACT: owned by the lead thread; see ARCHITECTURE.md.
+//
+// Everything is a `u32` handle into flat columns; handle 0 is nil and reading through it gives zeros.
+// An `Ast` holds nodes, node lists, symbols, symbol tables, flow nodes and atoms. It is used three ways:
+//   1. one per file while the file is parsed and bound, in parallel with other files;
+//   2. one per program: every file's store absorbed into one, then never changed again;
+//   3. as an overlay (`Ast.over`) on the program's store, so a checker or a transform can add nodes, symbols
+//      and atoms of its own. Handles below `lo` read through to the shared store; writing to one traps.
+namespace ts
+
+@derive(Copy, Eq, Hash, Ord)
+pub struct Node { pub i: u32 }
+
+@derive(Copy, Eq, Hash, Ord)
+pub struct NodeList { pub i: u32 }
+
+@derive(Copy, Eq, Hash, Ord)
+pub struct Symbol { pub i: u32 }
+
+@derive(Copy, Eq, Hash, Ord)
+pub struct SymbolTable { pub i: u32 }
+
+@derive(Copy, Eq, Hash, Ord)
+pub struct FlowNode { pub i: u32 }
+
+@derive(Copy, Eq, Hash, Ord)
+pub struct FlowList { pub i: u32 }
+
+pub const NIL: Node = Node { i: 0 }
+pub const NIL_LIST: NodeList = NodeList { i: 0 }
+pub const NIL_SYMBOL: Symbol = Symbol { i: 0 }
+pub const NIL_TABLE: SymbolTable = SymbolTable { i: 0 }
+pub const NIL_FLOW: FlowNode = FlowNode { i: 0 }
+
+@inline
+pub fn Node.nil(n: Node) -> bool { n.i == 0 }
+@inline
+pub fn Node.some(n: Node) -> bool { n.i != 0 }
+@inline
+pub fn NodeList.nil(n: NodeList) -> bool { n.i == 0 }
+@inline
+pub fn NodeList.some(n: NodeList) -> bool { n.i != 0 }
+@inline
+pub fn Symbol.nil(n: Symbol) -> bool { n.i == 0 }
+@inline
+pub fn Symbol.some(n: Symbol) -> bool { n.i != 0 }
+@inline
+pub fn SymbolTable.nil(n: SymbolTable) -> bool { n.i == 0 }
+@inline
+pub fn SymbolTable.some(n: SymbolTable) -> bool { n.i != 0 }
+@inline
+pub fn FlowNode.nil(n: FlowNode) -> bool { n.i == 0 }
+@inline
+pub fn FlowNode.some(n: FlowNode) -> bool { n.i != 0 }
+
+@inline
+pub fn bool_u32(b: bool) -> u32 { if b { 1 } else { 0 } }
+
+/// A symbol's own words. `data` points at the part instantiated symbols share with their origin.
+@derive(Copy)
+pub struct SymbolRec {
+    pub flags: u32
+    pub check_flags: u32
+    pub data: u32
+}
+
+@derive(Copy)
+pub struct SymbolData {
+    pub name: Atom
+    pub declarations: NodeList
+    pub value_declaration: Node
+    pub parent: Symbol
+    pub members: SymbolTable
+    pub exports: SymbolTable
+    pub export_symbol: Symbol
+}
+
+/// A symbol table's place in the entry pool. Tables past `TABLE_LINEAR_MAX` entries get a hash index.
+@derive(Copy)
+pub struct TableRec {
+    pub off: u32
+    pub len: u32
+    pub cap: u32
+    pub index: u32
+    pub index_len: u32
+}
+
+/// What `node`, `x` and `y` mean depends on the flags:
+/// a label keeps its antecedent list in `x`; a switch clause keeps the switch statement in `node` and the clause
+/// range in `x..y`; a reduce label keeps its target label in `x` and the reduced antecedent list in `y`.
+@derive(Copy)
+pub struct FlowRec {
+    pub flags: u32
+    pub node: Node
+    pub antecedent: FlowNode
+    pub x: u32
+    pub y: u32
+}
+
+@derive(Copy)
+pub struct FlowCell { pub flow: FlowNode, pub next: FlowList }
+
+pub struct Ast {
+    /// First handle of each kind that this store owns; 0 in a root store.
+    pub lo: u32 = 0
+    pub list_lo: u32 = 0
+    pub sym_lo: u32 = 0
+    pub data_lo: u32 = 0
+    pub table_lo: u32 = 0
+    pub flow_lo: u32 = 0
+    pub cell_lo: u32 = 0
+    pub up: Option<view Ast>
+
+    pub kinds: Vec<Kind> = []
+    pub flags: Vec<u32> = []
+    pub starts: Vec<u32> = []
+    pub ends: Vec<u32> = []
+    pub parents: Vec<Node> = []
+    pub data: Vec<u32> = []
+    pub extra: Vec<u32> = []
+    /// Node lists: a four-word header (capacity, length, start, end) and then `capacity` handles.
+    pub lists: Vec<u32> = []
+    /// JSDoc comments by the node they're attached to, in increasing node order.
+    pub jsdoc_hosts: Vec<Node> = []
+    pub jsdoc_lists: Vec<NodeList> = []
+
+    pub syms: Vec<SymbolRec> = []
+    pub sym_data: Vec<SymbolData> = []
+    pub tables: Vec<TableRec> = []
+    pub entry_names: Vec<Atom> = []
+    pub entry_syms: Vec<Symbol> = []
+    pub table_index: Vec<u32> = []
+
+    pub flows: Vec<FlowRec> = []
+    pub flow_cells: Vec<FlowCell> = []
+
+    pub atoms: Atoms
+}
+
+const LIST_HEAD: u32 = 4
+const TABLE_LINEAR_MAX: u32 = 8
+
+/// An empty store with its nil records in place.
+pub fn Ast.new() -> Ast {
+    let a = Ast { up: .None, atoms: Atoms.new() }
+    let _ = a.new_node(.Unknown)
+    a.lists.push(0)
+    a.syms.push(SymbolRec { flags: 0, check_flags: 0, data: 0 })
+    a.sym_data.push(SymbolData.empty())
+    a.tables.push(TableRec { off: 0, len: 0, cap: 0, index: 0, index_len: 0 })
+    a.flows.push(FlowRec { flags: 0, node: NIL, antecedent: NIL_FLOW, x: 0, y: 0 })
+    a.flow_cells.push(FlowCell { flow: NIL_FLOW, next: FlowList { i: 0 } })
+    a
+}
+
+/// A store whose handles continue after `p`'s and which reads through to it.
+pub fn Ast.over(p: view Ast) -> Ast from { p } {
+    Ast {
+        up: .Some(p),
+        atoms: Atoms.over(p.atoms),
+        lo: p.lo + p.kinds.len().to_u32(),
+        list_lo: p.list_lo + p.lists.len().to_u32(),
+        sym_lo: p.sym_lo + p.syms.len().to_u32(),
+        data_lo: p.data_lo + p.sym_data.len().to_u32(),
+        table_lo: p.table_lo + p.tables.len().to_u32(),
+        flow_lo: p.flow_lo + p.flows.len().to_u32(),
+        cell_lo: p.cell_lo + p.flow_cells.len().to_u32(),
+    }
+}
+
+pub fn SymbolData.empty() -> SymbolData {
+    SymbolData {
+        name: Atom { i: 0 }, declarations: NIL_LIST, value_declaration: NIL, parent: NIL_SYMBOL,
+        members: NIL_TABLE, exports: NIL_TABLE, export_symbol: NIL_SYMBOL,
+    }
+}
+
+// ---- Nodes
+
+@inline
+pub fn Ast.kind(a: Ast, n: Node) -> Kind {
+    if n.i >= a.lo { return a.kinds[n.i - a.lo] }
+    if a.up is .Some(u) { u.kinds[n.i] } else { .Unknown }
+}
+
+@inline
+pub fn Ast.node_flags(a: Ast, n: Node) -> u32 {
+    if n.i >= a.lo { return a.flags[n.i - a.lo] }
+    if a.up is .Some(u) { u.flags[n.i] } else { 0 }
+}
+
+/// Start of the node including leading trivia, as the reference's `Pos`.
+@inline
+pub fn Ast.pos(a: Ast, n: Node) -> u32 {
+    if n.i >= a.lo { return a.starts[n.i - a.lo] }
+    if a.up is .Some(u) { u.starts[n.i] } else { 0 }
+}
+
+@inline
+pub fn Ast.end(a: Ast, n: Node) -> u32 {
+    if n.i >= a.lo { return a.ends[n.i - a.lo] }
+    if a.up is .Some(u) { u.ends[n.i] } else { 0 }
+}
+
+@inline
+pub fn Ast.parent(a: Ast, n: Node) -> Node {
+    if n.i >= a.lo { return a.parents[n.i - a.lo] }
+    if a.up is .Some(u) { u.parents[n.i] } else { NIL }
+}
+
+/// Whether this store, not the shared one below it, owns the node.
+@inline
+pub fn Ast.owns(a: Ast, n: Node) -> bool { n.i >= a.lo }
+
+/// Reads one field slot; 255 means the kind has no such field.
+@inline
+pub fn Ast.slot(a: Ast, n: Node, s: u8) -> u32 {
+    if s == 255 { return 0 }
+    if n.i >= a.lo { return a.extra[a.data[n.i - a.lo] + s.to_u32()] }
+    if a.up is .Some(u) { u.extra[u.data[n.i] + s.to_u32()] } else { 0 }
+}
+
+pub fn Ast.set_slot(mut a: Ast, n: Node, s: u8, v: u32) {
+    assert s != 255 && n.i >= a.lo
+    let at = a.data[n.i - a.lo] + s.to_u32()
+    a.extra[at] = v
+}
+
+/// Adds a node with every field zero.
+pub fn Ast.new_node(mut a: Ast, kind: Kind) -> Node {
+    let n = Node { i: a.lo + a.kinds.len().to_u32() }
+    a.kinds.push(kind)
+    a.flags.push(0)
+    a.starts.push(0)
+    a.ends.push(0)
+    a.parents.push(NIL)
+    a.data.push(a.extra.len().to_u32())
+    for _ in 0..slot_count(kind) { a.extra.push(0) }
+    n
+}
+
+pub fn Ast.set_flags(mut a: Ast, n: Node, flags: u32) { a.flags[n.i - a.lo] = flags }
+pub fn Ast.add_flags(mut a: Ast, n: Node, flags: u32) { a.flags[n.i - a.lo] |= flags }
+pub fn Ast.set_parent(mut a: Ast, n: Node, p: Node) { a.parents[n.i - a.lo] = p }
+pub fn Ast.set_range(mut a: Ast, n: Node, pos: u32, end: u32) {
+    a.starts[n.i - a.lo] = pos
+    a.ends[n.i - a.lo] = end
+}
+
+/// Makes `n` the parent of each of its immediate children.
+pub fn Ast.adopt_children(mut a: Ast, n: Node) {
+    let it = a.child_cursor(n)
+    loop {
+        let c = a.next_child(mut it)
+        if c.nil() { break }
+        if a.owns(c) { a.set_parent(c, n) }
+    }
+}
+
+/// A cursor over a node's children in visit order: `let it = a.child_cursor(n)`, then `a.next_child(mut it)` until nil.
+/// It holds no borrow, so the loop body may change the store or the checker.
+@derive(Copy)
+pub struct Children { pub node: Node, pub slot: u32 = 0, pub count: u32 = 0, pub list: NodeList = NIL_LIST, pub at: u32 = 0 }
+
+@inline
+pub fn Ast.child_cursor(a: Ast, n: Node) -> Children { Children { node: n, count: child_slot_count(a.kind(n)) } }
+
+pub fn Ast.next_child(a: Ast, mut it: Children) -> Node {
+    if it.list.some() {
+        if it.at < a.len(it.list) {
+            it.at += 1
+            return a.at(it.list, it.at - 1)
+        }
+        it.list = NIL_LIST
+    }
+    let k = a.kind(it.node)
+    while it.slot < it.count {
+        let s = it.slot
+        it.slot += 1
+        let v = a.slot(it.node, s.to_u8())
+        if v == 0 { continue }
+        if slot_class(k, s) == 'N' { return Node { i: v } }
+        it.list = NodeList { i: v }
+        it.at = 0
+        if a.len(it.list) > 0 {
+            it.at = 1
+            return a.at(it.list, 0)
+        }
+        it.list = NIL_LIST
+    }
+    NIL
+}
+
+/// Calls `f` on each child in visit order until it returns true; returns whether it did.
+pub fn Ast.for_each_child(a: Ast, n: Node, f: Node -> bool) -> bool {
+    let it = a.child_cursor(n)
+    loop {
+        let c = a.next_child(mut it)
+        if c.nil() { return false }
+        if f(c) { return true }
+    }
+}
+
+// ---- Node lists
+
+pub fn Ast.new_list(mut a: Ast, items: [Node], pos: u32, end: u32) -> NodeList {
+    let l = a.new_list_with_capacity(items.len().to_u32(), pos, end)
+    let at = l.i - a.list_lo
+    a.lists[at + 1] = items.len().to_u32()
+    for i in 0..items.len().to_u32() { a.lists[at + LIST_HEAD + i] = items[i].i }
+    l
+}
+
+pub fn Ast.new_list_with_capacity(mut a: Ast, cap: u32, pos: u32, end: u32) -> NodeList {
+    let l = NodeList { i: a.list_lo + a.lists.len().to_u32() }
+    a.lists.push(cap)
+    a.lists.push(0)
+    a.lists.push(pos)
+    a.lists.push(end)
+    for _ in 0..cap { a.lists.push(0) }
+    l
+}
+
+@inline
+priv fn Ast.list_word(a: Ast, i: u32) -> u32 {
+    if i >= a.list_lo { return a.lists[i - a.list_lo] }
+    if a.up is .Some(u) { u.lists[i] } else { 0 }
+}
+
+@inline
+pub fn Ast.len(a: Ast, l: NodeList) -> u32 { if l.i == 0 { 0 } else { a.list_word(l.i + 1) } }
+
+/// The item at `i`; traps past the end.
+@inline
+pub fn Ast.at(a: Ast, l: NodeList, i: u32) -> Node {
+    assert i < a.len(l)
+    Node { i: a.list_word(l.i + LIST_HEAD + i) }
+}
+
+pub fn Ast.first(a: Ast, l: NodeList) -> Node { if a.len(l) == 0 { NIL } else { a.at(l, 0) } }
+pub fn Ast.last(a: Ast, l: NodeList) -> Node { if a.len(l) == 0 { NIL } else { a.at(l, a.len(l) - 1) } }
+pub fn Ast.list_pos(a: Ast, l: NodeList) -> u32 { if l.i == 0 { 0 } else { a.list_word(l.i + 2) } }
+pub fn Ast.list_end(a: Ast, l: NodeList) -> u32 { if l.i == 0 { 0 } else { a.list_word(l.i + 3) } }
+pub fn Ast.set_list_range(mut a: Ast, l: NodeList, pos: u32, end: u32) {
+    a.lists[l.i - a.list_lo + 2] = pos
+    a.lists[l.i - a.list_lo + 3] = end
+}
+pub fn Ast.set_at(mut a: Ast, l: NodeList, i: u32, n: Node) {
+    assert i < a.len(l)
+    a.lists[l.i - a.list_lo + LIST_HEAD + i] = n.i
+}
+
+/// Appends to a list and returns its handle, which changes when the list had to move to grow.
+pub fn Ast.list_push(mut a: Ast, l: NodeList, n: Node) -> NodeList {
+    let len = a.len(l)
+    let out = l
+    if l.i == 0 || l.i < a.list_lo || len == a.lists[l.i - a.list_lo] {
+        out = a.new_list_with_capacity(if len == 0 { 1 } else { len * 2 }, a.list_pos(l), a.list_end(l))
+        for i in 0..len {
+            let v = a.list_word(l.i + LIST_HEAD + i)
+            a.lists[out.i - a.list_lo + LIST_HEAD + i] = v
+        }
+    }
+    let at = out.i - a.list_lo
+    a.lists[at + LIST_HEAD + len] = n.i
+    a.lists[at + 1] = len + 1
+    out
+}
+
+/// The list as an owned `Vec`, for loops that change the store while they run.
+pub fn Ast.nodes(a: Ast, l: NodeList) -> Vec<Node> {
+    let n = a.len(l)
+    let out: Vec<Node> = Vec.with_capacity(n.to_u64())
+    for i in 0..n { out.push(a.at(l, i)) }
+    out
+}
+
+/// The JSDoc comments attached to a node; nil when there are none.
+pub fn Ast.jsdoc(a: Ast, n: Node) -> NodeList {
+    if n.i < a.lo {
+        return if a.up is .Some(u) { u.jsdoc(n) } else { NIL_LIST }
+    }
+    let lo: u64 = 0
+    let hi = a.jsdoc_hosts.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if a.jsdoc_hosts[mid].i < n.i { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < a.jsdoc_hosts.len() && a.jsdoc_hosts[lo] == n { a.jsdoc_lists[lo] } else { NIL_LIST }
+}
+
+// ---- Symbols
+
+pub fn Ast.new_symbol(mut a: Ast, flags: u32, name: Atom) -> Symbol {
+    let s = Symbol { i: a.sym_lo + a.syms.len().to_u32() }
+    let d = a.data_lo + a.sym_data.len().to_u32()
+    a.syms.push(SymbolRec { flags, check_flags: 0, data: d })
+    a.sym_data.push(SymbolData { name, ..SymbolData.empty() })
+    s
+}
+
+/// A new symbol that shares name, declarations, parent, members and exports with `of`.
+pub fn Ast.new_symbol_sharing(mut a: Ast, flags: u32, check_flags: u32, of: Symbol) -> Symbol {
+    let s = Symbol { i: a.sym_lo + a.syms.len().to_u32() }
+    let d = a.sym_rec(of).data
+    a.syms.push(SymbolRec { flags, check_flags, data: d })
+    s
+}
+
+@inline
+pub fn Ast.sym_rec(a: Ast, s: Symbol) -> SymbolRec {
+    if s.i >= a.sym_lo { return a.syms[s.i - a.sym_lo] }
+    if a.up is .Some(u) { u.syms[s.i] } else { SymbolRec { flags: 0, check_flags: 0, data: 0 } }
+}
+
+@inline
+pub fn Ast.sym_data_of(a: Ast, s: Symbol) -> SymbolData {
+    let d = a.sym_rec(s).data
+    if d >= a.data_lo { return a.sym_data[d - a.data_lo] }
+    if a.up is .Some(u) { u.sym_data[d] } else { SymbolData.empty() }
+}
+
+@inline
+pub fn Ast.sym_flags(a: Ast, s: Symbol) -> u32 { a.sym_rec(s).flags }
+@inline
+pub fn Ast.sym_check_flags(a: Ast, s: Symbol) -> u32 { a.sym_rec(s).check_flags }
+@inline
+pub fn Ast.sym_name(a: Ast, s: Symbol) -> Atom { a.sym_data_of(s).name }
+@inline
+pub fn Ast.sym_declarations(a: Ast, s: Symbol) -> NodeList { a.sym_data_of(s).declarations }
+@inline
+pub fn Ast.sym_value_declaration(a: Ast, s: Symbol) -> Node { a.sym_data_of(s).value_declaration }
+@inline
+pub fn Ast.sym_parent(a: Ast, s: Symbol) -> Symbol { a.sym_data_of(s).parent }
+@inline
+pub fn Ast.sym_members(a: Ast, s: Symbol) -> SymbolTable { a.sym_data_of(s).members }
+@inline
+pub fn Ast.sym_exports(a: Ast, s: Symbol) -> SymbolTable { a.sym_data_of(s).exports }
+@inline
+pub fn Ast.sym_export_symbol(a: Ast, s: Symbol) -> Symbol { a.sym_data_of(s).export_symbol }
+
+pub fn Ast.set_sym_flags(mut a: Ast, s: Symbol, v: u32) { a.syms[s.i - a.sym_lo].flags = v }
+pub fn Ast.add_sym_flags(mut a: Ast, s: Symbol, v: u32) { a.syms[s.i - a.sym_lo].flags |= v }
+pub fn Ast.set_sym_check_flags(mut a: Ast, s: Symbol, v: u32) { a.syms[s.i - a.sym_lo].check_flags = v }
+priv fn Ast.own_data(a: Ast, s: Symbol) -> u32 { a.syms[s.i - a.sym_lo].data - a.data_lo }
+pub fn Ast.set_sym_name(mut a: Ast, s: Symbol, v: Atom) { a.sym_data[a.own_data(s)].name = v }
+pub fn Ast.set_sym_declarations(mut a: Ast, s: Symbol, v: NodeList) { a.sym_data[a.own_data(s)].declarations = v }
+pub fn Ast.set_sym_value_declaration(mut a: Ast, s: Symbol, v: Node) { a.sym_data[a.own_data(s)].value_declaration = v }
+pub fn Ast.set_sym_parent(mut a: Ast, s: Symbol, v: Symbol) { a.sym_data[a.own_data(s)].parent = v }
+pub fn Ast.set_sym_members(mut a: Ast, s: Symbol, v: SymbolTable) { a.sym_data[a.own_data(s)].members = v }
+pub fn Ast.set_sym_exports(mut a: Ast, s: Symbol, v: SymbolTable) { a.sym_data[a.own_data(s)].exports = v }
+pub fn Ast.set_sym_export_symbol(mut a: Ast, s: Symbol, v: Symbol) { a.sym_data[a.own_data(s)].export_symbol = v }
+pub fn Ast.add_sym_declaration(mut a: Ast, s: Symbol, n: Node) {
+    let d = a.own_data(s)
+    let l = a.list_push(a.sym_data[d].declarations, n)
+    a.sym_data[d].declarations = l
+}
+
+// ---- Symbol tables: insertion-ordered maps from atom to symbol
+
+pub fn Ast.new_table(mut a: Ast) -> SymbolTable { a.new_table_with_capacity(0) }
+
+pub fn Ast.new_table_with_capacity(mut a: Ast, cap: u32) -> SymbolTable {
+    let t = SymbolTable { i: a.table_lo + a.tables.len().to_u32() }
+    a.tables.push(TableRec { off: a.entry_names.len().to_u32(), len: 0, cap, index: 0, index_len: 0 })
+    for _ in 0..cap {
+        a.entry_names.push(Atom { i: 0 })
+        a.entry_syms.push(NIL_SYMBOL)
+    }
+    t
+}
+
+@inline
+pub fn Ast.table_len(a: Ast, t: SymbolTable) -> u32 {
+    if t.i == 0 { return 0 }
+    if t.i >= a.table_lo { return a.tables[t.i - a.table_lo].len }
+    if a.up is .Some(u) { u.tables[t.i].len } else { 0 }
+}
+
+pub fn Ast.table_name_at(a: Ast, t: SymbolTable, i: u32) -> Atom {
+    if t.i >= a.table_lo {
+        let r = a.tables[t.i - a.table_lo]
+        assert i < r.len
+        return a.entry_names[r.off + i]
+    }
+    if a.up is .Some(u) { u.table_name_at(t, i) } else { Atom { i: 0 } }
+}
+
+pub fn Ast.table_symbol_at(a: Ast, t: SymbolTable, i: u32) -> Symbol {
+    if t.i >= a.table_lo {
+        let r = a.tables[t.i - a.table_lo]
+        assert i < r.len
+        return a.entry_syms[r.off + i]
+    }
+    if a.up is .Some(u) { u.table_symbol_at(t, i) } else { NIL_SYMBOL }
+}
+
+@inline
+@overflow(wrap)
+priv fn table_hash(x: Atom) -> u32 {
+    let h = x.i * 0x9E37_79B1
+    h ^ (h >> 15)
+}
+
+/// The entry's position, or `u32` max when the name is absent.
+priv fn Ast.table_find(a: Ast, t: SymbolTable, name: Atom) -> u32 {
+    let r = a.tables[t.i - a.table_lo]
+    if r.index_len == 0 {
+        for i in 0..r.len {
+            if a.entry_names[r.off + i] == name { return i }
+        }
+        return std.u32.MAX
+    }
+    let mask = r.index_len - 1
+    let at = table_hash(name) & mask
+    loop {
+        let e = a.table_index[r.index + at]
+        if e == 0 { return std.u32.MAX }
+        if a.entry_names[r.off + e - 1] == name { return e - 1 }
+        at = (at + 1) & mask
+    }
+}
+
+/// The symbol with this name, or nil.
+pub fn Ast.get(a: Ast, t: SymbolTable, name: Atom) -> Symbol {
+    if t.i == 0 { return NIL_SYMBOL }
+    if t.i < a.table_lo {
+        return if a.up is .Some(u) { u.get(t, name) } else { NIL_SYMBOL }
+    }
+    let i = a.table_find(t, name)
+    if i == std.u32.MAX { NIL_SYMBOL } else { a.entry_syms[a.tables[t.i - a.table_lo].off + i] }
+}
+
+/// Replaces the symbol of an existing name in place, or adds the name at the end.
+pub fn Ast.set(mut a: Ast, t: SymbolTable, name: Atom, s: Symbol) {
+    let i = a.table_find(t, name)
+    if i != std.u32.MAX {
+        let off = a.tables[t.i - a.table_lo].off
+        a.entry_syms[off + i] = s
+        return
+    }
+    a.table_append(t, name, s)
+}
+
+/// Adds a name known to be absent.
+pub fn Ast.table_append(mut a: Ast, t: SymbolTable, name: Atom, s: Symbol) {
+    let ti = t.i - a.table_lo
+    let r = a.tables[ti]
+    if r.len == r.cap {
+        let cap = if r.cap == 0 { 2 } else { r.cap * 2 }
+        let off = a.entry_names.len().to_u32()
+        for i in 0..cap {
+            let live = i < r.len
+            a.entry_names.push(if live { a.entry_names[r.off + i] } else { Atom { i: 0 } })
+            a.entry_syms.push(if live { a.entry_syms[r.off + i] } else { NIL_SYMBOL })
+        }
+        a.tables[ti].off = off
+        a.tables[ti].cap = cap
+        r = a.tables[ti]
+    }
+    a.entry_names[r.off + r.len] = name
+    a.entry_syms[r.off + r.len] = s
+    a.tables[ti].len = r.len + 1
+    if r.index_len != 0 && (r.len + 1) * 4 <= r.index_len * 3 {
+        a.index_entry(ti, r.len)
+    } else if r.len + 1 > TABLE_LINEAR_MAX {
+        a.index_table(ti)
+    }
+}
+
+priv fn Ast.index_entry(mut a: Ast, ti: u32, i: u32) {
+    let r = a.tables[ti]
+    let mask = r.index_len - 1
+    let at = table_hash(a.entry_names[r.off + i]) & mask
+    while a.table_index[r.index + at] != 0 { at = (at + 1) & mask }
+    a.table_index[r.index + at] = i + 1
+}
+
+priv fn Ast.index_table(mut a: Ast, ti: u32) {
+    let len = a.tables[ti].len
+    let size: u32 = 16
+    while size * 3 < len * 6 { size *= 2 }
+    a.tables[ti].index = a.table_index.len().to_u32()
+    a.tables[ti].index_len = size
+    for _ in 0..size { a.table_index.push(0) }
+    for i in 0..len { a.index_entry(ti, i) }
+}
+
+/// Removes a name, keeping the others in order.
+pub fn Ast.table_remove(mut a: Ast, t: SymbolTable, name: Atom) {
+    let i = a.table_find(t, name)
+    if i == std.u32.MAX { return }
+    let ti = t.i - a.table_lo
+    let r = a.tables[ti]
+    for j in i..r.len - 1 {
+        a.entry_names[r.off + j] = a.entry_names[r.off + j + 1]
+        a.entry_syms[r.off + j] = a.entry_syms[r.off + j + 1]
+    }
+    a.tables[ti].len = r.len - 1
+    a.tables[ti].index_len = 0
+    if r.len - 1 > TABLE_LINEAR_MAX { a.index_table(ti) }
+}
+
+/// A new table in this store with the same entries.
+pub fn Ast.clone_table(mut a: Ast, t: SymbolTable) -> SymbolTable {
+    let n = a.table_len(t)
+    let out = a.new_table_with_capacity(n)
+    for i in 0..n {
+        let name = a.table_name_at(t, i)
+        let s = a.table_symbol_at(t, i)
+        a.table_append(out, name, s)
+    }
+    out
+}
+
+// ---- Flow nodes
+
+pub fn Ast.new_flow(mut a: Ast, r: FlowRec) -> FlowNode {
+    let f = FlowNode { i: a.flow_lo + a.flows.len().to_u32() }
+    a.flows.push(r)
+    f
+}
+
+@inline
+pub fn Ast.flow(a: Ast, f: FlowNode) -> FlowRec {
+    if f.i >= a.flow_lo { return a.flows[f.i - a.flow_lo] }
+    if a.up is .Some(u) { u.flows[f.i] } else { FlowRec { flags: 0, node: NIL, antecedent: NIL_FLOW, x: 0, y: 0 } }
+}
+
+pub fn Ast.set_flow(mut a: Ast, f: FlowNode, r: FlowRec) { a.flows[f.i - a.flow_lo] = r }
+
+pub fn Ast.new_flow_cell(mut a: Ast, flow: FlowNode, next: FlowList) -> FlowList {
+    let l = FlowList { i: a.cell_lo + a.flow_cells.len().to_u32() }
+    a.flow_cells.push(FlowCell { flow, next })
+    l
+}
+
+@inline
+pub fn Ast.flow_cell(a: Ast, l: FlowList) -> FlowCell {
+    if l.i >= a.cell_lo { return a.flow_cells[l.i - a.cell_lo] }
+    if a.up is .Some(u) { u.flow_cells[l.i] } else { FlowCell { flow: NIL_FLOW, next: FlowList { i: 0 } } }
+}
+
+pub fn Ast.set_flow_cell(mut a: Ast, l: FlowList, c: FlowCell) { a.flow_cells[l.i - a.cell_lo] = c }
+
+// ---- Atoms
+
+/// The text of an atom.
+@inline
+pub fn Ast.str(a: Ast, x: Atom) -> view str { a.atoms.text(x) }
+
+pub fn Ast.intern(mut a: Ast, s: str) -> Atom { a.atoms.intern(s) }
+
+// ---- Merging files into a program
+
+@inline
+priv fn moved(v: u32, by: u32) -> u32 { if v == 0 { 0 } else { v + by } }
+
+/// Where a file's handles landed when it was absorbed; add it to any nonzero handle kept outside the store.
+@derive(Copy)
+pub struct Shift {
+    pub node: u32
+    pub list: u32
+    pub sym: u32
+    pub table: u32
+    pub flow: u32
+}
+
+/// Appends a file's root store to a program's root store. Returns the shift and the atom remap table.
+pub fn Ast.absorb(mut a: Ast, f: Ast) -> (Shift, Vec<u32>) {
+    let atoms = a.atoms.absorb(f.atoms)
+    // Whole columns are appended, nil records included, so handle h becomes h + (length before).
+    let node = a.kinds.len().to_u32()
+    let list = a.lists.len().to_u32()
+    let sym = a.syms.len().to_u32()
+    let sdata = a.sym_data.len().to_u32()
+    let table = a.tables.len().to_u32()
+    let flow = a.flows.len().to_u32()
+    let cell = a.flow_cells.len().to_u32()
+    let extra = a.extra.len().to_u32()
+    let entry = a.entry_names.len().to_u32()
+
+    a.kinds.append_copy(f.kinds)
+    a.flags.append_copy(f.flags)
+    a.starts.append_copy(f.starts)
+    a.ends.append_copy(f.ends)
+    for i in 0..f.kinds.len() {
+        a.parents.push(Node { i: moved(f.parents[i].i, node) })
+        a.data.push(f.data[i] + extra)
+    }
+    a.extra.append_copy(f.extra)
+    for i in 0..f.kinds.len() {
+        let k = f.kinds[i]
+        let at = extra + f.data[i]
+        for s in 0..slot_count(k) {
+            let v = a.extra[at + s]
+            if v == 0 { continue }
+            let c = slot_class(k, s)
+            a.extra[at + s] = if c == 'N' || c == 'P' { v + node }
+                else if c == 'L' || c == 'M' { v + list }
+                else if c == 'A' { atoms[v] }
+                else if c == 'S' { v + sym }
+                else if c == 'T' { v + table }
+                else if c == 'F' { v + flow }
+                else { v }
+        }
+    }
+    a.lists.push(0)
+    let at: u64 = 1
+    while at < f.lists.len() {
+        let cap = f.lists[at]
+        let len = f.lists[at + 1]
+        a.lists.push(cap)
+        a.lists.push(len)
+        a.lists.push(f.lists[at + 2])
+        a.lists.push(f.lists[at + 3])
+        for i in 0..cap.to_u64() { a.lists.push(moved(f.lists[at + LIST_HEAD.to_u64() + i], node)) }
+        at += (LIST_HEAD + cap).to_u64()
+    }
+    for i in 0..f.jsdoc_hosts.len() {
+        a.jsdoc_hosts.push(Node { i: moved(f.jsdoc_hosts[i].i, node) })
+        a.jsdoc_lists.push(NodeList { i: moved(f.jsdoc_lists[i].i, list) })
+    }
+    for i in 0..f.syms.len() {
+        let r = f.syms[i]
+        a.syms.push(SymbolRec { data: r.data + sdata, ..r })
+    }
+    for i in 0..f.sym_data.len() {
+        let d = f.sym_data[i]
+        a.sym_data.push(SymbolData {
+            name: Atom { i: atoms[d.name.i] },
+            declarations: NodeList { i: moved(d.declarations.i, list) },
+            value_declaration: Node { i: moved(d.value_declaration.i, node) },
+            parent: Symbol { i: moved(d.parent.i, sym) },
+            members: SymbolTable { i: moved(d.members.i, table) },
+            exports: SymbolTable { i: moved(d.exports.i, table) },
+            export_symbol: Symbol { i: moved(d.export_symbol.i, sym) },
+        })
+    }
+    for i in 0..f.entry_names.len() {
+        a.entry_names.push(Atom { i: atoms[f.entry_names[i].i] })
+        a.entry_syms.push(Symbol { i: moved(f.entry_syms[i].i, sym) })
+    }
+    for i in 0..f.tables.len() {
+        let r = f.tables[i]
+        a.tables.push(TableRec { off: r.off + entry, index: 0, index_len: 0, ..r })
+        if r.len > TABLE_LINEAR_MAX { a.index_table(a.tables.len().to_u32() - 1) }
+    }
+    for i in 0..f.flows.len() {
+        let r = f.flows[i]
+        let q = FlowRec { node: Node { i: moved(r.node.i, node) }, antecedent: FlowNode { i: moved(r.antecedent.i, flow) }, ..r }
+        if r.flags & FlowFlagsLabel != 0 { q.x = moved(r.x, cell) }
+        if r.flags & FlowFlagsReduceLabel != 0 {
+            q.x = moved(r.x, flow)
+            q.y = moved(r.y, cell)
+        }
+        a.flows.push(q)
+    }
+    for i in 0..f.flow_cells.len() {
+        let c = f.flow_cells[i]
+        a.flow_cells.push(FlowCell { flow: FlowNode { i: moved(c.flow.i, flow) }, next: FlowList { i: moved(c.next.i, cell) } })
+    }
+    (Shift { node, list, sym, table, flow }, atoms)
+}
+
+test "a node reads back through its accessors, in its own store and through an overlay" {
+    let a = Ast.new()
+    let x = a.new_identifier(a.intern("x"))
+    let y = a.new_identifier(a.intern("y"))
+    let plus = a.new_token(.PlusToken)
+    let sum = a.new_binary_expression(NIL_LIST, x, NIL, plus, y)
+    a.adopt_children(sum)
+    assert a.left(sum) == x && a.right(sum) == y && a.operator_token(sum) == plus
+    assert a.parent(y) == sum && a.initializer(sum).nil()
+    let over = Ast.over(a)
+    let z = over.new_identifier(over.intern("z"))
+    let call = over.new_call_expression(sum, NIL, NIL_LIST, over.new_list([z, x], 0, 0), 0)
+    assert over.expression(call) == sum && over.left(over.expression(call)) == x
+    assert over.str(over.text(z)) == "z" && over.str(over.text(over.at(over.arguments(call), 1))) == "x"
+    let seen: Vec<Node> = []
+    let it = over.child_cursor(call)
+    loop {
+        let c = over.next_child(mut it)
+        if c.nil() { break }
+        seen.push(c)
+    }
+    assert seen.len() == 3 && seen[0] == sum && seen[1] == z && seen[2] == x
+}
+
+test "absorbing a file moves every handle" {
+    let file = fn_file("alpha")
+    let p = Ast.new()
+    let (first, _) = p.absorb(fn_file("beta"))
+    let (second, _) = p.absorb(file)
+    for name in ["beta", "alpha"] {
+        let by = if name == "beta" { first } else { second }
+        let s = Symbol { i: 1 + by.sym }
+        let d = p.at(p.sym_declarations(s), 0)
+        assert p.str(p.sym_name(s)) == name && p.str(p.text(d)) == name
+        assert p.symbol(p.parent(d)) == s
+        let t = p.sym_members(s)
+        assert p.table_len(t) == 40
+        assert p.get(t, p.atoms.find("${name}_31")) == s
+        assert p.get(t, p.atoms.find("missing")) == NIL_SYMBOL
+    }
+}
+
+priv fn fn_file(name: str) -> Ast {
+    let a = Ast.new()
+    let s = a.new_symbol(SymbolFlagsFunction, a.intern(name))
+    let id = a.new_identifier(a.intern(name))
+    let f = a.new_function_declaration(NIL_LIST, NIL, id, NIL_LIST, a.new_list([], 3, 4), NIL, NIL, NIL)
+    a.adopt_children(f)
+    a.set_symbol(f, s)
+    a.add_sym_declaration(s, id)
+    let t = a.new_table()
+    for i in 0u64..40 { a.set(t, a.intern("${name}_$i"), s) }
+    a.set_sym_members(s, t)
+    a
+}

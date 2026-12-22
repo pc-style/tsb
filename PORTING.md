@@ -1,0 +1,49 @@
+# Porting the Go reference to Blood
+
+The reference is `~/ref/ts/tsc/internal`. Keep its function names, order and structure so both can be read side by side.
+
+## Names
+
+- Functions: `getTypeOfSymbol` becomes `get_type_of_symbol`; acronyms are one word (`isJSDocNode` is `is_jsdoc_node`,
+  `isJsxOpeningLikeElement` is `is_jsx_opening_like_element`). `tools/gen/names.py` has the exact rule. A reserved word
+  gets a trailing underscore (`match_`), except `type`, which is `ty`, and `namespace`, which is `ns`.
+- Integer constants keep the reference's names exactly: `NodeFlagsAmbient`, `SymbolFlagsClass`, `TypeFlagsUnion`.
+  They are plain `u32` (`i32` where the reference has negative values).
+- Kinds are enum variants without the prefix: `a.kind(n) is .Identifier | .PrivateIdentifier`. For ranges compare
+  `k.ix()` with `KindFirstKeyword` and friends.
+- Messages are enum variants with the reference's names: `.Cannot_find_name_0`.
+- Well-known names are constants: `Atom.KW_DEFAULT`, `Atom.G_ARRAY`, `Atom.INTERNAL_CALL`. Compare atoms, never their text.
+
+## Shapes
+
+| Go | Blood |
+|---|---|
+| `node.AsBinaryExpression().Left`, `node.Expression()`, `node.Name()`, `node.Type()` | `a.left(n)`, `a.expression(n)`, `a.name(n)`, `a.ty(n)` |
+| `node.Kind`, `node.Flags`, `node.Pos()`, `node.End()`, `node.Parent` | `a.kind(n)`, `a.node_flags(n)`, `a.pos(n)`, `a.end(n)`, `a.parent(n)` |
+| `node.Text()` | `a.text(n)` (an `Atom`); `a.str(a.text(n))` for the characters |
+| `node == nil` | `n.nil()` |
+| `for _, s := range node.Statements()` | `let l = a.statements(n)`, `for i in 0..a.len(l) { let s = a.at(l, i) ... }` |
+| `node.ForEachChild(f)` | `a.for_each_child(n, { c => ... })`, or `child_cursor` when the body needs `mut` access |
+| `symbol.Flags()`, `symbol.Exports()` | `a.sym_flags(s)`, `a.sym_exports(s)` |
+| `table.Get(name)`, `for i := range table.Len()` | `a.get(t, name)`, `for i in 0..a.table_len(t) { a.table_symbol_at(t, i) }` |
+| `factory.NewIdentifier(text)` | `a.new_identifier(atom)`; set ranges with `a.set_range`, parents with `a.adopt_children` |
+| `[]*Type` stored in a type, or returned | a pooled list handle (`TypeList`); build with a local `Vec<Type>`, then `c.types_of(v)` |
+| a `map` keyed by a pointer | a `PagedMap` keyed by the handle, or a field in a links record |
+| a method on `Checker` | `pub fn Checker.name(mut c: Checker, ...)`, called as `c.name(...)` |
+| a nil-able function parameter | an enum of the cases, or two functions |
+| `core.IfElse(x, y, z)` | `if x { y } else { z }` |
+| `defer`, multiple results | `defer`, a tuple |
+
+## Blood habits that matter here
+
+- Copy handles into locals before calling anything that takes `mut c`; never hold a borrow of a `Vec` element across it.
+- Write through the index each time: `c.value_links[l].resolved_type = t`.
+- A checker holds a view of the program, so Blood refuses a closure that captures a local when it's passed beside `mut c`
+  (`view_escapes`, `live_view`). Prefer an index loop: `for i in 0..c.type_count(l) { let t = c.type_at(l, i) ... }`. Where the
+  reference passes callbacks around, give the function a context parameter instead of a capture:
+  `c.some_type(t, want, { mut c, want, u => c.is_type_identical_to(u, want) })`. Closures without `mut c` may capture freely.
+- A `view str` from the store can't be held across a `mut c` call: compare atoms, or `.clone()` the text.
+- `v[i]` borrows; `v.get(i)` clones. Iterate handles by index when the body changes the store.
+- Integer arithmetic traps on overflow: use `@overflow(wrap)` for hashes, and check before subtracting from a `u32`.
+- `const` arrays are read in place; put tables there, not in functions.
+- Unported code calls `todo("reference_function_name")`. It never guesses a result.
