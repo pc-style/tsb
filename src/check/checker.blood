@@ -1,0 +1,824 @@
+// The checker's state and the functions that create types, signatures, symbols and mappers. CONTRACT: owned by the lead.
+//
+// Fields have the reference's names (checker.go, `type Checker struct`). A field may be added by whoever needs it.
+//   c.a       the store: the program's nodes and symbols, and the ones this checker makes
+//   c.p       the program
+//   lists     c.list([..]) makes one, c.len(l), c.at(l, i), c.vec(l) read one
+//   links     let l = c.value_symbol_links.at(s.i); c.value_symbol_links.rows[l].resolved_type = t
+//             c.value_symbol_links.rows[c.value_symbol_links.peek(s.i)] reads without creating
+//   caches    keyed by a handle (`PagedMap`), by two (`U64Map` with `pair`), or by a `Key` that `c.key([..])` gives a sequence
+namespace ts
+
+pub struct Checker {
+    pub p: view Program
+    pub a: Ast
+    pub options: CompilerOptions
+
+    // Tables. Row 0 of each is blank, so reading through a nil handle gives nil.
+    pub types: Vec<TypeRec>
+    pub literals: Vec<LiteralData>
+    pub structured: Vec<StructuredData>
+    pub objects: Vec<ObjectData>
+    pub lazy_states: Vec<LazyStateData>
+    pub member_layouts: Vec<MemberLayoutData>
+    pub interfaces: Vec<InterfaceData>
+    pub tuples: Vec<TupleData>
+    pub mapped: Vec<MappedData>
+    pub reverse_mapped: Vec<ReverseMappedData>
+    pub evolving_arrays: Vec<EvolvingArrayData>
+    pub unions: Vec<UnionOrIntersectionData>
+    pub type_parameters: Vec<TypeParameterData>
+    pub indexes: Vec<IndexData>
+    pub indexed_accesses: Vec<IndexedAccessData>
+    pub template_literals: Vec<TemplateLiteralData>
+    pub substitutions: Vec<SubstitutionData>
+    pub conditionals: Vec<ConditionalData>
+    pub conditional_roots: Vec<ConditionalRootData>
+    pub type_aliases: Vec<TypeAliasData>
+    pub signatures: Vec<SignatureRec>
+    pub signature_extras: Vec<SignatureExtra>
+    pub type_predicates: Vec<TypePredicateData>
+    pub index_infos: Vec<IndexInfoData>
+    pub mappers: Vec<MapperRec>
+    pub inferences: Vec<InferenceInfoData>
+    pub inference_contexts: Vec<InferenceContextData>
+    pub diags: Vec<Diagnostic>
+    /// Collections behind `DiagOut` handles.
+    pub diag_outs: Vec<Vec<Diag>> = [[]]
+    pub lists: ListPool = ListPool {}
+    pub keys: KeyTable = KeyTable {}
+
+    // Counters and recursion state.
+    pub total_instantiation_count: u32 = 0
+    pub instantiation_count: u32 = 0
+    pub instantiation_stack: Vec<Type> = []
+    pub conditional_constraint_depth: u32 = 0
+    pub inline_level: u32 = 0
+    pub serialization_level: u32 = 0
+    pub current_node: Node = NIL
+    pub variance_type_parameter: Type = NIL_TYPE
+    pub is_inference_partially_blocked: bool = false
+    pub was_canceled: bool = false
+    pub within_unreachable_code: bool = false
+    pub type_resolutions: Vec<TypeResolution> = []
+    pub resolution_start: u64 = 0
+    pub variance_stack: Vec<VarianceStackEntry> = []
+    pub call_resolution_stack: Vec<Node> = []
+    /// -1 when unset.
+    pub apparent_argument_count: i32 = -1
+    pub contextual_infos: Vec<ContextualInfo> = []
+    pub inference_context_infos: Vec<InferenceContextInfo> = []
+    pub awaited_type_stack: Vec<Type> = []
+    pub reverse_mapped_source_stack: Vec<Type> = []
+    pub reverse_mapped_target_stack: Vec<Type> = []
+    pub reverse_expanding_flags: u32 = 0
+    pub resolving_object_type_stack: Vec<ResolvingObjectType> = []
+    pub contextual_binding_patterns: Vec<Node> = []
+    pub renamed_binding_elements_in_types: Vec<Node> = []
+    pub active_mappers: Vec<TypeMapper> = []
+    pub active_type_mappers_caches: Vec<U64Map> = []
+    pub last_get_combined_node_flags_node: Node = NIL
+    pub last_get_combined_node_flags_result: u32 = 0
+    pub last_get_combined_modifier_flags_node: Node = NIL
+    pub last_get_combined_modifier_flags_result: u32 = 0
+    pub reliability_flags: u32 = 0
+
+    // Options.
+    pub language_version: ScriptTarget
+    pub module_kind: ModuleKind
+    pub module_resolution_kind: ModuleResolutionKind
+    pub legacy_decorators: bool
+    pub emit_standard_class_fields: bool
+    pub strict_null_checks: bool
+    pub strict_function_types: bool
+    pub strict_bind_call_apply: bool
+    pub strict_property_initialization: bool
+    pub strict_builtin_iterator_return: bool
+    pub no_implicit_any: bool
+    pub no_implicit_this: bool
+    pub use_unknown_in_catch_variables: bool
+    pub exact_optional_property_types: bool
+    pub can_collect_symbol_alias_accessibility_data: bool
+
+    // Interned types. The comment says what the key is.
+    pub string_literal_types: PagedMap = PagedMap {} // text
+    pub number_literal_types: U64Map = U64Map {} // `number_key(value)`
+    pub nan_type: Type = NIL_TYPE
+    pub bigint_literal_types: U64Map = U64Map {} // pair(digits, negative)
+    pub enum_literal_types: PagedMap = PagedMap {} // key: enum symbol, then the value's words (`c.value_key`)
+    pub enum_nan_literal_types: PagedMap = PagedMap {} // enum symbol
+    pub indexed_access_types: PagedMap = PagedMap {} // key
+    pub template_literal_types: PagedMap = PagedMap {} // key
+    pub string_mapping_types: U64Map = U64Map {} // pair(symbol, type)
+    pub unique_es_symbol_types: PagedMap = PagedMap {} // symbol
+    pub this_expando_kinds: PagedMap = PagedMap {} // symbol; the kind plus 1
+    pub this_expando_locations: PagedMap = PagedMap {} // symbol; a node
+    pub subtype_reduction_cache: PagedMap = PagedMap {} // list; a list
+    pub cached_types: U64Map = U64Map {} // pair(kind + 1, type)
+    pub cached_signatures: U64Map = U64Map {} // pair(signature, SIGNATURE_KEY_* or a key)
+    pub undefined_properties: PagedMap = PagedMap {} // symbol; a symbol
+    pub narrowed_types: PagedMap = PagedMap {} // key: type, candidate, assume_true | check_derived << 1
+    pub assignment_reduced_types: U64Map = U64Map {} // pair of types
+    pub discriminated_contextual_types: U64Map = U64Map {} // pair(node, type)
+    pub instantiation_expression_types: U64Map = U64Map {} // pair(node, type)
+    pub substitution_types: U64Map = U64Map {} // pair(base, constraint)
+    pub reverse_mapped_cache: PagedMap = PagedMap {} // key: source, target, constraint; the type plus 1, as nil is a result
+    pub reverse_homomorphic_mapped_cache: PagedMap = PagedMap {} // as above
+    pub iteration_types_cache: U64Map = U64Map {} // pair(type, use); a row in `iteration_types`
+    pub iteration_types: Vec<IterationTypes> = [IterationTypes.default()]
+    pub member_layout_cache: PagedMap = PagedMap {} // key
+    pub error_types: PagedMap = PagedMap {} // key
+    pub tuple_types: PagedMap = PagedMap {} // key
+    pub union_types: PagedMap = PagedMap {} // key
+    pub union_of_union_types: PagedMap = PagedMap {} // key: type, type, reduction, alias key
+    pub intersection_types: PagedMap = PagedMap {} // key
+    pub properties_types: PagedMap = PagedMap {} // key: type, include, include_origin
+    /// Instantiations of a generic type, by pair(target type, type arguments `List.key`).
+    pub instantiations: U64Map = U64Map {}
+    /// Instantiations of a generic type alias: pair(alias symbol, key).
+    pub alias_instantiations: U64Map = U64Map {}
+    /// Instantiations of a conditional type's root: pair(root, key).
+    pub conditional_instantiations: U64Map = U64Map {}
+    /// Union constituents by unit type: pair(union, unit type); see `union_constituent_map`.
+    pub constituent_maps: U64Map = U64Map {}
+    pub pattern_for_type: PagedMap = PagedMap {} // type; a node
+    pub context_free_types: PagedMap = PagedMap {} // node; a type
+    pub module_import_attributes_types: PagedMap = PagedMap {} // symbol; a type
+    pub module_symbols: PagedMap = PagedMap {} // node; a symbol
+    pub unresolved_symbols: PagedMap = PagedMap {} // key; a symbol
+    pub class_expression_name_tables: PagedMap = PagedMap {} // node; a table
+    pub cached_arguments_referenced: PagedMap = PagedMap {} // node; 1 false, 2 true
+
+    // Sets, as maps to 1.
+    pub marker_types: PagedMap = PagedMap {}
+    pub resolving_explicit_type_of_symbol: PagedMap = PagedMap {}
+    pub constructor_or_function_checked: PagedMap = PagedMap {}
+    pub merged_exports_checked: PagedMap = PagedMap {}
+    pub skip_direct_inference_nodes: PagedMap = PagedMap {}
+    pub reported_unreachable_nodes: PagedMap = PagedMap {}
+    pub non_existent_properties: PagedMap = PagedMap {} // key: node, type, is_unchecked_js
+
+    /// Results of the five relations, by `Relation` (`c.relations[r.ix()]`): a relation key to its `RelationComparisonResult`.
+    pub relations: Vec<U64Map>
+    pub enum_relation: U64Map = U64Map {} // pair of symbols
+
+    // Links.
+    pub merged_symbols: PagedMap = PagedMap {} // symbol; the symbol it was merged into
+    pub node_links: Links<NodeLinks>
+    pub signature_links: Links<SignatureLinks>
+    pub symbol_node_links: PagedMap = PagedMap {} // node; its resolved symbol
+    pub type_node_links: Links<TypeNodeLinks>
+    pub enum_member_links: Links<EvalResult>
+    pub assertion_links: PagedMap = PagedMap {} // node; the expression's type
+    pub array_literal_links: Links<ArrayLiteralLinks>
+    pub switch_statement_links: Links<SwitchStatementLinks>
+    pub computed_name_links: Links<ComputedNameNodeLinks>
+    pub symbol_reference_links: PagedMap = PagedMap {} // symbol; the meanings that were referenced
+    pub value_symbol_links: Links<ValueSymbolLinks>
+    pub mapped_symbol_links: Links<MappedSymbolLinks>
+    pub deferred_symbol_links: Links<DeferredSymbolLinks>
+    pub alias_symbol_links: Links<AliasSymbolLinks>
+    pub module_symbol_links: Links<ModuleSymbolLinks>
+    pub late_bound_links: PagedMap = PagedMap {} // symbol; its late-bound symbol
+    pub export_type_links: Links<ExportTypeLinks>
+    pub members_and_exports_links: Links<MembersAndExportsLinks>
+    pub type_alias_links: Links<TypeAliasLinks>
+    pub declared_type_links: Links<DeclaredTypeLinks>
+    pub spread_links: Links<SpreadLinks>
+    pub variance_links: Links<VarianceLinks>
+    pub reverse_mapped_symbol_links: Links<ReverseMappedSymbolLinks>
+    pub marked_assignment_symbol_links: Links<MarkedAssignmentSymbolLinks>
+    pub source_file_links: Links<SourceFileLinks>
+
+    // Diagnostics.
+    pub diagnostics: DiagSet = DiagSet {}
+    pub suggestion_diagnostics: DiagSet = DiagSet {}
+
+    // Globals.
+    pub globals: SymbolTable = NIL_TABLE
+    pub undefined_symbol: Symbol = NIL_SYMBOL
+    pub arguments_symbol: Symbol = NIL_SYMBOL
+    pub require_symbol: Symbol = NIL_SYMBOL
+    pub unknown_symbol: Symbol = NIL_SYMBOL
+    pub global_this_symbol: Symbol = NIL_SYMBOL
+    pub pattern_ambient_module_augmentations: SymbolTable = NIL_TABLE
+    pub pattern_ambient_module_augmentation_targets: SymbolTable = NIL_TABLE
+    /// What the functions in globals_gen.blood have resolved.
+    pub global_refs: Vec<u32>
+
+    pub any_type: Type = NIL_TYPE
+    pub auto_type: Type = NIL_TYPE
+    pub wildcard_type: Type = NIL_TYPE
+    pub blocked_string_type: Type = NIL_TYPE
+    pub error_type: Type = NIL_TYPE
+    pub unresolved_type: Type = NIL_TYPE
+    pub non_inferrable_any_type: Type = NIL_TYPE
+    pub intrinsic_marker_type: Type = NIL_TYPE
+    pub unknown_type: Type = NIL_TYPE
+    pub undefined_type: Type = NIL_TYPE
+    pub undefined_widening_type: Type = NIL_TYPE
+    pub missing_type: Type = NIL_TYPE
+    pub undefined_or_missing_type: Type = NIL_TYPE
+    pub optional_type: Type = NIL_TYPE
+    pub null_type: Type = NIL_TYPE
+    pub null_widening_type: Type = NIL_TYPE
+    pub string_type: Type = NIL_TYPE
+    pub number_type: Type = NIL_TYPE
+    pub bigint_type: Type = NIL_TYPE
+    pub regular_false_type: Type = NIL_TYPE
+    pub false_type: Type = NIL_TYPE
+    pub regular_true_type: Type = NIL_TYPE
+    pub true_type: Type = NIL_TYPE
+    pub boolean_type: Type = NIL_TYPE
+    pub es_symbol_type: Type = NIL_TYPE
+    pub void_type: Type = NIL_TYPE
+    pub never_type: Type = NIL_TYPE
+    pub silent_never_type: Type = NIL_TYPE
+    pub implicit_never_type: Type = NIL_TYPE
+    pub unreachable_never_type: Type = NIL_TYPE
+    pub non_primitive_type: Type = NIL_TYPE
+    pub string_or_number_type: Type = NIL_TYPE
+    pub string_number_symbol_type: Type = NIL_TYPE
+    pub number_or_big_int_type: Type = NIL_TYPE
+    pub template_constraint_type: Type = NIL_TYPE
+    pub numeric_string_type: Type = NIL_TYPE
+    pub unique_literal_type: Type = NIL_TYPE
+    pub empty_object_type: Type = NIL_TYPE
+    pub empty_jsx_object_type: Type = NIL_TYPE
+    pub empty_fresh_jsx_object_type: Type = NIL_TYPE
+    pub empty_type_literal_type: Type = NIL_TYPE
+    pub unknown_empty_object_type: Type = NIL_TYPE
+    pub unknown_union_type: Type = NIL_TYPE
+    pub empty_generic_type: Type = NIL_TYPE
+    pub any_function_type: Type = NIL_TYPE
+    pub no_constraint_type: Type = NIL_TYPE
+    pub circular_constraint_type: Type = NIL_TYPE
+    pub resolving_default_type: Type = NIL_TYPE
+    pub marker_super_type: Type = NIL_TYPE
+    pub marker_sub_type: Type = NIL_TYPE
+    pub marker_other_type: Type = NIL_TYPE
+    pub marker_super_type_for_check: Type = NIL_TYPE
+    pub marker_sub_type_for_check: Type = NIL_TYPE
+    pub empty_string_type: Type = NIL_TYPE
+    pub zero_type: Type = NIL_TYPE
+    pub zero_big_int_type: Type = NIL_TYPE
+    pub typeof_type: Type = NIL_TYPE
+    pub global_object_type: Type = NIL_TYPE
+    pub global_function_type: Type = NIL_TYPE
+    pub global_callable_function_type: Type = NIL_TYPE
+    pub global_newable_function_type: Type = NIL_TYPE
+    pub global_array_type: Type = NIL_TYPE
+    pub global_readonly_array_type: Type = NIL_TYPE
+    pub global_string_type: Type = NIL_TYPE
+    pub global_number_type: Type = NIL_TYPE
+    pub global_boolean_type: Type = NIL_TYPE
+    pub global_reg_exp_type: Type = NIL_TYPE
+    pub global_this_type: Type = NIL_TYPE
+    pub any_array_type: Type = NIL_TYPE
+    pub auto_array_type: Type = NIL_TYPE
+    pub any_readonly_array_type: Type = NIL_TYPE
+    pub deferred_global_import_meta_expression_type: Type = NIL_TYPE
+    pub unique_literal_mapper: TypeMapper = NIL_MAPPER
+    pub report_unreliable_mapper: TypeMapper = NIL_MAPPER
+    pub report_unmeasurable_mapper: TypeMapper = NIL_MAPPER
+    pub restrictive_mapper: TypeMapper = NIL_MAPPER
+    pub permissive_mapper: TypeMapper = NIL_MAPPER
+    pub no_type_predicate: TypePredicate = NIL_PREDICATE
+    pub any_signature: Signature = NIL_SIGNATURE
+    pub unknown_signature: Signature = NIL_SIGNATURE
+    pub resolving_signature: Signature = NIL_SIGNATURE
+    pub silent_never_signature: Signature = NIL_SIGNATURE
+    pub enum_number_index_info: IndexInfo = NIL_INDEX_INFO
+    pub any_base_type_index_info: IndexInfo = NIL_INDEX_INFO
+}
+
+/// The special second halves of `cached_signatures` keys; a real key is a `List.key`, below 2^31.
+pub const SIGNATURE_KEY_ERASED: u32 = 0xffff_fff0
+pub const SIGNATURE_KEY_CANONICAL: u32 = 0xffff_fff1
+pub const SIGNATURE_KEY_BASE: u32 = 0xffff_fff2
+pub const SIGNATURE_KEY_INNER: u32 = 0xffff_fff3
+pub const SIGNATURE_KEY_OUTER: u32 = 0xffff_fff4
+
+/// A checker over a finished program, before any global symbol is merged: `Checker.new` completes it.
+pub fn Checker.blank(p: view Program) -> Checker from { p } {
+    let o = p.options.clone()
+    let relations: Vec<U64Map> = []
+    for _ in 0..5 { relations.push(U64Map {}) }
+    Checker {
+        p: p, a: Ast.over(p.ast),
+        types: [TypeRec.default()], literals: [LiteralData.default()], structured: [StructuredData.default()],
+        objects: [ObjectData.default()], lazy_states: [LazyStateData.default()], member_layouts: [MemberLayoutData.default()],
+        interfaces: [InterfaceData.default()], tuples: [TupleData.default()], mapped: [MappedData.default()],
+        reverse_mapped: [ReverseMappedData.default()], evolving_arrays: [EvolvingArrayData.default()],
+        unions: [UnionOrIntersectionData.default()], type_parameters: [TypeParameterData.default()],
+        indexes: [IndexData.default()], indexed_accesses: [IndexedAccessData.default()],
+        template_literals: [TemplateLiteralData.default()], substitutions: [SubstitutionData.default()],
+        conditionals: [ConditionalData.default()], conditional_roots: [ConditionalRootData.default()],
+        type_aliases: [TypeAliasData.default()], signatures: [SignatureRec.default()],
+        signature_extras: [SignatureExtra.default()], type_predicates: [TypePredicateData.default()],
+        index_infos: [IndexInfoData.default()], mappers: [.None], inferences: [InferenceInfoData.default()],
+        inference_contexts: [InferenceContextData.default()],
+        diags: [new_compiler_diagnostic(.None, [])],
+        language_version: o.get_emit_script_target(),
+        module_kind: o.get_emit_module_kind(),
+        module_resolution_kind: o.get_module_resolution_kind(),
+        legacy_decorators: o.experimental_decorators.is_true(),
+        emit_standard_class_fields: o.get_emit_standard_class_fields(),
+        strict_null_checks: o.get_strict_option_value(o.strict_null_checks),
+        strict_function_types: o.get_strict_option_value(o.strict_function_types),
+        strict_bind_call_apply: o.get_strict_option_value(o.strict_bind_call_apply),
+        strict_property_initialization: o.get_strict_option_value(o.strict_property_initialization),
+        strict_builtin_iterator_return: o.get_strict_option_value(o.strict_builtin_iterator_return),
+        no_implicit_any: o.get_strict_option_value(o.no_implicit_any),
+        no_implicit_this: o.get_strict_option_value(o.no_implicit_this),
+        use_unknown_in_catch_variables: o.get_strict_option_value(o.use_unknown_in_catch_variables),
+        exact_optional_property_types: o.exact_optional_property_types.is_true(),
+        can_collect_symbol_alias_accessibility_data: o.verbatim_module_syntax.is_false_or_unknown(),
+        relations,
+        node_links: Links.new(), signature_links: Links.new(), type_node_links: Links.new(), enum_member_links: Links.new(),
+        array_literal_links: Links.new(), switch_statement_links: Links.new(), computed_name_links: Links.new(),
+        value_symbol_links: Links.new(), mapped_symbol_links: Links.new(), deferred_symbol_links: Links.new(),
+        alias_symbol_links: Links.new(), module_symbol_links: Links.new(), export_type_links: Links.new(),
+        members_and_exports_links: Links.new(), type_alias_links: Links.new(), declared_type_links: Links.new(),
+        spread_links: Links.new(), variance_links: Links.new(), reverse_mapped_symbol_links: Links.new(),
+        marked_assignment_symbol_links: Links.new(), source_file_links: Links.new(),
+        global_refs: Vec.filled(GLOBAL_REFS, UNRESOLVED),
+        options: move o,
+    }
+}
+
+// ---- Lists and keys
+
+@inline
+pub fn Checker.len<T>(c: Checker, l: List<T>) -> u32 { c.lists.len(l.i) }
+@inline
+pub fn Checker.at<T: Handle>(c: Checker, l: List<T>, i: u32) -> T { T.of_raw(c.lists.at(l.i, i)) }
+/// The first item, or the nil handle.
+pub fn Checker.first<T: Handle>(c: Checker, l: List<T>) -> T { if c.len(l) == 0 { T.of_raw(0) } else { c.at(l, 0) } }
+pub fn Checker.last<T: Handle>(c: Checker, l: List<T>) -> T { if c.len(l) == 0 { T.of_raw(0) } else { c.at(l, c.len(l) - 1) } }
+/// Makes a list, or finds the equal one.
+pub fn Checker.list<T: Handle>(mut c: Checker, xs: [T]) -> List<T> { c.lists.add(xs) }
+/// A copy to change.
+pub fn Checker.vec<T: Handle>(c: Checker, l: List<T>) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(c.len(l).to_u64())
+    for i in 0..c.len(l) { out.push(c.at(l, i)) }
+    out
+}
+pub fn Checker.contains<T: Handle>(c: Checker, l: List<T>, x: T) -> bool {
+    for i in 0..c.len(l) { if c.at(l, i).raw() == x.raw() { return true } }
+    false
+}
+/// `append(l, x)`
+pub fn Checker.append<T: Handle>(mut c: Checker, l: List<T>, x: T) -> List<T> {
+    let v = c.vec(l)
+    v.push(T.of_raw(x.raw()))
+    c.list(v)
+}
+/// `core.Concatenate(a, b)`: whichever isn't empty, or both.
+pub fn Checker.concat<T: Handle>(mut c: Checker, a: List<T>, b: List<T>) -> List<T> {
+    if c.len(b) == 0 { return a }
+    if c.len(a) == 0 { return b }
+    let v = c.vec(a)
+    for i in 0..c.len(b) { v.push(c.at(b, i)) }
+    c.list(v)
+}
+/// `l[from:to]`
+pub fn Checker.slice<T: Handle>(mut c: Checker, l: List<T>, from_: u32, to: u32) -> List<T> {
+    if from_ == 0 && to == c.len(l) { return l }
+    let v: Vec<T> = []
+    for i in from_..to { v.push(c.at(l, i)) }
+    c.list(v)
+}
+/// A cache key for a sequence of handles and numbers.
+pub fn Checker.key(mut c: Checker, xs: [u32]) -> u32 { c.keys.intern(xs).i }
+
+// ---- Rows
+
+/// The row of a type whose kind is in `lo..=hi`. The reference's casts panic on any other kind, and so does this.
+@inline
+pub fn Checker.row_of(c: Checker, t: Type, lo: u8, hi: u8) -> u32 {
+    assert c.types[t.i].kind >= lo && c.types[t.i].kind <= hi
+    c.types[t.i].data
+}
+@inline
+pub fn Checker.ext_of(c: Checker, t: Type, lo: u8, hi: u8) -> u32 {
+    let row = c.row_of(t, lo, hi)
+    c.objects[row].ext
+}
+@inline
+pub fn Checker.structured_row(c: Checker, t: Type) -> u32 {
+    assert c.types[t.i].kind >= TypeKindObject
+    c.types[t.i].s
+}
+pub fn Checker.structured_row_mut(mut c: Checker, t: Type) -> u32 {
+    let s = c.structured_row(t)
+    if s != 0 { return s }
+    let made = c.structured.len().to_u32()
+    c.structured.push(StructuredData.default())
+    c.types[t.i].s = made
+    made
+}
+pub fn Checker.signature_extra_mut(mut c: Checker, s: Signature) -> u32 {
+    if c.signatures[s.i].extra != 0 { return c.signatures[s.i].extra }
+    let made = c.signature_extras.len().to_u32()
+    c.signature_extras.push(SignatureExtra.default())
+    c.signatures[s.i].extra = made
+    made
+}
+
+/// `t.objectFlags |= flags`
+pub fn Checker.add_object_flags(mut c: Checker, t: Type, flags: u32) { c.types[t.i].object_flags |= flags }
+
+// ---- Methods of the reference's Type
+
+pub fn Checker.distributed(mut c: Checker, t: Type) -> List<Type> {
+    let flags = c.type_flags(t)
+    if flags & TypeFlagsUnion != 0 { return c.union_types(t) }
+    if flags & TypeFlagsNever != 0 { return List { i: 0 } }
+    c.list([t])
+}
+pub fn Checker.type_target(c: Checker, t: Type) -> Type {
+    let k = c.types[t.i].kind
+    if k >= TypeKindObject && k <= TypeKindEvolvingArray { return c.object_target(t) }
+    if k == TypeKindTypeParameter { return c.type_parameter_target(t) }
+    if k == TypeKindIndex { return c.index_target(t) }
+    assert k == TypeKindStringMapping
+    Type { i: c.types[t.i].data }
+}
+pub fn Checker.type_mapper(c: Checker, t: Type) -> TypeMapper {
+    let k = c.types[t.i].kind
+    if k >= TypeKindObject && k <= TypeKindEvolvingArray { return c.object_mapper(t) }
+    if k == TypeKindTypeParameter { return c.type_parameter_mapper(t) }
+    c.conditional_mapper(t)
+}
+/// `t.Types()`: a union's, an intersection's or a template literal's.
+pub fn Checker.type_types(c: Checker, t: Type) -> List<Type> {
+    if c.types[t.i].kind == TypeKindTemplateLiteral { c.template_literal_types(t) } else { c.union_types(t) }
+}
+pub fn Checker.intrinsic_name(c: Checker, t: Type) -> Atom { Atom { i: c.row_of(t, TypeKindIntrinsic, TypeKindIntrinsic) } }
+pub fn Checker.unique_es_symbol_name(c: Checker, t: Type) -> Atom { Atom { i: c.row_of(t, TypeKindUniqueESSymbol, TypeKindUniqueESSymbol) } }
+pub fn Checker.string_mapping_target(c: Checker, t: Type) -> Type { Type { i: c.row_of(t, TypeKindStringMapping, TypeKindStringMapping) } }
+
+// ---- Symbols
+
+pub fn Checker.new_symbol(mut c: Checker, flags: u32, name: Atom) -> Symbol { c.a.new_symbol(flags | SymbolFlagsTransient, name) }
+pub fn Checker.new_symbol_ex(mut c: Checker, flags: u32, name: Atom, check_flags: u32) -> Symbol {
+    let s = c.new_symbol(flags, name)
+    c.a.set_sym_check_flags(s, check_flags)
+    s
+}
+pub fn Checker.new_shared_data_symbol(mut c: Checker, symbol: Symbol) -> Symbol {
+    c.a.new_symbol_sharing(c.a.sym_flags(symbol) | SymbolFlagsTransient, 0, symbol)
+}
+pub fn Checker.new_parameter(mut c: Checker, name: Atom, t: Type) -> Symbol { c.new_typed_symbol(SymbolFlagsFunctionScopedVariable, name, t) }
+pub fn Checker.new_property(mut c: Checker, name: Atom, t: Type) -> Symbol { c.new_typed_symbol(SymbolFlagsProperty, name, t) }
+priv fn Checker.new_typed_symbol(mut c: Checker, flags: u32, name: Atom, t: Type) -> Symbol {
+    let s = c.new_symbol(flags, name)
+    let l = c.value_symbol_links.at(s.i)
+    c.value_symbol_links.rows[l].resolved_type = t
+    s
+}
+
+// ---- Types
+
+/// Adds a type. Its handle is the reference's type id: both count up from 1 in creation order.
+priv fn Checker.new_type(mut c: Checker, flags: u32, object_flags: u32, kind: u8, data: u32) -> Type {
+    let cleared = ObjectFlagsCouldContainTypeVariablesComputed | ObjectFlagsCouldContainTypeVariables | ObjectFlagsMembersResolved
+    let t = Type { i: c.types.len().to_u32() }
+    c.types.push(TypeRec {
+        flags, object_flags: object_flags & ~cleared, kind, data, s: 0,
+        symbol: NIL_SYMBOL, alias: NIL_ALIAS, resolved_base_constraint: NIL_TYPE,
+    })
+    t
+}
+pub fn Checker.new_intrinsic_type(mut c: Checker, flags: u32, intrinsic_name: Atom) -> Type { c.new_intrinsic_type_ex(flags, intrinsic_name, 0) }
+pub fn Checker.new_intrinsic_type_ex(mut c: Checker, flags: u32, intrinsic_name: Atom, object_flags: u32) -> Type {
+    c.new_type(flags, object_flags, TypeKindIntrinsic, intrinsic_name.i)
+}
+pub fn Checker.create_widening_type(mut c: Checker, non_widening_type: Type) -> Type {
+    if c.strict_null_checks { return non_widening_type }
+    let t = c.new_intrinsic_type(c.type_flags(non_widening_type), c.intrinsic_name(non_widening_type))
+    c.add_object_flags(t, ObjectFlagsContainsWideningType)
+    t
+}
+pub fn Checker.new_literal_type(mut c: Checker, flags: u32, value: Value, regular_type: Type) -> Type {
+    let row = c.literals.len().to_u32()
+    c.literals.push(LiteralData { value, fresh_type: NIL_TYPE, regular_type })
+    let t = c.new_type(flags, 0, TypeKindLiteral, row)
+    if regular_type.nil() { c.literals[row].regular_type = t }
+    t
+}
+pub fn Checker.new_unique_es_symbol_type(mut c: Checker, symbol: Symbol, name: Atom) -> Type {
+    let t = c.new_type(TypeFlagsUniqueESSymbol, 0, TypeKindUniqueESSymbol, name.i)
+    c.set_type_symbol(t, symbol)
+    t
+}
+pub fn Checker.new_object_type(mut c: Checker, object_flags: u32, symbol: Symbol) -> Type {
+    let kind = TypeKindObject
+    let ext = 0u32
+    if object_flags & ObjectFlagsClassOrInterface != 0 {
+        kind = TypeKindInterface
+        ext = c.interfaces.len().to_u32()
+        c.interfaces.push(InterfaceData.default())
+    } else if object_flags & ObjectFlagsTuple != 0 {
+        kind = TypeKindTuple
+        ext = c.interfaces.len().to_u32()
+        let tuple = c.tuples.len().to_u32()
+        c.interfaces.push(InterfaceData.default())
+        c.interfaces[ext].tuple = tuple
+        c.tuples.push(TupleData.default())
+    } else if object_flags & ObjectFlagsReference != 0 {
+        kind = TypeKindTypeReference
+    } else if object_flags & ObjectFlagsMapped != 0 {
+        kind = TypeKindMapped
+        ext = c.mapped.len().to_u32()
+        c.mapped.push(MappedData.default())
+    } else if object_flags & ObjectFlagsReverseMapped != 0 {
+        kind = TypeKindReverseMapped
+        ext = c.reverse_mapped.len().to_u32()
+        c.reverse_mapped.push(ReverseMappedData.default())
+    } else if object_flags & ObjectFlagsEvolvingArray != 0 {
+        kind = TypeKindEvolvingArray
+        ext = c.evolving_arrays.len().to_u32()
+        c.evolving_arrays.push(EvolvingArrayData.default())
+    } else if object_flags & ObjectFlagsInstantiationExpressionType != 0 {
+        kind = TypeKindInstantiationExpression
+    } else {
+        assert object_flags & ObjectFlagsAnonymous != 0
+    }
+    let row = c.objects.len().to_u32()
+    c.objects.push(ObjectData.default())
+    c.objects[row].ext = ext
+    let t = c.new_type(TypeFlagsObject, object_flags, kind, row)
+    c.set_type_symbol(t, symbol)
+    t
+}
+pub fn Checker.new_anonymous_type(
+    mut c: Checker, symbol: Symbol, members: SymbolTable, call_signatures: List<Signature>, construct_signatures: List<Signature>,
+    index_infos: List<IndexInfo>,
+) -> Type {
+    let t = c.new_object_type(ObjectFlagsAnonymous, symbol)
+    c.set_structured_type_members(t, members, call_signatures, construct_signatures, index_infos)
+    t
+}
+pub fn Checker.set_structured_type_members(
+    mut c: Checker, t: Type, members: SymbolTable, call_signatures: List<Signature>, construct_signatures: List<Signature>,
+    index_infos: List<IndexInfo>,
+) {
+    c.add_object_flags(t, ObjectFlagsMembersResolved)
+    c.set_structured_members(t, members)
+    c.set_structured_properties(t, c.get_named_members(members))
+    c.set_structured_type_signatures(t, call_signatures, construct_signatures, index_infos)
+}
+pub fn Checker.set_structured_type_signatures(
+    mut c: Checker, t: Type, call_signatures: List<Signature>, construct_signatures: List<Signature>, index_infos: List<IndexInfo>,
+) {
+    let all_ = c.concat(call_signatures, construct_signatures)
+    c.set_structured_signatures(t, if c.len(all_) == 0 { List { i: 0 } } else { all_ })
+    c.set_structured_call_signature_count(t, c.len(call_signatures))
+    c.set_structured_index_infos(t, index_infos)
+}
+pub fn Checker.new_type_parameter(mut c: Checker, symbol: Symbol) -> Type {
+    let row = c.type_parameters.len().to_u32()
+    c.type_parameters.push(TypeParameterData.default())
+    let t = c.new_type(TypeFlagsTypeParameter, 0, TypeKindTypeParameter, row)
+    c.set_type_symbol(t, symbol)
+    t
+}
+priv fn Checker.new_union_row(mut c: Checker, types: List<Type>) -> u32 {
+    let row = c.unions.len().to_u32()
+    c.unions.push(UnionOrIntersectionData.default())
+    c.unions[row].types = types
+    row
+}
+pub fn Checker.new_union_type(mut c: Checker, object_flags: u32, types: List<Type>) -> Type {
+    let row = c.new_union_row(types)
+    c.new_type(TypeFlagsUnion, object_flags, TypeKindUnion, row)
+}
+pub fn Checker.new_intersection_type(mut c: Checker, object_flags: u32, types: List<Type>) -> Type {
+    let row = c.new_union_row(types)
+    c.new_type(TypeFlagsIntersection, object_flags, TypeKindIntersection, row)
+}
+pub fn Checker.new_indexed_access_type(mut c: Checker, object_type: Type, index_type: Type, access_flags: u32) -> Type {
+    let row = c.indexed_accesses.len().to_u32()
+    c.indexed_accesses.push(IndexedAccessData { object_type, index_type, access_flags, resolved_constraint: NIL_TYPE })
+    c.new_type(TypeFlagsIndexedAccess, 0, TypeKindIndexedAccess, row)
+}
+pub fn Checker.new_index_type(mut c: Checker, target: Type, index_flags: u32) -> Type {
+    let row = c.indexes.len().to_u32()
+    c.indexes.push(IndexData { target, index_flags })
+    c.new_type(TypeFlagsIndex, 0, TypeKindIndex, row)
+}
+pub fn Checker.new_template_literal_type(mut c: Checker, texts: List<Atom>, types: List<Type>) -> Type {
+    let row = c.template_literals.len().to_u32()
+    c.template_literals.push(TemplateLiteralData { texts, types })
+    c.new_type(TypeFlagsTemplateLiteral, 0, TypeKindTemplateLiteral, row)
+}
+pub fn Checker.new_string_mapping_type(mut c: Checker, symbol: Symbol, target: Type) -> Type {
+    let t = c.new_type(TypeFlagsStringMapping, 0, TypeKindStringMapping, target.i)
+    c.set_type_symbol(t, symbol)
+    t
+}
+pub fn Checker.new_conditional_type(mut c: Checker, root: ConditionalRoot, mapper: TypeMapper, combined_mapper: TypeMapper) -> Type {
+    let check_type = c.instantiate_type(c.root_check_type(root), mapper)
+    let extends_type = c.instantiate_type(c.root_extends_type(root), mapper)
+    let row = c.conditionals.len().to_u32()
+    c.conditionals.push(ConditionalData.default())
+    c.conditionals[row].root = root
+    c.conditionals[row].check_type = check_type
+    c.conditionals[row].extends_type = extends_type
+    c.conditionals[row].mapper = mapper
+    c.conditionals[row].combined_mapper = combined_mapper
+    c.new_type(TypeFlagsConditional, 0, TypeKindConditional, row)
+}
+pub fn Checker.new_conditional_root(mut c: Checker, r: ConditionalRootData) -> ConditionalRoot {
+    c.conditional_roots.push(r)
+    ConditionalRoot { i: c.conditional_roots.len().to_u32() - 1 }
+}
+pub fn Checker.new_substitution_type(mut c: Checker, base_type: Type, constraint: Type) -> Type {
+    let row = c.substitutions.len().to_u32()
+    c.substitutions.push(SubstitutionData { base_type, constraint })
+    c.new_type(TypeFlagsSubstitution, 0, TypeKindSubstitution, row)
+}
+pub fn Checker.new_type_alias(mut c: Checker, symbol: Symbol, type_arguments: List<Type>) -> TypeAlias {
+    c.type_aliases.push(TypeAliasData { symbol, type_arguments })
+    TypeAlias { i: c.type_aliases.len().to_u32() - 1 }
+}
+
+// ---- Signatures, index infos, predicates
+
+pub fn Checker.new_signature(
+    mut c: Checker, flags: u32, declaration: Node, type_parameters: List<Type>, this_parameter: Symbol, parameters: List<Symbol>,
+    resolved_return_type: Type, resolved_type_predicate: TypePredicate, min_argument_count: u32,
+) -> Signature {
+    let s = Signature { i: c.signatures.len().to_u32() }
+    c.signatures.push(SignatureRec {
+        flags, min_argument_count, resolved_min_argument_count: -1, declaration, parameters, resolved_return_type,
+        target: NIL_SIGNATURE, mapper: NIL_MAPPER, extra: 0,
+    })
+    if type_parameters.some() { c.set_signature_type_parameters(s, type_parameters) }
+    if this_parameter.some() { c.set_signature_this_parameter(s, this_parameter) }
+    if resolved_type_predicate.some() { c.set_signature_resolved_type_predicate(s, resolved_type_predicate) }
+    s
+}
+pub fn Checker.new_index_info(
+    mut c: Checker, key_type: Type, value_type: Type, is_readonly: bool, declaration: Node, components: List<Node>,
+) -> IndexInfo {
+    c.index_infos.push(IndexInfoData { key_type, value_type, is_readonly, declaration, index_symbol: NIL_SYMBOL, components })
+    IndexInfo { i: c.index_infos.len().to_u32() - 1 }
+}
+pub fn Checker.new_type_predicate(mut c: Checker, kind: u32, parameter_name: Atom, parameter_index: i32, t: Type) -> TypePredicate {
+    c.type_predicates.push(TypePredicateData { kind, parameter_index, parameter_name, ty: t })
+    TypePredicate { i: c.type_predicates.len().to_u32() - 1 }
+}
+
+// ---- Mappers (mapper.go)
+
+pub fn Checker.new_mapper(mut c: Checker, m: MapperRec) -> TypeMapper {
+    c.mappers.push(m)
+    TypeMapper { i: c.mappers.len().to_u32() - 1 }
+}
+pub fn Checker.new_simple_type_mapper(mut c: Checker, source: Type, target: Type) -> TypeMapper { c.new_mapper(.Simple { source, target }) }
+pub fn Checker.new_array_type_mapper(mut c: Checker, sources: List<Type>, targets: List<Type>) -> TypeMapper { c.new_mapper(.Array { sources, targets }) }
+pub fn Checker.new_array_to_single_type_mapper(mut c: Checker, sources: List<Type>, target: Type) -> TypeMapper { c.new_mapper(.ArrayToSingle { sources, target }) }
+pub fn Checker.new_function_type_mapper(mut c: Checker, f: MapperFn) -> TypeMapper { c.new_mapper(.Function(f)) }
+pub fn Checker.new_merged_type_mapper(mut c: Checker, m1: TypeMapper, m2: TypeMapper) -> TypeMapper { c.new_mapper(.Merged { m1, m2 }) }
+pub fn Checker.new_composite_type_mapper(mut c: Checker, m1: TypeMapper, m2: TypeMapper) -> TypeMapper { c.new_mapper(.Composite { m1, m2 }) }
+pub fn Checker.new_type_mapper(mut c: Checker, sources: List<Type>, targets: List<Type>) -> TypeMapper {
+    if c.len(sources) == 1 { return c.new_simple_type_mapper(c.at(sources, 0), c.at(targets, 0)) }
+    c.new_array_type_mapper(sources, targets)
+}
+pub fn Checker.combine_type_mappers(mut c: Checker, m1: TypeMapper, m2: TypeMapper) -> TypeMapper {
+    if m1.some() { c.new_composite_type_mapper(m1, m2) } else { m2 }
+}
+pub fn Checker.merge_type_mappers(mut c: Checker, m1: TypeMapper, m2: TypeMapper) -> TypeMapper {
+    if m1.some() { c.new_merged_type_mapper(m1, m2) } else { m2 }
+}
+pub fn Checker.prepend_type_mapping(mut c: Checker, source: Type, target: Type, mapper: TypeMapper) -> TypeMapper {
+    let m = c.new_simple_type_mapper(c.get_non_distributed_type_parameter(source), target)
+    if mapper.nil() { m } else { c.new_merged_type_mapper(m, mapper) }
+}
+pub fn Checker.append_type_mapping(mut c: Checker, mapper: TypeMapper, source: Type, target: Type) -> TypeMapper {
+    let m = c.new_simple_type_mapper(c.get_non_distributed_type_parameter(source), target)
+    if mapper.nil() { m } else { c.new_merged_type_mapper(mapper, m) }
+}
+/// Maps forward references to later type parameters to `unknown`, while inferring from type parameter defaults.
+pub fn Checker.new_backreference_mapper(mut c: Checker, context: InferenceContext, index: u32) -> TypeMapper {
+    let all_ = c.context_inferences(context)
+    let v: Vec<Type> = []
+    for i in index..c.len(all_) { v.push(c.inference_type_parameter(c.at(all_, i))) }
+    c.new_array_to_single_type_mapper(c.list(v), c.unknown_type)
+}
+pub fn Checker.get_mapped_type(mut c: Checker, t: Type, mapper: TypeMapper) -> Type { c.map_type_with(mapper, c.get_non_distributed_type_parameter(t)) }
+pub fn Checker.map_type_with_composite_mapper(mut c: Checker, t: Type, m1: TypeMapper, m2: TypeMapper) -> Type {
+    if m1.nil() { return c.get_mapped_type(t, m2) }
+    let t1 = c.get_mapped_type(t, m1)
+    if t1 != t { return c.instantiate_type(t1, m2) }
+    c.get_mapped_type(t, m2)
+}
+/// `mapper.Map(t)`
+pub fn Checker.map_type_with(mut c: Checker, m: TypeMapper, t: Type) -> Type {
+    match c.mappers[m.i] {
+        .None => todo("TypeMapper.Map of a nil mapper"),
+        .Simple { source, target } => if t == source { target } else { t },
+        .Array { sources, targets } => {
+            for i in 0..c.len(sources) { if c.at(sources, i) == t { return c.at(targets, i) } }
+            t
+        }
+        .ArrayToSingle { sources, target } => if c.contains(sources, t) { target } else { t },
+        .Deferred { sources, node, type_parameters } => {
+            for i in 0..c.len(sources) {
+                if c.at(sources, i) == t { return c.get_effective_type_argument_at_index(node, type_parameters, i.to_i32()) }
+            }
+            t
+        }
+        .Function(f) => c.call_mapper_fn(f, t),
+        .Merged { m1, m2 } => c.map_type_with(m2, c.map_type_with(m1, t)),
+        .Composite { m1, m2 } => {
+            let t1 = c.map_type_with(m1, t)
+            if t1 != t { return c.instantiate_type(t1, m2) }
+            c.map_type_with(m2, t)
+        }
+        .Inference { context, fixing } => {
+            let all_ = c.context_inferences(context)
+            for i in 0..c.len(all_) {
+                let inference = c.at(all_, i)
+                if t == c.inference_type_parameter(inference) {
+                    if fixing && !c.inference_is_fixed(inference) {
+                        // Before we commit to a particular inference (and thus lock out any further inferences),
+                        // we infer from any intra-expression inference sites we have collected.
+                        c.infer_from_intra_expression_sites(context)
+                        c.clear_cached_inferences(all_)
+                        c.set_inference_is_fixed(inference, true)
+                    }
+                    return c.get_inferred_type(context, i.to_i32())
+                }
+            }
+            t
+        }
+    }
+}
+priv fn Checker.call_mapper_fn(mut c: Checker, f: MapperFn, t: Type) -> Type {
+    match f {
+        .UniqueLiteral => c.get_unique_literal_type_for_type_parameter(t),
+        .ReportUnreliable => c.report_unreliable_worker(t),
+        .ReportUnmeasurable => c.report_unmeasurable_worker(t),
+        .Restrictive => c.restrictive_mapper_worker(t),
+        .Permissive => c.permissive_mapper_worker(t),
+    }
+}
+/// `mapper.MapsThisOnly()`
+pub fn Checker.maps_this_only(c: Checker, m: TypeMapper) -> bool {
+    match c.mappers[m.i] {
+        .Simple { source } => c.is_this_type_parameter(source),
+        .Array { sources } | .ArrayToSingle { sources } | .Deferred { sources } =>
+            c.len(sources) == 1 && c.is_this_type_parameter(c.at(sources, 0)),
+        _ => false,
+    }
+}
+
+// ---- Diagnostics
+
+/// The diagnostics a checker has reported, in order; adding an equal one again gives back the first.
+pub struct DiagSet {
+    pub items: Vec<Diag> = []
+    /// The latest item, counted from 1, at pair(position, key of file, end and code); `previous` chains the earlier ones.
+    priv last: U64Map = U64Map {}
+    priv previous: Vec<u32> = []
+}
+pub fn Checker.new_diag(mut c: Checker, move d: Diagnostic) -> Diag {
+    c.diags.push(move d)
+    Diag { i: c.diags.len().to_u32() - 1 }
+}
+/// The set's entry equal to `d`, or `d` itself once added.
+pub fn Checker.add_to(mut c: Checker, suggestions: bool, d: Diag) -> Diag {
+    let place = c.key([c.diags[d.i].file.i, c.diags[d.i].end, c.diags[d.i].code().to_i64().abs().to_u32()])
+    let k = pair(place, c.diags[d.i].pos)
+    let newest = if suggestions { c.suggestion_diagnostics.last.get(k) } else { c.diagnostics.last.get(k) }
+    let at = newest
+    while at != 0 {
+        let seen = if suggestions { c.suggestion_diagnostics.items[at - 1] } else { c.diagnostics.items[at - 1] }
+        if equal_diagnostics(c.diags[seen.i], c.diags[d.i]) { return seen }
+        at = if suggestions { c.suggestion_diagnostics.previous[at - 1] } else { c.diagnostics.previous[at - 1] }
+    }
+    if suggestions { c.suggestion_diagnostics.push(k, d, newest) } else { c.diagnostics.push(k, d, newest) }
+    d
+}
+priv fn DiagSet.push(mut s: DiagSet, k: u64, d: Diag, newest: u32) {
+    s.items.push(d)
+    s.previous.push(newest)
+    s.last.set(k, s.items.len().to_u32())
+}
+/// A place to collect diagnostics, for a `DiagOut` parameter; `take_out` returns what was collected and frees it.
+pub fn Checker.new_out(mut c: Checker) -> DiagOut {
+    c.diag_outs.push([])
+    DiagOut { i: c.diag_outs.len().to_u32() - 1 }
+}
+pub fn Checker.push_out(mut c: Checker, out: DiagOut, d: Diag) { c.diag_outs[out.i].push(d) }
+pub fn Checker.take_out(mut c: Checker, out: DiagOut) -> Vec<Diag> {
+    let got = std.mem.take(mut c.diag_outs[out.i])
+    if out.i.to_u64() + 1 == c.diag_outs.len() { let _ = c.diag_outs.pop() }
+    got
+}
+
+pub fn number_key(x: f64) -> u64 { ~(if x == 0.0 { 0 } else { x.to_bits() }) }
