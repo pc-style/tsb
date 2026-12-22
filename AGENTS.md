@@ -1,0 +1,49 @@
+# tsb: a TypeScript compiler written in Blood
+
+`tsb` implements TypeScript **7.1.2** in [Blood](https://blood-lang.org) **0.0.19**. The behavioral reference is
+Microsoft's Go compiler at tag `v7.1.2`, checked out by `tools/swarm/setup.sh` at `ref/ts/tsc/internal/`
+(Apache-2.0). The oracle binary is `ref/tsc/node_modules/.bin/tsc`. The brief in one line: serious, compatible,
+fast, honest about what fails. `ARCHITECTURE.md` holds the contracts and `PORTING.md` the Go-to-Blood rules.
+
+## Rules of the project
+
+- Compiler code is Blood only. Scripts for testing, benchmarks and one-time table generation may be Python, Bash or
+  Node, and live in `tools/`, `tests/` or `benchmarks/`. The `tsb` binary never runs another compiler or runtime.
+- Port the reference's semantics function by function and keep its names in `snake_case`, so a reader can put the two
+  side by side. Change the data layout and control flow where Blood does it better, not the observable behavior.
+- Never hide a gap. No silent `any`, no skipped files, no swallowed diagnostics, no special cases for a test.
+  Unported code calls `todo("name")`, which records the gap and shows up in reports.
+- Don't invent Blood syntax. Read `blood guide list`, `blood guide language`, and the references in
+  `https://github.com/anomalyco/blood` (`skills/blood/`). Compile small experiments. Record compiler bugs and missing
+  features, each with a minimal reproduction, in `BLOOD_LIMITATIONS.md`.
+- Keep a test only when it checks behavior through a public function and would catch a real regression. Prefer
+  conformance cases and fixtures over unit tests of helpers.
+- State measurements with machine, command and sample count. Never compare unequal work.
+
+## Working in the swarm
+
+- `main` on the private server is the integration branch, and the lead thread owns it. Nothing goes to any other remote:
+  no pushes to GitHub, no publishing.
+- You own the files your brief names. Edit others' files only for a small fix that unblocks you, and say so in the
+  commit message. Files marked "contract" in `ARCHITECTURE.md` belong to the lead: send the lead a message with the exact
+  change you need, or make a purely additive change yourself and tell the lead.
+- Commit small and often, then run `tools/swarm/land.sh`, which rebases, runs `blood check` and pushes to `main`. Land at
+  least every 30 to 40 minutes. A tree that doesn't check never lands.
+- Generated files say so in their first line and name their generator in `tools/gen/`.
+- Do the work yourself: don't create threads. Your machine is small, so run one build at a time.
+- If fetch or push fails with a sign-in page, run `tools/swarm/auth.sh`.
+- Message the lead (thread `T-01a2a00f-d1e6-76c5-ba66-ae925edaeb8e`, with `send_thread_message`) only when your assignment
+  is finished, when you're blocked, or when you found something that changes another thread's work. Say what landed
+  (commit), what you measured, and what is missing or unverified, in under 200 words. Then end your turn; the
+  next assignment arrives as a message.
+- `DEADLINE` holds the session's end. Everything worth keeping must be on `main` before then.
+
+## Commands
+
+```sh
+tools/swarm/setup.sh            # toolchain, reference source and oracle (once per machine)
+blood check                     # type-check everything (incremental)
+blood test src/scan             # tests under a path
+blood build -o build/tsb        # release binary; add --dev for a fast unoptimized one
+tools/swarm/land.sh             # rebase, check, push to main
+```
