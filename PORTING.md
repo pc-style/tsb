@@ -47,3 +47,32 @@ The reference is `~/ref/ts/tsc/internal`. Keep its function names, order and str
 - Integer arithmetic traps on overflow: use `@overflow(wrap)` for hashes, and check before subtracting from a `u32`.
 - `const` arrays are read in place; put tables there, not in functions.
 - Unported code calls `todo("reference_function_name")`. It never guesses a result.
+
+## The checker
+
+`src/check/checker.blood` explains the state. Every record is a row behind a handle, and `tools/port/draft.sh OUT checker` writes
+drafts in exactly these shapes, so start from them.
+
+| Go | Blood |
+|---|---|
+| `t.flags`, `t.objectFlags`, `t.symbol`, `t.alias`, `t.id` | `c.type_flags(t)`, `c.type_object_flags(t)`, `c.type_symbol(t)`, `c.type_alias(t)`, `t.i` |
+| `t.AsMappedType().templateType`, `t.AsUnionType().origin` | `c.mapped_template_type(t)`, `c.union_origin(t)` (accessors in `access_gen.blood`) |
+| `t.objectFlags \|= x`, `d.target = v` | `c.add_object_flags(t, x)`, `c.set_object_target(t, v)` |
+| `sig.parameters`, `info.keyType`, `alias.symbol`, `root.node` | `c.signature_parameters(s)`, `c.index_info_key_type(i)`, `c.alias_symbol(x)`, `c.root_node(r)` |
+| `links := c.valueSymbolLinks.Get(s)`; `links.resolvedType = t` | `let links = c.value_symbol_links.at(s.i)`; `c.value_symbol_links.rows[links].resolved_type = t` |
+| `[]*Type`, `[]*Symbol`, `[]*Signature` in a signature or a record | `List<Type>`, ...: `c.len(l)`, `c.at(l, i)`, `c.first(l)`, `c.vec(l)`, `c.list(v)`, `c.append`, `c.concat`, `c.slice` |
+| a slice built locally | `Vec<Type>`; `c.list(v)` turns it into a `List` |
+| `getTypeListKey(types)` | `types.key()`: equal lists are the same handle |
+| `keyBuilder` | `c.key([a.i, b.i, flags])` |
+| `c.someCache[k]` | `Type { i: c.some_cache.get(k) }`, `c.some_cache.set(k, t.i)`; the struct's comments give each key |
+| `target.instantiations[key]` | `c.instantiations.get(pair(target.i, key))`; aliases and conditional roots have maps of their own |
+| `mapper.Map(t)` | `c.map_type_with(m, t)` |
+| `name string` that is an identifier or property name | `Atom`; `c.a.str(x)` for the text |
+| `value any` of a literal type | `Value` |
+| `*ast.Diagnostic`, `diagnosticOutput *[]*ast.Diagnostic` | `Diag`, `DiagOut` (`NO_OUT` is nil; `c.new_out()`, `c.push_out`, `c.take_out`) |
+| `*Relater`, `*InferenceState`, `*FlowState` | a struct passed as `mut r: Relater, mut c: Checker`, not kept in the checker |
+
+- `c.f(c.g(x), c.h(y))` is fine. `r.go(mut c, c.g(x))` is refused: put `c.g(x)` in a local first.
+- `tools/port/stubs.sh` writes a `todo` stub for each function nobody has ported, from the reference's signature, so call anything you need.
+  Run it after you add functions or pull. Keep the stub's signature when you port a function; if it's wrong for Blood, change it and fix the callers.
+- A `todo` that runs stops the compiler with the function's name. Never replace one with a plausible value.
