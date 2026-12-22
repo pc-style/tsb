@@ -32,3 +32,45 @@ works and allocates nothing, because the copy still points at the constant.
 
 `syntax_error: expected an unescaped identifier (1 to 128 bytes)`. 113 of the reference's message names are longer; see the
 comment on `Msg` for how they are shortened.
+
+## A struct that holds a view and a buffer can't go through `Vec.push` or `Box.new`
+
+```blood
+struct T { up: Option<view T>, xs: Vec<u32> }
+fn main() {
+    let v: Vec<T> = []
+    v.push(T { up: .None, xs: [1] })
+}
+```
+
+`blood check` accepts it. `blood build` and `blood test` answer `BIR ownership rule BorrowedReturn: function returns a
+borrowed register as owned (std.Vec.push)`. A view alone, or a `Vec` literal, is fine. `Ast` and `Atoms` are such structs:
+start from a literal or `Vec.filled(n, ..)` and assign `v[i] = ..`.
+
+## `for x in xs` can't pass `x` next to a `mut` value of the same kind
+
+```blood
+fn T.add(mut a: T, b: T) {}
+fn merge(xs: Vec<T>) {
+    let all = T { up: .None, xs: [] }
+    for x in xs { all.add(x) }
+}
+```
+
+With `T` as above, this passes `blood check` and fails to build with `LenderKilled: lender was overwritten or dropped while a
+loan was live`; so does `if xs[k] is .Some(x) { all.add(x) }`. `for k in 0..xs.len() { all.add(xs[k]) }` builds.
+
+## A struct with a view field can't cross threads or be a constant
+
+`std.tasks.par_map` refuses to return one (`no impl of Portable for T1`, without naming the type) even when the field is
+`.None`, and `impl std.Portable` doesn't help. A `const` of one passes `blood check` and fails to build with `unsupported
+const field type`. `Atoms.into_parts` moves the owned fields into a struct without the view, and `Atoms.from_parts` puts them
+back.
+
+## `replace` on a slice counts as a view of it
+
+```blood
+fn strip(text: str) -> str { text[1..].replace("_", "") }
+```
+
+`rejected view_escapes`, although `replace` returns new text. Replace first and slice afterwards.
