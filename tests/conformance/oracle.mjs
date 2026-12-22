@@ -162,6 +162,28 @@ function testLibFiles() {
   });
 }
 
+/** The platform package serves its libs from disk; the reference's harness has them inside the binary. */
+const LIB_FOLDER = /^.*\/@typescript\/typescript-[^/]+\/lib\//;
+function withBundledLibs(d) {
+  return {
+    ...d,
+    fileName: d.fileName?.replace(LIB_FOLDER, "bundled:///libs/"),
+    relatedInformation: d.relatedInformation?.map(withBundledLibs),
+  };
+}
+
+/** `SkipUnsupportedCompilerOptions`, on the options that a `tsconfig.json` and the test add up to. */
+function unsupported(options) {
+  const { ModuleKind, ModuleResolutionKind } = enumTypes;
+  if ([ModuleKind.AMD, ModuleKind.UMD, ModuleKind.System].includes(options.module)) return `unsupported module ${options.module}`;
+  if ([ModuleResolutionKind.Node10, ModuleResolutionKind.Classic].includes(options.moduleResolution)) return "unsupported moduleResolution";
+  for (const name of ["esModuleInterop", "allowSyntheticDefaultImports", "alwaysStrict"]) if (options[name] === false) return `unsupported ${name}=false`;
+  if (options.baseUrl) return "unsupported baseUrl";
+  if (options.outFile) return "unsupported outFile";
+  if (options.target === 1) return "unsupported target ES5";
+  return "";
+}
+
 const categories = { 0: "warning", 1: "error", 2: "suggestion", 3: "message" };
 /** UTF-16 offsets become the UTF-8 offsets that the reference and tsb use. */
 function byteOffset(text, offset) {
@@ -172,8 +194,8 @@ function plain(d, texts) {
   const text = texts.get(d.fileName);
   return {
     file: d.fileName ?? "",
-    start: byteOffset(text, d.pos),
-    end: byteOffset(text, d.end),
+    start: Math.max(0, byteOffset(text, d.pos)),
+    end: Math.max(0, byteOffset(text, d.end)),
     line: d.startPosition?.line ?? 0,
     character: d.startPosition?.character ?? 0,
     code: d.code,
@@ -204,6 +226,8 @@ function run(request) {
   if (request.config < 0) {
     configNames = new Set((request.only_last ? unitsLeft.slice(-1) : unitsLeft).map(u => u.name));
   }
+  const skip = unsupported(options);
+  if (skip !== "") return { id: request.id, error: "", skip, compiled: request.units.map(() => false), diagnostics: [], syntactic: [], outputs: [] };
   const compiled = unitsLeft.filter(u => configNames.has(u.name));
   const roots = compiled.map(u => u.name).filter(n => !/\.(json|tsbuildinfo)$/.test(n));
   let withLib = compiled.some(u => u.text.includes("/.lib/"));
@@ -227,9 +251,9 @@ function run(request) {
   });
   try {
     const program = snapshot.operation.createdPrograms[0];
-    const response = { id: request.id, error: "", compiled: request.units.map(u => configNames.has(u.name)), diagnostics: [], syntactic: [], outputs: [] };
+    const response = { id: request.id, error: "", skip: "", compiled: request.units.map(u => configNames.has(u.name)), diagnostics: [], syntactic: [], outputs: [] };
     const syntactic = program.getSyntacticDiagnostics();
-    response.syntactic = sortAndDeduplicateDiagnostics(syntactic).map(d => plain(d, texts));
+    response.syntactic = sortAndDeduplicateDiagnostics(syntactic.map(withBundledLibs)).map(d => plain(d, texts));
     if (!request.syntax_only) {
       const all = [
         ...program.getConfigFileParsingDiagnostics(), ...program.getProgramDiagnostics(), ...syntactic,
@@ -237,7 +261,7 @@ function run(request) {
       ];
       if (options.declaration || options.composite) all.push(...program.getDeclarationDiagnostics());
       if (request.capture_suggestions) all.push(...program.getSuggestionDiagnostics());
-      response.diagnostics = sortAndDeduplicateDiagnostics(all).map(d => plain(d, texts));
+      response.diagnostics = sortAndDeduplicateDiagnostics(all.map(withBundledLibs)).map(d => plain(d, texts));
     }
     if (request.emit) {
       for (const [name, file] of program.emitToString().outputFiles) response.outputs.push({ name, text: file.text });
@@ -255,7 +279,7 @@ for (const line of fs.readFileSync(requestsPath, "utf8").split("\n")) {
   const request = JSON.parse(line);
   let response;
   try { response = run(request); } catch (e) {
-    response = { id: request.id, error: String(e?.message ?? e), compiled: request.units.map(() => false), diagnostics: [], syntactic: [], outputs: [] };
+    response = { id: request.id, error: String(e?.message ?? e), skip: "", compiled: request.units.map(() => false), diagnostics: [], syntactic: [], outputs: [] };
     // A dead or confused compiler process must not fail the cases after this one.
     for (const api of apis.values()) try { api.close(); } catch {}
     apis.clear();
