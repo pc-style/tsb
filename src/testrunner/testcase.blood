@@ -1,0 +1,171 @@
+// Test-file format: tsc/internal/testrunner/test_case_parser.go.
+namespace ts.testrunner
+
+/// One `// @name: value` line. Names are lower-cased; the last value for a name wins, as in the reference's map.
+@derive(Eq)
+pub struct Setting { name: str, value: str }
+
+/// One file of a test, as written after a `// @filename:` line.
+pub struct TestUnit { name: str, content: Vec<u8> }
+
+pub struct TestSymlink { link: str, target: str }
+
+pub struct TestFiles {
+    units: Vec<TestUnit>
+    symlinks: Vec<TestSymlink>
+}
+
+pub fn setting_of(settings: Vec<Setting>, name: str) -> Option<str> {
+    for s in settings {
+        if s.name == name { return .Some(s.value.clone()) }
+    }
+    .None
+}
+
+pub fn setting_or_empty(settings: Vec<Setting>, name: str) -> str {
+    setting_of(settings, name) ?? ""
+}
+
+pub fn put_setting(mut settings: Vec<Setting>, name: str, value: str) {
+    for i in 0..settings.len() {
+        if settings[i].name == name {
+            settings[i].value = value.clone()
+            return
+        }
+    }
+    settings.push(Setting { name: name.clone(), value: value.clone() })
+}
+
+/// A match of the reference's `(?m)^\/{2}\s*@(\w+)\s*:\s*([^\r\n]*)`, as byte offsets.
+@derive(Copy)
+struct OptionLine { name_from: u64, name_to: u64, value_from: u64, value_to: u64 }
+
+/// Go's `\s`.
+fn is_regex_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12 }
+
+fn is_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+fn skip_regex_space(d: [u8], at: u64) -> u64 {
+    let i = at
+    while i < d.len() && is_regex_space(d[i]) { i += 1 }
+    i
+}
+
+fn match_option_line(d: [u8], at: u64) -> Option<OptionLine> {
+    if at + 2 > d.len() || d[at] != '/' || d[at + 1] != '/' { return .None }
+    let i = skip_regex_space(d, at + 2)
+    if i >= d.len() || d[i] != '@' { return .None }
+    let name_from = i + 1
+    let name_to = name_from
+    while name_to < d.len() && is_word(d[name_to]) { name_to += 1 }
+    if name_to == name_from { return .None }
+    i = skip_regex_space(d, name_to)
+    if i >= d.len() || d[i] != ':' { return .None }
+    let value_from = skip_regex_space(d, i + 1)
+    let value_to = value_from
+    while value_to < d.len() && d[value_to] != '\r' && d[value_to] != '\n' { value_to += 1 }
+    .Some(OptionLine { name_from, name_to, value_from, value_to })
+}
+
+fn lower_text(d: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    for c in d { out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn trimmed_text(d: [u8]) -> str {
+    let from: u64 = 0
+    let to = d.len()
+    while from < to && (is_regex_space(d[from]) || d[from] == 11) { from += 1 }
+    while to > from && (is_regex_space(d[to - 1]) || d[to - 1] == 11) { to -= 1 }
+    std.text.from_utf8_lossy(d[from..to])
+}
+
+/// Every option written anywhere in the test: `extractCompilerSettings`.
+pub fn extract_settings(d: [u8]) -> Vec<Setting> {
+    let out: Vec<Setting> = []
+    let at: u64 = 0
+    while at < d.len() {
+        if match_option_line(d, at) is .Some(m) {
+            let text = trimmed_text(d[m.value_from..m.value_to])
+            let keep = if text.ends_with(";") { text.len() - 1 } else { text.len() }
+            let value = text[..keep].clone()
+            put_setting(mut out, lower_text(d[m.name_from..m.name_to]), value)
+            at = m.value_to
+        }
+        at = std.bytes.find_byte(d, at, d.len(), '\n') + 1
+    }
+    out
+}
+
+/// `(?m)^\/{2}\s*@link\s*:\s*([^\r\n]*)\s*->\s*([^\r\n]*)`: the last `->` splits the line.
+fn match_link_line(line: [u8]) -> Option<TestSymlink> {
+    let .Some(m) = match_option_line(line, 0) else { return .None }
+    if !std.slice.eq(line[m.name_from..m.name_to], "link") { return .None }
+    let value = line[m.value_from..m.value_to]
+    let i = value.len()
+    while i >= 2 {
+        if value[i - 2] == '-' && value[i - 1] == '>' {
+            return .Some(TestSymlink { link: trimmed_text(value[i..]), target: trimmed_text(value[..i - 2]) })
+        }
+        i -= 1
+    }
+    .None
+}
+
+fn put_symlink(mut links: Vec<TestSymlink>, move s: TestSymlink) {
+    for i in 0..links.len() {
+        if links[i].link == s.link {
+            links[i].target = s.target.clone()
+            return
+        }
+    }
+    links.push(s)
+}
+
+/// Splits a test into its files and symlinks: `ParseTestFilesAndSymlinks` for compiler tests. Option lines are
+/// dropped from the contents, and blank lines at the start of a file are too.
+pub fn split_test_files(d: [u8], base_name: str) -> TestFiles {
+    let units: Vec<TestUnit> = []
+    let links: Vec<TestSymlink> = []
+    let current = std.bytes.Bytes.new()
+    let current_name = ""
+    let at: u64 = 0
+    // The text after the last newline is a line too, even when it is empty.
+    while at <= d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let stop = if end < d.len() && end > at && d[end - 1] == '\r' { end - 1 } else { end }
+        let line = d[at..stop]
+        at = end + 1
+        if match_link_line(line) is .Some(link) {
+            put_symlink(mut links, move link)
+            continue
+        }
+        if match_option_line(line, 0) is .Some(m) {
+            let name = lower_text(line[m.name_from..m.name_to])
+            let value = trimmed_text(line[m.value_from..m.value_to])
+            if name == "filename" {
+                if !current_name.is_empty() {
+                    units.push(TestUnit { name: current_name.clone(), content: current.view_of().to_vec() })
+                }
+                current.clear()
+                current_name = value
+            } else if name == "symlink" && !current_name.is_empty() {
+                for link in value.split(",") {
+                    let link_name = link.trim()
+                    if !link_name.is_empty() {
+                        put_symlink(mut links, TestSymlink { link: link_name, target: current_name.clone() })
+                    }
+                }
+            }
+            continue
+        }
+        if !current.is_empty() { current.push_byte('\n') }
+        current.push_bytes(line)
+    }
+    if units.is_empty() && current_name.is_empty() { current_name = base_name.clone() }
+    units.push(TestUnit { name: current_name, content: std.bytes.Bytes.into_vec(move current) })
+    TestFiles { units, symlinks: links }
+}
