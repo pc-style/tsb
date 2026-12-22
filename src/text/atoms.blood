@@ -1,0 +1,187 @@
+namespace ts
+
+/// An interned string: two names are the same text exactly when their atoms are equal. The ids below `KNOWN_ATOMS`
+/// mean the same name in every table (`Atom.KW_DEFAULT`, `Atom.CONSTRUCTOR`, ...); any other id belongs to the
+/// `Atoms` that made it.
+@derive(Copy, Eq, Hash)
+pub struct Atom { pub i: u32 }
+
+/// No atom: what `Atoms.find` answers for text that was never interned. It has no text.
+pub const Atom.NONE: Atom = Atom { i: 0xffff_ffff }
+
+/// Whether this is one of the reference's keywords, reserved or contextual.
+@inline
+pub fn Atom.is_keyword(x: Atom) -> bool { x.i != 0 && x.i <= LAST_KEYWORD_ATOM }
+
+/// A string table. All text sits in one buffer, and an open-addressed table of `hash << 32 | id` finds it again.
+///
+/// Names are bytes, not always UTF-8: the reference marks internal symbol names with a 0xFE byte and keeps a lone
+/// surrogate as its three-byte encoding. `Atoms.bytes` answers exactly what was interned. `Atoms.text` answers the
+/// same text for a UTF-8 name, and a printable form of any other.
+pub struct Atoms {
+    priv text: str
+    /// The exact bytes of names that are not UTF-8, each after the span of its printable form in `text`.
+    priv raw: Vec<u8>
+    priv spans: Vec<AtomSpan>
+    /// A power of two long. 0 is a free slot: atom 0, the empty string, is never in the table.
+    priv slots: Vec<u64>
+}
+
+/// Where an atom's bytes are: in `text`, or in `raw` when `len` carries `RAW_ATOM`.
+@derive(Copy)
+priv struct AtomSpan { at: u32, len: u32 }
+
+priv const RAW_ATOM: u32 = 0x8000_0000
+priv const RAW_HEADER: u64 = 8
+
+@inline
+priv fn atom_hash(bytes: [u8]) -> u64 { std.hash.wyhash(bytes, 0) & 0xffff_ffff_0000_0000 }
+
+/// A table that holds the known names.
+pub fn Atoms.new() -> Atoms { Atoms.with_capacity(1024) }
+
+/// A table with room for `count` atoms before it grows.
+pub fn Atoms.with_capacity(count: u64) -> Atoms {
+    let slots: u64 = 1024
+    while slots / 4 * 3 < count { slots *= 2 }
+    let a = Atoms {
+        text: std.text.with_capacity(count * 12),
+        raw: [],
+        spans: Vec.with_capacity(count),
+        slots: Vec.filled(slots, 0),
+    }
+    a.spans.push(AtomSpan { at: 0, len: 0 })
+    let at: u64 = 0
+    for len in KNOWN_LENS {
+        let end = at + len.to_u64()
+        let _ = a.intern(KNOWN_TEXT[at..end])
+        at = end
+    }
+    a
+}
+
+/// How many atoms the table holds; every id below it is in use.
+@inline
+pub fn Atoms.len(a: Atoms) -> u32 { a.spans.len().to_u32() }
+
+/// The exact bytes `x` was interned from.
+@inline
+pub fn Atoms.bytes(a: Atoms, x: Atom) -> [u8] {
+    let s = a.spans[x.i.to_u64()]
+    let at: u64 = s.at.to_u64()
+    if s.len < RAW_ATOM {
+        let all: [u8] = a.text
+        all[at..at + s.len.to_u64()]
+    } else {
+        a.raw.view_of()[at + RAW_HEADER..at + RAW_HEADER + (s.len - RAW_ATOM).to_u64()]
+    }
+}
+
+/// `x` as text to print. A name that is not UTF-8 shows its 0xFE markers as `__`, as the reference prints them, and
+/// U+FFFD for any other malformed sequence; compare atoms, or `Atoms.bytes`, not this.
+@inline
+pub fn Atoms.text(a: Atoms, x: Atom) -> view str {
+    let s = a.spans[x.i.to_u64()]
+    let at: u64 = s.at.to_u64()
+    if s.len < RAW_ATOM {
+        a.text[at..at + s.len.to_u64()]
+    } else {
+        let from: u64 = std.bytes.load_u32_le(a.raw, at).to_u64()
+        a.text[from..from + std.bytes.load_u32_le(a.raw, at + 4).to_u64()]
+    }
+}
+
+/// The atom for `bytes`, added to the table if it is new.
+pub fn Atoms.intern(mut a: Atoms, bytes: [u8]) -> Atom {
+    if bytes.len() == 0 { return Atom.EMPTY }
+    let hash = atom_hash(bytes)
+    let slot = a.probe(hash, bytes)
+    let entry = a.slots[slot]
+    if entry != 0 { return Atom { i: entry.to_u32() } }
+    a.add(hash, slot, bytes)
+}
+
+/// The atom for `bytes`, or `Atom.NONE` when the table does not hold it.
+pub fn Atoms.find(a: Atoms, bytes: [u8]) -> Atom {
+    if bytes.len() == 0 { return Atom.EMPTY }
+    let entry = a.slots[a.probe(atom_hash(bytes), bytes)]
+    if entry != 0 { Atom { i: entry.to_u32() } } else { Atom.NONE }
+}
+
+/// Adds every atom of `other` to `into`, in the order `other` met them, and answers the id each one has there: atom
+/// `x` of `other` is atom `remap[x.i]` of `into`.
+pub fn Atoms.absorb(mut into: Atoms, other: Atoms) -> Vec<u32> {
+    let count = other.spans.len()
+    let hashes: Vec<u64> = Vec.filled(count, 0)
+    for entry in other.slots { hashes[entry & 0xffff_ffff] = entry & 0xffff_ffff_0000_0000 }
+    let remap: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..KNOWN_ATOMS { remap.push(i) }
+    for i in KNOWN_ATOMS..count.to_u32() {
+        let bytes = other.bytes(Atom { i })
+        let hash = hashes[i.to_u64()]
+        let slot = into.probe(hash, bytes)
+        let entry = into.slots[slot]
+        remap.push(if entry != 0 { entry.to_u32() } else { into.add(hash, slot, bytes).i })
+    }
+    remap
+}
+
+/// The slot that holds `bytes`, or the free one where they belong.
+@inline
+priv fn Atoms.probe(a: Atoms, hash: u64, bytes: [u8]) -> u64 {
+    let mask: u64 = a.slots.len() - 1
+    let slot: u64 = (hash >> 32) & mask
+    while a.slots[slot] != 0 {
+        let entry = a.slots[slot]
+        if (entry ^ hash) < 0x1_0000_0000 && std.bytes.eq(a.bytes(Atom { i: entry.to_u32() }), bytes) { break }
+        slot = (slot + 1) & mask
+    }
+    slot
+}
+
+@inline(never)
+priv fn Atoms.add(mut a: Atoms, hash: u64, slot: u64, bytes: [u8]) -> Atom {
+    let i: u32 = a.spans.len().to_u32()
+    let at = a.text.len()
+    let span = try {
+        a.text.push_utf8(bytes)?
+        AtomSpan { at: at.to_u32(), len: bytes.len().to_u32() }
+    } catch {
+        std.Malformed { .. } => a.add_raw(bytes)
+    }
+    // Offsets are 32 bits wide.
+    assert a.text.len() < 0x8000_0000 && a.raw.len() < 0x8000_0000
+    a.spans.push(span)
+    a.slots[slot] = hash | i.to_u64()
+    if a.spans.len() > a.slots.len() / 4 * 3 { a.grow() }
+    Atom { i }
+}
+
+/// Stores a name that is not UTF-8: its printable form in `text`, its bytes in `raw`.
+priv fn Atoms.add_raw(mut a: Atoms, bytes: [u8]) -> AtomSpan {
+    let shown = a.text.len()
+    let from: u64 = 0
+    while from < bytes.len() {
+        let marker = bytes.find_byte(from, bytes.len(), 0xfe)
+        a.text.push(std.text.from_utf8_lossy(bytes[from..marker]))
+        if marker < bytes.len() { a.text.push("__") }
+        from = marker + 1
+    }
+    let at = a.raw.len()
+    a.raw.push_u32_le(shown.to_u32())
+    a.raw.push_u32_le((a.text.len() - shown).to_u32())
+    a.raw.push_bytes(bytes)
+    AtomSpan { at: at.to_u32(), len: bytes.len().to_u32() | RAW_ATOM }
+}
+
+priv fn Atoms.grow(mut a: Atoms) {
+    let mask: u64 = a.slots.len() * 2 - 1
+    let slots: Vec<u64> = Vec.filled(mask + 1, 0)
+    for entry in a.slots {
+        if entry == 0 { continue }
+        let slot: u64 = (entry >> 32) & mask
+        while slots[slot] != 0 { slot = (slot + 1) & mask }
+        slots[slot] = entry
+    }
+    a.slots = slots
+}
