@@ -9,7 +9,7 @@ import path from "node:path";
 
 const reference = process.env.TSB_REFERENCE ?? path.join(os.homedir(), "ref/ts/tsc/internal");
 const typescript = process.env.TSB_ORACLE ?? path.join(os.homedir(), "ref/tsc/node_modules/typescript");
-const { API, sortAndDeduplicateDiagnostics, flattenDiagnosticMessage } = await import(`${typescript}/dist/api/sync/api.js`);
+const { API } = await import(`${typescript}/dist/api/sync/api.js`);
 const { createFileSystemWithLib } = await import(`${typescript}/dist/api/fs.js`);
 
 // Option names, kinds and enum spellings, read from the reference so that none are copied here.
@@ -164,13 +164,6 @@ function testLibFiles() {
 
 /** The platform package serves its libs from disk; the reference's harness has them inside the binary. */
 const LIB_FOLDER = /^.*\/@typescript\/typescript-[^/]+\/lib\//;
-function withBundledLibs(d) {
-  return {
-    ...d,
-    fileName: d.fileName?.replace(LIB_FOLDER, "bundled:///libs/"),
-    relatedInformation: d.relatedInformation?.map(withBundledLibs),
-  };
-}
 
 /** `SkipUnsupportedCompilerOptions`, on the options that a `tsconfig.json` and the test add up to. */
 function unsupported(options) {
@@ -184,25 +177,30 @@ function unsupported(options) {
   return "";
 }
 
-const categories = { 0: "warning", 1: "error", 2: "suggestion", 3: "message" };
-/** UTF-16 offsets become the UTF-8 offsets that the reference and tsb use. */
-function byteOffset(text, offset) {
-  if (text === undefined) return offset;
-  return Buffer.byteLength(text.slice(0, offset), "utf8");
-}
-function plain(d, texts) {
-  const text = texts.get(d.fileName);
+/** One diagnostic as `OracleDiagnostic` in src/testrunner/oracle.blood, which sorts, merges and renders them. */
+function plain(d) {
   return {
-    file: d.fileName ?? "",
-    start: Math.max(0, byteOffset(text, d.pos)),
-    end: Math.max(0, byteOffset(text, d.end)),
-    line: d.startPosition?.line ?? 0,
-    character: d.startPosition?.character ?? 0,
+    file: (d.fileName ?? "").replace(LIB_FOLDER, "bundled:///libs/"),
+    start: d.pos,
+    end: d.end,
     code: d.code,
-    category: categories[d.category],
-    text: flattenDiagnosticMessage(d, "\n"),
-    related: (d.relatedInformation ?? []).map(r => plain(r, texts)),
+    category: d.category,
+    text: d.text,
+    chain: (d.messageChain ?? []).map(plain),
+    related: (d.relatedInformation ?? []).map(plain),
   };
+}
+
+/** The reference checks files in the order that `@checkOrder` names. */
+function checkerDiagnostics(program, order, createProgram) {
+  const checked = program.getSourceFileNames().filter(f => !LIB_FOLDER.test(f));
+  if (order === "reverse") {
+    return [...checked.reverse().flatMap(f => program.getSemanticDiagnostics(f)), ...program.getGlobalDiagnostics()];
+  }
+  if (order === "isolated") {
+    return checked.flatMap(f => createProgram(p => [...p.getSemanticDiagnostics(f), ...p.getGlobalDiagnostics()]));
+  }
+  return [...program.getSemanticDiagnostics(), ...program.getGlobalDiagnostics()];
 }
 
 function run(request) {
@@ -227,7 +225,7 @@ function run(request) {
     configNames = new Set((request.only_last ? unitsLeft.slice(-1) : unitsLeft).map(u => u.name));
   }
   const skip = unsupported(options);
-  if (skip !== "") return { id: request.id, error: "", skip, compiled: request.units.map(() => false), diagnostics: [], syntactic: [], outputs: [] };
+  if (skip !== "") return { id: request.id, skip };
   const compiled = unitsLeft.filter(u => configNames.has(u.name));
   const roots = compiled.map(u => u.name).filter(n => !/\.(json|tsbuildinfo)$/.test(n));
   let withLib = compiled.some(u => u.text.includes("/.lib/"));
@@ -240,36 +238,46 @@ function run(request) {
   if (withLib) for (const [name, text] of testLibFiles()) if (!texts.has(name)) { files.push([name, text]); texts.set(name, text); }
   const symlinks = Object.fromEntries(Object.entries(links).map(([link, target]) => [link, { target }]));
 
-  const api = apiFor("compile", request.cwd, request.case_sensitive);
-  const snapshot = api.createSnapshot({
-    fileSystem: createFileSystemWithLib(new Map(files), { symlinks }),
-    createPrograms: [{
-      rootFiles: roots,
-      compilerOptions: options,
-      options: { projectReferences: references, configFileParsingDiagnostics: configErrors },
-    }],
-  });
-  try {
-    const program = snapshot.operation.createdPrograms[0];
-    const response = { id: request.id, error: "", skip: "", compiled: request.units.map(u => configNames.has(u.name)), diagnostics: [], syntactic: [], outputs: [] };
-    const syntactic = program.getSyntacticDiagnostics();
-    response.syntactic = sortAndDeduplicateDiagnostics(syntactic.map(withBundledLibs)).map(d => plain(d, texts));
-    if (!request.syntax_only) {
+  const fileSystem = createFileSystemWithLib(new Map(files), { symlinks });
+  function withProgram(use, rootFiles = roots, compilerOptions = options) {
+    const snapshot = apiFor("compile", request.cwd, request.case_sensitive).createSnapshot({
+      fileSystem,
+      createPrograms: [{
+        rootFiles,
+        compilerOptions,
+        options: { projectReferences: references, configFileParsingDiagnostics: configErrors },
+      }],
+    });
+    try { return use(snapshot.operation.createdPrograms[0]); } finally { snapshot.dispose(); }
+  }
+  const response = { id: request.id, compiled: request.units.map(u => configNames.has(u.name)), pretty: options.pretty === true };
+  if (request.syntax) {
+    // Every file is a root, so that what is parsed doesn't depend on resolving modules. `checkJs` leaves out the errors
+    // that the program, not the parser, adds for JavaScript.
+    const sources = new Set(unitsLeft.map(u => u.name).filter(n => /\.[cm]?[jt]sx?$/.test(n)));
+    response.syntactic = sources.size === 0 ? [] : withProgram(
+      program => program.getSyntacticDiagnostics().filter(d => sources.has(d.fileName)).map(plain),
+      [...sources], { ...options, allowJs: true, checkJs: true, noLib: true, noResolve: true });
+  }
+  if (request.units.some(u => u.text.includes('"contentMappers"'))) response.unsupported = "content mappers, which the binary's API doesn't take";
+  if (request.check_order === "typesfirst" || request.check_order === "editorfirst") {
+    response.unsupported = `@checkOrder: ${request.check_order}, which queries the checker in ways the binary's API can't`;
+  }
+  if (!response.unsupported && (request.errors || request.emit)) withProgram(program => {
+    if (request.errors) {
       const all = [
-        ...program.getConfigFileParsingDiagnostics(), ...program.getProgramDiagnostics(), ...syntactic,
-        ...program.getSemanticDiagnostics(), ...program.getGlobalDiagnostics(),
+        ...program.getConfigFileParsingDiagnostics(), ...program.getProgramDiagnostics(), ...program.getSyntacticDiagnostics(),
+        ...checkerDiagnostics(program, request.check_order, withProgram),
       ];
       if (options.declaration || options.composite) all.push(...program.getDeclarationDiagnostics());
       if (request.capture_suggestions) all.push(...program.getSuggestionDiagnostics());
-      response.diagnostics = sortAndDeduplicateDiagnostics(all.map(withBundledLibs)).map(d => plain(d, texts));
+      response.diagnostics = all.map(plain);
     }
     if (request.emit) {
-      for (const [name, file] of program.emitToString().outputFiles) response.outputs.push({ name, text: file.text });
+      response.outputs = [...program.emitToString().outputFiles].map(([name, file]) => ({ name, text: file.text }));
     }
-    return response;
-  } finally {
-    snapshot.dispose();
-  }
+  });
+  return response;
 }
 
 const [requestsPath, responsesPath] = process.argv.slice(2);
@@ -279,7 +287,7 @@ for (const line of fs.readFileSync(requestsPath, "utf8").split("\n")) {
   const request = JSON.parse(line);
   let response;
   try { response = run(request); } catch (e) {
-    response = { id: request.id, error: String(e?.message ?? e), skip: "", compiled: request.units.map(() => false), diagnostics: [], syntactic: [], outputs: [] };
+    response = { id: request.id, error: String(e?.message ?? e) };
     // A dead or confused compiler process must not fail the cases after this one.
     for (const api of apis.values()) try { api.close(); } catch {}
     apis.clear();

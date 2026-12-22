@@ -4,8 +4,45 @@ namespace ts.testrunner
 
 pub struct OracleFailure { reason: str }
 
+/// A diagnostic as the binary's API gives it.
+@derive(std.Json)
+pub struct OracleDiagnostic {
+    /// Absolute path, or empty for one that belongs to no file.
+    file: str
+    /// UTF-16 offsets into the file; -1 for one with no position.
+    start: i64
+    end: i64
+    code: u32
+    /// `Category`'s number: warning, error, suggestion, message.
+    category: u32
+    /// The first line of the message, with its arguments filled in.
+    text: str
+    chain: Vec<OracleDiagnostic> = []
+    related: Vec<OracleDiagnostic> = []
+}
+
+@derive(std.Json)
+pub struct EmittedFile { name: str, text: str }
+
+@derive(std.Json)
+pub struct OracleAnswer {
+    id: str
+    /// Why the binary has no answer, or empty.
+    error: str = ""
+    /// What the case needs that the binary's API doesn't offer, or empty. Only its syntax is answered then.
+    unsupported: str = ""
+    /// Why the reference's runner would skip the case, once its `tsconfig.json` is read, or empty.
+    skip: str = ""
+    /// Which units of the plan the program was asked to compile; the others were only there to be found.
+    compiled: Vec<bool> = []
+    pretty: bool = false
+    diagnostics: Vec<OracleDiagnostic> = []
+    syntactic: Vec<OracleDiagnostic> = []
+    outputs: Vec<EmittedFile> = []
+}
+
 /// Compiles every plan with the oracle, in order. `scratch` is a folder of this process's own.
-pub fn ask_oracle(plans: Vec<CompilePlan>, script: str, scratch: str) -> Vec<CompileAnswer>
+pub fn ask_oracle(plans: Vec<CompilePlan>, script: str, scratch: str) -> Vec<OracleAnswer>
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, OracleFailure }
 {
     let requests = std.bytes.Bytes.new()
@@ -21,14 +58,137 @@ pub fn ask_oracle(plans: Vec<CompilePlan>, script: str, scratch: str) -> Vec<Com
     command.stdout = .Inherit
     let done = std.sys.Process.run_status(command)?
     if done.status != .Code(0) { fail OracleFailure { reason: "the oracle script failed: ${done.stderr}" } }
-    let text = std.sys.Fs.read_text(answers_path) ?? ""
-    let answers: Vec<CompileAnswer> = []
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read(answers_path)?)
+    let answers: Vec<OracleAnswer> = []
     for line in text.lines() {
-        let answer: CompileAnswer = std.json.decode(line) ?? CompileAnswer {
-            id: "", error: "unreadable answer from the oracle script", skip: "", compiled: [], diagnostics: [], syntactic: [], outputs: [],
-        }
-        answers.push(move answer)
+        answers.push(std.json.decode<OracleAnswer>(line) ?? OracleAnswer { id: "", error: "unreadable answer from the oracle script" })
     }
     if answers.len() != plans.len() { fail OracleFailure { reason: "${answers.len()} answers to ${plans.len()} questions" } }
     answers
+}
+
+/// The files that the oracle's diagnostics point into, added as they come up.
+struct OracleFiles { list: ts.DiagFileList, ids: Map<str, ts.FileId> }
+
+fn OracleFiles.id_of(mut f: OracleFiles, name: str, plan: CompilePlan, corpus: Corpus) -> ts.FileId needs { std.sys.Fs } {
+    if f.ids.lookup(name) is .Some(id) { return id }
+    let text = ""
+    if name.starts_with("bundled:///libs/") {
+        text = ts.vfs.lib_text(name[16..name.len()]) ?? ""
+    } else if name.starts_with("/.lib/") {
+        text = corpus.read_test_lib(name[6..name.len()]) ?? ""
+    }
+    for u in plan.units { if u.name == name { text = u.text.clone() } }
+    let id = f.list.add(name.clone(), move text)
+    f.ids.insert(name.clone(), id)
+    id
+}
+
+/// The offset in bytes of the UTF-16 offset `units`.
+fn byte_offset(text: [u8], units: u64) -> u64 {
+    let ascii = std.bytes.find_non_ascii(text, 0, text.len())
+    if units <= ascii { return units }
+    let at = ascii
+    let left = units - ascii
+    while at < text.len() && left > 0 {
+        let r = ts.decode_rune(text, at)
+        left -= if r.ch >= 0x10000 { std.num.min(left, 2) } else { 1 }
+        at += r.size.to_u64()
+    }
+    // The end of a file's text is where a diagnostic about its end points.
+    at + left
+}
+
+fn OracleFiles.diagnostic(mut f: OracleFiles, d: OracleDiagnostic, plan: CompilePlan, corpus: Corpus) -> ts.Diagnostic
+    needs { std.sys.Fs } fails { OracleFailure }
+{
+    let msg = ts.Msg.from_code(d.code)
+    let args = message_arguments(msg.text(), d.text) ?? fail OracleFailure { reason: "TS${d.code} does not say '${d.text}'" }
+    let out = ts.new_compiler_diagnostic(msg, args)
+    out.category = match d.category { 0 => .Warning, 1 => .Error, 2 => .Suggestion, _ => .Message }
+    if !d.file.is_empty() {
+        out.file = f.id_of(d.file, plan, corpus)
+        let text = f.list.diag_file_text(out.file)
+        if d.start >= 0 { out.pos = byte_offset(text, d.start.to_u64()).to_u32() }
+        if d.end >= 0 { out.end = byte_offset(text, d.end.to_u64()).to_u32() }
+    } else if d.start >= 0 {
+        out.pos = d.start.to_u32()
+        out.end = d.end.to_u32()
+    }
+    for c in d.chain { out.add_message_chain(f.diagnostic(c, plan, corpus)?) }
+    for r in d.related { out.add_related_info(f.diagnostic(r, plan, corpus)?) }
+    out
+}
+
+fn OracleFiles.diagnostics(mut f: OracleFiles, all: Vec<OracleDiagnostic>, plan: CompilePlan, corpus: Corpus) -> Vec<ts.Diagnostic>
+    needs { std.sys.Fs } fails { OracleFailure }
+{
+    let out: Vec<ts.Diagnostic> = []
+    for d in all { out.push(f.diagnostic(d, plan, corpus)?) }
+    ts.sort_and_deduplicate_diagnostics(f.list, move out)
+}
+
+/// What `{0}`, `{1}`, ... stand for in `said`, or `None` when `template` can't give that text. Where several answers
+/// are possible, each argument is as short as it can be.
+pub fn message_arguments(template: str, said: str) -> Option<Vec<str>> {
+    let args: Vec<str> = []
+    if match_template(template, said, mut args) { .Some(args) } else { .None }
+}
+
+fn match_template(template: [u8], said: [u8], mut args: Vec<str>) -> bool {
+    let open: u64 = 0
+    while open < template.len() && !is_placeholder(template, open) { open += 1 }
+    if open == template.len() { return template == said }
+    if said.len() < open || said[..open] != template[..open] { return false }
+    let digits = open + 1
+    let n: u64 = 0
+    while template[digits] != '}' {
+        n = n * 10 + (template[digits] - '0').to_u64()
+        digits += 1
+    }
+    let rest: [u8] = template[digits + 1..]
+    let left: [u8] = said[open..]
+    if n < args.len() && args[n] != UNSET {
+        let known: [u8] = args[n]
+        return left.len() >= known.len() && left[..known.len()] == known && match_template(rest, left[known.len()..], mut args)
+    }
+    for end in 0..left.len() + 1 {
+        let next = args.clone()
+        while next.len() <= n { next.push(UNSET.clone()) }
+        next[n] = std.text.from_utf8_lossy(left[..end])
+        if match_template(rest, left[end..], mut next) {
+            args = next
+            return true
+        }
+    }
+    false
+}
+
+/// An argument whose placeholder hasn't come up; no message contains it.
+const UNSET: str = "\u{0}"
+
+fn is_placeholder(t: [u8], at: u64) -> bool {
+    if t[at] != '{' { return false }
+    let i = at + 1
+    while i < t.len() && t[i] >= '0' && t[i] <= '9' { i += 1 }
+    i > at + 1 && i < t.len() && t[i] == '}'
+}
+
+/// The oracle's answer in the form of the baselines.
+pub fn oracle_answer(a: OracleAnswer, plan: CompilePlan, corpus: Corpus) -> Answer needs { std.sys.Fs } {
+    if !a.error.is_empty() { return stopped_answer(.Fail, a.error) }
+    if !a.skip.is_empty() { return stopped_answer(.Skipped, a.skip) }
+    let files = OracleFiles { list: ts.DiagFileList {}, ids: Map.new() }
+    let out = Answer { note: a.unsupported.clone() }
+    try {
+        if plan.syntax {
+            let syntactic = files.diagnostics(a.syntactic, plan, corpus)?
+            out.texts.push(KindText { kind: .Syntax, text: syntax_text(files.list, syntactic) })
+        }
+        if plan.errors && a.unsupported.is_empty() {
+            let all = files.diagnostics(a.diagnostics, plan, corpus)?
+            out.texts.push(KindText { kind: .Errors, text: errors_text(files.list, plan, a.compiled, all, a.pretty) })
+        }
+        out
+    } catch { OracleFailure { reason } => stopped_answer(.Fail, reason) }
 }

@@ -27,32 +27,21 @@ pub fn result_for_all(id: str, kinds: Vec<Kind>, status: Status, note: str) -> C
     CaseResult { id: id.clone(), results, note: note.clone() }
 }
 
-/// The files in the order the errors baseline lists them: the config, then the roots, then the rest.
-fn baseline_files(plan: CompilePlan, compiled: Vec<bool>) -> Vec<PlanFile> {
-    let out: Vec<PlanFile> = []
-    if plan.config >= 0 { out.push(plan.units[plan.config.to_u64()].clone()) }
-    for pass in [true, false] {
-        for i in 0..plan.units.len() {
-            if i.to_i64() != plan.config && compiled[i] == pass { out.push(plan.units[i].clone()) }
-        }
-    }
-    out
-}
-
 /// Scores one answer.
-pub fn score(c: TestCase, plan: CompilePlan, answer: CompileAnswer, syntax: SyntaxAnswers, o: RunOptions) -> CaseResult needs { std.sys.Fs } {
-    if !answer.error.is_empty() { return result_for_all(c.id(), o.kinds, .Fail, answer.error) }
-    if !answer.skip.is_empty() { return result_for_all(c.id(), o.kinds, .Skipped, answer.skip) }
+pub fn score(c: TestCase, answer: Answer, syntax: SyntaxAnswers, o: RunOptions) -> CaseResult needs { std.sys.Fs } {
+    if answer.stopped is .Some(status) { return result_for_all(c.id(), o.kinds, status, answer.note) }
     let r = CaseResult { id: c.id(), results: [] }
     for kind in o.kinds {
-        let .Some(texts) = expected_and_actual(c, plan, answer, syntax, kind, o) else {
+        let .Some(actual) = answer.text_of(kind) else {
             r.results.push(KindResult { kind, status: .Unsupported })
+            r.note = answer.note.clone()
             continue
         }
-        let status: Status = if texts.expected == texts.actual { .Pass } else { .Fail }
-        if o.keep && status == .Fail { keep_texts(c, kind, texts, o) }
+        let expected = expected_text(c, syntax, kind, o)
+        let status: Status = if expected == actual { .Pass } else { .Fail }
+        if o.keep && status == .Fail { keep_diff(c, kind, expected, actual, o) }
         if kind is .Errors | .Syntax && status == .Fail {
-            let d = code_difference(texts.expected, texts.actual)
+            let d = code_difference(expected, actual)
             r.missing = move d.missing
             r.extra = move d.extra
         }
@@ -61,46 +50,39 @@ pub fn score(c: TestCase, plan: CompilePlan, answer: CompileAnswer, syntax: Synt
     r
 }
 
+fn expected_text(c: TestCase, syntax: SyntaxAnswers, kind: Kind, o: RunOptions) -> str needs { std.sys.Fs } {
+    match kind {
+        .Syntax => syntax.expected(c.id()),
+        .Errors => read_baseline(c.baseline_path(o.corpus, ".errors.txt")),
+        // No engine writes these yet.
+        .Types | .Symbols | .Js | .Dts | .Map | .Trace => ts.todo("expected_text"),
+    }
+}
+
 /// `--diff` reads these back, whichever process scored the case.
-fn keep_texts(c: TestCase, kind: Kind, texts: ExpectedAndActual, o: RunOptions) needs { std.sys.Fs } {
+fn keep_diff(c: TestCase, kind: Kind, expected: str, actual: str, o: RunOptions) needs { std.sys.Fs } {
     let path = diff_path(o.scratch, c.id(), kind)
     std.sys.Fs.make_dir_all(folder_of(path)) ?? ()
-    std.sys.Fs.write(path, std.bytes.of_str(unified_diff(texts.expected, texts.actual))) ?? ()
+    std.sys.Fs.write(path, std.bytes.of_str(unified_diff(expected, actual))) ?? ()
 }
 
 pub fn diff_path(scratch: str, id: str, kind: Kind) -> str { "$scratch/diff/$id.${kind.name()}.diff" }
 
-pub struct ExpectedAndActual { expected: str, actual: str }
-
-/// The two texts to compare, or `None` for a kind that isn't rendered yet.
-pub fn expected_and_actual(c: TestCase, plan: CompilePlan, answer: CompileAnswer, syntax: SyntaxAnswers, kind: Kind, o: RunOptions) -> Option<ExpectedAndActual>
-    needs { std.sys.Fs }
-{
-    match kind {
-        .Errors => .Some(ExpectedAndActual {
-            expected: read_baseline(c.baseline_path(o.corpus, ".errors.txt")),
-            actual: errors_baseline(baseline_files(plan, answer.compiled), answer.diagnostics),
-        }),
-        .Syntax => .Some(ExpectedAndActual { expected: syntax.expected(c.id()), actual: syntax_baseline(answer.syntactic) }),
-        .Types | .Symbols | .Js | .Dts | .Map | .Trace => .None,
-    }
-}
-
-/// A case with what the oracle said about it.
-pub struct OracleRun { plans: Vec<CompilePlan>, answers: Vec<CompileAnswer> }
-
-pub fn run_oracle(cases: Vec<TestCase>, o: RunOptions, scratch: str) -> OracleRun
+pub fn run_oracle(cases: Vec<TestCase>, o: RunOptions, scratch: str) -> Vec<Answer>
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, OracleFailure }
 {
     let plans: Vec<CompilePlan> = []
     for c in cases {
         let plan = plan_case(c, o.corpus.read_test(c.path)?)
         plan.emit = o.kinds.contains(Kind.Js) || o.kinds.contains(Kind.Dts) || o.kinds.contains(Kind.Map)
-        plan.syntax_only = o.kinds.len() == 1 && o.kinds[0] == .Syntax
+        plan.syntax = o.kinds.contains(Kind.Syntax)
+        plan.errors = o.kinds.contains(Kind.Errors)
         plans.push(plan)
     }
-    let answers = ask_oracle(plans, "${o.home}/oracle.mjs", scratch)?
-    OracleRun { plans, answers }
+    let said = ask_oracle(plans, "${o.home}/oracle.mjs", scratch)?
+    let out: Vec<Answer> = []
+    for i in 0..plans.len() { out.push(oracle_answer(said[i], plans[i], o.corpus)) }
+    out
 }
 
 pub fn run_oracle_batch(cases: Vec<TestCase>, o: RunOptions, scratch: str) -> Vec<CaseResult>
@@ -110,8 +92,8 @@ pub fn run_oracle_batch(cases: Vec<TestCase>, o: RunOptions, scratch: str) -> Ve
     let failure = ""
     try {
         let syntax = read_syntax_answers(o)?
-        let run = run_oracle(cases, o, scratch)?
-        for i in 0..cases.len() { out.push(score(cases[i], run.plans[i], run.answers[i], syntax, o)) }
+        let answers = run_oracle(cases, o, scratch)?
+        for i in 0..cases.len() { out.push(score(cases[i], answers[i], syntax, o)) }
     } catch {
         OracleFailure { reason } => { failure = reason },
         std.sys.IoError { path, .. } => { failure = "cannot use $path" },
@@ -120,7 +102,7 @@ pub fn run_oracle_batch(cases: Vec<TestCase>, o: RunOptions, scratch: str) -> Ve
     out
 }
 
-/// The compiler in this repository. Each piece of the answer is filled in as the compiler gets it.
-pub fn compile_with_tsb(plan: CompilePlan, o: RunOptions) -> CompileAnswer {
+/// The compiler in this repository. Each kind of text is added when the compiler can produce it.
+pub fn compile_with_tsb(plan: CompilePlan, o: RunOptions) -> Answer {
     ts.todo("compile_with_tsb")
 }
