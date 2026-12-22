@@ -1,0 +1,307 @@
+// Whole files: TypeScript, JavaScript and JSON.
+namespace ts
+
+/// What makes a file without `import` or `export` a module: containing JSX (`jsx`), or nothing at all (`force`).
+@derive(Copy)
+pub struct ExternalModuleIndicatorOptions { pub jsx: bool = false, pub force: bool = false }
+
+/// Parses a file. `script_kind` isn't `ScriptKindUnknown`; `ensure_script_kind_from_file_name` finds it. Diagnostics carry no
+/// file yet.
+pub fn parse_source_file(move file_name: str, move path: str, move text: str, script_kind: u32, module_options: ExternalModuleIndicatorOptions) -> ParsedFile {
+    assert script_kind != ScriptKindUnknown
+    let p = Parser.new(text, script_kind)
+    let is_declaration_file = is_declaration_file_name(file_name)
+    let file = SourceFile { file_name: move file_name, path: move path, text: move text, script_kind, is_declaration_file }
+    file.language_variant = p.language_variant
+    p.next_token()
+    if script_kind == ScriptKindJSON {
+        p.parse_json_text(mut file, module_options)
+    } else {
+        p.parse_source_file_worker(mut file, module_options)
+    }
+    file.line_starts = compute_ecma_line_starts(p.scanner.text)
+    file.node_hi = p.ast.kinds.len().to_u32()
+    ParsedFile { ast: move p.ast, file: move file }
+}
+
+/// `ScriptKindUnknown` when the extension says nothing.
+pub fn get_script_kind_from_file_name(file_name: str) -> u32 {
+    let name = to_file_name_lower_case(get_base_file_name(file_name))
+    if name.ends_with(EXTENSION_JS) || name.ends_with(EXTENSION_CJS) || name.ends_with(EXTENSION_MJS) { return ScriptKindJS }
+    if name.ends_with(EXTENSION_JSX) { return ScriptKindJSX }
+    if name.ends_with(EXTENSION_TS) || name.ends_with(EXTENSION_CTS) || name.ends_with(EXTENSION_MTS) { return ScriptKindTS }
+    if name.ends_with(EXTENSION_TSX) { return ScriptKindTSX }
+    if name.ends_with(EXTENSION_JSON) { return ScriptKindJSON }
+    ScriptKindUnknown
+}
+
+pub fn ensure_script_kind_from_file_name(file_name: str) -> u32 {
+    let kind = get_script_kind_from_file_name(file_name)
+    if kind == ScriptKindUnknown { ScriptKindTS } else { kind }
+}
+
+/// The entity name that `text` consists of, in its own store; nil when it's anything else.
+pub fn parse_isolated_entity_name(text: str) -> (Ast, Node) {
+    let p = Parser.new(text, ScriptKindJS)
+    p.next_token()
+    let name = p.parse_entity_name(true, false, .None)
+    let ok = p.token == .EndOfFile && p.diagnostics.len() == 0
+    (move p.ast, if ok { name } else { NIL })
+}
+
+fn Parser.parse_source_file_worker(mut p: Parser, mut file: SourceFile, module_options: ExternalModuleIndicatorOptions) {
+    if file.is_declaration_file { p.context_flags |= NodeFlagsAmbient }
+    let pos = p.node_pos()
+    let start = p.scratch.len()
+    assert start == 0
+    p.parse_list_elements(PCSourceElements, Parser.parse_toplevel_statement)
+    let end = p.node_pos()
+    let end_jsdoc = p.jsdoc_scanner_info()
+    assert p.token == .EndOfFile
+    let eof = p.parse_token_node()
+    p.with_jsdoc(eof, end_jsdoc)
+    for n in std.mem.take(mut p.reparse_list) { p.scratch.push(n) }
+    let statements = p.list_from_scratch(start, pos, end)
+    let node = p.finish_node(p.ast.new_source_file(statements, eof), pos)
+    p.finish_source_file(mut file, node, module_options)
+    if !file.is_declaration_file && file.external_module_indicator.some() && p.possible_await_spans.len() > 0 {
+        let reparsed = p.reparse_top_level_await(node)
+        p.finish_node(reparsed, pos)
+        // Reparsing can change which CommonJS constructs exist, so recompute from the final tree.
+        if p.context_flags & NodeFlagsJavaScriptFile != 0 {
+            p.common_js_module_indicator = p.ast.find_common_js_module_indicator(reparsed)
+        }
+        p.finish_source_file(mut file, reparsed, module_options)
+    }
+    p.ast.collect_external_module_references(mut file)
+    if p.is_java_script() { file.js_diagnostics = std.mem.take(mut p.js_diagnostics) }
+}
+
+/// Fills in what the parser found out about the file. Runs again when the file was parsed a second time.
+fn Parser.finish_source_file(mut p: Parser, mut file: SourceFile, node: Node, module_options: ExternalModuleIndicatorOptions) {
+    file.node = node
+    file.comment_directives = p.scanner.comment_directives().to_vec()
+    file.pragmas = get_comment_pragmas(p.scanner.text)
+    file.referenced_files.clear()
+    file.type_reference_directives.clear()
+    file.lib_reference_directives.clear()
+    p.process_pragmas_into_fields(mut file)
+    file.diagnostics = p.diagnostics.clone()
+    file.jsdoc_diagnostics = p.jsdoc_diagnostics.clone()
+    p.ast.add_flags(node, p.source_flags)
+    file.identifier_count = p.identifier_count
+    let ast = p.ast
+    file.reparsed_clones = p.reparsed_clones.clone()
+    file.reparsed_clones.sort_by { a, b => ast.pos(a).cmp(ast.pos(b)).then(ast.end(a).cmp(ast.end(b))) }
+    file.external_module_indicator = p.ast.get_external_module_indicator(file, module_options)
+    // CommonJS constructs only make a file a module when it has no ES module syntax.
+    if file.external_module_indicator.nil() || file.external_module_indicator == node {
+        if p.common_js_module_indicator.nil() && p.jsdoc_has_common_js_construct {
+            // Only reparsed JSDoc clones that survive into the tree are bound.
+            p.common_js_module_indicator = p.ast.find_common_js_module_indicator(node)
+        }
+        file.common_js_module_indicator = p.common_js_module_indicator
+    } else {
+        file.common_js_module_indicator = NIL
+    }
+    p.ast.set_external_module_indicator(node, file.external_module_indicator)
+    p.ast.set_commonjs_module_indicator(node, file.common_js_module_indicator)
+}
+
+fn Parser.parse_toplevel_statement(mut p: Parser) -> Node {
+    p.statement_has_await_identifier = false
+    // Only the source file's own statements are on the scratch stack here.
+    let i = p.scratch.len().to_u32()
+    let statement = p.parse_statement()
+    if p.statement_has_await_identifier && p.ast.node_flags(statement) & NodeFlagsAwaitContext == 0 {
+        // Reparsed nodes (e.g. JSDoc @typedef) produced while parsing this statement are inserted
+        // into the statement list before this statement, so account for them when recording the
+        // statement's index for possible_await_spans.
+        i += p.reparse_list.len().to_u32()
+        let n = p.possible_await_spans.len()
+        if n == 0 || p.possible_await_spans[n - 1] != i {
+            p.possible_await_spans.push(i)
+            p.possible_await_spans.push(i + 1)
+        } else {
+            p.possible_await_spans[n - 1] = i + 1
+        }
+    }
+    statement
+}
+
+/// The index of the first diagnostic from `from` on that starts at or after `pos`; the count when there is none.
+priv fn first_diagnostic_at(diagnostics: [Diagnostic], from: u64, pos: u32) -> u64 {
+    for i in from..diagnostics.len() {
+        if diagnostics[i].pos >= pos { return i }
+    }
+    diagnostics.len()
+}
+
+/// Parses the statements that used `await` as an identifier again, now as the keyword it is at the top level of a module.
+/// Returns a new source file node with the other statements as they are.
+fn Parser.reparse_top_level_await(mut p: Parser, node: Node) -> Node {
+    let old = p.ast.statements(node)
+    let count = p.ast.len(old)
+    let saved = std.mem.take(mut p.diagnostics)
+    let spans = std.mem.take(mut p.possible_await_spans)
+    let start = p.scratch.len()
+    let after_await_statement: u32 = 0
+    let i: u64 = 0
+    while i < spans.len() {
+        let next_await_statement = spans[i]
+        // append all non-await statements between after_await_statement and next_await_statement
+        let prev_statement = p.ast.at(old, after_await_statement)
+        let next_statement = p.ast.at(old, next_await_statement)
+        for j in after_await_statement..next_await_statement { p.scratch.push(p.ast.at(old, j)) }
+        // append all diagnostics associated with the copied range
+        let from = first_diagnostic_at(saved, 0, p.ast.pos(prev_statement))
+        let to = first_diagnostic_at(saved, from, p.ast.pos(next_statement))
+        for j in from..to { p.diagnostics.push(saved[j].clone()) }
+
+        let state = p.mark()
+        // reparse all statements between start and pos. We skip existing diagnostics for the same range and allow the parser to generate new ones.
+        p.context_flags |= NodeFlagsAwaitContext
+        p.scanner.reset_pos(p.ast.pos(next_statement))
+        p.next_token()
+
+        after_await_statement = spans[i + 1]
+        while p.token != .EndOfFile {
+            let start_pos = p.node_pos()
+            let statement = p.parse_statement()
+            p.scratch.push(statement)
+            if start_pos == p.node_pos() { p.next_token() }
+            if after_await_statement < count {
+                let last_end = p.ast.end(p.ast.at(old, after_await_statement - 1))
+                // done reparsing this section
+                if p.ast.end(statement) == last_end { break }
+                if p.ast.end(statement) > last_end {
+                    // we ate into the next statement, so we must continue reparsing the next span
+                    i += 2
+                    after_await_statement = if i < spans.len() { spans[i + 1] } else { count }
+                }
+            }
+        }
+        // Keep diagnostics from the reparse
+        state.diagnostics_len = p.diagnostics.len()
+        p.rewind(state)
+        i += 2
+    }
+    // append all statements between pos and the end of the list
+    if after_await_statement < count {
+        let prev_pos = p.ast.pos(p.ast.at(old, after_await_statement))
+        for j in after_await_statement..count { p.scratch.push(p.ast.at(old, j)) }
+        // append all diagnostics associated with the copied range
+        for j in first_diagnostic_at(saved, 0, prev_pos)..saved.len() { p.diagnostics.push(saved[j].clone()) }
+    }
+    let statements = p.list_from_scratch(start, p.ast.list_pos(old), p.ast.list_end(old))
+    p.ast.new_source_file(statements, p.ast.end_of_file_token(node))
+}
+
+// ---- JSON
+
+priv fn Parser.next_is_number_and_not_a_name(mut p: Parser) -> bool {
+    p.next_token() == .NumericLiteral && p.next_token() != .ColonToken
+}
+
+priv fn Parser.next_token_is_not_colon(mut p: Parser) -> bool { p.next_token() != .ColonToken }
+
+priv fn Parser.parse_json_value(mut p: Parser) -> Node {
+    match p.token {
+        .OpenBracketToken => p.parse_array_literal_expression(),
+        .TrueKeyword | .FalseKeyword | .NullKeyword => p.parse_token_node(),
+        .MinusToken => {
+            if p.look_ahead(Parser.next_is_number_and_not_a_name) {
+                p.parse_prefix_unary_expression()
+            } else {
+                p.parse_object_literal_expression()
+            }
+        }
+        .NumericLiteral | .StringLiteral => {
+            if p.look_ahead(Parser.next_token_is_not_colon) {
+                p.parse_literal_expression()
+            } else {
+                p.parse_object_literal_expression()
+            }
+        }
+        _ => p.parse_object_literal_expression(),
+    }
+}
+
+fn Parser.parse_json_text(mut p: Parser, mut file: SourceFile, module_options: ExternalModuleIndicatorOptions) {
+    let pos = p.node_pos()
+    let statements: NodeList = NIL_LIST
+    let eof: Node = NIL
+    if p.token == .EndOfFile {
+        statements = p.ast.new_list([], pos, p.node_pos())
+        eof = p.parse_token_node()
+    } else {
+        // Error recovery: collect multiple top-level expressions
+        let start = p.scratch.len()
+        while p.token != .EndOfFile {
+            let value = p.parse_json_value()
+            p.scratch.push(value)
+            if p.scratch.len() == start + 1 && p.token != .EndOfFile { p.parse_error_at_current_token(.Unexpected_token) }
+        }
+        let expression = p.scratch[start]
+        if p.scratch.len() == start + 1 {
+            p.scratch.truncate(start)
+        } else {
+            let elements = p.list_from_scratch(start, pos, p.node_pos())
+            expression = p.finish_node(p.ast.new_array_literal_expression(elements, false), pos)
+        }
+        let statement = p.finish_node(p.ast.new_expression_statement(expression), pos)
+        statements = p.ast.new_list([statement], pos, p.node_pos())
+        eof = p.parse_expected_token(.EndOfFile)
+    }
+    let node = p.finish_node(p.ast.new_source_file(statements, eof), pos)
+    if p.ast.len(statements) > 0 { p.validate_json_value(p.ast.expression(p.ast.at(statements, 0))) }
+    p.finish_source_file(mut file, node, module_options)
+}
+
+priv fn Parser.json_error(mut p: Parser, n: Node, msg: Msg) {
+    let pos = if p.ast.node_is_missing(n) { p.ast.pos(n) } else { skip_trivia(p.scanner.text, p.ast.pos(n)) }
+    p.diagnostics.push(new_diagnostic(THIS_FILE, pos, p.ast.end(n), msg, []))
+}
+
+priv fn Parser.is_double_quoted_string(p: Parser, n: Node) -> bool {
+    p.ast.kind(n) == .StringLiteral && p.ast.token_flags(n) & TokenFlagsSingleQuote == 0
+}
+
+fn Parser.validate_json_value(mut p: Parser, value: Node) {
+    if value.nil() { return }
+    match p.ast.kind(value) {
+        .TrueKeyword | .FalseKeyword | .NullKeyword | .NumericLiteral => return,
+        .StringLiteral => {
+            if !p.is_double_quoted_string(value) { p.json_error(value, .String_literal_with_double_quotes_expected) }
+            return
+        }
+        .PrefixUnaryExpression => {
+            if p.ast.operator(value) == .MinusToken && p.ast.kind(p.ast.operand(value)) == .NumericLiteral { return }
+        }
+        .ObjectLiteralExpression => {
+            p.validate_json_object_literal(value)
+            return
+        }
+        .ArrayLiteralExpression => {
+            let elements = p.ast.elements(value)
+            for i in 0..p.ast.len(elements) { p.validate_json_value(p.ast.at(elements, i)) }
+            return
+        }
+        _ => {}
+    }
+    p.json_error(value, .Property_value_can_only_be_string_literal_numeric_literal_true_false_null_object_literal_or_array_literal)
+}
+
+fn Parser.validate_json_object_literal(mut p: Parser, node: Node) {
+    let properties = p.ast.properties(node)
+    for i in 0..p.ast.len(properties) {
+        let element = p.ast.at(properties, i)
+        if p.ast.kind(element) != .PropertyAssignment {
+            p.json_error(element, .Property_assignment_expected)
+            continue
+        }
+        let name = p.ast.name(element)
+        if name.some() && !p.is_double_quoted_string(name) { p.json_error(name, .String_literal_with_double_quotes_expected) }
+        p.validate_json_value(p.ast.initializer(element))
+    }
+}

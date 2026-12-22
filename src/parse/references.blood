@@ -1,0 +1,204 @@
+// What makes a file a module, and the modules it refers to (internal/parser/references.go and internal/ast/parseoptions.go).
+namespace ts
+
+// ---- Module indicators
+
+/// The first node in preorder, `n` included, for which `check` holds.
+priv fn Ast.find_node(a: Ast, n: Node, check: fn(Ast, Node) -> bool) -> Node {
+    if check(a, n) { return n }
+    let it = a.child_cursor(n)
+    loop {
+        let c = a.next_child(mut it)
+        if c.nil() { return NIL }
+        let found = a.find_node(c, check)
+        if found.some() { return found }
+    }
+}
+
+pub fn Ast.get_external_module_indicator(a: Ast, file: SourceFile, options: ExternalModuleIndicatorOptions) -> Node {
+    if file.script_kind == ScriptKindJSON { return NIL }
+    let statements = a.statements(file.node)
+    for i in 0..a.len(statements) {
+        if a.is_an_external_module_indicator_node(a.at(statements, i)) { return a.at(statements, i) }
+    }
+    if a.node_flags(file.node) & NodeFlagsPossiblyContainsImportMeta != 0 {
+        let found = a.find_node(file.node, Ast.is_import_meta)
+        if found.some() { return found }
+    }
+    if file.is_declaration_file { return NIL }
+    if options.jsx {
+        let found = a.find_node(file.node, Ast.is_jsx_tag)
+        if found.some() { return found }
+    }
+    if options.force { file.node } else { NIL }
+}
+
+priv fn Ast.is_an_external_module_indicator_node(a: Ast, n: Node) -> bool {
+    match a.kind(n) {
+        .ImportDeclaration | .ExportAssignment | .ExportDeclaration => true,
+        .ImportEqualsDeclaration if a.kind(a.module_reference(n)) == .ExternalModuleReference => true,
+        _ => a.has_syntactic_modifier(n, ModifierFlagsExport),
+    }
+}
+
+priv fn Ast.is_jsx_tag(a: Ast, n: Node) -> bool {
+    a.kind(n) is .JsxOpeningElement | .JsxSelfClosingElement | .JsxFragment
+}
+
+pub fn Ast.is_common_js_module_indicator(a: Ast, n: Node) -> bool {
+    if !(a.kind(n) is .BinaryExpression | .CallExpression) { return false }
+    let kind = a.get_assignment_declaration_kind(n)
+    kind == JSDeclarationKindModuleExports || kind == JSDeclarationKindExportsProperty ||
+        kind == JSDeclarationKindObjectDefinePropertyExports || a.is_require_call(n, false)
+}
+
+pub fn Ast.find_common_js_module_indicator(a: Ast, n: Node) -> Node { a.find_node(n, Ast.is_common_js_module_indicator) }
+
+/// Notes the first node that makes a JavaScript file a CommonJS module, and returns `node`.
+pub fn Parser.check_common_js_module_indicator(mut p: Parser, node: Node) -> Node {
+    if p.is_java_script() && p.common_js_module_indicator.nil() && p.ast.node_flags(node) & NodeFlagsJavaScriptFile != 0 &&
+        p.ast.is_common_js_module_indicator(node) {
+        if p.ast.node_flags(node) & NodeFlagsJSDoc == 0 {
+            p.common_js_module_indicator = node
+        } else {
+            p.jsdoc_has_common_js_construct = true
+        }
+    }
+    node
+}
+
+// ---- Module references
+
+priv const UNPREFIXED_NODE_CORE_MODULES: [str; 54] = [
+    "assert", "assert/strict", "async_hooks", "buffer", "child_process", "cluster", "console", "constants", "crypto",
+    "dgram", "diagnostics_channel", "dns", "dns/promises", "domain", "events", "fs", "fs/promises", "http", "http2",
+    "https", "inspector", "inspector/promises", "module", "net", "os", "path", "path/posix", "path/win32",
+    "perf_hooks", "process", "punycode", "querystring", "readline", "readline/promises", "repl", "stream",
+    "stream/consumers", "stream/promises", "stream/web", "string_decoder", "sys", "timers", "timers/promises", "tls",
+    "trace_events", "tty", "url", "util", "util/types", "v8", "vm", "wasi", "worker_threads", "zlib",
+]
+
+priv const EXCLUSIVELY_PREFIXED_NODE_CORE_MODULES: [str; 5] = [
+    "node:quic", "node:sea", "node:sqlite", "node:test", "node:test/reporters",
+]
+
+priv fn contains_str(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+/// Fills in the file's imports, module augmentations and ambient module names.
+pub fn Ast.collect_external_module_references(a: Ast, mut file: SourceFile) {
+    let statements = a.statements(file.node)
+    for i in 0..a.len(statements) { a.collect_module_references(mut file, a.at(statements, i), false) }
+    let js = a.node_flags(file.node) & NodeFlagsJavaScriptFile != 0
+    if js || a.node_flags(file.node) & NodeFlagsPossiblyContainsDynamicImport != 0 {
+        a.collect_dynamic_import_or_require_calls(mut file, js)
+    }
+}
+
+priv fn Ast.collect_module_references(a: Ast, mut file: SourceFile, node: Node, in_ambient_module: bool) {
+    if a.is_any_import_or_re_export(node) {
+        let name_expr = a.get_external_module_name(node)
+        // TypeScript 1.0 spec (April 2014): 12.1.6
+        // An ExternalImportDeclaration in an AmbientExternalModuleDeclaration may reference other external modules
+        // only through top - level external module names. Relative external module names are not permitted.
+        if name_expr.nil() || a.kind(name_expr) != .StringLiteral { return }
+        let name = a.str(a.text(name_expr))
+        if name == "" || in_ambient_module && is_external_module_name_relative(name) { return }
+        file.imports.push(name_expr)
+        if file.uses_uri_style_node_core_modules != Tristate.True && !file.is_declaration_file {
+            if name.starts_with("node:") && !contains_str(EXCLUSIVELY_PREFIXED_NODE_CORE_MODULES, name) {
+                // Presence of `node:` prefix takes precedence over unprefixed node core modules
+                file.uses_uri_style_node_core_modules = .True
+            } else if file.uses_uri_style_node_core_modules == Tristate.Unknown && contains_str(UNPREFIXED_NODE_CORE_MODULES, name) {
+                // Avoid the search for every import
+                file.uses_uri_style_node_core_modules = .False
+            }
+        }
+        return
+    }
+    if !a.is_ambient_module(node) { return }
+    if !(in_ambient_module || a.has_syntactic_modifier(node, ModifierFlagsAmbient) || file.is_declaration_file) { return }
+    let name = a.str(a.text(a.name(node)))
+    // Ambient module declarations can be interpreted as augmentations for some existing external modules.
+    // This will happen in two cases:
+    // - if current file is external module then module augmentation is a ambient module declaration defined in the top level scope
+    // - if current file is not external module then module augmentation is an ambient module declaration with non-relative module name
+    //   immediately nested in top level ambient module declaration .
+    if file.external_module_indicator.some() || in_ambient_module && !is_external_module_name_relative(name) {
+        file.module_augmentations.push(a.name(node))
+    } else if !in_ambient_module {
+        file.ambient_module_names.push(name.to_owned())
+        // An AmbientExternalModuleDeclaration declares an external module.
+        // This type of declaration is permitted only in the global module.
+        // The StringLiteral must specify a top - level external module name.
+        // Relative external module names are not permitted
+        // NOTE: body of ambient module is always a module block, if it exists
+        if a.body(node).some() {
+            let statements = a.statements(a.body(node))
+            for i in 0..a.len(statements) { a.collect_module_references(mut file, a.at(statements, i), true) }
+        }
+    }
+}
+
+/// Adds the module names of `import("x")` calls and types and, in JavaScript, of `require("x")`.
+priv fn Ast.collect_dynamic_import_or_require_calls(a: Ast, mut file: SourceFile, js: bool) {
+    let i: u64 = 0
+    loop {
+        let (at, size) = find_import_or_require(file.text, i)
+        if size == 0 { return }
+        i = at + size
+        let node = a.get_node_at_position(file.node, at.to_u32(), js)
+        if js && a.is_require_call(node, true) {
+            file.imports.push(a.at(a.arguments(node), 0))
+        } else if a.is_import_call(node) && a.len(a.arguments(node)) > 0 && a.is_string_literal_like(a.at(a.arguments(node), 0)) {
+            file.imports.push(a.at(a.arguments(node), 0))
+        } else if a.is_literal_import_type_node(node) {
+            file.imports.push(a.literal(a.argument(node)))
+        }
+    }
+}
+
+/// The next `import` or `require` in the text from `start` on, and its length; a length of 0 when there is none.
+priv fn find_import_or_require(text: [u8], start: u64) -> (u64, u64) {
+    let i = start
+    while i + 6 <= text.len() {
+        let c = text[i]
+        if c == 'i' && std.bytes.eq(text[i..i + 6], "import") { return (i, 6) }
+        if c == 'r' && i + 7 <= text.len() && std.bytes.eq(text[i..i + 7], "require") { return (i, 7) }
+        i += 1
+    }
+    (0, 0)
+}
+
+/// The innermost node, tokens aside, whose range with its leading trivia holds `position`.
+pub fn Ast.get_node_at_position(a: Ast, file: Node, position: u32, include_jsdoc: bool) -> Node {
+    let current = file
+    loop {
+        let child: Node = NIL
+        if include_jsdoc {
+            let jsdoc = a.jsdoc(current)
+            for i in 0..a.len(jsdoc) {
+                if a.node_contains_position(a.at(jsdoc, i), position) {
+                    child = a.at(jsdoc, i)
+                    break
+                }
+            }
+        }
+        if child.nil() {
+            let it = a.child_cursor(current)
+            loop {
+                child = a.next_child(mut it)
+                if child.nil() || a.node_contains_position(child, position) { break }
+            }
+        }
+        if child.nil() || a.kind(child) == .MetaProperty { return current }
+        current = child
+    }
+}
+
+priv fn Ast.node_contains_position(a: Ast, n: Node, position: u32) -> bool {
+    a.kind(n).ix() >= KindFirstNode && a.pos(n) <= position &&
+        (position < a.end(n) || position == a.end(n) && a.kind(n) == .EndOfFile)
+}
