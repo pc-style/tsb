@@ -72,6 +72,16 @@ func isEnumConst(s string) bool {
 }
 
 func (g *gen) exprT(e ast.Expr, t types.Type) string {
+	if checkMode && t != nil && !isNil(e) {
+		if checkTyName(t, false) == "Value" {
+			switch cls(info.TypeOf(e)) {
+			case cStr:
+				return ".Str(" + g.atom(e) + ")"
+			case cBool:
+				return ".Bool(" + g.expr(e) + ")"
+			}
+		}
+	}
 	if t != nil && isNil(e) {
 		return zero(t)
 	}
@@ -245,6 +255,9 @@ func (g *gen) expr(e ast.Expr) string {
 		return g.call(e)
 	case *ast.IndexExpr:
 		xt := info.TypeOf(e.X)
+		if cls(xt) == cMap && g.cache(e.X) {
+			return g.cacheRead(e)
+		}
 		x := g.expr(e.X)
 		switch cls(xt) {
 		case cMap:
@@ -262,6 +275,9 @@ func (g *gen) expr(e ast.Expr) string {
 		if l, ok := g.unNodes(x); ok {
 			return fmt.Sprintf("%s.at(%s, %s)", g.at(), l, strings.Replace(g.index(e.Index), ".to_u64()", ".to_u32()", 1))
 		}
+		if pooled(xt) && g.rep(e.X, x) == "list" {
+			return fmt.Sprintf("c.at(%s, %s)", x, strings.Replace(g.index(e.Index), ".to_u64()", ".to_u32()", 1))
+		}
 		return fmt.Sprintf("%s[%s]", x, g.index(e.Index))
 	case *ast.IndexListExpr:
 		return g.expr(e.X)
@@ -272,6 +288,15 @@ func (g *gen) expr(e ast.Expr) string {
 		}
 		if e.High != nil {
 			hi = g.index(e.High)
+		}
+		if x := g.expr(e.X); pooled(info.TypeOf(e.X)) && g.rep(e.X, x) == "list" {
+			if lo == "" {
+				lo = "0"
+			}
+			if hi == "" {
+				hi = "c.len(" + x + ")"
+			}
+			return "c.slice(" + x + ", " + strings.Replace(lo, ".to_u64()", ".to_u32()", 1) + ", " + strings.Replace(hi, ".to_u64()", ".to_u32()", 1) + ")"
 		}
 		return fmt.Sprintf("%s[%s..%s]", g.expr(e.X), lo, hi)
 	case *ast.CompositeLit:
@@ -306,8 +331,11 @@ func (g *gen) ident(e *ast.Ident) string {
 		if _, ok := o.(*types.PkgName); ok {
 			return e.Name
 		}
-		if isCtxType(o.Type()) {
+		if isCtxType(o.Type()) || isChecker(o.Type()) {
 			return "c"
+		}
+		if _, ok := o.(*types.Func); ok && checkFree(o) {
+			return "Checker." + snake(e.Name)
 		}
 		if g.u64[o] {
 			return snake(e.Name) + ".to_i32()"
@@ -364,8 +392,16 @@ func (g *gen) selector(e *ast.SelectorExpr) string {
 		}
 	}
 	xt := info.TypeOf(e.X)
-	if isCtxType(info.TypeOf(e)) {
+	if isCtxType(info.TypeOf(e)) || isChecker(info.TypeOf(e)) {
 		return "c"
+	}
+	if checkMode {
+		if sel := info.Selections[e]; sel != nil && sel.Kind() == types.MethodVal && isChecker(xt) {
+			return "Checker." + snake(e.Sel.Name)
+		}
+		if s := g.checkField(e); s != "" {
+			return s
+		}
 	}
 	if isVisitorType(info.TypeOf(e)) {
 		return "." + typeIdent(strings.TrimSuffix(e.Sel.Name, "Visitor"))
@@ -383,7 +419,7 @@ func (g *gen) selector(e *ast.SelectorExpr) string {
 			return g.cx() + ".text(" + x + ")"
 		}
 		if isFile(xt) && fileFields[e.Sel.Name] {
-			return g.cx() + ".file(" + x + ")." + f
+			return fileAt(g) + ".file(" + x + ")." + f
 		}
 		return fmt.Sprintf("%s.%s(%s)", g.at(), f, x)
 	case cSym:
@@ -451,6 +487,9 @@ func (g *gen) binary(e *ast.BinaryExpr) string {
 		return quote(constant.StringVal(tv.Value))
 	}
 	op := e.Op
+	if checkMode && (op == token.EQL || op == token.NEQ) && cls(info.TypeOf(e.X)) == cStr && (g.isAtom(e.X) || g.isAtom(e.Y)) {
+		return g.atom(e.X) + " " + op.String() + " " + g.atom(e.Y)
+	}
 	if op == token.EQL || op == token.NEQ {
 		x, n := e.X, e.Y
 		if isNil(x) {
@@ -460,7 +499,12 @@ func (g *gen) binary(e *ast.BinaryExpr) string {
 			s := g.expr(x)
 			pos := op == token.EQL
 			switch cls(info.TypeOf(x)) {
-			case cNode, cList, cSym, cHandle:
+			case cLinks:
+				if pos {
+					return s + " == 0"
+				}
+				return s + " != 0"
+			case cNode, cList, cSym, cHandle, cOut:
 				if strings.Contains(s, " ") && !strings.HasSuffix(s, ")") {
 					s = "(" + s + ")"
 				}
@@ -469,6 +513,12 @@ func (g *gen) binary(e *ast.BinaryExpr) string {
 				}
 				return s + ".some()"
 			case cSlice, cMap:
+				if pooled(info.TypeOf(x)) && g.rep(x, s) == "list" {
+					if pos {
+						return s + ".nil()"
+					}
+					return s + ".some()"
+				}
 				if pos {
 					return s + ".is_empty()"
 				}
@@ -618,7 +668,14 @@ func (g *gen) composite(e *ast.CompositeLit) string {
 func (g *gen) funcLit(e *ast.FuncLit) string {
 	sub := &gen{emit: g.emit, file: g.file, pkg: g.pkg, comments: g.comments, ind: g.ind + 1, fn: g.fn, sig: info.TypeOf(e).(*types.Signature), u64: g.u64, tmp: g.tmp, recv: g.recv}
 	var ps []string
+	if checkMode {
+		sub.vecs, sub.atoms = g.vecs, g.atoms
+		ps = append(ps, "mut c")
+	}
 	for _, f := range e.Type.Params.List {
+		if isChecker(info.TypeOf(f.Type)) {
+			continue
+		}
 		for _, n := range f.Names {
 			ps = append(ps, snake(n.Name))
 		}
@@ -648,7 +705,7 @@ func (g *gen) args(c *ast.CallExpr) []string {
 	var out []string
 	var variadic []string
 	for i, a := range c.Args {
-		if isCtxType(info.TypeOf(a)) {
+		if isCtxType(info.TypeOf(a)) || isChecker(info.TypeOf(a)) {
 			continue
 		}
 		var t types.Type
@@ -668,6 +725,24 @@ func (g *gen) args(c *ast.CallExpr) []string {
 		if t != nil && cls(t) == cKind {
 			x = shortKind(x)
 		}
+		if checkMode && t != nil {
+			switch {
+			case pooled(t) && pkgShort(calleeObj(c.Fun)) == "checker":
+				x = g.asList(a)
+			case v && checkTyName(t, false) == "Value":
+				if cls(info.TypeOf(a)) == cStr {
+					x = g.text(a)
+				} else {
+					x = "\"${" + g.expr(a) + "}\""
+				}
+			case cls(t) == cStr && sig != nil && i < sig.Params().Len():
+				if atomName(sig.Params().At(i).Name(), false) || pkgShort(calleeObj(c.Fun)) == "ast" {
+					x = g.atom(a)
+				} else {
+					x = g.text(a)
+				}
+			}
+		}
 		if v {
 			variadic = append(variadic, x)
 		} else {
@@ -683,6 +758,9 @@ func (g *gen) args(c *ast.CallExpr) []string {
 var sliceMethods = map[string]string{"Statements": "", "Arguments": "", "Elements": "", "Members": "", "ModifierNodes": "modifiers", "Parameters": "", "TypeParameters": "", "TypeArguments": "", "Properties": "", "Children": ""}
 
 func (g *gen) call(c *ast.CallExpr) string {
+	if s := g.checkCall(c); s != "" {
+		return s
+	}
 	fun := ast.Unparen(c.Fun)
 	// conversion
 	if tv, ok := info.Types[c.Fun]; ok && tv.IsType() {
@@ -719,6 +797,12 @@ func (g *gen) call(c *ast.CallExpr) string {
 			return g.builtin(id.Name, c)
 		}
 		as := g.args(c)
+		if checkFree(o) {
+			return "c." + snake(id.Name) + "(" + strings.Join(as, ", ") + ")"
+		}
+		if o != nil && cls(o.Type()) == cFunc && checkMode {
+			as = append([]string{"mut c"}, as...)
+		}
 		if astMethod(o) {
 			return g.at() + "." + snake(id.Name) + "(" + strings.Join(as, ", ") + ")"
 		}
@@ -786,7 +870,7 @@ func (g *gen) call(c *ast.CallExpr) string {
 			return g.cx() + "." + snake(name) + "(" + x + ")"
 		}
 		if isFile(xt) && name != "Pos" {
-			return g.cx() + ".file(" + x + ")." + snake(name) + "(" + strings.Join(as, ", ") + ")"
+			return fileAt(g) + ".file(" + x + ")." + snake(name) + "(" + strings.Join(as, ", ") + ")"
 		}
 		if strings.HasSuffix(name, "List") && len(c.Args) == 0 {
 			return g.at() + "." + rawSnake(strings.TrimSuffix(name, "List")) + "s(" + x + ")"
@@ -809,6 +893,9 @@ func (g *gen) call(c *ast.CallExpr) string {
 	}
 	if fi := fns[o]; fi != nil {
 		as = g.withCtx(fi, as)
+	}
+	if checkMode && !isChecker(xt) && fns[o] != nil {
+		as = append([]string{"mut c"}, as...)
 	}
 	return x + "." + snake(name) + "(" + strings.Join(as, ", ") + ")"
 }
@@ -848,6 +935,9 @@ func (g *gen) builtin(name string, c *ast.CallExpr) string {
 		x := g.expr(c.Args[0])
 		if l, ok := g.unNodes(x); ok {
 			return g.at() + ".len(" + l + ").to_i32()"
+		}
+		if t := info.TypeOf(c.Args[0]); pooled(t) && g.rep(c.Args[0], x) == "list" {
+			return "c.len(" + x + ").to_i32()"
 		}
 		return x + ".len().to_i32()"
 	case "panic":
@@ -984,4 +1074,12 @@ func camel(s string) string {
 		}
 	}
 	return out
+}
+
+// fileAt is what knows the files of nodes: the checker, not its store.
+func fileAt(g *gen) string {
+	if checkMode {
+		return "c"
+	}
+	return g.cx()
 }

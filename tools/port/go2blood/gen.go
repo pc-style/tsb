@@ -64,6 +64,9 @@ type gen struct {
 	posts    []ast.Stmt // post statements of enclosing for loops (nil entries for loops without one)
 	inSwitch int
 	tmp      int
+	vecs     map[types.Object]bool // locals built up as Vec
+	atoms    map[types.Object]bool // strings that are atoms
+	header   bool                  // only the signature line
 }
 
 func (g *gen) w(f string, a ...any) {
@@ -201,12 +204,26 @@ func (g *gen) funcDecl(d *ast.FuncDecl) {
 	g.u64 = map[types.Object]bool{}
 	g.posts = nil
 	g.recv = nil
-	g.comment(d, true)
+	g.scan(d)
+	if !g.header {
+		g.comment(d, true)
+	}
 	var ps []string
 	name := snake(d.Name.Name)
 	ctxDone := false
 	if astMethod(o) {
 		name = "Ast." + name
+	}
+	if checkFree(o) {
+		name = "Checker." + name
+		m := ""
+		for i := 0; i < g.sig.Params().Len(); i++ {
+			if t := g.sig.Params().At(i).Type(); isChecker(t) || cls(t) == cFunc {
+				m = "mut "
+			}
+		}
+		ps = append(ps, m+"c: Checker")
+		ctxDone = true
 	}
 	if d.Recv != nil && len(d.Recv.List) > 0 {
 		rt := info.TypeOf(d.Recv.List[0].Type)
@@ -235,6 +252,10 @@ func (g *gen) funcDecl(d *ast.FuncDecl) {
 			}
 			ps = append(ps, m+rn+": "+tn)
 			ctxDone = astOwners[tn]
+			if checkMode && !ctxDone {
+				ps = append(ps, "mut c: Checker")
+				ctxDone = true
+			}
 		}
 	}
 	if !ctxDone && g.recv != nil && astOwners[recvTypeName(g.recv.Type())] {
@@ -253,7 +274,7 @@ func (g *gen) funcDecl(d *ast.FuncDecl) {
 	}
 	for _, f := range d.Type.Params.List {
 		t := info.TypeOf(f.Type)
-		if isCtxType(t) {
+		if isCtxType(t) || isChecker(t) {
 			continue
 		}
 		ty := tyName(t, true)
@@ -264,10 +285,16 @@ func (g *gen) funcDecl(d *ast.FuncDecl) {
 			ty = tyName(info.Defs[f.Names[0]].Type(), true)
 		}
 		for _, n := range f.Names {
+			if cls(t) == cStr && atomName(n.Name, false) {
+				ty = "Atom"
+			}
 			ps = append(ps, snake(n.Name)+": "+ty)
 		}
 	}
 	ret := g.results(g.sig)
+	if ret == " -> str" && atomName(d.Name.Name, true) {
+		ret = " -> Atom"
+	}
 	tps := ""
 	if d.Type.TypeParams != nil {
 		var xs []string
@@ -283,6 +310,9 @@ func (g *gen) funcDecl(d *ast.FuncDecl) {
 		return
 	}
 	g.w("pub fn %s%s(%s)%s {", name, tps, strings.Join(ps, ", "), ret)
+	if g.header {
+		return
+	}
 	g.ind++
 	if d.Type.Results != nil {
 		for _, f := range d.Type.Results.List {
@@ -387,6 +417,11 @@ func (g *gen) retExprs(rs []ast.Expr) string {
 			t = g.sig.Results().At(i).Type()
 		}
 		x := g.exprT(r, t)
+		if t != nil && pooled(t) {
+			x = g.asList(r)
+		} else if checkMode && t != nil && cls(t) == cStr && g.fn != nil && len(rs) == 1 && atomName(g.fn.decl.Name.Name, true) {
+			x = g.atom(r)
+		}
 		if t != nil && cls(t) == cPtr && !isNil(r) {
 			if _, ok := ast.Unparen(r).(*ast.UnaryExpr); ok {
 				x = ".Some(" + x + ")"
@@ -442,10 +477,20 @@ func (g *gen) stmt(s ast.Stmt, tail bool) {
 			for i, n := range vs.Names {
 				t := info.Defs[n].Type()
 				v := zero(t)
+				ty := tyName(t, false)
 				if i < len(vs.Values) {
 					v = g.exprT(vs.Values[i], t)
 				}
-				ty := tyName(t, false)
+				if pooled(t) && g.vecs[info.Defs[n]] {
+					ty = "Vec<" + strings.TrimPrefix(ty, "List<")
+					v = "[]"
+					if i < len(vs.Values) {
+						v = g.asVec(vs.Values[i])
+					}
+				}
+				if g.atoms[info.Defs[n]] {
+					ty, v = "Atom", "Atom { i: 0 }"
+				}
 				if cls(t) == cPtr {
 					ty = "Option<" + ty + ">"
 				}
@@ -534,6 +579,9 @@ func (g *gen) assign(s *ast.AssignStmt) {
 			g.w("let _ = %s", g.expr(r))
 			return
 		}
+		if g.checkAssign(l, s.Tok, r) {
+			return
+		}
 		if base, f, list, ok := g.nodeField(l); ok {
 			get, set := g.at()+"."+f, g.at()+".set_"+f
 			switch {
@@ -561,7 +609,13 @@ func (g *gen) assign(s *ast.AssignStmt) {
 		if c, ok := ast.Unparen(r).(*ast.CallExpr); ok {
 			if id, ok := c.Fun.(*ast.Ident); ok && id.Name == "append" && info.Uses[id].Pkg() == nil {
 				ls := g.expr(l)
-				if s.Tok == token.DEFINE || g.expr(c.Args[0]) != ls {
+				if checkMode && pooled(lt) && g.expr(c.Args[0]) != ls {
+					kw := ""
+					if s.Tok == token.DEFINE {
+						kw = "let "
+					}
+					g.w("%s%s = %s", kw, ls, g.asVec(c.Args[0]))
+				} else if s.Tok == token.DEFINE || g.expr(c.Args[0]) != ls {
 					if s.Tok == token.DEFINE {
 						g.w("let %s = %s", ls, g.owned(c.Args[0]))
 					} else {
@@ -591,7 +645,22 @@ func (g *gen) assign(s *ast.AssignStmt) {
 					ann = ": str"
 				}
 			}
-			g.w("let %s%s = %s", snake(l.(*ast.Ident).Name), ann, g.exprT(r, lt))
+			v := g.exprT(r, lt)
+			if checkMode {
+				o := info.Defs[l.(*ast.Ident)]
+				if g.atoms[o] {
+					ann, v = "", g.atom(r)
+				}
+				if pooled(lt) && g.vecs[o] {
+					v = g.asVec(r)
+					if v == "[]" {
+						ann = ": Vec<" + strings.TrimPrefix(tyName(lt, false), "List<")
+					}
+				} else if pooled(lt) {
+					v = g.asList(r)
+				}
+			}
+			g.w("let %s%s = %s", snake(l.(*ast.Ident).Name), ann, v)
 		case token.AND_NOT_ASSIGN:
 			g.w("%s &= ~%s", g.lhs(l), g.paren(r))
 		default:
@@ -609,7 +678,19 @@ func (g *gen) assign(s *ast.AssignStmt) {
 				g.w("%s.insert(%s, %s)", g.expr(ix.X), g.expr(ix.Index), g.exprT(r, lt))
 				return
 			}
-			g.w("%s %s %s", g.lhs(l), s.Tok, g.exprT(r, lt))
+			v := g.exprT(r, lt)
+			if checkMode && s.Tok == token.ASSIGN {
+				if pooled(lt) {
+					if g.rep(l, "") == "vec" {
+						v = g.asVec(r)
+					} else {
+						v = g.asList(r)
+					}
+				} else if g.isAtom(l) {
+					v = g.atom(r)
+				}
+			}
+			g.w("%s %s %s", g.lhs(l), s.Tok, v)
 		}
 		return
 	}
@@ -702,6 +783,18 @@ func (g *gen) ifStmt(s *ast.IfStmt, tail bool, prefix string) {
 				}
 				m, k := g.expr(ix.X), g.expr(ix.Index)
 				rest := g.expr(s.Cond)
+				if g.cache(ix.X) && prefix == "" {
+					got := m + ".get(" + g.key(ix.Index) + ")"
+					if v != "_" {
+						g.w("let %s = %s", v, g.cacheRead(ix))
+						got = v + ".i"
+						if c := cls(types.Unalias(info.TypeOf(ix.X)).Underlying().(*types.Map).Elem()); c != cNode && c != cSym && c != cHandle && c != cSlice {
+							got = v
+						}
+					}
+					cond = regexp.MustCompile("\\b"+okn+"\\b").ReplaceAllString(rest, got+" != 0")
+					cond = strings.ReplaceAll(cond, "!"+got+" != 0", got+" == 0")
+				} else
 				if rest == okn {
 					cond = fmt.Sprintf("%s.get_view(%s) is .Some(%s)", m, k, v)
 				} else if rest == "!"+okn {
@@ -989,6 +1082,24 @@ func (g *gen) rangeStmt(s *ast.RangeStmt) {
 			}
 			break
 		}
+		if pooled(xt) && g.rep(s.X, x) == "list" {
+			g.tmp++
+			t := x
+			if !regexp.MustCompile(`^\w+$`).MatchString(x) {
+				t = fmt.Sprintf("list%d", g.tmp)
+				g.w("let %s = %s", t, x)
+			}
+			if k == "" {
+				k = fmt.Sprintf("i%d", g.tmp)
+			} else if id, ok := s.Key.(*ast.Ident); ok && info.Defs[id] != nil {
+				g.u64[info.Defs[id]] = true
+			}
+			g.w("for %s in 0..c.len(%s) {", k, t)
+			if v != "" {
+				g.w("    let %s = c.at(%s, %s)", v, t, k)
+			}
+			break
+		}
 		if k == "" {
 			if v == "" {
 				v = "_"
@@ -1038,4 +1149,25 @@ func dropBreak(cc *ast.CaseClause) {
 // astMethod says whether a function of the reference's ast package becomes a method of `Ast`.
 func astMethod(o types.Object) bool {
 	return pkgShort(o) == "ast" && recvName(o) == "" && (cls(sigParam(o, 0)) == cNode || cls(sigParam(o, 0)) == cList || cls(sigParam(o, 0)) == cSym)
+}
+
+// stubOf is the stub for one function of the checker, if other files may call it.
+func (g *gen) stubOf(d *ast.FuncDecl, file string) stub {
+	o := info.Defs[d.Name]
+	sig := o.Type().(*types.Signature)
+	if d.Type.TypeParams != nil || d.Name.Name == "_" || d.Name.Name == "init" {
+		return stub{}
+	}
+	if r := sig.Recv(); r != nil && !isChecker(r.Type()) {
+		return stub{}
+	}
+	line := signatureLine(g, d)
+	if strings.Contains(line, "TODO") {
+		return stub{}
+	}
+	name := regexp.MustCompile(`fn (Checker\.\w+)`).FindStringSubmatch(line)
+	if name == nil {
+		return stub{}
+	}
+	return stub{name[1], line, file}
 }

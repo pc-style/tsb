@@ -7,6 +7,7 @@ for try in 1 2 3 4 5 6; do
   git fetch -q origin main || { tools/swarm/auth.sh; git fetch -q origin main; }
   git rebase -q --autostash origin/main
   if [ "${SKIP_CHECK:-0}" != 1 ]; then
+    tools/port/stubs.sh >/tmp/land-stubs.log 2>&1 || { echo "stubs.sh failed"; cat /tmp/land-stubs.log; exit 1; }
     if ! blood check >/tmp/land-check.log 2>&1; then
       echo "blood check failed on the rebased tree; not landed. First errors:"; head -60 /tmp/land-check.log; exit 1
     fi

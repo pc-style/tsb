@@ -11,5 +11,5 @@ export GOPATH="$HOME/gopath" PATH="$HOME/go/bin:$PATH"
 command -v go >/dev/null || curl -fsSL https://go.dev/dl/go1.27.5.linux-amd64.tar.gz | tar -C "$HOME" -xz
 (cd "$here/go2blood" && go build -o /tmp/go2blood .)
 out=$1; shift
-/tmp/go2blood -dir "$HOME/ref/ts/tsc" -out "$out" "$@"
+/tmp/go2blood -root "$here/../.." -dir "$HOME/ref/ts/tsc" -out "$out" "$@"
 wc -l "$out"/*.blood | tail -1

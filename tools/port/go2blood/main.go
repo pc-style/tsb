@@ -99,6 +99,8 @@ const (
 	cPtr
 	cSym
 	cHandle
+	cLinks
+	cOut
 )
 
 func pkgOf(t types.Type) (string, string) {
@@ -157,6 +159,17 @@ func cls(t types.Type) class {
 	switch u := t.(type) {
 	case *types.Pointer:
 		e := types.Unalias(u.Elem())
+		if checkMode {
+			if isDiagOut(t) {
+				return cOut
+			}
+			if linkOf(t) != "" {
+				return cLinks
+			}
+			if isRelation(t) {
+				return cOther
+			}
+		}
 		if isNodeStruct(e) {
 			return cNode
 		}
@@ -206,6 +219,9 @@ func cls(t types.Type) class {
 
 func tyName(t types.Type, param bool) string {
 	t = types.Unalias(t)
+	if s := checkTyName(t, param); s != "" {
+		return s
+	}
 	if tp, ok := t.(*types.Tuple); ok {
 		var xs []string
 		for i := 0; i < tp.Len(); i++ {
@@ -333,7 +349,19 @@ func copyType(t types.Type) bool {
 }
 
 func zero(t types.Type) string {
+	if pooled(t) {
+		return "List { i: 0 }"
+	}
+	if s := checkTyName(t, false); s == "Msg" {
+		return ".None"
+	} else if s == "Value" {
+		return ".None"
+	}
 	switch cls(t) {
+	case cLinks:
+		return "0"
+	case cOut:
+		return "NO_OUT"
 	case cNode:
 		return "NIL"
 	case cList:
@@ -517,6 +545,8 @@ func analyze(pkgs []*packages.Package) {
 }
 
 func main() {
+	root := flag.String("root", "", "tsb checkout, for the checker's model")
+	stubsOnly := flag.Bool("stubs", false, "write src/check/stubs_gen.blood and no drafts")
 	dir := flag.String("dir", "", "reference module dir")
 	out := flag.String("out", "", "output dir")
 	flag.Parse()
@@ -544,6 +574,8 @@ func main() {
 		}
 	}
 	analyze(pkgs)
+	setupCheck(*root)
+	var stubs []stub
 	os.MkdirAll(*out, 0o755)
 	for _, p := range pkgs {
 		info = p.TypesInfo
@@ -556,6 +588,17 @@ func main() {
 			}
 			g := &gen{file: f, pkg: short, emit: short == "printer" || strings.HasPrefix(short, "transformers")}
 			emitMode = g.emit
+			checkMode = short == "checker"
+			if *stubsOnly {
+				for _, d := range f.Decls {
+					if fd, ok := d.(*ast.FuncDecl); ok && !strings.HasSuffix(base, "_test.go") {
+						if s := g.stubOf(fd, base); s.name != "" {
+							stubs = append(stubs, s)
+						}
+					}
+				}
+				continue
+			}
 			g.comments = ast.NewCommentMap(fset, f, f.Comments)
 			text := g.genFile()
 			name := strings.ReplaceAll(short, "/", "_") + "_" + strings.TrimSuffix(base, ".go") + ".blood"
@@ -563,6 +606,9 @@ func main() {
 				panic(err)
 			}
 		}
+	}
+	if *stubsOnly {
+		writeStubs(*root, stubs)
 	}
 	_ = strconv.Itoa
 	_ = constant.MakeBool
