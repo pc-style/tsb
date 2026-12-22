@@ -1,0 +1,243 @@
+// Files in memory, for tests: internal/vfs/vfstest and internal/vfs/iovfs.
+namespace ts.vfs
+
+/// A file tree in memory. Build one with `add` and `add_symlink`, then provide `Fs.Memory(move files)`.
+pub struct MemoryFiles {
+    priv case_sensitive: bool
+    /// Every file, directory and link, by canonical path. The root is always there and has no entry.
+    priv nodes: Map<str, Node> = Map.new()
+    /// Where each link leads, by canonical path, both ends canonical.
+    priv symlinks: Map<str, str> = Map.new()
+    /// Every change gets a later time than the one before it.
+    priv clock: i64 = 0
+}
+
+priv struct Node {
+    /// The path as it was first written, which is what `realpath` answers.
+    path: str
+    kind: std.sys.FileKind
+    /// A file's bytes, or the path a link leads to.
+    data: Vec<u8> = []
+    modified: std.time.Timestamp
+}
+
+/// The machine's files stay out of reach: everything the compiler reads and writes is in `files`.
+pub layer Fs.Memory(move files: MemoryFiles): Fs {
+    let state: Shared<Mutex<MemoryFiles>> = Shared.new_mutex(move files);
+
+    fn use_case_sensitive_file_names() -> bool { Shared.with_mutex(state) { mut m => m.case_sensitive } }
+    fn file_exists(path: str) -> bool {
+        if is_bundled(path) { return bundled_file(path).is_some() }
+        Shared.with_mutex(state, { mut m => m.stat(path) }) is .Some(st) && !st.is_dir
+    }
+    fn directory_exists(path: str) -> bool {
+        if is_bundled(path) { return bundled_directory(path) }
+        Shared.with_mutex(state, { mut m => m.stat(path) }) is .Some(st) && st.is_dir
+    }
+    fn read_file(path: str) -> Option<str> {
+        if is_bundled(path) { return bundled_file(path) }
+        let .Some(bytes) = Shared.with_mutex(state, { mut m => m.read(path) }) else { return .None }
+        .Some(decode_bytes(std.bytes.Bytes.from_vec(move bytes)))
+    }
+    fn get_accessible_entries(path: str) -> Entries {
+        if is_bundled(path) { return bundled_entries(path) }
+        Shared.with_mutex(state) { mut m => m.list(path) }
+    }
+    fn stat(path: str) -> Option<FileInfo> {
+        if is_bundled(path) { return bundled_stat(path) }
+        Shared.with_mutex(state) { mut m => m.stat(path) }
+    }
+    fn realpath(path: str) -> str {
+        if is_bundled(path) { return path.clone() }
+        Shared.with_mutex(state) { mut m => m.realpath(path) }
+    }
+    fn write_file(path: str, data: [u8]) fails { Error } {
+        if is_bundled(path) { fail bundled_write("open", path) }
+        Shared.with_mutex(state) { mut m => m.write(path, data, false)? }
+    }
+    fn append_file(path: str, data: [u8]) fails { Error } {
+        if is_bundled(path) { fail bundled_write("open", path) }
+        Shared.with_mutex(state) { mut m => m.write(path, data, true)? }
+    }
+    fn remove(path: str) fails { Error } {
+        if is_bundled(path) { fail bundled_write("remove", path) }
+        Shared.with_mutex(state) { mut m => m.remove(path) }
+    }
+    fn chtimes(path: str, modified: std.time.Timestamp) fails { Error } {
+        if is_bundled(path) { fail bundled_write("chtimes", path) }
+        Shared.with_mutex(state) { mut m => m.chtimes(path, modified)? }
+    }
+}
+
+pub fn MemoryFiles.new(case_sensitive: bool) -> MemoryFiles { MemoryFiles { case_sensitive } }
+
+/// Adds the file `path`, a normalized absolute path, and every directory above it. Fails when a file is in the way.
+pub fn MemoryFiles.add(mut m: MemoryFiles, path: str, data: [u8]) fails { Error } {
+    m.make_dirs(parent_of(path))?
+    m.write(path, data, false)?
+}
+
+/// Adds an empty directory, and every directory above it.
+pub fn MemoryFiles.add_directory(mut m: MemoryFiles, path: str) fails { Error } { m.make_dirs(path)? }
+
+/// Adds a link at `path` that leads to `target`, a normalized absolute path that need not exist.
+pub fn MemoryFiles.add_symlink(mut m: MemoryFiles, path: str, target: str) fails { Error } {
+    m.make_dirs(parent_of(path))?
+    let canonical = m.canonical(path)
+    m.symlinks.insert(canonical.clone(), m.canonical(target))
+    m.set_node(path, canonical, .Symlink, std.bytes.of_str(target))
+}
+
+priv fn MemoryFiles.canonical(m: MemoryFiles, path: str) -> str {
+    let trimmed: view str = path[..trimmed_len(path)]
+    if m.case_sensitive { trimmed.to_owned() } else { std.text.lower(trimmed) }
+}
+
+priv fn MemoryFiles.set_node(mut m: MemoryFiles, path: str, move canonical: str, kind: std.sys.FileKind, move data: Vec<u8>) {
+    m.clock += 1
+    let modified = std.time.Timestamp { ns: m.clock * 1_000_000 }
+    m.nodes.insert(canonical, Node { path: without_trailing_slashes(path), kind, data, modified })
+}
+
+/// Where `canonical` leads once every link in it is followed. There may be nothing there. `getFollowingSymlinksWorker`.
+priv fn MemoryFiles.follow(m: MemoryFiles, move canonical: str) -> str {
+    // A cycle of links never reaches a file; the reference recurses forever on one.
+    for _ in 0..MAX_LINKS {
+        if m.nodes.get_view(canonical) is .Some(node) && node.kind != .Symlink { return canonical }
+        let .Some(next) = m.follow_one(canonical) else { return canonical }
+        canonical = next
+    }
+    canonical
+}
+
+priv const MAX_LINKS: u64 = 40
+
+/// Follows the link at `canonical` or at a directory above it.
+priv fn MemoryFiles.follow_one(m: MemoryFiles, canonical: str) -> Option<str> {
+    if m.symlinks.is_empty() { return .None }
+    let end = canonical.len()
+    while end > 0 {
+        if m.symlinks.get_view(canonical[..end]) is .Some(target) {
+            let next = if target == "/" && end < canonical.len() { "" } else { target.to_owned() }
+            next.push(canonical[end..])
+            return .Some(next)
+        }
+        end = std.text.rfind(canonical[..end], "/") ?? 0
+    }
+    .None
+}
+
+/// The directory `/` and a drive such as `c:` have no parent.
+priv fn is_root(canonical: str) -> bool { canonical == "/" || canonical == "" }
+
+priv fn MemoryFiles.stat(m: MemoryFiles, path: str) -> Option<FileInfo> {
+    let canonical = m.follow(m.canonical(path))
+    if is_root(canonical) { return .Some(FileInfo { is_dir: true, size: 0, modified: std.time.Timestamp { ns: 0 } }) }
+    let .Some(node) = m.nodes.get_view(canonical) else { return .None }
+    if node.kind == .Symlink { return .None }
+    .Some(FileInfo { is_dir: node.kind == .Dir, size: node.data.len(), modified: node.modified })
+}
+
+priv fn MemoryFiles.read(m: MemoryFiles, path: str) -> Option<Vec<u8>> {
+    let .Some(node) = m.nodes.get_view(m.follow(m.canonical(path))) else { return .None }
+    if node.kind == .File { .Some(node.data.clone()) } else { .None }
+}
+
+priv fn MemoryFiles.realpath(m: MemoryFiles, path: str) -> str {
+    let .Some(node) = m.nodes.get_view(m.follow(m.canonical(path))) else { return path.clone() }
+    if node.kind == .Symlink { path.clone() } else { node.path.clone() }
+}
+
+priv fn MemoryFiles.list(m: MemoryFiles, path: str) -> Entries {
+    let prefix = m.follow(m.canonical(path))
+    if !prefix.ends_with("/") { prefix.push("/") }
+    let out = Entries {}
+    m.nodes.for_each { canonical, node =>
+        if canonical.len() > prefix.len() && canonical.starts_with(prefix) && !has_slash(canonical[prefix.len()..]) {
+            let name: view str = node.path[(std.text.rfind(node.path, "/") ?? 0) + 1..]
+            // A link to nothing is left out, as `stat` leaves it out.
+            if m.stat(canonical) is .Some(st) {
+                if st.is_dir { out.directories.push(name.to_owned()) } else { out.files.push(name.to_owned()) }
+                if node.kind == .Symlink { out.symlinks.push(name.to_owned()) }
+            }
+        }
+    }
+    out.files.sort()
+    out.directories.sort()
+    out.symlinks.sort()
+    out
+}
+
+priv fn has_slash(s: str) -> bool { s.contains("/") }
+
+priv fn MemoryFiles.make_dirs(mut m: MemoryFiles, path: str) fails { Error } {
+    let missing: Vec<str> = []
+    let at = without_trailing_slashes(path)
+    while !is_root(m.canonical(at)) {
+        if m.stat(at) is .Some(st) {
+            if !st.is_dir { fail Error { message: "mkdir $at: not a directory" } }
+            break
+        }
+        missing.push(at.clone())
+        at = parent_of(at)
+    }
+    // The nearest directory that exists may be behind a link, so the new ones go where it really is.
+    let real = m.realpath(at)
+    missing.reverse()
+    for dir in missing {
+        let name: view str = dir[(std.text.rfind(dir, "/") ?? 0)..]
+        real = if real == "/" || real == "" { dir.clone() } else { "$real$name" }
+        m.set_node(real, m.canonical(real), .Dir, [])
+    }
+}
+
+/// Replaces the file at `path`, or adds to its end. Its directory must exist.
+priv fn MemoryFiles.write(mut m: MemoryFiles, path: str, data: [u8], append: bool) fails { Error } {
+    m.make_dirs(parent_of(path))?
+    let canonical = m.follow(m.canonical(path))
+    let real = m.realpath(parent_of(path))
+    let bytes = std.bytes.Bytes.new()
+    if m.nodes.get_view(canonical) is .Some(node) {
+        if node.kind == .Dir { fail Error { message: "open $path: is a directory" } }
+        if append { bytes.push_bytes(node.data) }
+        real = node.path.clone()
+    } else {
+        if !real.ends_with("/") { real.push("/") }
+        real.push(path[(std.text.rfind(path, "/") ?? 0) + 1..])
+    }
+    bytes.push_bytes(data)
+    m.set_node(real, canonical, .File, bytes.into_vec())
+}
+
+priv fn MemoryFiles.remove(mut m: MemoryFiles, path: str) {
+    let canonical = m.canonical(path)
+    let under = "$canonical/"
+    m.nodes.retain { p, _ => p != canonical && !p.starts_with(under) }
+    m.symlinks.retain { p, _ => p != canonical && !p.starts_with(under) }
+}
+
+priv fn MemoryFiles.chtimes(mut m: MemoryFiles, path: str, modified: std.time.Timestamp) fails { Error } {
+    let .Some(at) = m.nodes.index_of_opt(m.canonical(path)) else { fail Error { message: "chtimes $path: no such file or directory" } }
+    m.nodes.with_value_mut(at) { mut node => node.modified = modified }
+}
+
+priv fn without_trailing_slashes(path: str) -> str from {} {
+    let kept: view str = path[..trimmed_len(path)]
+    kept.to_owned()
+}
+
+/// The length of `path` without trailing slashes; `/` keeps its own.
+priv fn trimmed_len(path: str) -> u64 {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    end
+}
+
+/// The directory that holds `path`: `/` for `/a`, `c:` for `c:/a`, and nothing for `/` and `c:`.
+priv fn parent_of(path: str) -> str from {} {
+    let end = trimmed_len(path)
+    let slash = std.text.rfind(path[..end], "/") ?? return ""
+    if slash == 0 { return if end > 1 { "/" } else { "" } }
+    let parent: view str = path[..slash]
+    parent.to_owned()
+}
