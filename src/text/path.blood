@@ -1,0 +1,636 @@
+// Paths: internal/tspath. A path is a plain `str` with `/` between its parts.
+//
+// The reference gives rooted, normalized paths their own types. Here they are `str` too: where a function says "rooted",
+// it takes an absolute path without `.`, `..`, doubled or trailing separators, as `to_rooted_path` returns. Functions
+// that take a `case_sensitive` flag want the file system's.
+namespace ts
+
+// ---- Tests ----
+
+pub fn is_any_directory_separator(b: u8) -> bool { b == '/' || b == '\\' }
+
+pub fn is_url(path: str) -> bool { get_encoded_root_length(path) < 0 }
+
+/// Whether `path` starts with `/` or a DOS drive.
+pub fn is_rooted_disk_path(path: str) -> bool { get_encoded_root_length(path) > 0 }
+
+/// Whether `path` names a file that isn't on disk, such as an unsaved editor buffer.
+pub fn is_dynamic_file_name(path: str) -> bool { path.starts_with("^/") }
+
+pub fn path_is_absolute(path: str) -> bool { get_encoded_root_length(path) != 0 }
+
+/// Whether `path` is `.` or `..`, or starts with one of them and a separator.
+pub fn path_is_relative(path: str) -> bool {
+    if path.is_empty() || path.byte(0) != '.' { return false }
+    let at: u64 = if path.len() > 1 && path.byte(1) == '.' { 2 } else { 1 }
+    at == path.len() || is_any_directory_separator(path.byte(at))
+}
+
+/// Whether a module name is looked up as a path, not in `node_modules`.
+pub fn is_external_module_name_relative(name: str) -> bool { path_is_relative(name) || is_rooted_disk_path(name) }
+
+pub fn has_trailing_directory_separator(path: str) -> bool {
+    !path.is_empty() && is_any_directory_separator(path.byte(path.len() - 1))
+}
+
+pub fn is_volume_character(b: u8) -> bool { std.text.is_ascii_alpha(b) }
+
+// ---- Roots ----
+
+/// The length of the root of `path`: 0 for a relative path, and `-1 - length` for a URL.
+pub fn get_encoded_root_length(path: str) -> i64 {
+    let len = path.len()
+    if len == 0 { return 0 }
+    let first = path.byte(0)
+    // POSIX `/` and UNC `//server/`.
+    if is_any_directory_separator(first) {
+        if len == 1 || path.byte(1) != first { return 1 }
+        return (index_of_byte(path, 2, first) ?? (len - 1)).to_i64() + 1
+    }
+    // DOS `c:` and `c:/`, but not `c:d`.
+    if is_volume_character(first) && len > 1 && path.byte(1) == ':' {
+        if len == 2 { return 2 }
+        if is_any_directory_separator(path.byte(2)) { return 3 }
+    }
+    if path.starts_with("^/") {
+        if !path.starts_with(DYNAMIC_URI_FILE_NAME_PREFIX) { return 2 }
+        let .Some(scheme_end) = index_of_byte(path, DYNAMIC_URI_FILE_NAME_PREFIX.len(), '/') else { return 2 }
+        let .Some(authority_end) = index_of_byte(path, scheme_end + 1, '/') else { return -1 - len.to_i64() }
+        return authority_end.to_i64() + 1
+    }
+    let scheme_end = path.find("://") catch { NotFound { .. } => return 0 }
+    let authority_start = scheme_end + 3
+    let .Some(authority_end) = index_of_byte(path, authority_start, '/') else { return -1 - len.to_i64() }
+    // A local file URL's root includes the drive.
+    let scheme: view str = path[..scheme_end]
+    let authority: view str = path[authority_start..authority_end]
+    if len > authority_end + 2 && is_volume_character(path.byte(authority_end + 1))
+        && std.text.eq_ignore_ascii_case(scheme, "file")
+        && (authority.is_empty() || std.text.eq_ignore_ascii_case(authority, "localhost"))
+    {
+        if file_url_volume_separator_end(path, authority_end + 2) is .Some(end) {
+            if end == len { return -1 - end.to_i64() }
+            if path.byte(end) == '/' { return -2 - end.to_i64() }
+        }
+    }
+    -2 - authority_end.to_i64()
+}
+
+priv fn index_of_byte(s: str, from: u64, want: u8) -> Option<u64> { std.text.find_byte_from(s, from, { b => b == want }) }
+
+priv fn last_index_of_byte(s: str, want: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == want { return .Some(i) }
+    }
+    .None
+}
+
+/// Where the `:` or `%3a` at `start` ends.
+priv fn file_url_volume_separator_end(url: str, start: u64) -> Option<u64> {
+    if url.byte(start) == ':' { return .Some(start + 1) }
+    if url.len() > start + 2 && url.byte(start) == '%' && url.byte(start + 1) == '3'
+        && (url.byte(start + 2) == 'a' || url.byte(start + 2) == 'A')
+    {
+        return .Some(start + 3)
+    }
+    .None
+}
+
+pub fn get_root_length(path: str) -> u64 {
+    let n = get_encoded_root_length(path)
+    if n < 0 { (-1 - n).to_u64() } else { n.to_u64() }
+}
+
+// ---- Combining and normalizing ----
+
+pub fn normalize_slashes(path: str) -> str from {} {
+    if index_of_byte(path, 0, '\\').is_none() { path.clone() } else { std.text.replace_ascii_byte(path, '\\', '/') }
+}
+
+/// Joins two paths without resolving `.` or `..`. An absolute `second` replaces `first`.
+pub fn combine_paths(first: str, second: str) -> str from {} {
+    if second.is_empty() { return normalize_slashes(first) }
+    if first.is_empty() || get_root_length(second) != 0 { return normalize_slashes(second) }
+    let out = normalize_slashes(first)
+    if !has_trailing_directory_separator(out) { out.push("/") }
+    out.push(normalize_slashes(second))
+    out
+}
+
+/// Joins `paths` onto `first` one after another, as `combine_paths` does.
+pub fn combine_all_paths(first: str, paths: [str]) -> str from {} {
+    let out = normalize_slashes(first)
+    for path in paths { out = combine_paths(out, path) }
+    out
+}
+
+/// The root of `path`, which may be empty, then each part. Trailing separators don't count.
+pub fn get_path_components(path: str) -> Vec<str> from {} { path_components(normalize_slashes(path)) }
+
+priv fn path_components(path: str) -> Vec<str> from {} {
+    let root = get_root_length(path)
+    let out: Vec<str> = [owned_slice(path[..root])]
+    let at = root
+    while at < path.len() {
+        let end = index_of_byte(path, at, '/') ?? path.len()
+        out.push(owned_slice(path[at..end]))
+        at = end + 1
+    }
+    out
+}
+
+priv fn owned_slice(s: view str) -> str from {} { s.to_owned() }
+
+pub fn get_path_from_path_components(components: [str]) -> str from {} {
+    if components.len() == 0 { return "" }
+    let out = components[0].clone()
+    if !out.is_empty() { out = ensure_trailing_directory_separator(out) }
+    for i in 1..components.len() {
+        if i > 1 { out.push("/") }
+        out.push(components[i])
+    }
+    out
+}
+
+/// Resolves the `.` and `..` parts of a list that `get_path_components` made.
+pub fn reduce_path_components(components: [str]) -> Vec<str> from {} {
+    if components.len() == 0 { return [] }
+    let out: Vec<str> = [components[0].clone()]
+    for i in 1..components.len() {
+        let part: view str = components[i]
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if out.len() > 1 {
+                if out[out.len() - 1] != ".." {
+                    out.truncate(out.len() - 1)
+                    continue
+                }
+            } else if !out[0].is_empty() {
+                continue
+            }
+        }
+        out.push(part.to_owned())
+    }
+    out
+}
+
+/// Joins paths and resolves `.` and `..`. A trailing separator stays.
+pub fn resolve_path(first: str, paths: [str]) -> str from {} { normalize_path(combine_all_paths(first, paths)) }
+
+pub fn resolve_path_without_trailing_directory_separator(first: str, paths: [str]) -> str from {} {
+    let resolved = resolve_path(first, paths)
+    if resolved.len() > get_root_length(resolved) { owned_slice(remove_trailing_directory_separator(resolved)) } else { resolved }
+}
+
+pub fn get_normalized_path_components(path: str, current_directory: str) -> Vec<str> from {} {
+    reduce_path_components(path_components(combine_paths(current_directory, path)))
+}
+
+/// `path` made absolute from `current_directory`, without `.`, `..` or a trailing separator.
+pub fn get_normalized_absolute_path(path: str, current_directory: str) -> str from {} {
+    if get_root_length(path) == 0 && !current_directory.is_empty() {
+        normalize_combined(combine_paths(current_directory, path))
+    } else {
+        normalize_combined(normalize_slashes(path))
+    }
+}
+
+/// Resolves `.` and `..`. A trailing separator stays.
+pub fn normalize_path(path: str) -> str from {} {
+    let slashes = normalize_slashes(path)
+    let normalized = normalize_combined(slashes)
+    if !normalized.is_empty() && has_trailing_directory_separator(slashes) {
+        return ensure_trailing_directory_separator(normalized)
+    }
+    normalized
+}
+
+/// `getNormalizedAbsolutePathFromNormalizedSlashes`: `path` has no backslashes.
+priv fn normalize_combined(path: str) -> str from {} {
+    let root = get_root_length(path)
+    if !has_relative_path_segment(path) {
+        if path.len() == root { return if root == 0 { "" } else { ensure_trailing_directory_separator(path) } }
+        return owned_slice(remove_trailing_directory_separator(path))
+    }
+    // The parts that stay, as offsets into `path`.
+    let parts: Vec<(u64, u64)> = []
+    let at = root
+    while at < path.len() {
+        let end = index_of_byte(path, at, '/') ?? path.len()
+        let part: view str = path[at..end]
+        if part == ".." {
+            let last = parts.len()
+            if last > 0 && !is_dot_dot(path, parts[last - 1]) {
+                parts.truncate(last - 1)
+            } else if root == 0 {
+                parts.push((at, end))
+            }
+        } else if !part.is_empty() && part != "." {
+            parts.push((at, end))
+        }
+        at = end + 1
+    }
+    let out = std.text.with_capacity(path.len() + 1)
+    out.push(path[..root])
+    if root > 0 && !has_trailing_directory_separator(out) { out.push("/") }
+    for i in 0..parts.len() {
+        if i > 0 { out.push("/") }
+        out.push(path[parts[i].0..parts[i].1])
+    }
+    out
+}
+
+priv fn is_dot_dot(path: str, part: (u64, u64)) -> bool {
+    part.1 - part.0 == 2 && path.byte(part.0) == '.' && path.byte(part.0 + 1) == '.'
+}
+
+/// Whether `path` has a part that is empty, `.` or `..`. An empty part before or after everything doesn't count.
+pub fn has_relative_path_segment(path: str) -> bool {
+    let len = path.len()
+    // How long the current part is, counting only up to 3, and whether it's all dots.
+    let size: u64 = 0
+    let dots = true
+    let started = false
+    for i in 0..len {
+        let b = path.byte(i)
+        if b == '/' {
+            if size == 0 && started || size > 0 && size < 3 && dots { return true }
+            size = 0
+            dots = true
+            started = true
+        } else {
+            dots = dots && b == '.'
+            size += 1
+        }
+    }
+    size > 0 && size < 3 && dots
+}
+
+/// `path` without its last part, and without a separator at the end. A root is its own directory.
+pub fn get_directory_path(path: str) -> str from {} {
+    let slashes = normalize_slashes(path)
+    owned_slice(directory_of(slashes))
+}
+
+/// `get_directory_path` for a path that has no backslashes, as a slice of it.
+pub fn directory_of(path: str) -> view str {
+    let root = get_root_length(path)
+    if root == path.len() { return path[..] }
+    let end = path.len() - 1
+    while end > root && path.byte(end) != '/' { end -= 1 }
+    if end + 1 == path.len() {
+        // What was found is the trailing separator.
+        while end > root && path.byte(end - 1) != '/' { end -= 1 }
+        if end > root { end -= 1 }
+    }
+    path[..std.num.max(root, end)]
+}
+
+/// The last part of `path`, or nothing for a root.
+pub fn get_base_file_name(path: str) -> str from {} {
+    let slashes = normalize_slashes(path)
+    owned_slice(base_name_of(slashes))
+}
+
+/// `get_base_file_name` for a path that has no backslashes, as a slice of it.
+pub fn base_name_of(path: str) -> view str {
+    let root = get_root_length(path)
+    if root == path.len() { return "" }
+    let end = if has_trailing_directory_separator(path) { path.len() - 1 } else { path.len() }
+    let start = end
+    while start > root && path.byte(start - 1) != '/' { start -= 1 }
+    path[start..end]
+}
+
+pub fn remove_trailing_directory_separator(path: str) -> view str {
+    if has_trailing_directory_separator(path) { path[..path.len() - 1] } else { path[..] }
+}
+
+pub fn ensure_trailing_directory_separator(path: str) -> str from {} {
+    if has_trailing_directory_separator(path) { path.clone() } else { "$path/" }
+}
+
+/// Puts `./` before a path that would otherwise read as a package name.
+pub fn ensure_path_is_non_module_name(path: str) -> str from {} {
+    if path_is_absolute(path) || path_is_relative(path) { path.clone() } else { "./$path" }
+}
+
+/// Splits `c:/x` into `c:`, in lower case, and `/x`.
+pub fn split_volume_path(path: str) -> Option<(str, str)> from {} {
+    if path.len() < 2 || !is_volume_character(path.byte(0)) || path.byte(1) != ':' { return .None }
+    let volume = ""
+    volume.push(std.text.ascii_lower_str(path[..2]))
+    .Some((volume, owned_slice(path[2..])))
+}
+
+// ---- Case ----
+
+/// A file name's key on a file system that ignores case. `İ` keeps its case: its lower case has another upper case.
+pub fn to_file_name_lower_case(name: str) -> str from {} {
+    let ascii = true
+    let upper = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        ascii = ascii && b < 128
+        upper = upper || b >= 'A' && b <= 'Z'
+    }
+    if ascii { return if upper { std.text.ascii_lower_str(name) } else { name.clone() } }
+    let out = std.text.with_capacity(name.len())
+    for c in name.chars() { out.push_scalar(if c == 0x130 { c } else { rune_to_lower(c) }) }
+    out
+}
+
+/// `text` as it's compared or used as a key.
+pub fn canonicalize(text: str, case_sensitive: bool) -> str from {} {
+    if case_sensitive { text.clone() } else { to_file_name_lower_case(text) }
+}
+
+/// The key of a rooted path. Two names of one file have the same key.
+pub fn path_key(path: str, case_sensitive: bool) -> str from {} {
+    if !is_encoded_dynamic_file_name(path) { return canonicalize(path, case_sensitive) }
+    // The names of editor buffers always count their case.
+    if get_root_length(path) == path.len() { ensure_trailing_directory_separator(path) } else { path.clone() }
+}
+
+priv fn equal_names(a: str, b: str, case_sensitive: bool) -> bool {
+    if case_sensitive { a == b } else { equate_string_case_insensitive(a, b) }
+}
+
+priv fn compare_names(a: str, b: str, case_sensitive: bool) -> Ordering {
+    if case_sensitive { compare_strings_case_sensitive(a, b) } else { compare_strings_case_insensitive(a, b) }
+}
+
+/// What follows `prefix` in `text`. Letters may differ in length between cases, so it counts characters, not bytes.
+priv fn trim_name_prefix(text: str, prefix: str, case_sensitive: bool) -> Option<view str> from { text } {
+    if text.starts_with(prefix) { return .Some(text[prefix.len()..]) }
+    if case_sensitive { return .None }
+    let canonical = to_file_name_lower_case(prefix)
+    if !to_file_name_lower_case(text).starts_with(canonical) { return .None }
+    let at: u64 = 0
+    for _ in canonical.chars() {
+        if at >= text.len() { break }
+        at += 1
+        while at < text.len() && !text.is_char_boundary(at) { at += 1 }
+    }
+    .Some(text[at..])
+}
+
+// ---- Comparing ----
+
+/// Orders two paths that need not be normalized. Roots never count their case.
+pub fn compare_paths(a: str, b: str, case_sensitive: bool) -> Ordering {
+    let x = normalize_slashes(a)
+    let y = normalize_slashes(b)
+    if x == y { return .Equal }
+    if x.is_empty() { return .Less }
+    if y.is_empty() { return .Greater }
+    let x_root = get_root_length(x)
+    let y_root = get_root_length(y)
+    let roots = compare_strings_case_insensitive(x[..x_root], y[..y_root])
+    if roots != .Equal { return roots }
+    if !has_relative_path_segment(x[x_root..]) && !has_relative_path_segment(y[y_root..]) {
+        return compare_names(x[x_root..], y[y_root..], case_sensitive)
+    }
+    let xs = reduce_path_components(path_components(x))
+    let ys = reduce_path_components(path_components(y))
+    for i in 1..std.num.min(xs.len(), ys.len()) {
+        let order = compare_names(xs[i], ys[i], case_sensitive)
+        if order != .Equal { return order }
+    }
+    xs.len().cmp(ys.len())
+}
+
+pub fn compare_paths_relative_to(a: str, b: str, current_directory: str, case_sensitive: bool) -> Ordering {
+    compare_paths(combine_paths(current_directory, a), combine_paths(current_directory, b), case_sensitive)
+}
+
+/// Whether `child` is `parent` or inside it. Neither need be normalized.
+pub fn contains_path(parent: str, child: str, case_sensitive: bool) -> bool {
+    if parent.is_empty() || child.is_empty() { return false }
+    let ps = reduce_path_components(get_path_components(parent))
+    let cs = reduce_path_components(get_path_components(child))
+    if cs.len() < ps.len() || !equate_string_case_insensitive(ps[0], cs[0]) { return false }
+    for i in 1..ps.len() {
+        if !equal_names(ps[i], cs[i], case_sensitive) { return false }
+    }
+    true
+}
+
+pub fn starts_with_directory(path: str, directory: str, case_sensitive: bool) -> bool {
+    if directory.is_empty() { return false }
+    let name = canonicalize(path, case_sensitive)
+    let prefix = canonicalize(directory, case_sensitive)
+    if prefix.ends_with("/") { prefix = owned_slice(prefix[..prefix.len() - 1]) }
+    if prefix.ends_with("\\") { prefix = owned_slice(prefix[..prefix.len() - 1]) }
+    name.starts_with(prefix) && name.len() > prefix.len() && is_any_directory_separator(name.byte(prefix.len()))
+}
+
+pub fn compare_number_of_directory_separators(a: str, b: str) -> Ordering {
+    std.text.count(a, "/").cmp(std.text.count(b, "/"))
+}
+
+/// Orders two rooted paths: `ComparePaths` and `CompareFilePaths` on `CaseSensitivity`.
+pub fn compare_rooted_paths(a: str, b: str, case_sensitive: bool) -> Ordering {
+    if a == b { return .Equal }
+    if a.is_empty() { return .Less }
+    if b.is_empty() { return .Greater }
+    if is_encoded_dynamic_file_name(a) || is_encoded_dynamic_file_name(b) {
+        return compare_strings_case_sensitive(path_key(a, true), path_key(b, true))
+    }
+    let a_root = get_root_length(a)
+    let b_root = get_root_length(b)
+    let roots = compare_strings_case_insensitive(a[..a_root], b[..b_root])
+    if roots != .Equal { roots } else { compare_names(a[a_root..], b[b_root..], case_sensitive) }
+}
+
+/// The path from a rooted `directory` to a rooted `path` inside it: `trimContainedPath`. Empty when they're the same.
+pub fn relative_path_within_directory(directory: str, path: str, case_sensitive: bool) -> Option<view str> from { path } {
+    if directory.is_empty() || path.is_empty() { return .None }
+    let d_root = get_root_length(directory)
+    let p_root = get_root_length(path)
+    let relative: Option<view str> = .None
+    if is_encoded_dynamic_file_name(directory) || is_encoded_dynamic_file_name(path) {
+        // One root may end with a separator and the other not.
+        let from = owned_slice(directory[..d_root])
+        let to = owned_slice(path[..p_root])
+        if remove_trailing_directory_separator(from) != remove_trailing_directory_separator(to) { return .None }
+        relative = trim_name_prefix(path[p_root..], directory[d_root..], true)
+    } else {
+        if !equate_string_case_insensitive(directory[..d_root], path[..p_root]) { return .None }
+        relative = trim_name_prefix(path[p_root..], directory[d_root..], case_sensitive)
+    }
+    let .Some(rest) = relative else { return .None }
+    if rest.is_empty() { return .Some(rest) }
+    if rest.byte(0) == '/' { return .Some(rest[1..]) }
+    if has_trailing_directory_separator(directory) || directory.len() == d_root { .Some(rest) } else { .None }
+}
+
+/// Whether a rooted `path` is `directory` or inside it: `ContainsPath` on `CaseSensitivity`.
+pub fn contains_rooted_path(directory: str, path: str, case_sensitive: bool) -> bool {
+    relative_path_within_directory(directory, path, case_sensitive).is_some()
+}
+
+// ---- Relative paths ----
+
+/// The parts of the path from `from` to `to`, or of `to` itself when their roots differ.
+pub fn get_path_components_relative_to(from: str, to: str, case_sensitive: bool) -> Vec<str> from {} {
+    relative_components(
+        reduce_path_components(get_path_components(from)), reduce_path_components(get_path_components(to)), case_sensitive)
+}
+
+priv fn relative_components(from: Vec<str>, to: Vec<str>, case_sensitive: bool) -> Vec<str> from {} {
+    let start: u64 = 0
+    while start < std.num.min(from.len(), to.len()) && equal_names(from[start], to[start], case_sensitive && start > 0) {
+        start += 1
+    }
+    if start == 0 { return to.clone() }
+    let out: Vec<str> = [""]
+    for _ in start..from.len() { out.push("..") }
+    for i in start..to.len() { out.push(to[i].clone()) }
+    out
+}
+
+/// The path from one directory to a file or directory. Both paths must be absolute, or both relative.
+pub fn get_relative_path_from_directory(from: str, to: str, case_sensitive: bool) -> str from {} {
+    get_path_from_path_components(get_path_components_relative_to(from, to, case_sensitive))
+}
+
+pub fn resolve_relative_path_from_directory(from: str, to: str, current_directory: str, case_sensitive: bool) -> str from {} {
+    get_relative_path_from_directory(combine_paths(current_directory, from), combine_paths(current_directory, to), case_sensitive)
+}
+
+/// The path from one file to another, always starting with `./` or `../`.
+pub fn get_relative_path_from_file(from: str, to: str, case_sensitive: bool) -> str from {} {
+    ensure_path_is_non_module_name(get_relative_path_from_directory(get_directory_path(from), to, case_sensitive))
+}
+
+pub fn convert_to_relative_path(path: str, current_directory: str, case_sensitive: bool) -> str from {} {
+    if !is_rooted_disk_path(path) { return path.clone() }
+    resolve_relative_path_to_directory_or_url(current_directory, path, false, current_directory, case_sensitive)
+}
+
+/// The path from a directory to a file. With `as_url`, a file on another root becomes a `file://` URL.
+pub fn get_relative_path_to_directory_or_url(directory: str, path: str, as_url: bool, case_sensitive: bool) -> str from {} {
+    let components = get_path_components_relative_to(directory, path, case_sensitive)
+    if as_url && is_rooted_disk_path(components[0]) {
+        components[0] = if components[0].starts_with("/") { "file://${components[0]}" } else { "file:///${components[0]}" }
+    }
+    get_path_from_path_components(components)
+}
+
+pub fn resolve_relative_path_to_directory_or_url(
+    directory: str, path: str, as_url: bool, current_directory: str, case_sensitive: bool,
+) -> str from {} {
+    get_relative_path_to_directory_or_url(
+        combine_paths(current_directory, directory), combine_paths(current_directory, path), as_url, case_sensitive)
+}
+
+/// The path from a rooted directory to a rooted path, or `.None` when their roots differ: `RelativePathFromPath`.
+pub fn relative_path_from_directory(directory: str, path: str, case_sensitive: bool) -> Option<str> from {} {
+    let from = path_components(directory)
+    let to = path_components(path)
+    let sensitive = case_sensitive
+    if is_encoded_dynamic_file_name(directory) || is_encoded_dynamic_file_name(path) {
+        if ensure_trailing_directory_separator(from[0]) != ensure_trailing_directory_separator(to[0]) { return .None }
+        to[0] = from[0].clone()
+        sensitive = true
+    }
+    let relative = get_path_from_path_components(relative_components(from, to, sensitive))
+    if path_is_absolute(relative) { .None } else { .Some(relative) }
+}
+
+// ---- Rooted paths ----
+
+/// `path` made absolute from a rooted `current_directory` and normalized. Never ends with a separator unless it's a root.
+pub fn to_rooted_path(path: str, current_directory: str) -> str from {} {
+    let out = if get_root_length(path) == 0 && !current_directory.is_empty() {
+        if path.is_empty() { current_directory.clone() } else { append_path(current_directory, normalize_slashes(path)) }
+    } else {
+        normalize_slashes(path)
+    }
+    let normalized = normalize_combined(out)
+    if get_root_length(normalized) == normalized.len() { ensure_trailing_directory_separator(normalized) } else { normalized }
+}
+
+/// Whether `path` is one that `to_rooted_path` could have returned.
+pub fn is_rooted_normalized_path(path: str) -> bool {
+    let root = get_root_length(path)
+    if root == 0 || index_of_byte(path, 0, '\\').is_some() || has_relative_path_segment(path[root..]) { return false }
+    if path.len() == root { return has_trailing_directory_separator(path) }
+    path.byte(root) != '/' && !has_trailing_directory_separator(path)
+}
+
+/// Resolves `path` from a rooted directory: `ResolveFile` and `ResolveDirectory`.
+pub fn resolve_in_directory(directory: str, path: str) -> str from {} {
+    if path.is_empty() { return directory.clone() }
+    if get_encoded_root_length(path) != 0 || index_of_byte(path, 0, '\\').is_some() { return to_rooted_path(path, directory) }
+    if !has_relative_path_segment(path) && !has_trailing_directory_separator(path) { return append_path(directory, path) }
+    normalize_combined(append_path(directory, path))
+}
+
+priv fn append_path(directory: str, path: str) -> str from {} {
+    if has_trailing_directory_separator(directory) { "$directory$path" } else { "$directory/$path" }
+}
+
+/// Splits a rooted path at the last part called `component`: what comes before it, and everything through it.
+pub fn split_at_last_component(path: str, component: str) -> Option<(str, str)> from {} {
+    let root = get_root_length(path)
+    let needle = "/$component"
+    let end = path.len()
+    while end > 0 {
+        let index = std.text.rfind(path[..end], needle) catch { NotFound { .. } => return .None }
+        let through = index + needle.len()
+        if index + 1 >= root && (through == path.len() || path.byte(through) == '/') {
+            return .Some((owned_slice(path[..std.num.max(index, root)]), owned_slice(path[..through])))
+        }
+        end = index
+    }
+    .None
+}
+
+/// The deepest directory that holds every one of these rooted files, spelled as in the first, or nothing.
+pub fn common_directory_of_files(files: [str], case_sensitive: bool) -> str from {} {
+    let common: Vec<str> = []
+    for f in 0..files.len() {
+        let parts = path_components(files[f])
+        parts.truncate(parts.len() - 1)
+        if f == 0 {
+            common = parts
+            continue
+        }
+        let sensitive = case_sensitive
+        if is_encoded_dynamic_file_name(files[f]) || is_encoded_dynamic_file_name(get_path_from_path_components(common)) {
+            sensitive = true
+            common[0] = ensure_trailing_directory_separator(common[0])
+            parts[0] = ensure_trailing_directory_separator(parts[0])
+        }
+        let n: u64 = 0
+        while n < common.len() && n < parts.len()
+            && canonicalize(common[n], sensitive) == canonicalize(parts[n], sensitive)
+        {
+            n += 1
+        }
+        if n == 0 { return "" }
+        common.truncate(n)
+    }
+    get_path_from_path_components(common)
+}
+
+priv const IGNORED_PATHS: [str; 3] = ["/node_modules/.", "/.git", ".#"]
+
+/// Whether watching and automatic discovery skip the path.
+pub fn contains_ignored_path(path: str) -> bool {
+    for i in 0..IGNORED_PATHS.len() {
+        if path.contains(IGNORED_PATHS[i]) { return true }
+    }
+    false
+}
+
+// ---- Editor buffers ----
+
+pub const DYNAMIC_URI_FILE_NAME_PREFIX: str = "^/~ts-uri~/"
+
+/// Whether `path` stands for a document URI that has no file name of its own.
+pub fn is_encoded_dynamic_file_name(path: str) -> bool { path.starts_with(DYNAMIC_URI_FILE_NAME_PREFIX) }
