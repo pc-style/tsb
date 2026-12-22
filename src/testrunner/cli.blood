@@ -1,19 +1,279 @@
+// The command line of `tsb-test`.
 namespace ts.testrunner
 
-fn list_cases(corpus: Corpus) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
-    let out = std.bytes.Bytes.new()
-    for path in corpus.test_files()? {
-        for c in cases_of(path, corpus.read_test(path)?) {
-            out.push_str("${c.id()}\t${c.skip}\n")
-        }
-    }
-    std.sys.Stdio.write_out(out)?
+struct Command {
+    action: Action = .Run
+    engine: Engine = .Tsb
+    kinds: Vec<Kind> = []
+    filters: Vec<str> = []
+    failed: bool = false
+    diff: bool = false
+    areas: u64 = 0
+    top: u64 = 15
+    timeout_ms: u64 = 10_000
+    home: str = "tests/conformance"
+    scratch: str = "/tmp/tsb-test"
+    testdata: str = ""
+    /// The job and out files of a worker process.
+    worker: Vec<str> = []
 }
 
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+@derive(Copy, Eq)
+enum Action { Run, Check, Accept, Report, List, WriteSyntax, Worker }
+
+struct Usage { reason: str }
+
+const USAGE: str = "usage: tsb-test [run] [options] [FILTER...]   run cases and count what passes
+       tsb-test check [options] [FILTER...]   run the cases on the pass list; exit 1 when one stopped passing
+       tsb-test accept                        run everything, then rewrite the pass list
+       tsb-test report                        run everything, then rewrite COMPATIBILITY.md
+       tsb-test list [FILTER...]              print the names of the cases
+       tsb-test write-syntax                  ask the oracle for every case's syntax errors
+FILTER is part of a case's name: conformance/types/union, jsdoc, 'foo(strict=true)'
+  --kind LIST     syntax,errors,types,symbols,js,dts,map,trace (default errors; report and accept use all)
+  --failed        only cases that did not pass in the last run
+  --diff          show expected (-) and actual (+) text of each failure
+  --areas DEPTH   also count each folder, DEPTH levels deep
+  --top N         how many codes and reasons to list (default 15)
+  --timeout MS    limit for one case (default 10000)
+  --engine NAME   tsb (default), or oracle to check this harness against the real compiler
+Run it from the repository's root. Results of the last run are in /tmp/tsb-test/last.jsonl.
+"
+
+fn parse_command(args: Vec<str>) -> Command fails { Usage } {
+    let c = Command {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if i == 1 && !a.starts_with("-") {
+            let action: Option<Action> = match a {
+                "run" => .Some(.Run),
+                "check" => .Some(.Check),
+                "accept" => .Some(.Accept),
+                "report" => .Some(.Report),
+                "list" => .Some(.List),
+                "write-syntax" => .Some(.WriteSyntax),
+                _ => .None,
+            }
+            if action is .Some(known) {
+                c.action = known
+                continue
+            }
+        }
+        if a == "--failed" { c.failed = true; continue }
+        if a == "--diff" { c.diff = true; continue }
+        if a == "--worker" {
+            if i + 2 > args.len() { fail Usage { reason: "--worker needs two files" } }
+            c.action = .Worker
+            c.worker = [args[i].clone(), args[i + 1].clone()]
+            i += 2
+            continue
+        }
+        if !a.starts_with("--") { c.filters.push(a); continue }
+        if i == args.len() { fail Usage { reason: "$a needs a value" } }
+        let value = args[i].clone()
+        i += 1
+        match a {
+            "--engine" => {
+                c.engine = match value {
+                    "tsb" => .Tsb,
+                    "oracle" => .Oracle,
+                    _ => fail Usage { reason: "no engine '$value'" },
+                }
+            },
+            "--kind" => {
+                for name in value.split(",") {
+                    let .Some(kind) = Kind.of(name) else { fail Usage { reason: "no kind '$name'" } }
+                    c.kinds.push(kind)
+                }
+            },
+            "--areas" => { c.areas = number_of(a, value)? },
+            "--top" => { c.top = number_of(a, value)? },
+            "--timeout" => { c.timeout_ms = number_of(a, value)? },
+            "--home" => { c.home = value },
+            "--scratch" => { c.scratch = value },
+            "--testdata" => { c.testdata = value },
+            _ => fail Usage { reason: "no option '$a'" },
+        }
+    }
+    if c.kinds.is_empty() {
+        match c.action {
+            .Report | .Accept => { for k in KINDS { c.kinds.push(k) } },
+            .WriteSyntax => { c.kinds.push(.Syntax) },
+            _ => { c.kinds.push(.Errors) },
+        }
+    }
+    c
+}
+
+fn number_of(option: str, value: str) -> u64 fails { Usage } {
+    try { std.num.parse_u64(value)? } catch { _ => fail Usage { reason: "$option needs a number, not '$value'" } }
+}
+
+fn matches_filters(id: str, filters: Vec<str>) -> bool {
+    if filters.is_empty() { return true }
+    for f in filters { if id.contains(f) { return true } }
+    false
+}
+
+pub fn select_cases(corpus: Corpus, filters: Vec<str>) -> Vec<TestCase> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<TestCase> = []
+    for path in corpus.test_files()? {
+        for c in move cases_of(path, corpus.read_test(path)?) {
+            if matches_filters(c.id(), filters) { out.push(move c) }
+        }
+    }
+    out
+}
+
+/// The cases a job file names, as `path<TAB>configuration` lines.
+fn read_job(corpus: Corpus, path: str) -> Vec<TestCase> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<TestCase> = []
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+    for line in text.lines() {
+        let parts = line.split("\t")
+        for c in move cases_of(parts[0], corpus.read_test(parts[0])?) {
+            if c.configuration == parts[1] { out.push(move c) }
+        }
+    }
+    out
+}
+
+fn read_results(path: str) -> Vec<CaseResult> needs { std.sys.Fs } {
+    let out: Vec<CaseResult> = []
+    let text = std.sys.Fs.read_text(path) ?? ""
+    for line in text.lines() {
+        let r = std.json.decode<CaseResult>(line) ?? continue
+        out.push(move r)
+    }
+    out
+}
+
+fn read_pass_list(home: str) -> PassList needs { std.sys.Fs } {
+    parse_pass_list(std.sys.Fs.read_text("$home/passing.txt") ?? "")
+}
+
+fn push_tally(mut out: std.bytes.Bytes, name: str, t: Tally) {
+    out.push_str("$name: ${t.pass} of ${t.total()} pass (${percent_text(t)}); ${t.fail} fail, ${t.unsupported} unsupported, ${t.crash} crash, ${t.timeout} time out, ${t.skipped} skipped by the reference")
+    if t.regressed > 0 { out.push_str("; ${t.regressed} REGRESSED") }
+    out.push_str("\n")
+}
+
+fn push_codes(mut out: std.bytes.Bytes, title: str, counts: Vec<CodeCount>, top: u64) {
+    if counts.is_empty() { return }
+    out.push_str("$title\n")
+    for i in 0..std.num.min(counts.len(), top) {
+        let c = counts[i]
+        out.push_str("  TS${c.code}  ${c.cases} cases, ${c.count} times  ${message_of(c.code)}\n")
+    }
+}
+
+/// The message text for a code, to make the list readable.
+fn message_of(code: i64) -> str {
+    for i in 0..ts.MSG_CODE.len() { if ts.MSG_CODE[i].to_i64() == code { return ts.MSG_TEXT[i].clone() } }
+    ""
+}
+
+fn push_summary(mut out: std.bytes.Bytes, results: Vec<CaseResult>, c: Command, passing: PassList) {
+    push_codes(mut out, "missing diagnostics (the baseline has them, the engine doesn't):", count_codes(results, true), c.top)
+    push_codes(mut out, "extra diagnostics:", count_codes(results, false), c.top)
+    let ran: Vec<CaseResult> = []
+    for r in results { if r.results.is_empty() || r.results[0].status != .Skipped { ran.push(r.clone()) } }
+    let notes = count_notes(ran)
+    if !notes.is_empty() {
+        out.push_str("no answer because:\n")
+        for i in 0..std.num.min(notes.len(), c.top) {
+            out.push_str("  ${notes[i].cases} cases  ${notes[i].note}  (${notes[i].example})\n")
+        }
+    }
+    for kind in c.kinds {
+        if c.areas > 0 {
+            for a in tally_areas(results, kind, c.areas) { push_tally(mut out, "${kind.name()} ${a.area}", a.tally) }
+        }
+        push_tally(mut out, kind.name(), tally_kind(results, kind, passing))
+    }
+}
+
+fn push_diffs(mut out: std.bytes.Bytes, results: Vec<CaseResult>, scratch: str) needs { std.sys.Fs } {
+    for r in results {
+        for k in r.results {
+            if k.status is .Pass | .Skipped { continue }
+            out.push_str("---- ${r.id} (${k.kind.name()}): ${k.status.name()} ${r.note}\n")
+            if k.status != .Fail || !r.note.is_empty() { continue }
+            out.push_bytes(std.sys.Fs.read(diff_path(scratch, r.id, k.kind)) ?? [])
+        }
+    }
+}
+
+fn act(c: Command, o: RunOptions) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, Usage }
+{
+    if c.action == .Worker {
+        run_worker(read_job(o.corpus, c.worker[0])?, c.worker[1], o)?
+        return 0
+    }
+    let out = std.bytes.Bytes.new()
+    let cases = select_cases(o.corpus, c.filters)?
+    if c.action == .List {
+        for x in cases { out.push_str("${x.id()}\t${x.skip}\n") }
+        std.sys.Stdio.write_out(out)?
+        return 0
+    }
+    if !(std.sys.Fs.exists(o.home)?) { fail Usage { reason: "no folder ${o.home}; run it from the repository's root" } }
+    std.sys.Fs.make_dir_all(o.scratch)?
+    let last_path = "${o.scratch}/last.jsonl"
+    let passing = read_pass_list(o.home)
+    if c.failed {
+        let not_passed: Set<str> = Set.new()
+        for r in read_results(last_path) {
+            for k in r.results { if !(k.status is .Pass | .Skipped) { not_passed.insert(r.id.clone()) } }
+        }
+        cases.retain { x => not_passed.contains(x.id()) }
+    }
+    if c.action == .Check { cases.retain { x => passing.kinds.contains(x.id()) } }
+
+    let started = std.perf.now_ns()
+    let results = run_cases(move cases, o)
+    let lines = std.bytes.Bytes.new()
+    for r in results {
+        lines.push_str(std.json.encode(r))
+        lines.push_byte('\n')
+    }
+    std.sys.Fs.write(last_path, lines.into_vec())?
+    if c.diff { push_diffs(mut out, results, o.scratch) }
+    push_summary(mut out, results, c, passing)
+    out.push_str("${results.len()} cases in ${(std.perf.now_ns() - started) / 1_000_000} ms\n")
+
+    let regressed: u64 = 0
+    for r in results {
+        for k in r.results {
+            if is_regression(passing, r, k) {
+                regressed += 1
+                if c.action == .Check { out.push_str("REGRESSED ${r.id} (${k.kind.name()}): ${k.status.name()} ${r.note}\n") }
+            }
+        }
+    }
+    if c.action == .Accept {
+        std.sys.Fs.write("${o.home}/passing.txt", std.bytes.of_str(updated_pass_list(passing, results)))?
+        out.push_str("wrote ${o.home}/passing.txt\n")
+    }
+    std.sys.Stdio.write_out(out)?
+    if c.action == .Check && regressed > 0 { 1 } else { 0 }
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let home = std.sys.Env.var("HOME") ?? "/root"
-    let corpus = Corpus { root: std.sys.Env.var("TSB_TESTDATA") ?? "$home/ref/ts/tsc/testdata" }
-    try { list_cases(corpus)?; 0 } catch {
-        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("tsb-test: cannot read $path"); 2 }
+    try {
+        let c = parse_command(args)?
+        let root = if c.testdata.is_empty() { std.sys.Env.var("TSB_TESTDATA") ?? "$home/ref/ts/tsc/testdata" } else { c.testdata.clone() }
+        let o = RunOptions {
+            engine: c.engine, kinds: c.kinds.clone(), corpus: Corpus { root }, home: c.home.clone(), scratch: c.scratch.clone(),
+            timeout_ms: c.timeout_ms, keep: c.diff,
+        }
+        act(c, o)?
+    } catch {
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("tsb-test: cannot use $path"); 2 },
+        Usage { reason } => { std.sys.Stdio.eprintln("tsb-test: $reason\n$USAGE"); 2 },
     }
 }

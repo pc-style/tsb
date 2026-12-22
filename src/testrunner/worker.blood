@@ -1,0 +1,154 @@
+// A worker process: compiles its cases one after another and records each before starting the next, so that the parent
+// knows which case a trap, a stack overflow or a hang belongs to.
+namespace ts.testrunner
+
+const TIMEOUT_EXIT: u8 = 97
+
+/// The worker's side of a batch. The out file gets `>id` when a case starts and its result as JSON when it ends.
+pub fn run_worker(cases: Vec<TestCase>, out_path: str, o: RunOptions)
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let out = std.sys.Fs.open(out_path, .Append)?
+    defer std.sys.Fs.close_quiet(move out)
+    let started: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let done = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move done)
+    scope {
+        let watch = fork { watch_for_hangs(started, done, o.timeout_ms) }
+        let written = try run_all(cases, out, started, o)
+        done.notify_all()
+        std.tasks.Task.join_ok(move watch)
+        written?
+    }
+}
+
+fn run_all(cases: Vec<TestCase>, out: std.os.Fd, started: std.sync.Atomic<u64>, o: RunOptions)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let syntax = read_syntax_answers(o)
+    for c in cases {
+        std.sys.Fs.write_all(out, ">${c.id()}\n")?
+        let from = std.perf.now_ns()
+        started.store(from, .Release)
+        let r = run_one(c, syntax, o)
+        started.store(0, .Release)
+        r.micros = (std.perf.now_ns() - from) / 1000
+        std.sys.Fs.write_all(out, "${std.json.encode(r)}\n")?
+    }
+}
+
+fn run_one(c: TestCase, syntax: SyntaxAnswers, o: RunOptions) -> CaseResult needs { std.sys.Fs } {
+    let text = o.corpus.read_test(c.path) ?? ""
+    let plan = plan_case(c, text)
+    score(c, plan, compile_with_tsb(plan, o), syntax, o)
+}
+
+/// Ends the process when one case runs too long; nothing else can stop a loop that never waits.
+fn watch_for_hangs(started: std.sync.Atomic<u64>, done: std.sync.WaitFlag, timeout_ms: u64) needs { std.sys.Process } {
+    while !done.wait_timeout(20_000_000) {
+        let from = started.load(.Acquire)
+        let now = std.perf.now_ns()
+        if from != 0 && now > from && now - from > timeout_ms * 1_000_000 { std.sys.Process.exit(TIMEOUT_EXIT) }
+    }
+}
+
+/// Runs one batch in worker processes, starting another after each case that ends one.
+fn run_in_workers(cases: Vec<TestCase>, scratch: str, o: RunOptions) -> Vec<CaseResult> needs { std.sys.Fs, std.sys.Process } {
+    let results: Vec<CaseResult> = []
+    let program = std.sys.Process.self_path() ?? "tsb-test"
+    let next: u64 = 0
+    while next < cases.len() {
+        let job = std.bytes.Bytes.new()
+        for i in next..cases.len() { job.push_str("${cases[i].path}\t${cases[i].configuration}\n") }
+        let job_path = "$scratch/job.tsv"
+        let out_path = "$scratch/out.jsonl"
+        std.sys.Fs.write(job_path, job.into_vec()) ?? ()
+        std.sys.Fs.write(out_path, []) ?? ()
+        let command = std.sys.command(program)
+        command.args = ["--worker", job_path, out_path.clone(), "--scratch", o.scratch.clone(), "--home", o.home.clone(),
+            "--testdata", o.corpus.root.clone(), "--timeout", "${o.timeout_ms}", "--kind", kind_names(o.kinds)]
+        if o.keep { command.args.push("--diff") }
+        command.stdout = .Null
+        // The per-case limit is the worker's own; this one covers a worker that cannot even watch itself.
+        command.timeout_ns = (o.timeout_ms * (cases.len() - next) + 60_000) * 1_000_000
+        let note = ""
+        let status: Status = .Crash
+        try {
+            let ended = std.sys.Process.run_status(command)?
+            if ended.timed_out || ended.status == .Code(TIMEOUT_EXIT) {
+                status = .Timeout
+                note = "ran for more than ${o.timeout_ms} ms"
+            } else if ended.status != .Code(0) {
+                note = stop_reason(ended.stderr)
+                if note.starts_with("todo ") { status = .Unsupported }
+            }
+        } catch { std.sys.IoError { path, .. } => { note = "cannot run $path" } }
+        let text = std.sys.Fs.read_text(out_path) ?? ""
+        let before = next
+        let running = ""
+        for line in text.lines() {
+            if line.starts_with(">") {
+                running = line[1..line.len()].clone()
+                continue
+            }
+            if (try std.json.decode<CaseResult>(line)) is .Ok(r) {
+                results.push(r.clone())
+                next += 1
+                running = ""
+            }
+        }
+        if !running.is_empty() || next == before {
+            if note.is_empty() { note = "the worker stopped without a result" }
+            results.push(result_for_all(cases[next].id(), o.kinds, status, note))
+            next += 1
+        }
+    }
+    results
+}
+
+fn kind_names(kinds: Vec<Kind>) -> str {
+    let names: Vec<str> = []
+    for k in kinds { names.push(k.name()) }
+    std.text.join(names, ",")
+}
+
+/// Why a worker died, from its standard error: the unported function, or the trap and where it was.
+fn stop_reason(errors: str) -> str {
+    let reason = ""
+    let unported = ""
+    for line in errors.lines() {
+        // `todo("name")` prints itself through `dbg`, as `src/core/todo.blood:7: name`.
+        if line.contains("core/todo.blood:") {
+            let at = line.find(": ") ?? continue
+            unported = line[at + 2..line.len()].clone()
+        }
+        if line.starts_with("blood trap: ") || line.starts_with("blood crash: ") || line.starts_with("blood failure: ") {
+            reason = without_hash(line)
+        }
+    }
+    if !unported.is_empty() { return "todo $unported" }
+    if reason.is_empty() { return "the worker ended early: ${errors[0..errors.floor_char_boundary(std.num.min(errors.len(), 200))]}" }
+    reason
+}
+
+/// Drops `blood ` and the content hash after a function's name, and the address of a crash, so equal faults read equal.
+fn without_hash(line: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let d: [u8] = line
+    let i: u64 = 6
+    while i < d.len() {
+        if d[i] == '#' {
+            i += 1
+            while i < d.len() && is_word(d[i]) { i += 1 }
+            continue
+        }
+        if std.bytes.starts_with(d[i..], " addr=") {
+            i += 1
+            while i < d.len() && d[i] != ' ' { i += 1 }
+            continue
+        }
+        out.push_byte(d[i])
+        i += 1
+    }
+    out.into_str_lossy()
+}
