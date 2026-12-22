@@ -1,0 +1,365 @@
+// Matching files against tsconfig.json's `include` and `exclude`: internal/vfs/vfsmatch/vfsmatch.go.
+namespace ts
+
+@derive(Copy, Eq)
+pub enum GlobUsage {
+    Files
+    Directories
+    Exclude
+    /// Like `Files`, but nothing is left out for being hidden, minified or in a package folder.
+    ContentMapperInclude
+}
+
+@derive(Copy, Eq)
+priv enum GlobComponentKind {
+    Literal
+    /// Has a `*` or `?` in it.
+    Wildcard
+    /// `**`, which stands for any number of directories.
+    DoubleAsterisk
+}
+
+/// One path segment of a pattern: `src`, `*.ts` or `**`.
+@derive(Copy)
+priv struct GlobComponent {
+    kind: GlobComponentKind
+    /// Its text in `GlobPattern.text`.
+    from: u32
+    to: u32
+    /// A wildcard's pieces in `GlobPattern.segments`.
+    first_segment: u32 = 0
+    last_segment: u32 = 0
+    /// Doesn't match `node_modules` and its like.
+    skip_package_folders: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum GlobSegmentKind { Literal, Star, Question }
+
+/// A piece of a wildcard component: `*.ts` is a star and a literal.
+@derive(Copy)
+priv struct GlobSegment { kind: GlobSegmentKind, from: u32, to: u32 }
+
+priv struct GlobPattern {
+    text: str = ""
+    components: Vec<GlobComponent> = []
+    segments: Vec<GlobSegment> = []
+    usage: GlobUsage
+    case_sensitive: bool
+}
+
+/// Whether an `include` whose last segment this is means everything below it: `src` is `src/**/*`.
+pub fn is_implicit_glob(last_path_component: str) -> bool {
+    !(last_path_component.contains(".") || has_wildcard(last_path_component))
+}
+
+priv fn has_wildcard(text: str) -> bool { text.contains("*") || text.contains("?") }
+
+/// `None` when the pattern can match nothing.
+priv fn compile_glob_pattern(spec: str, base_path: str, usage: GlobUsage, case_sensitive: bool) -> Option<GlobPattern> {
+    let parts = get_normalized_path_components(spec, base_path)
+    let is_dynamic = is_encoded_dynamic_file_name(parts[0])
+    let last = parts[parts.len() - 1].clone()
+    // `src/**` names no file.
+    if usage != .Exclude && last == "**" { return .None }
+    // "/" becomes the empty segment before the first slash.
+    let root = remove_trailing_directory_separator(parts[0]).to_owned()
+    if is_dynamic {
+        // The root of an editor's unsaved file has several segments.
+        let segments = root.split("/")
+        for i in 1..parts.len() { segments.push(parts[i].clone()) }
+        parts = segments
+    } else {
+        parts[0] = root
+    }
+    if is_implicit_glob(last) {
+        parts.push("**")
+        parts.push("*")
+    }
+    let p = GlobPattern { usage, case_sensitive: case_sensitive || is_dynamic }
+    let is_include = usage == .Files || usage == .Directories
+    for part in parts { p.add_component(part, is_include) }
+    .Some(p)
+}
+
+priv fn GlobPattern.add_component(mut p: GlobPattern, part: str, is_include: bool) {
+    let from = p.text.len().to_u32()
+    p.text.push(part)
+    let to = p.text.len().to_u32()
+    if part == "**" {
+        p.components.push(GlobComponent { kind: .DoubleAsterisk, from, to })
+        return
+    }
+    if !has_wildcard(part) {
+        p.components.push(GlobComponent { kind: .Literal, from, to })
+        return
+    }
+    let first_segment = p.segments.len().to_u32()
+    let start = from
+    for i in from..to {
+        let c = p.text.byte(i.to_u64())
+        if c != '*' && c != '?' { continue }
+        if i > start { p.segments.push(GlobSegment { kind: .Literal, from: start, to: i }) }
+        p.segments.push(GlobSegment { kind: if c == '*' { .Star } else { .Question }, from: i, to: i + 1 })
+        start = i + 1
+    }
+    if start < to { p.segments.push(GlobSegment { kind: .Literal, from: start, to }) }
+    p.components.push(GlobComponent {
+        kind: .Wildcard, from, to, first_segment, last_segment: p.segments.len().to_u32(),
+        skip_package_folders: is_include,
+    })
+}
+
+/// Whether the whole of `path` matches or, with `prefix_only`, whether a file below it could.
+priv fn GlobPattern.matches_from(
+    p: GlobPattern, path: [u8], from: u64, component: u64, prefix_only: bool,
+) -> bool {
+    let is_exclude = p.usage == .Exclude
+    let matches_all_names = is_exclude || p.usage == .ContentMapperInclude
+    let offset = from
+    let ix = component
+    loop {
+        // The next segment of the path. The slash of an absolute path comes after an empty one.
+        let start = offset
+        if start != 0 || path.len() == 0 || path[0] != '/' {
+            while start < path.len() && path[start] == '/' { start += 1 }
+            if start >= path.len() { return prefix_only || p.is_satisfied_at(ix) }
+        }
+        let end = start
+        while end < path.len() && path[end] != '/' { end += 1 }
+        let next = if end == 0 { 1 } else { end }
+        let part: [u8] = path[start..end]
+
+        if ix >= p.components.len() { return is_exclude && !prefix_only }
+        let c = p.components[ix]
+        match c.kind {
+            .DoubleAsterisk => {
+                if p.matches_from(path, offset, ix + 1, prefix_only) { return true }
+                if !matches_all_names && (is_hidden_path(part) || is_package_folder(part)) { return false }
+                offset = next
+                continue
+            }
+            .Literal => { if !p.text_equals(c.from, c.to, part) { return false } }
+            .Wildcard => {
+                if c.skip_package_folders && is_package_folder(part) { return false }
+                if !matches_all_names && is_hidden_path(part) && p.segments[c.first_segment.to_u64()].kind != .Literal {
+                    return false
+                }
+                if !p.matches_segments(c, part) || !p.should_include_min_js(c, part) { return false }
+            }
+        }
+        offset = next
+        ix += 1
+    }
+}
+
+/// Whether the components from `ix` on can match no segments at all.
+priv fn GlobPattern.is_satisfied_at(p: GlobPattern, ix: u64) -> bool {
+    for i in ix..p.components.len() { if p.components[i].kind != .DoubleAsterisk { return false } }
+    true
+}
+
+@inline
+priv fn GlobPattern.text_equals(p: GlobPattern, from: u32, to: u32, other: [u8]) -> bool {
+    let text: [u8] = p.text
+    let expected = text[from.to_u64()..to.to_u64()]
+    if p.case_sensitive { expected == other } else { equate_string_case_insensitive(expected, other) }
+}
+
+/// Matches the pieces from left to right. When one fails, the last star before it takes one more character, so the work
+/// is at most the product of the two lengths.
+priv fn GlobPattern.matches_segments(p: GlobPattern, c: GlobComponent, name: [u8]) -> bool {
+    let last = c.last_segment.to_u64()
+    let ix = c.first_segment.to_u64()
+    let at: u64 = 0
+    let star: Option<(u64, u64)> = .None
+    while at < name.len() {
+        if ix < last {
+            let s = p.segments[ix]
+            match s.kind {
+                .Literal => {
+                    let end = at + (s.to - s.from).to_u64()
+                    if end <= name.len() && p.text_equals(s.from, s.to, name[at..end]) {
+                        at = end
+                        ix += 1
+                        continue
+                    }
+                }
+                .Question => {
+                    at += decode_rune(name, at).size.to_u64()
+                    ix += 1
+                    continue
+                }
+                .Star => {
+                    star = .Some((ix, at))
+                    ix += 1
+                    continue
+                }
+            }
+        }
+        let .Some(retry) = star else { return false }
+        at = retry.1 + decode_rune(name, retry.1).size.to_u64()
+        ix = retry.0 + 1
+        star = .Some((retry.0, at))
+    }
+    while ix < last && p.segments[ix].kind == .Star { ix += 1 }
+    ix >= last
+}
+
+/// `include` leaves `*.min.js` files out unless the pattern itself says `.min.`.
+priv fn GlobPattern.should_include_min_js(p: GlobPattern, c: GlobComponent, name: [u8]) -> bool {
+    if p.usage != .Files || !has_suffix(name, ".min.js", p.case_sensitive) { return true }
+    for i in c.first_segment..c.last_segment {
+        let s = p.segments[i.to_u64()]
+        if s.kind != .Literal { continue }
+        let literal = p.text[s.from.to_u64()..s.to.to_u64()].clone()
+        if !p.case_sensitive { literal = std.text.lower(literal) }
+        if literal.contains(".min.") { return true }
+    }
+    false
+}
+
+@inline
+priv fn is_hidden_path(name: [u8]) -> bool { name.len() > 0 && name[0] == '.' }
+
+@inline
+priv fn is_package_folder(name: [u8]) -> bool {
+    match name.len() {
+        12 => equate_string_case_insensitive(name, "node_modules"),
+        13 => equate_string_case_insensitive(name, "jspm_packages"),
+        16 => equate_string_case_insensitive(name, "bower_components"),
+        _ => false,
+    }
+}
+
+// ---- several patterns
+
+/// Tells whether a path matches one of a list of patterns.
+pub struct SpecMatcher { priv patterns: Vec<GlobPattern> }
+
+/// `None` when nothing could match.
+pub fn SpecMatcher.new(specs: [str], base_path: str, usage: GlobUsage, case_sensitive: bool) -> Option<SpecMatcher> {
+    let patterns = compile_glob_patterns(specs, base_path, usage, case_sensitive)
+    if patterns.is_empty() { .None } else { .Some(SpecMatcher { patterns }) }
+}
+
+priv fn compile_glob_patterns(specs: [str], base_path: str, usage: GlobUsage, case_sensitive: bool) -> Vec<GlobPattern> {
+    let patterns: Vec<GlobPattern> = []
+    for spec in specs {
+        if compile_glob_pattern(spec, base_path, usage, case_sensitive) is .Some(p) { patterns.push(p.clone()) }
+    }
+    patterns
+}
+
+pub fn SpecMatcher.matches(m: SpecMatcher, path: str) -> bool { m.match_index(path).is_some() }
+
+/// The first pattern that matches `path`, counting only those that can match something.
+pub fn SpecMatcher.match_index(m: SpecMatcher, path: str) -> Option<u64> { find_match(m.patterns, path, false) }
+
+priv fn find_match(patterns: [GlobPattern], path: [u8], prefix_only: bool) -> Option<u64> {
+    for i in 0..patterns.len() { if patterns[i].matches_from(path, 0, 0, prefix_only) { return .Some(i) } }
+    .None
+}
+
+// ---- walking directories
+
+priv struct GlobVisitor {
+    had_includes: bool
+    file_includes: Vec<GlobPattern>
+    directory_includes: Vec<GlobPattern>
+    excludes: Vec<GlobPattern>
+    extensions: Vec<str>
+    case_sensitive: bool
+    /// Real paths, to stop at links that lead back up.
+    visited: Set<str>
+    /// The files each include pattern found first.
+    results: Vec<Vec<str>>
+}
+
+/// The files below `path` that match `includes` and not `excludes`, in the order of `includes`. `depth` limits how many
+/// levels of directories are read.
+pub fn read_directory(path: str, extensions: [str], excludes: [str], includes: [str], depth: Option<u64>) -> Vec<str>
+    needs { ts.vfs.Fs }
+{
+    let case_sensitive = ts.vfs.Fs.use_case_sensitive_file_names()
+    let v = GlobVisitor {
+        had_includes: includes.len() > 0,
+        file_includes: compile_glob_patterns(includes, path, .Files, case_sensitive),
+        directory_includes: compile_glob_patterns(includes, path, .Directories, case_sensitive),
+        excludes: compile_glob_patterns(excludes, path, .Exclude, case_sensitive),
+        extensions: extensions.to_vec(),
+        case_sensitive,
+        visited: Set.new(),
+        results: [[]],
+    }
+    while v.results.len() < v.file_includes.len() { v.results.push([]) }
+    for base_path in get_base_paths(path, includes, case_sensitive) { v.visit(base_path, depth, "") }
+    let files: Vec<str> = []
+    for found in mut v.results { files.append_move(std.mem.take(mut found)) }
+    files
+}
+
+/// Reads one directory. `known_real_path` is where it really is, or "" when it's a link or not known.
+priv fn GlobVisitor.visit(mut v: GlobVisitor, path: str, depth: Option<u64>, known_real_path: str) needs { ts.vfs.Fs } {
+    let real_path = if known_real_path != "" { known_real_path.clone() } else { ts.vfs.Fs.realpath(path) }
+    if !v.visited.insert(path_key(real_path, v.case_sensitive)) { return }
+    let entries = ts.vfs.Fs.get_accessible_entries(path)
+    let name = ensure_trailing_directory_separator(path)
+    let prefix = name.len()
+
+    for file in entries.files {
+        if !v.extensions.is_empty() && !file_extension_is_one_of(file, v.extensions) { continue }
+        name.push(file)
+        if find_match(v.excludes, name, false).is_none() {
+            let found: Option<u64> = if v.had_includes { find_match(v.file_includes, name, false) } else { .Some(0) }
+            if found is .Some(ix) { v.results[ix].push(name.clone()) }
+        }
+        name = name[..prefix].clone()
+    }
+
+    let below: Option<u64> = .None
+    if depth is .Some(levels) {
+        if levels <= 1 { return }
+        below = .Some(levels - 1)
+    }
+    for directory in entries.directories {
+        name.push(directory)
+        let could_match = find_match(v.excludes, name, false).is_none()
+            && (!v.had_includes || find_match(v.directory_includes, name, true).is_some())
+        if could_match {
+            let child = if entries.symlinks.contains(directory) { "" } else { resolve_in_directory(real_path, directory) }
+            v.visit(name, below, child)
+        }
+        name = name[..prefix].clone()
+    }
+}
+
+/// The directories to start in: `path`, and what `includes` name outside it.
+priv fn get_base_paths(path: str, includes: [str], case_sensitive: bool) -> Vec<str> {
+    let base_paths: Vec<str> = [path.clone()]
+    let include_base_paths: Vec<str> = []
+    for include in includes {
+        let absolute = normalize_path(if is_rooted_disk_path(include) { include.clone() } else { combine_paths(path, include) })
+        include_base_paths.push(to_rooted_path(get_include_base_path(absolute), path))
+    }
+    include_base_paths.sort_by { a, b => compare_rooted_paths(a, b, case_sensitive) }
+    for candidate in include_base_paths {
+        let is_new = true
+        for known in base_paths { if contains_rooted_path(known, candidate, case_sensitive) { is_new = false } }
+        if is_new { base_paths.push(candidate.clone()) }
+    }
+    base_paths
+}
+
+/// The part of an absolute pattern before its first wildcard, up to a whole directory.
+priv fn get_include_base_path(absolute: str) -> str {
+    let bytes: [u8] = absolute
+    let wildcard: u64 = 0
+    while wildcard < bytes.len() && bytes[wildcard] != '*' && bytes[wildcard] != '?' { wildcard += 1 }
+    if wildcard == bytes.len() {
+        // The reference panics when the directory is the root, as for `/a.ts`.
+        return if has_extension(absolute) { get_directory_path(absolute) } else { absolute.clone() }
+    }
+    while wildcard > 0 && bytes[wildcard] != '/' { wildcard -= 1 }
+    absolute[..std.num.max(wildcard, get_root_length(absolute))].clone()
+}

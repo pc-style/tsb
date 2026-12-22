@@ -1,0 +1,475 @@
+// Command lines to options: internal/tsoptions/commandlineparser.go, errors.go, diagnostics.go and
+// parsedbuildcommandline.go.
+namespace ts
+
+/// What `tsc --build` was asked to do.
+pub struct ParsedBuildCommandLine {
+    pub build_options: BuildOptions
+    pub compiler_options: CompilerOptions
+    /// As written; `resolved_project_paths` makes them config file names.
+    pub projects: Vec<str>
+    pub errors: Vec<Diagnostic>
+    pub raw: ConfigObject
+    pub current_directory: str
+}
+
+/// Where a config diagnostic points. The command line has no positions, so its errors use `NO_LOCATION`.
+@derive(Copy, Eq)
+pub struct OptionLocation { pub file: FileId, pub pos: u32, pub end: u32 }
+
+pub const NO_LOCATION: OptionLocation = OptionLocation { file: NO_FILE, pos: NO_POS, end: NO_POS }
+
+pub fn OptionLocation.diagnostic(at: OptionLocation, msg: Msg, move args: Vec<str>) -> Diagnostic {
+    new_diagnostic(at.file, at.pos, at.end, msg, move args)
+}
+
+// ---- messages
+
+/// The messages for names an option set doesn't have.
+@derive(Copy)
+pub struct DidYouMeanOptionsDiagnostics {
+    pub unknown_option: Msg
+    pub unknown_did_you_mean: Msg
+    /// The options of the other mode, `tsc` for `tsc --build` and the reverse, and what to say about them.
+    pub alternate_mode: OptionSet = .None
+    pub alternate_mode_diagnostic: Msg = .None
+}
+
+/// `None` for a set whose unknown names are ignored, such as the root of a tsconfig.json.
+pub fn OptionSet.did_you_mean(set: OptionSet) -> Option<DidYouMeanOptionsDiagnostics> {
+    match set {
+        .Compiler => .Some(DidYouMeanOptionsDiagnostics {
+            unknown_option: .Unknown_compiler_option_0,
+            unknown_did_you_mean: .Unknown_compiler_option_0_Did_you_mean_1,
+            alternate_mode: .Build,
+            alternate_mode_diagnostic: .Compiler_option_0_may_only_be_used_with_build,
+        }),
+        .Build => .Some(DidYouMeanOptionsDiagnostics {
+            unknown_option: .Unknown_build_option_0,
+            unknown_did_you_mean: .Unknown_build_option_0_Did_you_mean_1,
+            alternate_mode: .Compiler,
+            alternate_mode_diagnostic: .Compiler_option_0_may_not_be_used_with_build,
+        }),
+        .TypeAcquisition => .Some(DidYouMeanOptionsDiagnostics {
+            unknown_option: .Unknown_type_acquisition_option_0,
+            unknown_did_you_mean: .Unknown_type_acquisition_option_0_Did_you_mean_1,
+        }),
+        .None | .Root => .None,
+    }
+}
+
+/// The option in `set` whose name is closest to `name`.
+pub fn OptionSet.get_spelling_suggestion(set: OptionSet, name: str) -> Option<OptionId> {
+    let ids = set.ids()
+    let names = [id.decl().name.clone() for id in ids]
+    if ts.get_spelling_suggestion(name, names) is .Some(i) { .Some(ids[i]) } else { .None }
+}
+
+pub fn create_diagnostic_for_invalid_enum_type(opt: CommandLineOption, at: OptionLocation) -> Diagnostic {
+    at.diagnostic(.Argument_for_0_option_must_be_Colon_1, ["--${opt.name}", format_enum_type_keys(opt)])
+}
+
+priv fn format_enum_type_keys(opt: CommandLineOption) -> str {
+    let keys = ""
+    for ix in opt.enum_values.start..opt.enum_values.end {
+        let entry = OPTION_ENUM_VALUES[ix.to_u64()]
+        if entry.deprecated { continue }
+        if keys != "" { keys.push(", ") }
+        keys.push("'${entry.key}'")
+    }
+    keys
+}
+
+/// What diagnostics call the type of an option's value.
+pub fn get_compiler_option_value_type_string(option: CommandLineOption) -> str {
+    match option.kind {
+        .ListOrElement => {
+            let .Some(element) = option.element else { return "Array" }
+            "${get_compiler_option_value_type_string(element.decl())} or Array"
+        }
+        .List => "Array",
+        _ => option.kind.name(),
+    }
+}
+
+/// The error for a flag that `set` doesn't have. `error_text` is the flag as it was written, dashes included.
+priv fn create_unknown_option_error(set: OptionSet, unknown_option: str, error_text: str) -> Diagnostic {
+    let .Some(messages) = set.did_you_mean() else { return todo("createUnknownOptionError") }
+    if messages.alternate_mode.get(unknown_option) is .Some(other) {
+        let msg: Msg = if other.decl().name == "build" {
+            .Option_build_must_be_the_first_command_line_argument
+        } else {
+            messages.alternate_mode_diagnostic
+        }
+        return new_compiler_diagnostic(msg, [unknown_option.clone()])
+    }
+    if set.get_spelling_suggestion(unknown_option) is .Some(possible) {
+        return new_compiler_diagnostic(messages.unknown_did_you_mean, [error_text.clone(), possible.decl().name.clone()])
+    }
+    new_compiler_diagnostic(messages.unknown_option, [error_text.clone()])
+}
+
+// ---- values
+
+/// Applies the checks an option has beyond its type. Reports the problem and returns null when the value fails them.
+pub fn validate_json_option_value(
+    opt: CommandLineOption, move value: ConfigValue, at: OptionLocation, mut errors: Vec<Diagnostic>,
+) -> ConfigValue {
+    if opt.validates_locale && value is .Text(text) && !is_valid_locale(text) {
+        errors.push(at.diagnostic(.Locale_must_be_an_IETF_BCP_47_language_tag_Examples_Colon_0_1, ["en", "ja-jp"]))
+        return .Null
+    }
+    move value
+}
+
+pub fn convert_json_option_of_enum_type(
+    opt: CommandLineOption, value: str, at: OptionLocation, mut errors: Vec<Diagnostic>,
+) -> ConfigValue {
+    if value == "" || opt.enum_values.start == opt.enum_values.end { return .Null }
+    if opt.enum_value(std.text.lower(value)) is .Some(found) { return found.clone() }
+    errors.push(create_diagnostic_for_invalid_enum_type(opt, at))
+    .Null
+}
+
+/// Whether a path in a config file or on the command line names a network location once it's resolved. The resolved path
+/// is what the file system would refuse to open.
+pub fn is_network_path_value(value: str, base_path: str) -> bool {
+    ts.vfs.is_network_path(get_normalized_absolute_path(value, base_path))
+}
+
+/// Splits `a,b,c` into the option's elements. Empty when `value` is the next flag, and `NilArray` when none is valid.
+priv fn parse_list_type_option(opt: CommandLineOption, value: str, mut errors: Vec<Diagnostic>) -> ConfigValue {
+    let text = trim_white_space_like(value)
+    if text == "" || text.starts_with("-") { return .Array([]) }
+    let result: Vec<ConfigValue> = []
+    let .Some(element_id) = opt.element else { return todo("ParseListTypeOption without elements") }
+    let element = element_id.decl()
+    for item in text.split(",") {
+        let converted = match element.kind {
+            .String => validate_json_option_value(element, .Text(item.clone()), NO_LOCATION, mut errors),
+            .Enum => convert_json_option_of_enum_type(element, trim_white_space_like(item), NO_LOCATION, mut errors),
+            _ => todo("ParseListTypeOption of other kinds"),
+        }
+        if converted is .Text(s) && s != "" { result.push(converted.clone()) }
+    }
+    if result.is_empty() { .NilArray } else { .Array(move result) }
+}
+
+/// `text` without the white space around it.
+pub fn trim_white_space_like(text: str) -> str {
+    let from: u64 = 0
+    let to = text.len()
+    while from < to {
+        let r = decode_rune(text, from)
+        if !is_white_space_like(r.ch) { break }
+        from += r.size.to_u64()
+    }
+    while to > from {
+        let r = decode_last_rune(text, to)
+        if !is_white_space_like(r.ch) { break }
+        to -= r.size.to_u64()
+    }
+    text[from..to].clone()
+}
+
+/// Makes the option's path values absolute.
+pub fn convert_option_to_absolute_path(opt: CommandLineOption, move value: ConfigValue, cwd: str) -> ConfigValue {
+    if opt.kind == .List {
+        let is_file_path = if opt.element is .Some(element) { element.decl().is_file_path } else { false }
+        if !is_file_path { return move value }
+        let .Array(items) = value else { return move value }
+        return .Array([absolute_path_value(item, cwd) for item in items])
+    }
+    if opt.is_file_path { absolute_path_value(value, cwd) } else { move value }
+}
+
+priv fn absolute_path_value(value: ConfigValue, cwd: str) -> ConfigValue {
+    if value is .Text(path) { .Text(get_normalized_absolute_path(path, cwd)) } else { value.clone() }
+}
+
+// ---- the parser
+
+/// Reads flags into untyped values and collects file names.
+priv struct CommandLineParser {
+    set: OptionSet
+    current_directory: str
+    options: ConfigObject
+    file_names: Vec<str> = []
+    errors: Vec<Diagnostic> = []
+    /// The response files being read, to stop at one that includes itself.
+    response_file_stack: Vec<str> = []
+}
+
+/// `tsc`'s arguments without the program name. Relative paths are resolved against `current_directory`.
+pub fn parse_command_line(command_line: [str], current_directory: str) -> ParsedCommandLine needs { ts.vfs.Fs } {
+    let parser = parse_command_line_worker(.Compiler, command_line, current_directory)
+    let options = CompilerOptions {}
+    parser.options.for_each { name, value =>
+        set_command_line_option(mut options, .Compiler, name, value, current_directory)
+    }
+    let file_names = [to_rooted_path(name, current_directory) for name in parser.file_names]
+    let result = ParsedCommandLine.new(move options, move file_names, current_directory)
+    result.root_file_names_for_diagnostics = std.mem.take(mut parser.file_names)
+    result.errors = std.mem.take(mut parser.errors)
+    result.raw = parser.options.clone()
+    result
+}
+
+priv fn set_command_line_option(
+    mut options: CompilerOptions, set: OptionSet, name: str, value: ConfigValue, current_directory: str,
+) {
+    if value.is_null() { return }
+    let .Some(id) = set.get(name) else { return }
+    let _ = options.set_option(name, convert_option_to_absolute_path(id.decl(), value.clone(), current_directory))
+}
+
+/// The arguments of `tsc --build`, with or without the `--build` itself.
+pub fn parse_build_command_line(command_line: [str], current_directory: str) -> ParsedBuildCommandLine
+    needs { ts.vfs.Fs }
+{
+    let parser = parse_command_line_worker(.Build, command_line, current_directory)
+    let compiler_options = CompilerOptions {}
+    let build_options = BuildOptions {}
+    parser.options.for_each { name, value =>
+        // The reference leaves relative paths alone here and then panics on them, as in `tsc -b --pprofDir x`. This
+        // makes them absolute, as both do without `--build`. An empty path stays unset.
+        let is_empty = value is .Text(text) && text == ""
+        let is_shared = name == "build" || OptionSet.Compiler.get(name) == OptionSet.Build.get(name)
+        if is_shared && !is_empty {
+            set_command_line_option(mut compiler_options, .Build, name, value, current_directory)
+        }
+        build_options.set_option(name, value)
+    }
+    let errors = std.mem.take(mut parser.errors)
+    let nonsensical: [(Tristate, str, Tristate, str); 4] = [
+        (build_options.clean, "clean", build_options.force, "force"),
+        (build_options.clean, "clean", build_options.verbose, "verbose"),
+        (build_options.clean, "clean", compiler_options.watch, "watch"),
+        (compiler_options.watch, "watch", build_options.dry, "dry"),
+    ]
+    for pair in nonsensical {
+        if pair.0.is_true() && pair.2.is_true() {
+            errors.push(new_compiler_diagnostic(
+                .Options_0_and_1_cannot_be_combined, [pair.1.clone(), pair.3.clone()],
+            ))
+        }
+    }
+    let projects = std.mem.take(mut parser.file_names)
+    // `tsc -b` alone is `tsc -b .`
+    if projects.is_empty() { projects.push(".") }
+    ParsedBuildCommandLine {
+        build_options,
+        compiler_options,
+        projects,
+        errors,
+        raw: parser.options.clone(),
+        current_directory: current_directory.clone(),
+    }
+}
+
+priv fn BuildOptions.set_option(mut options: BuildOptions, name: str, value: ConfigValue) {
+    if value.is_null() { return }
+    match name {
+        "verbose" => options.verbose = parse_tristate(value),
+        "dry" => options.dry = parse_tristate(value),
+        "force" => options.force = parse_tristate(value),
+        "clean" => options.clean = parse_tristate(value),
+        "builders" => options.builders = parse_number(value),
+        "stopBuildOnErrors" => options.stop_build_on_errors = parse_tristate(value),
+        _ => (),
+    }
+}
+
+/// The config file of each project.
+pub fn ParsedBuildCommandLine.resolved_project_paths(line: ParsedBuildCommandLine) -> Vec<str> {
+    [
+        resolve_config_file_name_of_project_reference(resolve_in_directory(line.current_directory, p))
+        for p in line.projects
+    ]
+}
+
+priv fn parse_command_line_worker(set: OptionSet, command_line: [str], current_directory: str) -> CommandLineParser
+    needs { ts.vfs.Fs }
+{
+    let parser = CommandLineParser {
+        set, current_directory: current_directory.clone(), options: ConfigObject.new(),
+    }
+    parser.parse_strings(command_line)
+    parser
+}
+
+priv fn CommandLineParser.report(mut p: CommandLineParser, msg: Msg, move args: Vec<str>) {
+    p.errors.push(new_compiler_diagnostic(msg, move args))
+}
+
+priv fn CommandLineParser.parse_strings(mut p: CommandLineParser, args: [str]) needs { ts.vfs.Fs } {
+    let i: u64 = 0
+    while i < args.len() {
+        let s: view str = args[i]
+        i += 1
+        if s.starts_with("@") {
+            p.parse_response_file(s[1..].clone())
+        } else if s.starts_with("-") {
+            // At most two leading dashes.
+            let from: u64 = if s.starts_with("--") { 2 } else { 1 }
+            if p.set.get_declaration_from_name(s[from..], true) is .Some(id) {
+                i = p.parse_option_value(args, i, id.decl())
+            } else {
+                p.errors.push(create_unknown_option_error(p.set, s[from..], s))
+            }
+        } else if s != "" {
+            p.file_names.push(s.to_owned())
+        }
+    }
+}
+
+/// `@file` stands for the arguments in `file`, separated by white space or in double quotes.
+priv fn CommandLineParser.parse_response_file(mut p: CommandLineParser, file_name: str) needs { ts.vfs.Fs } {
+    let path = to_rooted_path(file_name, p.current_directory)
+    let key = path_key(path, ts.vfs.Fs.use_case_sensitive_file_names())
+    if p.response_file_stack.contains(key) { return }
+    let args: Vec<str> = []
+    if ts.vfs.Fs.read_file(path) is .Some(text) {
+        let pos: u64 = 0
+        loop {
+            while pos < text.len() && text.byte(pos) <= ' ' { pos += 1 }
+            if pos >= text.len() { break }
+            let start = pos
+            if text.byte(pos) == '"' {
+                pos += 1
+                while pos < text.len() && text.byte(pos) != '"' { pos += 1 }
+                if pos < text.len() {
+                    args.push(text[start + 1..pos].clone())
+                    pos += 1
+                } else {
+                    p.report(.Unterminated_quoted_string_in_response_file_0, [file_name.clone()])
+                }
+            } else {
+                while pos < text.len() && text.byte(pos) > ' ' { pos += 1 }
+                args.push(text[start..pos].clone())
+            }
+        }
+    } else {
+        p.report(.Cannot_read_file_0, [path])
+    }
+    p.response_file_stack.push(move key)
+    p.parse_strings(args)
+    let _ = p.response_file_stack.pop() ?? ""
+}
+
+/// Reads the value of the flag before `args[at]` and returns where the next argument is.
+priv fn CommandLineParser.parse_option_value(
+    mut p: CommandLineParser, args: [str], at: u64, opt: CommandLineOption,
+) -> u64 {
+    let has_value = at < args.len()
+    let value: view str = if has_value { args[at] } else { "" }
+    if opt.name == "runExternalCode" && !p.response_file_stack.is_empty() {
+        p.report(.Option_0_can_only_be_specified_on_command_line, [opt.name.clone()])
+        return if value == "true" || value == "false" || value == "null" { at + 1 } else { at }
+    }
+    if opt.is_tsconfig_only { return p.parse_tsconfig_only_option(at, opt, value) }
+    let mismatch: Msg = if p.set == .Build {
+        .Build_option_0_requires_a_value_of_type_1
+    } else {
+        .Compiler_option_0_expects_an_argument
+    }
+    if !has_value {
+        if opt.kind == .Boolean {
+            p.options.set(opt.name, .Bool(true))
+            return at
+        }
+        p.report(mismatch, [opt.name.clone(), get_compiler_option_value_type_string(opt)])
+        if opt.kind == .List {
+            p.options.set(opt.name, .Array([]))
+        } else if opt.kind == .Enum {
+            p.errors.push(create_diagnostic_for_invalid_enum_type(opt, NO_LOCATION))
+        }
+        return at
+    }
+    if value == "null" {
+        p.options.set(opt.name, .Null)
+        return at + 1
+    }
+    match opt.kind {
+        .Number => {
+            if parse_go_integer(value) is .Some(number) {
+                if number >= opt.min_value {
+                    p.options.set(opt.name, .Number(number.to_f64()))
+                } else {
+                    p.report(
+                        .Option_0_requires_value_to_be_greater_than_1, [opt.name.clone(), "${opt.min_value}"],
+                    )
+                }
+            } else {
+                p.report(mismatch, [opt.name.clone(), "number"])
+            }
+            at + 1
+        }
+        .Boolean => {
+            // Anything but true and false belongs to the next argument.
+            p.options.set(opt.name, .Bool(value != "false"))
+            if value == "false" || value == "true" { at + 1 } else { at }
+        }
+        .String => {
+            let before = p.errors.len()
+            let converted = validate_json_option_value(opt, .Text(value.to_owned()), NO_LOCATION, mut p.errors)
+            if p.errors.len() == before {
+                if opt.path_kind.is_rooted() && is_network_path_value(value, p.current_directory) {
+                    p.report(.Network_path_0_is_not_supported, [value.to_owned()])
+                } else {
+                    p.options.set(opt.name, move converted)
+                }
+            }
+            at + 1
+        }
+        .List => {
+            let before = p.errors.len()
+            let items = parse_list_type_option(opt, value, mut p.errors)
+            let is_empty = if items is .Array(values) { values.is_empty() } else { true }
+            let consumed = !is_empty || p.errors.len() > before
+            p.options.set(opt.name, move items)
+            if consumed { at + 1 } else { at }
+        }
+        .Enum | .Object | .ListOrElement => {
+            let trimmed = trim_white_space_like(value)
+            let converted = convert_json_option_of_enum_type(opt, trimmed, NO_LOCATION, mut p.errors)
+            p.options.set(opt.name, move converted)
+            at + 1
+        }
+    }
+}
+
+/// An option that belongs in tsconfig.json can still be turned off or unset on the command line.
+priv fn CommandLineParser.parse_tsconfig_only_option(
+    mut p: CommandLineParser, at: u64, opt: CommandLineOption, value: str,
+) -> u64 {
+    if value == "null" {
+        p.options.set(opt.name, .Null)
+        return at + 1
+    }
+    if opt.kind == .Boolean {
+        if value == "false" {
+            p.options.set(opt.name, .Bool(false))
+            return at + 1
+        }
+        p.report(
+            .Option_0_can_only_be_specified_in_tsconfig_json_file_or_set_to_false_or_null_on_command_line,
+            [opt.name.clone()],
+        )
+        return if value == "true" { at + 1 } else { at }
+    }
+    p.report(
+        .Option_0_can_only_be_specified_in_tsconfig_json_file_or_set_to_null_on_command_line, [opt.name.clone()],
+    )
+    if value != "" && !value.starts_with("-") { at + 1 } else { at }
+}
+
+/// Go's `strconv.Atoi`: decimal digits after an optional sign.
+priv fn parse_go_integer(text: str) -> Option<i64> {
+    let digits: view str = if text.starts_with("+") || text.starts_with("-") { text[1..] } else { text }
+    if digits == "" { return .None }
+    let bytes: [u8] = digits
+    for c in bytes { if c < '0' || c > '9' { return .None } }
+    let .Some(size) = (try std.text.parse_i64(digits)).ok() else { return .None }
+    .Some(if text.starts_with("-") { -size } else { size })
+}

@@ -74,3 +74,17 @@ fn strip(text: str) -> str { text[1..].replace("_", "") }
 ```
 
 `rejected view_escapes`, although `replace` returns new text. Replace first and slice afterwards.
+
+## A closure can't call the function it is in
+
+```blood
+pub struct Tree { pub kids: Vec<Tree> }
+fn each(t: Tree, f: Tree -> ()) { for k in t.kids { f(k) } }
+fn count(t: Tree, mut n: u64) {
+    n += 1
+    each(t) { k => count(k, mut n) }
+}
+```
+
+`blood check` accepts it and `blood build` refuses it: `[solve] unsupported link: bad_callback (count)`. Recursive walks use
+index loops instead of `for_each`.
