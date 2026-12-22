@@ -39,8 +39,8 @@ slots = [("", None)] * 256
 for (text, kind), w in zip(keywords, low):
     slots[((w * mult) & M64) >> 56] = (text, kind)
 
-def emit(name, ty, values, per_line):
-    print(f"priv const {name}: [{ty}; {len(values)}] = [")
+def emit(name, ty, values, per_line, visibility="priv "):
+    print(f"{visibility}const {name}: [{ty}; {len(values)}] = [")
     for i in range(0, len(values), per_line):
         print("    " + ", ".join(values[i : i + per_line]) + ",")
     print("]")
@@ -73,4 +73,4 @@ print("    .Unknown\n}\n")
 emit("PUNCTUATION", "Kind", ["." + k for _, k in tokens], 6)
 print("\n/// The keywords of more than two letters: what a misspelled identifier may have meant.")
 viable = [t for t, _ in keywords if len(t) > 2]
-emit("VIABLE_KEYWORD_SUGGESTIONS", "str", [f'"{t}"' for t in viable], 8)
+emit("VIABLE_KEYWORD_SUGGESTIONS", "str", [f'"{t}"' for t in viable], 8, "")
