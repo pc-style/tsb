@@ -213,6 +213,23 @@ It passes without the `log` field, and it passes when `P` is a parameter of `f` 
 
 Read through `c.p` again after each call: loop by index, and compare atoms where the reference holds a string.
 
+## A service refuses a slice when its layer holds state
+
+```blood
+service Known { fn lacks(name: str) -> bool }
+layer Known.Live: Known {
+    let names: Vec<str> = ["ab"];
+    fn lacks(name: str) -> bool { !names.contains(name) }
+}
+fn starts_unknown(name: str) -> bool needs { Known } { Known.lacks(name[..2]) }
+```
+
+`blood check` passes and `blood build` says `rejected view_escapes: borrowed view`, although the answer is a `bool`. `from {}` on the
+operation, which the hint proposes, changes nothing. Without `names` in the layer it builds.
+
+Call a function that hands its parameter on: `fn lacks(name: str) -> bool needs { Known } { Known.lacks(name) }`. That one takes the
+slice.
+
 ## A slice returned beside another parameter counts as borrowed from both
 
 ```blood
