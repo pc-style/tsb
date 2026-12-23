@@ -1,6 +1,5 @@
 // The members that a class lacks, as nodes without source: internal/ls/codeactions_missingmemberfixer.go.
 //
-// A type that the file doesn't import comes out as `import("./a").T`. The reference imports it with its import adder.
 namespace ts.ls
 
 /// Which members keep the `?` that they have in the type: `preserveOptionalFlags`.
@@ -8,19 +7,22 @@ namespace ts.ls
 pub struct PreserveOptional { pub methods: bool = false, pub properties: bool = false }
 
 /// What the members made for one class share.
-@derive(Copy)
 pub struct MissingMemberFixer {
     /// The class that gets the members.
     enclosing: ts.Node
     is_js: bool
     /// The flags of new string literals, which say their quotes.
     string_flags: u32
+    /// Whether the caller imports `symbols_to_import`. Without that, a type that the file doesn't import comes out as `import("./a").T`.
+    imports: bool
+    /// The exported symbols that the members made so far name, once each. Some are imported already or need no import.
+    pub symbols_to_import: Vec<ts.Symbol> = []
 }
 
 /// `quotes` is the user's preference, or else what `get_quote_preference` finds in the file.
-pub fn MissingMemberFixer.new(a: ts.Ast, enclosing: ts.Node, quotes: u8) -> MissingMemberFixer {
+pub fn MissingMemberFixer.new(a: ts.Ast, enclosing: ts.Node, quotes: u8, imports: bool) -> MissingMemberFixer {
     MissingMemberFixer {
-        enclosing, is_js: a.is_in_js_file(enclosing),
+        enclosing, is_js: a.is_in_js_file(enclosing), imports,
         string_flags: if quotes == '\'' { ts.TokenFlagsSingleQuote } else { ts.TokenFlagsNone },
     }
 }
@@ -28,7 +30,7 @@ pub fn MissingMemberFixer.new(a: ts.Ast, enclosing: ts.Node, quotes: u8) -> Miss
 /// The declarations that give the class `symbol`, a member of another type: `createMemberFromSymbol`. More than one for accessors and
 /// overloads. Without a `body`, functions get one that throws.
 pub fn MissingMemberFixer.create_member_from_symbol(
-    x: MissingMemberFixer, mut c: ts.Checker, symbol: ts.Symbol, body: ts.Node, preserve_optional: PreserveOptional, is_abstract: bool,
+    mut x: MissingMemberFixer, mut c: ts.Checker, symbol: ts.Symbol, body: ts.Node, preserve_optional: PreserveOptional, is_abstract: bool,
 ) -> Vec<ts.Node> {
     let declarations = c.a.sym_declarations(symbol)
     let count = c.a.len(declarations)
@@ -114,11 +116,27 @@ fn MissingMemberFixer.quote_flags(x: MissingMemberFixer) -> u32 {
     if x.string_flags != ts.TokenFlagsNone { ts.NodeBuilderFlagsUseSingleQuotesForStringLiteralType } else { ts.NodeBuilderFlagsNone }
 }
 
-fn MissingMemberFixer.create_type_node(x: MissingMemberFixer, mut c: ts.Checker, t: ts.Type, flags: u32, internal_flags: u32) -> ts.Node {
+fn MissingMemberFixer.create_type_node(mut x: MissingMemberFixer, mut c: ts.Checker, t: ts.Type, flags: u32, internal_flags: u32) -> ts.Node {
     let nb = c.get_node_builder()
+    if x.imports { c.e.keep_identifier_symbols() }
     let node = nb.type_to_type_node(mut c, t, x.enclosing, flags, internal_flags, .None)
     c.release_node_builder(move nb)
-    node
+    let named = x.import_type_node(mut c, node)
+    c.e.drop_identifier_symbols()
+    named
+}
+
+/// The type with plain names, which it adds to `symbols_to_import`: `importTypeNode`.
+fn MissingMemberFixer.import_type_node(mut x: MissingMemberFixer, mut c: ts.Checker, node: ts.Node) -> ts.Node {
+    if node.nil() || !x.imports { return node }
+    let symbols: Vec<ts.Symbol> = []
+    let named = try_get_auto_importable_reference_from_type_node(mut c, node, mut symbols)
+    if named == node { symbols = c.e.kept_symbols() }
+    for symbol in symbols {
+        let exported = c.get_export_symbol_of_symbol(symbol)
+        if exported.some() && c.a.sym_parent(exported).some() && !x.symbols_to_import.contains(exported) { x.symbols_to_import.push(exported) }
+    }
+    named
 }
 
 fn get_call_signatures(mut c: ts.Checker, t: ts.Type) -> Vec<ts.Signature> {
@@ -153,14 +171,17 @@ priv fn create_member_modifiers(mut c: ts.Checker, symbol: ts.Symbol, declaratio
 
 /// `createSignatureDeclarationFromSignature`, which only ever makes methods.
 fn MissingMemberFixer.create_method_from_signature(
-    x: MissingMemberFixer, mut c: ts.Checker, signature: ts.Signature, body: ts.Node, modifiers: ts.NodeList, name: ts.Node, is_optional: bool,
+    mut x: MissingMemberFixer, mut c: ts.Checker, signature: ts.Signature, body: ts.Node, modifiers: ts.NodeList, name: ts.Node, is_optional: bool,
 ) -> ts.Node {
     let flags = ts.NodeBuilderFlagsNoTruncation | ts.NodeBuilderFlagsSuppressAnyReturnType | ts.NodeBuilderFlagsAllowEmptyTuple | x.quote_flags()
     let nb = c.get_node_builder()
+    if x.imports { c.e.keep_identifier_symbols() }
     let declaration = nb.signature_to_signature_declaration(
         mut c, signature, .MethodDeclaration, x.enclosing, flags, ts.NodeBuilderInternalFlagsAllowUnresolvedNames, .None,
     )
     c.release_node_builder(move nb)
+    if declaration.some() && x.imports { x.import_types_of_signature(mut c, declaration) }
+    c.e.drop_identifier_symbols()
     if declaration.nil() { return ts.NIL }
     let parameters = c.a.parameters(declaration)
     if x.is_js {
@@ -180,9 +201,28 @@ fn MissingMemberFixer.create_method_from_signature(
     c.a.new_method_declaration(modifiers, ts.NIL, method_name, question_token, type_parameters, parameters, return_type, ts.NIL, body)
 }
 
+/// Gives the types in a new declaration plain names.
+fn MissingMemberFixer.import_types_of_signature(mut x: MissingMemberFixer, mut c: ts.Checker, declaration: ts.Node) {
+    if !x.is_js {
+        for p in c.a.nodes(c.a.type_parameters(declaration)) {
+            let constraint = x.import_type_node(mut c, c.a.constraint(p))
+            c.a.set_constraint(p, constraint)
+            let default_type = x.import_type_node(mut c, c.a.default_type(p))
+            c.a.set_default_type(p, default_type)
+        }
+    }
+    for p in c.a.nodes(c.a.parameters(declaration)) {
+        let ty = x.import_type_node(mut c, c.a.ty(p))
+        c.a.set_ty(p, ty)
+    }
+    if x.is_js { return }
+    let return_type = x.import_type_node(mut c, c.a.ty(declaration))
+    c.a.set_ty(declaration, return_type)
+}
+
 /// One method that can stand for all overloads: `createSignatureDeclarationFromSignatures`.
 fn MissingMemberFixer.create_method_from_signatures(
-    x: MissingMemberFixer, mut c: ts.Checker, signatures: [ts.Signature], body: ts.Node, modifiers: ts.NodeList, name: ts.Node, is_optional: bool,
+    mut x: MissingMemberFixer, mut c: ts.Checker, signatures: [ts.Signature], body: ts.Node, modifiers: ts.NodeList, name: ts.Node, is_optional: bool,
 ) -> ts.Node {
     let longest = signatures[0]
     let min_argument_count = c.signature_min_argument_count(longest)
