@@ -49,7 +49,11 @@ row says otherwise:
 
 - [ ] A check on one thread needs fewer instructions than tsrs, both without a profile. Check: `tools/profile/count.sh` on zod, trpc and effect.
 - [ ] A check with four checkers takes less time than tsrs, on 4 CPUs and on 16. Check: `benchmarks/`.
-- [ ] Building and `--incremental`, which are 1.2 to 3.1 times slower than tsrs.
+- [x] `--incremental` when nothing changed takes less time than tsrs: 108 ms against 126 on trpc and 47 against 56 on zod, on 4 CPUs without
+      a profile. It only skims declaration files then. Check: the step *no edit* of `benchmarks/run.py --scenario incremental`.
+- [ ] Building, which is slower than tsrs.
+- [ ] `--incremental` for the first time or after an edit, which is 1.1 to 1.7 times slower than tsrs. When only a body was edited, about 90%
+      of the instructions are loading.
 
 - [x] Build projects that don't depend on each other at the same time with `-b`. 16 small projects take 1.57 s instead of 2.67 on
       4 CPUs. The TypeScript 5.9 solution is nearly a chain and gains nothing, on 4 CPUs or on 16.

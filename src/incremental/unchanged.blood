@@ -1,0 +1,135 @@
+// Finding out that nothing changed since the last build, without the trees and symbols that checking needs. The reference has no
+// such shortcut: it parses and binds every file first. Here a build that expects no change skims the files instead, which takes a
+// fraction of that, and then compares as program_to_snapshot.blood does. When it finds any difference, or can't tell, it starts
+// over with the whole program, so this can only cost time.
+namespace ts.incremental
+
+/// Whether it's worth looking for changes this way: the last build left no errors to report again, no file is newer than its
+/// `.tsbuildinfo` file, and nothing asks for more output than errors.
+pub fn LastBuild.may_be_current(last: LastBuild, config: ts.ParsedCommandLine) -> bool needs { std.tasks.Tasks, ts.vfs.Fs } {
+    let o: view ts.CompilerOptions = config.options
+    if o.trace_resolution.is_true() || o.list_files.is_true() || o.list_files_only.is_true() || o.explain_files.is_true()
+        || o.diagnostics.is_true() || o.extended_diagnostics.is_true() || !o.generate_trace.is_empty() { return false }
+    if config.project_references.is_some() || !config.content_mappers.is_empty() || !config.errors.is_empty() { return false }
+    let .Some(info) = ts.vfs.Fs.stat(last.build_info_file_name) else { return false }
+    let text = ts.vfs.Fs.read_file(last.build_info_file_name) ?? return false
+    // A file or an error can have such a name in it. Then this only costs the shortcut.
+    if ["\"errors\":", "\"checkPending\":", "\"semanticDiagnosticsPerFile\":", "\"emitDiagnosticsPerFile\":", "\"changeFileSet\":"]
+        .any({ member => text.contains(member) }) { return false }
+    let files = config.file_names.clone()
+    let directory = ts.get_directory_path(last.build_info_file_name)
+    for name in get_file_names_in(text) {
+        if !is_build_info_file_name_default_library(name) { files.push(ts.resolve_in_directory(directory, name)) }
+    }
+    let are_newer = std.tasks.par_map_dynamic(files, 64) { name => ts.vfs.Fs.stat(name) is .Some(f) && f.modified.ns > info.modified.ns }
+    !are_newer.any { is_newer => is_newer }
+}
+
+/// The `fileNames` of a `.tsbuildinfo` file, as they stand in the text. Those with an escape in them are wrong.
+fn get_file_names_in(text: str) -> Vec<str> {
+    let start = "\"fileNames\":[\""
+    let from = std.bytes.find(text, 0, text.len(), start) + start.len()
+    if from > text.len() { return [] }
+    let end = std.bytes.find(text, from, text.len(), "\"]")
+    let list: str = text[from..end].clone()
+    list.split("\",\"")
+}
+
+/// Whether building the config of `p` would check nothing, write nothing and say nothing. `p` is from `ts.skim_program`, and `old`
+/// from the last build.
+pub fn Snapshot.is_current(old: Snapshot, p: ts.LoadedProgram) -> bool needs { std.tasks.Tasks, ts.vfs.Fs, ts.module.Cache } {
+    if p.program.files.len() != old.files.len() || old.has_errors.is_true() || has_errors_before_checking(p) { return false }
+    let s = Snapshot.of_files(p.program, false)
+    let .Some(references) = find_references_without_checker(p.program, mut s) else { return false }
+    let at: u64 = 0
+    for list in move references {
+        s.files[at].references = list
+        at += 1
+    }
+    at = 0
+    for info in move compute_file_infos(p.program, false) {
+        s.files[at].info = info
+        at += 1
+    }
+    let c = ts.EmitContext.new(p.program)
+    s.compare_with(p.program, old, mut c.check)
+    if s.build_info_emit_pending || s.files.any({ f => f.is_changed || f.emit_diagnostics.is_some() || !f.has_no_errors() }) { return false }
+    if !s.options.no_emit.is_true() && !s.get_due_files(p.program, false).is_empty() { return false }
+    if s.options.get_emit_declarations() && !s.get_due_files(p.program, true).is_empty() { return false }
+    s.ensure_package_jsons_for_state(p)
+    (s.package_jsons ?? []) == s.old_package_jsons && s.missing_package_jsons == s.old_missing_package_jsons
+}
+
+fn FileState.has_no_errors(f: FileState) -> bool { if f.semantic_diagnostics is .Some(d) { d.is_empty() } else { false } }
+
+/// What `find_references` answers. Nothing when only the checker could say what a module's symbol is.
+fn find_references_without_checker(p: ts.Program, mut s: Snapshot) -> Option<Vec<Vec<u32>>> {
+    // The files that declare ambient modules or add to them. Every file counts as referring to those.
+    let ambient: Vec<u32> = []
+    let ambient_names: Set<str> = Set.new()
+    let has_patterns = false
+    for i in 0..p.files.len() {
+        for name in p.files[i].ambient_module_names {
+            if name.contains("*") { has_patterns = true }
+            ambient_names.insert(name.clone())
+        }
+        if !p.files[i].ambient_module_names.is_empty() { ambient.push(i.to_u32()) }
+    }
+    // For each file, those that add to its module or to what that exports with `export =`.
+    let added: Vec<Vec<u32>> = Vec.filled(p.files.len(), [])
+    for i in 0..p.files.len().to_u32() {
+        for name in p.files[i].module_augmentations {
+            if !p.ast.is_string_literal(name) { continue }
+            if ambient_names.contains(p.ast.str(p.ast.text(name))) {
+                ambient.push(i)
+                continue
+            }
+            if get_module_file(p, i, name) is .Some(target) { added[target].push(i) }
+            // It may add to `*.css`.
+            else if has_patterns { return .None }
+        }
+    }
+    ambient.sort()
+    ambient.dedup()
+
+    let out: Vec<Vec<u32>> = []
+    for i in 0..p.files.len().to_u32() {
+        let own: Vec<u32> = []
+        let f: view ts.SourceFile = p.files[i]
+        for name in f.imports {
+            if ambient_names.contains(p.ast.str(p.ast.text(name))) { continue }
+            let .Some(target) = get_module_file(p, i, name) else { continue }
+            own.push(target)
+            // An import leads to the module itself, which has none of what was added to its `export =`.
+            if !added[target].is_empty() && !has_export_equals(p.ast, p.files[target].node) { own.append_cloned(added[target]) }
+        }
+        for name in f.module_augmentations {
+            if !p.ast.is_string_literal(name) || ambient_names.contains(p.ast.str(p.ast.text(name))) { continue }
+            let .Some(target) = get_module_file(p, i, name) else { continue }
+            own.push(target)
+            own.append_cloned(added[target])
+        }
+        for r in f.referenced_files { own.push(s.add_path_of_file(p, ts.to_rooted_path(r.file_name, ts.get_directory_path(f.file_name)))) }
+        for r in p.facts[i].type_references {
+            if r.resolved.is_resolved() { own.push(s.add_path_of_file(p, r.resolved.resolved_file_name)) }
+        }
+        own.retain { at => at != i }
+        own.sort()
+        own.dedup()
+        out.push(merge_ambient(i, own, ambient))
+    }
+    .Some(out)
+}
+
+pub fn has_export_equals(a: ts.Ast, file: ts.Node) -> bool {
+    a.nodes(a.statements(file)).any { n => a.is_export_assignment(n) && a.is_export_equals(n) }
+}
+
+/// The file that a module specifier in `file` leads to, if that is a module of the program.
+fn get_module_file(p: ts.Program, file: u32, name: ts.Node) -> Option<u32> {
+    let resolved = p.resolved_module(p.get_resolved_module_from_module_specifier(ts.FileId { i: file }, name)?)
+    if !resolved.is_resolved() { return .None }
+    let found = p.get_source_file_for_resolved_module(resolved)?
+    let node = p.files[found.i].node
+    if p.ast.is_external_or_commonjs_module(node) || p.ast.is_json_source_file(node) { .Some(found.i) } else { .None }
+}
