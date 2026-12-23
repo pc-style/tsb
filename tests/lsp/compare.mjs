@@ -1,6 +1,7 @@
 // Asks tsb and the reference the same questions about real files, and prints where the answers differ.
 //   node tests/lsp/compare.mjs [--tsb PATH] [--ref PATH] [--only diagnostic,hover] [--diff [--width 600]] [--serial] FILE...
 // --settings '{"js/ts": {...}}' has the user's settings by section, for servers that ask with workspace/configuration.
+// --format '{"tabSize": 2, "insertSpaces": false}' has the options of the requests that format.
 // Every file is opened in a directory of its own with a tsconfig.json, unless --root names a project that has it.
 // --vs asks as Visual Studio does, which gets colored text besides the plain one.
 // The reference answers questions side by side, and an answer can depend on what a checker was asked before. --serial waits for
@@ -10,7 +11,7 @@ import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { canonical, capabilities as clientCapabilities, Client, uriOf } from "./client.mjs";
 
-const options = { tsb: "build/tsb", ref: `${process.env.HOME}/ref/tsc/node_modules/.bin/tsc`, only: "", root: "", options: "{}", settings: "", width: "600" };
+const options = { format: '{"tabSize": 4, "insertSpaces": true}', tsb: "build/tsb", ref: `${process.env.HOME}/ref/tsc/node_modules/.bin/tsc`, only: "", root: "", options: "{}", settings: "", width: "600" };
 const files = [];
 let showDiff = false, serial = false, vs = false;
 for (let i = 2; i < process.argv.length; i++) {
@@ -47,8 +48,21 @@ const atIdentifiers = {
 const atArguments = {
     signatureHelp: ["textDocument/signatureHelp", position],
 };
+const formattingOptions = JSON.parse(options.format);
+/** What to ask after each character that formats what comes before it: `{`, `}`, `;` and a line break. */
+const atTyped = {
+    onTypeFormatting: ["textDocument/onTypeFormatting", (p, ch) => ({ position: p, ch, options: formattingOptions })],
+};
+/** What to ask at the start of each line, about the two lines from there and about the middle of the line. */
+const atLines = {
+    rangeFormatting: ["textDocument/rangeFormatting", p => ({ range: { start: p, end: { line: p.line + 2, character: 0 } }, options: formattingOptions })],
+    rangeFormattingInside: ["textDocument/rangeFormatting", (p, line) => ({
+        range: { start: { line: p.line, character: Math.floor(line.length / 3) }, end: { line: p.line, character: Math.ceil(line.length * 2 / 3) } }, options: formattingOptions,
+    })],
+};
 /** What to ask once per file. */
 const atFiles = {
+    formatting: ["textDocument/formatting", () => ({ options: formattingOptions })],
     diagnostic: ["textDocument/diagnostic", () => ({})],
     documentSymbol: ["textDocument/documentSymbol", () => ({})],
     inlayHint: ["textDocument/inlayHint", text => ({ range: { start: { line: 0, character: 0 }, end: { line: text.split(/\r\n|\r|\n/).length, character: 0 } } })],
@@ -68,6 +82,12 @@ function names(text) {
 
 const argumentEdges = text => text.split(/\r\n|\r|\n/).flatMap((line, i) => [...line.matchAll(/[(,<)]/g)]
     .map(m => ({ at: { line: i, character: m.index + (m[0] === ")" ? 0 : 1) }, name: m[0] })));
+
+const typed = text => text.split(/\r\n|\r|\n/).flatMap((line, i, lines) => [
+    ...[...line.matchAll(/[{};]/g)].map(m => ({ at: { line: i, character: m.index + 1 }, name: m[0] })),
+    ...i + 1 < lines.length ? [{ at: { line: i + 1, character: 0 }, name: "\n" }] : [],
+]);
+const lineStarts = text => text.split(/\r\n|\r|\n/).map((line, i) => ({ at: { line: i, character: 0 }, name: line }));
 
 const initializationOptions = {
     userPreferences: {
@@ -99,10 +119,10 @@ async function ask(server, root, file, text) {
         pending.push(serial && pending.length ? pending.at(-1).then(request) : request());
     };
     for (const [name, [method, params]] of Object.entries(atFiles)) if (wanted(name)) add(name, method, params(text));
-    for (const [places, questions] of [[names(text), atIdentifiers], [argumentEdges(text), atArguments]]) {
+    for (const [places, questions] of [[names(text), atIdentifiers], [argumentEdges(text), atArguments], [typed(text), atTyped], [lineStarts(text), atLines]]) {
         for (const { at, name } of places) {
             for (const [kind, [method, params]] of Object.entries(questions)) {
-                if (wanted(kind)) add(`${kind} ${at.line + 1}:${at.character + 1} ${name}`, method, params(at));
+                if (wanted(kind)) add(`${kind} ${at.line + 1}:${at.character + 1} ${JSON.stringify(name)}`, method, params(at, name));
             }
         }
     }
