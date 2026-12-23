@@ -206,11 +206,15 @@ def difference(expected, actual):
     return "\n".join(difflib.unified_diff(expected.splitlines(), actual.splitlines(), "tsc", "tsb", n=1, lineterm=""))
 
 
+NEW_TIMES = "(files with a new time)"
+
+
 def play(at, files, links, steps, compilers=(ORACLE, TSB), options=()):
     """Runs the steps with tsc, then from the same start with tsb. A step is the arguments of a compiler, of tsc in both runs
     for "tsc", or the changes to make to files, for "change". Files that are written together may get equal times or not, and
-    status messages depend on it, so the second run sets the times that the first one had. Returns "same", or what stopped tsb, or the first difference."""
-    seen, all_times = [], []
+    status messages depend on it, so the second run sets the times that the first one had. Returns "same", or what stopped tsb, or the first
+    difference, or "known" if there are only differences that we want."""
+    seen, all_times, known = [], [], ""
     for compiler in compilers:
         is_first = not seen
         write_folder(at, files, links)
@@ -230,7 +234,7 @@ def play(at, files, links, steps, compilers=(ORACLE, TSB), options=()):
                     return "stopped", reason
             times = read_times(at)
             written = "".join(f"{name}\n" for name in sorted(times) if times[name] != before.get(name))
-            results.append((args, output, status, {**read_folder(at), "(files with a new time)": written.encode()}))
+            results.append((args, output, status, {**read_folder(at), NEW_TIMES: written.encode()}))
             same_times(at, all_times, i + 1, is_first)
         seen.append(results)
     for (args, output, status, tree), (_, own_output, own_status, own_tree) in zip(*seen):
@@ -242,8 +246,19 @@ def play(at, files, links, steps, compilers=(ORACLE, TSB), options=()):
         for name in sorted(tree.keys() | own_tree.keys()):
             if tree.get(name) != own_tree.get(name):
                 texts = [t.get(name, b"(no such file)").decode(errors="replace") for t in (tree, own_tree)]
+                if name == NEW_TIMES and rewrites_enum_users(tree, *texts):
+                    known = f"{where}: {name}\n{difference(*texts)}"
+                    continue
                 return "files", f"{where}: {name}\n{difference(*texts)}"
-    return "same", ""
+    return ("known", known) if known else ("same", "")
+
+
+def rewrites_enum_users(tree, names, own_names):
+    """Whether tsb only wrote more JavaScript files than tsc, with a source that exports an enum around. tsb can't tell whether that was a
+    `const enum` in the last build, whose old values would stand in other files, so it writes those again. See COMPATIBILITY.md."""
+    names, own_names = set(names.split()), set(own_names.split())
+    return names < own_names and all(re.search(r"\.[cm]?jsx?$", name) for name in own_names - names) and any(
+        name.endswith((".ts", ".tsx")) and re.search(rb"^export (const )?enum ", text, re.M) for name, text in tree.items())
 
 
 def does_tsc_vary(at, files, links, steps):
@@ -414,6 +429,13 @@ def with_options(**more):
     return json.dumps({"compilerOptions": {"target": "es2015", "module": "esnext", "moduleResolution": "bundler", "jsx": "preserve", **more}})
 
 
+def referring(options):
+    """A folder with the project `lib`, and `app` that refers to it."""
+    return {"lib/tsconfig.json": with_options(composite=True), "lib/a.ts": "/** @internal */\nexport const a = 1;\nexport const b = 1;\n",
+            "app/tsconfig.json": json.dumps({**json.loads(with_options(**options)), "references": [{"path": "../lib"}]}),
+            "app/c.ts": 'import { b } from "../lib/a";\nexport const c = b;\n'}
+
+
 # A content mapper that hands each file back as it is, and answers the request `argv[1]` wrongly.
 MAPPER = """import json, sys
 def send(message):
@@ -484,6 +506,11 @@ FIXED = [
     # The files that --watch writes don't make it build again, which would say nothing about them.
     ({"tsconfig.json": '{"compilerOptions": {"incremental": true, "listEmittedFiles": true}}', "a.ts": "export let a = 1;"}, [],
      [("both", ["-p", ".", "-w"]), ("change", [("replace", "a.ts", "export let a = 2;")])]),
+    # The declarations of lib changed in a build of its own. Only tsb notices that, but what tsc sees comes first in the message.
+    (referring({"declaration": True}), [], [("tsc", ["-b", "app"]), ("change", [("write", "lib/tsconfig.json", with_options(composite=True, stripInternal=True))]),
+                                            ("tsc", ["-b", "lib"]), ("change", [("append", "app/tsconfig.json", "\n")]), ("both", ["-b", "app", "--verbose"])]),
+    # The .tsbuildinfo of app says that the text of the declarations is still the same.
+    (referring({"composite": True}), [], [("tsc", ["-b", "app"]), ("change", [("touch", "lib/a.d.ts")]), ("both", ["-b", "app", "--verbose"])]),
     # Tools that don't keep to the protocol. A build that couldn't start its tool isn't up to date.
     *(mapped(*wrong) for wrong in (("none", ""), ("initialize", "error"), ("transform", "array"), ("transform", "no result"), ("transform", "null first"))),
 ]
@@ -665,7 +692,7 @@ def main():
             files, links, steps = FIXED[seed % len(FIXED)] if group == "fixed" else GROUPS[group](random.Random(f"{group} {seed}"))
             at, is_watch = WORK / f"{group}{seed}", "-w" in steps[0][1]
             kind, details = (play_watch if is_watch else play)(at, files, links, steps)
-            if kind not in ("same", "stopped") and not is_watch and does_tsc_vary(at, files, links, steps):
+            if kind not in ("same", "known", "stopped") and not is_watch and does_tsc_vary(at, files, links, steps):
                 kind = "varies"
             return seed, kind, details
 
@@ -675,15 +702,16 @@ def main():
             if wrong := check():
                 print(f"{check.__name__}: {wrong}")
         kinds = collections.Counter(kind for _, kind, _ in results)
-        compared = count - kinds["stopped"] - kinds["varies"]
-        print(f"{group}: {kinds['same']} of {compared} the same, {kinds['stopped']} unanswered, {kinds['varies']} where tsc varies")
-        for kind in ("status", "output", "files", "varies"):
+        compared = count - kinds["stopped"] - kinds["varies"] - kinds["known"]
+        print(f"{group}: {kinds['same']} of {compared} the same, {kinds['stopped']} unanswered, {kinds['varies']} where tsc varies, "
+              f"{kinds['known']} with known differences")
+        for kind in ("status", "output", "files", "varies", "known"):
             if kinds[kind]:
                 print(f"  {kind}: {kinds[kind]}, seeds {[s for s, k, _ in results if k == kind][:12]}")
         for reason, n in collections.Counter(d.splitlines()[0] for _, k, d in results if k == "stopped").most_common():
             print(f"  {n:4} {reason}")
         if o.v:
-            for seed, kind, details in [x for x in results if x[1] not in ("same", "stopped", "varies")][:o.show]:
+            for seed, kind, details in [x for x in results if x[1] not in ("same", "stopped", "varies", "known")][:o.show]:
                 print(f"\n==== {group} {seed}: {kind}: {details}")
 
 

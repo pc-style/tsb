@@ -135,6 +135,11 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   file on disk. This also changes where they sort, among other errors and in the `referencedMap` of a `.tsbuildinfo` file.
 - `--clean` leaves a file alone that `tsc` deletes although no build writes it, and a failed write is tried again by the next
   build. COMPATIBILITY.md has both, under "Known differences in files, exit codes and statistics".
+- `tsb -b` does more than `tsc -b` in two cases, for the reasons in the same table. `tests/cli/projects.py` has a case for the first and
+  counts the second as "known differences".
+  - It builds a project without `incremental` or `composite` when the declarations of a project it refers to are newer than its outputs.
+  - After an edit that changes the declarations of a file with an exported enum, it writes the JavaScript again of files that use that
+    file through another one. Mostly the text is the same, and the file only gets a new time.
 - `--extendedDiagnostics` has no "Bind time", because each file is bound right after it is parsed.
   The traces of `--generateTrace` have no `bindSourceFiles` for the same reason, and miss some short events.
 - `tsc --watch` keeps its old answer when a program imports its own `package.json` and an edit changes `exports` or `type` there.
