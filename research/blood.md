@@ -81,7 +81,7 @@ kind of slots, which took 16 to 32 bytes per entry before.
 What the three together changed in a check, at bf0e2bf on 4 CPUs with huge pages, plain release builds, alternating runs (15 with four
 checkers, 9 with one). Medians, best runs in brackets:
 
-| | wall time, seconds | peak memory, MB |
+| | wall time, seconds | peak memory, MiB |
 |---|---|---|
 | zod, four checkers | 0.539 to 0.513 (0.475 to 0.489) | 380 to 366 |
 | trpc, four checkers | 0.546 to 0.527 (0.491 to 0.480) | 381 to 353 |
@@ -93,21 +93,22 @@ checkers, 9 with one). Medians, best runs in brackets:
 ### Room that growing vectors reserve
 
 It stays as it is. On VS Code a third of what the checkers' tables reserve is spare, but the kernel hands out pages only when they are
-written, and most of the room is either untouched or was in use before. Live blocks from 32 KiB at the highest resident memory at which a
-large block was freed, one run each at a29ae28 with the new slots, huge pages on, in MB:
+written. The checkers' blocks from 32 KiB, each looked at when it was freed and added up over all checkers, one run each at 2251961 with
+huge pages on, in MB:
 
-| | resident memory of the process | live blocks: reserved | resident | resident and never written |
-|---|---|---|---|---|
-| zod, 4 checkers | 373 | 221 | 208 | 13 |
-| trpc, 4 checkers | 375 | 185 | 178 | 10 |
-| effect, 4 checkers | 771 | 685 | 602 | 30 |
-| zod, 1 checker | 294 | 285 | 249 | 20 |
-| trpc, 1 checker | 296 | 286 | 231 | 15 |
-| effect, 1 checker | 701 | 873 | 632 | 38 |
+| | reserved | resident | resident and never written |
+|---|---|---|---|
+| zod, 4 checkers | 302 | 274 | 23 |
+| trpc, 4 checkers | 221 | 211 | 35 |
+| effect, 4 checkers | 686 | 595 | 62 |
+| zod, 1 checker | 199 | 179 | 10 |
+| trpc, 1 checker | 142 | 121 | 12 |
+| effect, 1 checker | 542 | 420 | 29 |
 
-Growing by less than double could save a part of the last column. But `push`, `reserve` and `append_copy` all double, so it would take a
-second block and a copy, where `realloc` can move a large block's pages without copying. Room that held something else before counts as
-written here. Smaller tables would leave it to malloc, which may or may not find a use for it; that part isn't measured.
+"Never written" means only zeros up to the end of the block. Room that held something else before isn't in it.
+
+Growing by half instead of doubling would save about half of the last column. But `push`, `reserve` and `append_copy` all double, so it
+would take a second block and a copy, where `realloc` can move a large block's pages without copying. This wasn't tried.
 
 ### Page size of `PagedMap`
 
