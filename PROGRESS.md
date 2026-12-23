@@ -71,7 +71,11 @@ Nobody owns these yet: content mappers, completions in the language server.
   unique symbol, which ends in that symbol's id, and `tsc` numbers symbols in the order it first asks for them.
 - `Did you mean 'constructor public'?` (TS1435): `tsc` answers this or `'const ructorpublic'` at random. `tsb` always gives the first.
 - `` `${A}${B}${never}` `` with more than 2^32 combinations: `tsb` reports TS2590, and `tsc` doesn't finish.
-- `@dec class P { static accessor x = 4 }` at `--target esnext --useDefineForClassFields false`: both crash.
+- `tsc` crashes on two valid programs, and `tsb` compiles them. `tests/program/emit.py crash` runs the output of both with node.
+  - `@dec class P { static accessor x = 4 }` at `--target esnext --useDefineForClassFields false`. `tsb` lowers the static accessor
+    and leaves instance accessors as they are.
+  - `class C { static x; static { this.x = 1; } static y = this.x; }` without `strictNullChecks`. `tsb` takes a static block before
+    the use as the one that sets the property, so it reports no TS2729.
 
 ## Checks
 

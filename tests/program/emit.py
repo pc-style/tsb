@@ -3,7 +3,8 @@
 
 usage: tests/program/emit.py [--tsb PATH] [--keep] [-v] [FILTER...]
 
-Each project runs with each set of options in a directory of its own. FILTER picks runs whose name contains it."""
+Each project runs with each set of options in a directory of its own. tsc crashes on a few programs, so for those node runs what
+tsb wrote, and the output must be the right one. FILTER picks runs whose name contains it."""
 import argparse, concurrent.futures, difflib, os, re, shutil, stat, subprocess, tempfile
 from pathlib import Path
 
@@ -102,6 +103,16 @@ RUNS = {
     "read only": ({**SCRIPTS, "out/sub/b.js": "old"}, [*BASE, "--listEmittedFiles", "--sourceMap"]),
 }
 
+# Files, options, and what the program prints.
+TSC_CRASHES = {
+    "crash static accessor": ({"src/index.ts": "function dec(value: unknown, context: ClassDecoratorContext) {}\n"
+                               "@dec class P { static accessor x = 4; static accessor y = this.x + 1; static #z = 1; static z() { return P.#z; } }\n"
+                               "P.x += 2;\nconsole.log(P.x, P.y, P.z());\n"},
+                              [*BASE, "--target", "esnext", "--useDefineForClassFields", "false"], b"6 5 1\n"),
+    "crash static block": ({"src/index.ts": "class C { static x: number; static { this.x = 1; } static y = this.x + 1; }\nconsole.log(C.y);\n"},
+                           [*BASE, "--target", "es2022", "--strict", "false"], b"2\n"),
+}
+
 
 def snapshot(root):
     return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
@@ -147,6 +158,15 @@ def compare(name):
     return name, problems, len(want_files) - len(files)
 
 
+def run_in_node(name):
+    files, options, want = TSC_CRASHES[name]
+    written, got = compile_with(ARGS.tsb, name, files, options)
+    if got.returncode != 0 or "out/index.js" not in written:
+        return name, [f"exit {got.returncode}: " + (got.stdout + got.stderr).decode(errors="replace").strip().split("\n")[0]], 0
+    ran = subprocess.run(["node", "--input-type=module", "-"], input=written["out/index.js"], capture_output=True, timeout=60)
+    return name, [] if ran.stdout == want else [f"node printed {ran.stdout + ran.stderr}, not {want}"], 0
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--tsb", default="/tmp/tsb-dev")
@@ -155,13 +175,13 @@ if __name__ == "__main__":
     parser.add_argument("filters", nargs="*")
     ARGS = parser.parse_args()
     WORK = Path(tempfile.mkdtemp(prefix="tsb-emit-"))
-    names = [n for n in RUNS if not ARGS.filters or any(f in n for f in ARGS.filters)]
+    names = [n for n in [*RUNS, *TSC_CRASHES] if not ARGS.filters or any(f in n for f in ARGS.filters)]
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
-        results = list(pool.map(compare, names))
+        results = list(pool.map(lambda n: run_in_node(n) if n in TSC_CRASHES else compare(n), names))
     for name, problems, _ in results:
         if problems:
             print(f"{name}\n    " + "\n    ".join(problems))
-    print(f"{sum(not p for _, p, _ in results)} of {len(results)} equal; tsc wrote {sum(n for _, _, n in results)} files")
+    print(f"{sum(not p for _, p, _ in results)} of {len(results)} right; tsc wrote {sum(n for _, _, n in results)} files")
     if ARGS.keep:
         print(WORK)
     else:
