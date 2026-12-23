@@ -90,6 +90,25 @@ checkers, 9 with one). Medians, best runs in brackets:
 | trpc, one checker | 1.252 to 1.156 (1.143 to 1.079) | 304 to 284 |
 | effect, one checker | 4.748 to 4.600 (4.508 to 4.329) | 703 to 661 |
 
+### Room that growing vectors reserve
+
+It stays as it is. On VS Code a third of what the checkers' tables reserve is spare, but the kernel hands out pages only when they are
+written, and most of the room is either untouched or was in use before. Live blocks from 32 KiB at the highest resident memory at which a
+large block was freed, one run each at a29ae28 with the new slots, huge pages on, in MB:
+
+| | resident memory of the process | live blocks: reserved | resident | resident and never written |
+|---|---|---|---|---|
+| zod, 4 checkers | 373 | 221 | 208 | 13 |
+| trpc, 4 checkers | 375 | 185 | 178 | 10 |
+| effect, 4 checkers | 771 | 685 | 602 | 30 |
+| zod, 1 checker | 294 | 285 | 249 | 20 |
+| trpc, 1 checker | 296 | 286 | 231 | 15 |
+| effect, 1 checker | 701 | 873 | 632 | 38 |
+
+Growing by less than double could save a part of the last column. But `push`, `reserve` and `append_copy` all double, so it would take a
+second block and a copy, where `realloc` can move a large block's pages without copying. Room that held something else before counts as
+written here. Smaller tables would leave it to malloc, which may or may not find a use for it; that part isn't measured.
+
 ### Page size of `PagedMap`
 
 It stays at 64. Smaller pages change neither the time nor the peak memory of the checker by anything measurable.
