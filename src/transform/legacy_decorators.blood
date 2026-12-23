@@ -1,0 +1,378 @@
+namespace ts
+
+/// Writes the decorators of `experimentalDecorators` as calls to `__decorate` after the class (tstransforms/legacydecorators.go).
+///
+///     @dec                                let C = C_1 = class C {
+///     class C {                               static x() { return C_1.y; }
+///         static x() { return C.y; }      };
+///     }                                   C = C_1 = __decorate([dec], C);
+///
+/// `dec` may answer another class. Inside of its body, `C` would still be the original one, so a class that refers to itself
+/// there gets an alias.
+pub struct LegacyDecoratorsTransformer {
+    /// The decorated classes around the current node that have an alias, innermost last.
+    enclosing_classes: Vec<ClassAlias> = []
+}
+
+@derive(Copy)
+priv struct ClassAlias { class: Node, alias: Node }
+
+/// The decorators of a class or member, and those of each of its parameters. Without the latter, `parameters` is empty.
+pub struct AllDecorators {
+    pub decorators: Vec<Node> = []
+    pub parameters: Vec<Vec<Node>> = []
+}
+
+impl Visitor for LegacyDecoratorsTransformer {
+    fn visit_as(mut tx: Self, mut c: EmitContext, how: VisitorKind, n: Node) -> Node {
+        // Identifiers in an aliased class may need to be replaced, wherever they are.
+        if c.subtree_facts(n) & SubtreeContainsDecorators == 0 && tx.enclosing_classes.is_empty() { return n }
+        match c.a.kind(n) {
+            .Identifier => tx.visit_identifier(mut c, n),
+            .PropertyAccessExpression => {
+                let expression = visit_node(mut tx, mut c, .Visit, c.a.expression(n))
+                if expression == c.a.expression(n) { return n }
+                c.update(n, c.a.new_property_access_expression(expression, c.a.question_dot_token(n), c.a.name(n), c.a.node_flags(n)))
+            }
+            // The class writes them.
+            .Decorator => NIL,
+            .ClassDeclaration => tx.visit_class_declaration(mut c, n),
+            // The experimental rules don't allow decorators here.
+            .ClassExpression => {
+                let modifiers = visit_nodes(mut tx, mut c, .Visit, c.a.modifiers(n))
+                let heritage_clauses = visit_nodes(mut tx, mut c, .Visit, c.a.heritage_clauses(n))
+                let members = visit_nodes(mut tx, mut c, .Visit, c.a.members(n))
+                c.update_class(n, modifiers, c.a.name(n), heritage_clauses, members)
+            }
+            .Constructor | .MethodDeclaration | .GetAccessor | .SetAccessor => {
+                let f = c.function_parts(n)
+                f.modifiers = visit_nodes(mut tx, mut c, .Visit, f.modifiers)
+                if !c.a.is_constructor_declaration(n) { f.name = tx.visit_property_name_of_class_element(mut c, n) }
+                f.parameters = visit_nodes(mut tx, mut c, .Visit, f.parameters)
+                f.body = visit_node(mut tx, mut c, .Visit, f.body)
+                let updated = c.update_function(n, f)
+                if !c.a.is_constructor_declaration(n) { c.finish_class_element(updated, n) }
+                updated
+            }
+            .PropertyDeclaration => {
+                if c.a.node_flags(n) & NodeFlagsAmbient != 0
+                    || c.a.has_syntactic_modifier(n, ModifierFlagsAmbient | ModifierFlagsAbstract) { return NIL }
+                let modifiers = visit_nodes(mut tx, mut c, .Visit, c.a.modifiers(n))
+                let name = tx.visit_property_name_of_class_element(mut c, n)
+                let initializer = visit_node(mut tx, mut c, .Visit, c.a.initializer(n))
+                let updated = c.update(n, c.a.new_property_declaration(modifiers, name, NIL, NIL, initializer))
+                c.finish_class_element(updated, n)
+                updated
+            }
+            .Parameter => tx.visit_parameter(mut c, n),
+            .SourceFile => {
+                let result = visit_each_child(mut tx, mut c, .Visit, n)
+                let helpers = c.read_emit_helpers()
+                c.e.add_emit_helper(result, helpers)
+                result
+            }
+            _ => visit_each_child(mut tx, mut c, .Visit, n),
+        }
+    }
+}
+
+priv fn LegacyDecoratorsTransformer.visit_identifier(tx: LegacyDecoratorsTransformer, mut c: EmitContext, n: Node) -> Node {
+    if tx.enclosing_classes.is_empty() { return n }
+    let declaration = c.get_referenced_value_declaration(n)
+    if declaration.nil() { return n }
+    for e in tx.enclosing_classes { if c.most_original(e.class) == declaration { return e.alias } }
+    n
+}
+
+/// The comments of an updated member are those of the whole original, but its source-map entry starts after the modifiers.
+priv fn EmitContext.finish_class_element(mut c: EmitContext, updated: Node, original: Node) {
+    if updated == original { return }
+    c.set_comment_range(updated, c.loc(original))
+    c.set_source_map_range(updated, c.move_range_past_modifiers(original))
+}
+
+priv fn LegacyDecoratorsTransformer.visit_parameter(mut tx: LegacyDecoratorsTransformer, mut c: EmitContext, n: Node) -> Node {
+    let modifiers = c.a.modifiers(n)
+    if c.a.len(modifiers) > 0 { modifiers = c.new_node_list_like([], modifiers) }
+    let name = visit_node(mut tx, mut c, .Visit, c.a.name(n))
+    let initializer = visit_node(mut tx, mut c, .Visit, c.a.initializer(n))
+    let updated = c.update(n, c.a.new_parameter_declaration(modifiers, c.a.dot_dot_dot_token(n), name, NIL, NIL, initializer))
+    if updated != n {
+        c.set_comment_range(updated, c.loc(n))
+        let location = c.move_range_past_modifiers(n)
+        c.set_loc(updated, location)
+        c.set_source_map_range(updated, location)
+        c.set_emit_flags(c.a.name(updated), EFNoTrailingSourceMap)
+    }
+    updated
+}
+
+/// The name of a member. When it is computed and the member has decorators, these need it too, so a variable keeps it.
+priv fn LegacyDecoratorsTransformer.visit_property_name_of_class_element(mut tx: LegacyDecoratorsTransformer, mut c: EmitContext, member: Node) -> Node {
+    let name = c.a.name(member)
+    if c.a.is_computed_property_name(name) && c.a.has_decorators(member) {
+        let expression = visit_node(mut tx, mut c, .Visit, c.a.expression(name))
+        if !c.a.is_simple_inlineable_expression(c.a.skip_partially_emitted_expressions(expression)) {
+            let generated = c.new_generated_name_for_node(name)
+            c.add_variable_declaration(generated)
+            let assignment = c.new_assignment_expression(generated, expression)
+            return c.update(name, c.a.new_computed_property_name(assignment))
+        }
+    }
+    visit_node(mut tx, mut c, .Visit, name)
+}
+
+// ---- Classes
+
+priv fn LegacyDecoratorsTransformer.visit_class_declaration(mut tx: LegacyDecoratorsTransformer, mut c: EmitContext, n: Node) -> Node {
+    if class_or_constructor_parameter_is_decorated(c.a, true, n) { return tx.transform_class_with_class_decorators(mut c, n) }
+    if !child_is_decorated(c.a, true, n, NIL) { return visit_each_child(mut tx, mut c, .Visit, n) }
+
+    let modifiers = visit_nodes(mut tx, mut c, .Visit, c.a.modifiers(n))
+    let heritage_clauses = visit_nodes(mut tx, mut c, .Visit, c.a.heritage_clauses(n))
+    let members = visit_nodes(mut tx, mut c, .Visit, c.a.members(n))
+    let statements: Vec<Node> = [NIL]
+    members = tx.transform_decorators_of_class_elements(mut c, n, members, mut statements)
+    let name = c.a.name(n)
+    if name.nil() && statements.len() > 1 { name = c.new_generated_name_for_node(n) }
+    statements[0] = c.update_class(n, modifiers, name, heritage_clauses, members)
+    c.single_or_many(statements)
+}
+
+/// `let C = class C { }; C = __decorate([dec], C);` and, for an exported class, the export.
+priv fn LegacyDecoratorsTransformer.transform_class_with_class_decorators(mut tx: LegacyDecoratorsTransformer, mut c: EmitContext, n: Node) -> Node {
+    let location = c.move_range_past_modifiers(n)
+    let modifiers = c.a.modifiers(n)
+    let kept = c.a.nodes(modifiers)
+    kept.retain({ m => !(c.a.kind(m) is .Decorator | .ExportKeyword | .DefaultKeyword) })
+    if kept.len() != c.a.len(modifiers).to_u64() { modifiers = c.new_node_list_like(kept, modifiers) }
+
+    let alias = tx.get_class_alias_if_needed(mut c, n)
+    if alias.some() { tx.enclosing_classes.push(ClassAlias { class: n, alias }) }
+    let options = NameOptions { allow_source_maps: true }
+    let declared_name = c.get_local_name_ex(n, options)
+    let heritage_clauses = visit_nodes(mut tx, mut c, .Visit, c.a.heritage_clauses(n))
+    let members = visit_nodes(mut tx, mut c, .Visit, c.a.members(n))
+    let decorations: Vec<Node> = []
+    members = tx.transform_decorators_of_class_elements(mut c, n, members, mut decorations)
+
+    // From ES2022 on static initializers run inside of the class, so the alias has to be assigned before them.
+    let assign_in_static_block = alias.some() && c.p.options.get_emit_script_target().value() >= ScriptTarget.ES2022.value()
+        && c.a.nodes(members).any({ m => c.a.is_class_static_block_declaration(m) || c.a.is_property_declaration(m) && c.a.has_static_modifier(m) })
+    if assign_in_static_block {
+        let assignment = c.a.new_expression_statement(c.new_assignment_expression(alias, c.new_this_expression()))
+        let all: Vec<Node> = [c.a.new_class_static_block_declaration(NIL_LIST, c.a.new_block(c.new_node_list([assignment]), false))]
+        push_nodes(mut all, c.a.nodes(members))
+        members = c.new_node_list_like(all, members)
+    }
+
+    let name = c.a.name(n)
+    if name.some() && c.is_generated_identifier(name) { name = NIL }
+    let class = c.a.new_class_expression(modifiers, name, NIL_LIST, heritage_clauses, members)
+    c.set_original(class, n)
+    c.set_loc(class, location)
+
+    let initializer = if alias.some() && !assign_in_static_block { c.new_assignment_expression(alias, class) } else { class }
+    let declaration = c.a.new_variable_declaration(declared_name, NIL, NIL, initializer)
+    c.set_original(declaration, n)
+    let statement = c.new_variables([declaration], NodeFlagsLet)
+    c.set_original(statement, n)
+    c.set_loc(statement, location)
+    c.set_comment_range(statement, c.loc(n))
+
+    // A class decorator stands outside of the class, where the name means what the decorators answered.
+    if alias.some() { tx.enclosing_classes.truncate(tx.enclosing_classes.len() - 1) }
+    let statements: Vec<Node> = [statement]
+    push_nodes(mut statements, decorations)
+    let decoration = tx.get_constructor_decoration_statement(mut c, n, alias)
+    if decoration.some() { statements.push(decoration) }
+    if c.a.has_syntactic_modifier(n, ModifierFlagsExport) {
+        statements.push(if c.a.has_syntactic_modifier(n, ModifierFlagsDefault) { c.new_export_default(declared_name) }
+            else { c.new_external_module_export(c.get_declaration_name(n)) })
+    }
+    c.single_or_many(statements)
+}
+
+/// A new variable for the class if its body refers to it, else nil.
+priv fn LegacyDecoratorsTransformer.get_class_alias_if_needed(mut tx: LegacyDecoratorsTransformer, mut c: EmitContext, n: Node) -> Node {
+    let class = c.most_original(n)
+    let refers = false
+    for m in c.a.nodes(c.a.members(n)) { if !refers && c.child_refers_to_class(m, class) { refers = true } }
+    if !refers { return NIL }
+    let name = c.a.name(n)
+    let text = if name.some() && !c.is_generated_identifier(name) { c.a.str(c.a.text(name)).to_owned() } else { "default" }
+    let alias = c.new_unique_name(text)
+    c.add_variable_declaration(alias)
+    alias
+}
+
+priv fn EmitContext.child_refers_to_class(mut c: EmitContext, n: Node, class: Node) -> bool {
+    let k = c.a.kind(n)
+    for s in 0..child_slot_count(k) {
+        let v = c.a.slot(n, s.to_u8())
+        if v == 0 { continue }
+        let children: Vec<Node> = if slot_class(k, s) == 'N' { [Node { i: v }] } else { c.a.nodes(NodeList { i: v }) }
+        for child in children { if c.refers_to_class(child, class) { return true } }
+    }
+    false
+}
+
+priv fn EmitContext.refers_to_class(mut c: EmitContext, n: Node, class: Node) -> bool {
+    if c.a.is_identifier(n) { return c.get_referenced_value_declaration(n) == class }
+    // The name of a property refers to no class.
+    if c.a.is_property_access_expression(n) { return c.refers_to_class(c.a.expression(n), class) }
+    c.child_refers_to_class(n, class)
+}
+
+/// `C = C_1 = __decorate([dec], C);`, or nil when nothing decorates the class or its constructor's parameters.
+priv fn LegacyDecoratorsTransformer.get_constructor_decoration_statement(mut tx: LegacyDecoratorsTransformer, mut c: EmitContext, n: Node, alias: Node) -> Node {
+    let expressions = tx.transform_all_decorators_of_declaration(mut c, c.a.get_all_decorators_of_class(n))
+    if expressions.is_empty() { return NIL }
+    let options = NameOptions { allow_source_maps: true }
+    let local_name = c.get_declaration_name_ex(n, options)
+    let value = c.new_decorate_helper(expressions, local_name, NIL, NIL)
+    if alias.some() { value = c.new_assignment_expression(alias, value) }
+    let expression = c.new_assignment_expression(local_name, value)
+    c.set_emit_flags(expression, EFNoComments)
+    c.set_source_map_range(expression, c.move_range_past_modifiers(n))
+    let statement = c.a.new_expression_statement(expression)
+    c.set_original(statement, n)
+    statement
+}
+
+// ---- Which decorators a declaration has
+
+pub fn Ast.get_decorators(a: Ast, n: Node) -> Vec<Node> {
+    let out = a.nodes(a.modifiers(n))
+    out.retain({ m => a.is_decorator(m) })
+    out
+}
+
+/// The decorators of each parameter but `this`, or nothing when no parameter has any.
+pub fn Ast.get_decorators_of_parameters(a: Ast, function: Node) -> Vec<Vec<Node>> {
+    if function.nil() { return [] }
+    let out: Vec<Vec<Node>> = []
+    let any = false
+    for p in a.nodes(a.parameters(function)) {
+        if out.is_empty() && !any && a.is_this_parameter(p) { continue }
+        let decorators = a.get_decorators(p)
+        if !decorators.is_empty() { any = true }
+        out.push(move decorators)
+    }
+    if any { out } else { [] }
+}
+
+pub fn Ast.get_all_decorators_of_class(a: Ast, class: Node) -> AllDecorators {
+    AllDecorators { decorators: a.get_decorators(class), parameters: a.get_decorators_of_parameters(a.get_first_constructor_with_body(class)) }
+}
+
+pub fn Ast.get_all_decorators_of_class_element(a: Ast, member: Node, class: Node) -> AllDecorators {
+    match a.kind(member) {
+        .GetAccessor | .SetAccessor => {
+            // Of a pair, only the first one with decorators counts, along with the setter's parameter.
+            if a.body(member).nil() { return AllDecorators {} }
+            let pair = a.get_all_accessor_declarations(a.members(class), member)
+            let decorated = if a.has_decorators(pair.first_accessor) { pair.first_accessor }
+                else if pair.second_accessor.some() && a.has_decorators(pair.second_accessor) { pair.second_accessor }
+                else { NIL }
+            if member != decorated { return AllDecorators {} }
+            AllDecorators { decorators: a.get_decorators(member), parameters: a.get_decorators_of_parameters(pair.set_accessor) }
+        }
+        .MethodDeclaration => {
+            if a.body(member).nil() { return AllDecorators {} }
+            AllDecorators { decorators: a.get_decorators(member), parameters: a.get_decorators_of_parameters(member) }
+        }
+        .PropertyDeclaration => AllDecorators { decorators: a.get_decorators(member) },
+        _ => AllDecorators {},
+    }
+}
+
+// ---- Members
+
+/// Adds the statements that decorate the members, instance members first, to `statements`. When a decorator uses a private
+/// name, they go in a static block instead, at the end of the members, which is the answer.
+priv fn LegacyDecoratorsTransformer.transform_decorators_of_class_elements(
+    mut tx: LegacyDecoratorsTransformer, mut c: EmitContext, class: Node, members: NodeList, mut statements: Vec<Node>,
+) -> NodeList {
+    let decorations: Vec<Node> = []
+    let uses_private_name = false
+    for is_static in [false, true] {
+        for member in c.a.nodes(c.a.members(class)) {
+            if c.a.can_have_decorators(member) && !uses_private_name {
+                uses_private_name = c.uses_private_name(c.a.get_all_decorators_of_class_element(member, class))
+            }
+            if c.a.is_static(member) != is_static || !node_or_child_is_decorated(c.a, true, member, class, NIL) { continue }
+            let expression = tx.generate_class_element_decoration_expression(mut c, class, member)
+            if expression.some() { decorations.push(c.a.new_expression_statement(expression)) }
+        }
+    }
+    if !uses_private_name {
+        push_nodes(mut statements, decorations)
+        return members
+    }
+    let all = c.a.nodes(members)
+    all.push(c.a.new_class_static_block_declaration(NIL_LIST, c.a.new_block(c.new_node_list(decorations), true)))
+    c.new_node_list(all)
+}
+
+priv fn EmitContext.uses_private_name(mut c: EmitContext, all: AllDecorators) -> bool {
+    for d in all.decorators { if c.subtree_facts(d) & SubtreeContainsPrivateIdentifierInExpression != 0 { return true } }
+    for p in all.parameters {
+        for d in p { if c.subtree_facts(d) & SubtreeContainsPrivateIdentifierInExpression != 0 { return true } }
+    }
+    false
+}
+
+/// `__decorate([dec, __param(0, dec2), __metadata("design:type", Function)], C.prototype, "method", null)`, or nil.
+priv fn LegacyDecoratorsTransformer.generate_class_element_decoration_expression(
+    mut tx: LegacyDecoratorsTransformer, mut c: EmitContext, class: Node, member: Node,
+) -> Node {
+    let expressions = tx.transform_all_decorators_of_declaration(mut c, c.a.get_all_decorators_of_class_element(member, class))
+    if expressions.is_empty() { return NIL }
+    let target = c.get_declaration_name(class)
+    if !c.a.is_static(member) { target = c.new_property_access(target, c.new_identifier("prototype")) }
+    let name = c.get_expression_for_decorated_name(member)
+    // `void 0` tells `__decorate` to define a property; `null` has it get the descriptor that is there.
+    let descriptor = if c.a.is_property_declaration(member) && !c.a.has_accessor_modifier(member) { c.new_void_zero_expression() }
+        else { c.a.new_keyword_expression(.NullKeyword) }
+    let helper = c.new_decorate_helper(expressions, target, name, descriptor)
+    c.set_emit_flags(helper, EFNoComments)
+    c.set_source_map_range(helper, c.move_range_past_modifiers(member))
+    helper
+}
+
+priv fn EmitContext.get_expression_for_decorated_name(mut c: EmitContext, member: Node) -> Node {
+    let name = c.a.name(member)
+    match c.a.kind(name) {
+        .PrivateIdentifier => c.new_identifier(""),
+        .ComputedPropertyName => {
+            let expression = c.a.expression(name)
+            if c.a.node_flags(member) & NodeFlagsAmbient == 0 && !c.a.is_simple_inlineable_expression(expression) { c.new_generated_name_for_node(name) }
+                else { expression }
+        }
+        .Identifier => c.a.new_string_literal(c.a.text(name), TokenFlagsNone),
+        _ => c.deep_clone_node(name),
+    }
+}
+
+/// The decorators' expressions, then the parameters', and last the metadata.
+priv fn LegacyDecoratorsTransformer.transform_all_decorators_of_declaration(
+    mut tx: LegacyDecoratorsTransformer, mut c: EmitContext, move all: AllDecorators,
+) -> Vec<Node> {
+    let out: Vec<Node> = []
+    let metadata: Vec<Node> = []
+    for d in all.decorators {
+        if c.is_call_to_helper(c.a.expression(d), "__metadata") { metadata.push(d) }
+        else { out.push(visit_node(mut tx, mut c, .Visit, c.a.expression(d))) }
+    }
+    for i in 0..all.parameters.len() {
+        for d in all.parameters[i] {
+            let expression = visit_node(mut tx, mut c, .Visit, c.a.expression(d))
+            let helper = c.new_param_helper(expression, i.to_u32(), c.loc(c.a.expression(d)))
+            c.set_emit_flags(helper, EFNoComments)
+            out.push(helper)
+        }
+    }
+    for d in metadata { out.push(visit_node(mut tx, mut c, .Visit, c.a.expression(d))) }
+    out
+}

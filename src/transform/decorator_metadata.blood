@@ -1,0 +1,339 @@
+namespace ts
+
+/// Adds the types of decorated declarations as `@__metadata("design:type", ...)` decorators, for `emitDecoratorMetadata` with
+/// `experimentalDecorators` (tstransforms/metadata.go, typeserializer.go). It reads type nodes, so it runs before they go.
+///
+/// Types are written as the constructor they have at runtime: `String` for strings and string literals, `Array` for arrays and
+/// tuples, `Function` for function types, `void 0` for `void`, a class for a reference to it, and `Object` for the rest.
+pub struct MetadataTransformer {
+    /// The class or object literal around the current node.
+    parent: Node = NIL
+    /// The file, block or namespace body around it.
+    lexical_scope: Node = NIL
+    in_conditional_type_branch: bool = false
+}
+
+impl Visitor for MetadataTransformer {
+    fn visit_as(mut tx: Self, mut c: EmitContext, how: VisitorKind, n: Node) -> Node {
+        if c.subtree_facts(n) & SubtreeContainsDecorators == 0 { return n }
+        let k = c.a.kind(n)
+        match k {
+            .ClassDeclaration | .ClassExpression | .ObjectLiteralExpression => {
+                let outer = tx.parent
+                tx.parent = n
+                let is_decorated = !(k is .ObjectLiteralExpression) && class_or_constructor_parameter_is_decorated(c.a, true, n)
+                let result = if is_decorated { tx.visit_decorated_class(mut c, n) } else { visit_each_child(mut tx, mut c, .Visit, n) }
+                tx.parent = outer
+                result
+            }
+            .PropertyDeclaration | .MethodDeclaration | .SetAccessor | .GetAccessor => {
+                let is_decorated = c.a.has_decorators(n) || (k is .MethodDeclaration | .SetAccessor) && !c.a.get_decorators_of_parameters(n).is_empty()
+                if is_decorated { tx.visit_decorated_member(mut c, n) } else { visit_each_child(mut tx, mut c, .Visit, n) }
+            }
+            .SourceFile => {
+                tx.lexical_scope = n
+                let result = visit_each_child(mut tx, mut c, .Visit, n)
+                let helpers = c.read_emit_helpers()
+                c.e.add_emit_helper(result, helpers)
+                result
+            }
+            .ModuleBlock | .Block | .CaseBlock => {
+                let outer = tx.lexical_scope
+                tx.lexical_scope = n
+                let result = visit_each_child(mut tx, mut c, .Visit, n)
+                tx.lexical_scope = outer
+                result
+            }
+            _ => visit_each_child(mut tx, mut c, .Visit, n),
+        }
+    }
+}
+
+priv fn MetadataTransformer.visit_decorated_class(mut tx: MetadataTransformer, mut c: EmitContext, n: Node) -> Node {
+    let modifiers = visit_nodes(mut tx, mut c, .Visit, c.a.modifiers(n))
+    let metadata = tx.get_type_metadata(mut c, n, n)
+    modifiers = c.inject_metadata(modifiers, metadata, true)
+    let types = c.a.type_parameters(n)
+    let heritage_clauses = visit_nodes(mut tx, mut c, .Visit, c.a.heritage_clauses(n))
+    let members = visit_nodes(mut tx, mut c, .Visit, c.a.members(n))
+    let candidate = if c.a.is_class_declaration(n) { c.a.new_class_declaration(modifiers, c.a.name(n), types, heritage_clauses, members) }
+        else { c.a.new_class_expression(modifiers, c.a.name(n), types, heritage_clauses, members) }
+    c.update(n, candidate)
+}
+
+priv fn MetadataTransformer.visit_decorated_member(mut tx: MetadataTransformer, mut c: EmitContext, n: Node) -> Node {
+    let k = c.a.kind(n)
+    let modifiers = visit_nodes(mut tx, mut c, .Visit, c.a.modifiers(n))
+    if c.a.is_class_like(tx.parent) && class_element_or_class_element_parameter_is_decorated(c.a, true, n, tx.parent) {
+        let metadata = tx.get_type_metadata(mut c, n, tx.parent)
+        modifiers = c.inject_metadata(modifiers, metadata, false)
+    }
+    let name = visit_node(mut tx, mut c, .Visit, c.a.name(n))
+    if k is .PropertyDeclaration {
+        let initializer = visit_node(mut tx, mut c, .Visit, c.a.initializer(n))
+        return c.update(n, c.a.new_property_declaration(modifiers, name, c.a.postfix_token(n), c.a.ty(n), initializer))
+    }
+    let types = c.a.type_parameters(n)
+    let parameters = visit_nodes(mut tx, mut c, .Visit, c.a.parameters(n))
+    let body = visit_node(mut tx, mut c, .Visit, c.a.body(n))
+    let candidate = match k {
+        .MethodDeclaration => c.a.new_method_declaration(
+            modifiers, c.a.asterisk_token(n), name, c.a.postfix_token(n), types, parameters, c.a.ty(n), c.a.full_signature(n), body),
+        .GetAccessor => c.a.new_get_accessor_declaration(modifiers, name, types, parameters, c.a.ty(n), c.a.full_signature(n), body),
+        _ => c.a.new_set_accessor_declaration(modifiers, name, types, parameters, c.a.ty(n), c.a.full_signature(n), body),
+    }
+    c.update(n, candidate)
+}
+
+/// Puts the metadata after the other decorators, and those before the keywords, but after a leading `export default` of a class.
+priv fn EmitContext.inject_metadata(mut c: EmitContext, list: NodeList, metadata: [Node], is_class: bool) -> NodeList {
+    if metadata.is_empty() { return list }
+    let old = c.a.nodes(list)
+    let start: u64 = 0
+    while is_class && start < 2 && start < old.len() && (c.a.kind(old[start]) is .ExportKeyword | .DefaultKeyword) { start += 1 }
+    let out = old[..start].to_vec()
+    for m in old[start..] { if c.a.is_decorator(m) { out.push(m) } }
+    push_nodes(mut out, metadata)
+    for m in old[start..] { if c.a.is_modifier(m) { out.push(m) } }
+    if list == NIL_LIST { c.new_node_list(out) } else { c.new_node_list_like(out, list) }
+}
+
+/// The metadata decorators of a class or of a member of the class `container`.
+priv fn MetadataTransformer.get_type_metadata(mut tx: MetadataTransformer, mut c: EmitContext, n: Node, container: Node) -> Vec<Node> {
+    let k = c.a.kind(n)
+    let out: Vec<Node> = []
+    let is_class = c.a.is_class_like(n)
+    if !is_class {
+        let value = tx.serialize_type_of_node(mut c, n, container)
+        out.push(c.a.new_decorator(c.new_metadata_helper("design:type", value)))
+    }
+    if if is_class { c.a.get_first_constructor_with_body(n).some() } else { !(k is .PropertyDeclaration) } {
+        let value = tx.serialize_parameter_types_of_node(mut c, n, container)
+        out.push(c.a.new_decorator(c.new_metadata_helper("design:paramtypes", value)))
+    }
+    if k is .MethodDeclaration {
+        let value = if c.a.ty(n).some() { tx.serialize_type_node(mut c, c.a.ty(n), container) }
+            else if c.a.is_async_function(n) { c.new_identifier("Promise") }
+            else { c.new_void_zero_expression() }
+        out.push(c.a.new_decorator(c.new_metadata_helper("design:returntype", value)))
+    }
+    out
+}
+
+// ---- Types as values. `name_scope` is the class, where type names are looked up.
+
+priv fn Ast.get_accessor_type_node(a: Ast, accessor: Node, container: Node) -> Node {
+    let pair = a.get_all_accessor_declarations(a.members(container), accessor)
+    let parameter = a.get_value_parameter_of_set_accessor(pair.set_accessor)
+    if parameter.some() && a.ty(parameter).some() { return a.ty(parameter) }
+    if pair.get_accessor.some() { a.ty(pair.get_accessor) } else { NIL }
+}
+
+/// The parameter for the assigned value, after `this` if that is there; nil for no accessor.
+priv fn Ast.get_value_parameter_of_set_accessor(a: Ast, accessor: Node) -> Node {
+    if accessor.nil() { return NIL }
+    let parameters = a.parameters(accessor)
+    if a.len(parameters) >= 2 && a.is_this_parameter(a.at(parameters, 0)) { return a.at(parameters, 1) }
+    a.first(parameters)
+}
+
+priv fn MetadataTransformer.serialize_type_of_node(mut tx: MetadataTransformer, mut c: EmitContext, n: Node, container: Node) -> Node {
+    match c.a.kind(n) {
+        .PropertyDeclaration | .Parameter => tx.serialize_type_node(mut c, c.a.ty(n), container),
+        .GetAccessor | .SetAccessor => tx.serialize_type_node(mut c, c.a.get_accessor_type_node(n, container), container),
+        .ClassDeclaration | .ClassExpression | .MethodDeclaration => c.new_identifier("Function"),
+        _ => c.new_void_zero_expression(),
+    }
+}
+
+/// `[String, Object]` for the parameters of a class's constructor or of a member.
+priv fn MetadataTransformer.serialize_parameter_types_of_node(mut tx: MetadataTransformer, mut c: EmitContext, n: Node, container: Node) -> Node {
+    let declaration = if c.a.is_class_like(n) { c.a.get_first_constructor_with_body(n) }
+        else if c.a.is_function_like(n) && c.a.node_is_present(c.a.body(n)) { n }
+        else { NIL }
+    let types: Vec<Node> = []
+    if declaration.some() {
+        let parameters = c.a.parameters(declaration)
+        if c.a.is_get_accessor_declaration(declaration) {
+            let pair = c.a.get_all_accessor_declarations(c.a.members(container), declaration)
+            if pair.set_accessor.some() { parameters = c.a.parameters(pair.set_accessor) }
+        }
+        for p in c.a.nodes(parameters) {
+            if types.is_empty() && c.a.is_this_parameter(p) { continue }
+            if c.a.dot_dot_dot_token(p).some() {
+                let ty = c.a.ty(p)
+                types.push(tx.serialize_type_node(mut c, if ty.some() { c.a.get_rest_parameter_element_type(ty) } else { NIL }, container))
+            } else {
+                types.push(tx.serialize_type_of_node(mut c, p, container))
+            }
+        }
+    }
+    c.a.new_array_literal_expression(c.new_node_list(types), false)
+}
+
+priv fn MetadataTransformer.serialize_type_node(mut tx: MetadataTransformer, mut c: EmitContext, type_node: Node, name_scope: Node) -> Node {
+    if type_node.nil() { return c.new_identifier("Object") }
+    let n = c.a.skip_type_parentheses(type_node)
+    match c.a.kind(n) {
+        .VoidKeyword | .UndefinedKeyword | .NeverKeyword => c.new_void_zero_expression(),
+        .FunctionType | .ConstructorType => c.new_identifier("Function"),
+        .ArrayType | .TupleType => c.new_identifier("Array"),
+        .TypePredicate => if c.a.asserts_modifier(n).some() { c.new_void_zero_expression() } else { c.new_identifier("Boolean") },
+        .BooleanKeyword => c.new_identifier("Boolean"),
+        .TemplateLiteralType | .StringKeyword => c.new_identifier("String"),
+        .LiteralType => c.serialize_literal_of_literal_type_node(c.a.literal(n)),
+        .NumberKeyword => c.new_identifier("Number"),
+        .BigIntKeyword => c.serialize_big_int_constructor(),
+        .SymbolKeyword => c.new_identifier("Symbol"),
+        .TypeReference => tx.serialize_type_reference_node(mut c, n, name_scope),
+        .IntersectionType => tx.serialize_union_or_intersection_constituents(mut c, c.a.nodes(c.a.types(n)), true, name_scope),
+        .UnionType => tx.serialize_union_or_intersection_constituents(mut c, c.a.nodes(c.a.types(n)), false, name_scope),
+        .ConditionalType => {
+            let outer = tx.in_conditional_type_branch
+            tx.in_conditional_type_branch = true
+            let result = tx.serialize_union_or_intersection_constituents(mut c, [c.a.true_type(n), c.a.false_type(n)], false, name_scope)
+            tx.in_conditional_type_branch = outer
+            result
+        }
+        .TypeOperator if c.a.operator(n) is .ReadonlyKeyword => tx.serialize_type_node(mut c, c.a.ty(n), name_scope),
+        // These come from JSDoc syntax in a place where it is an error.
+        .JSDocNullableType | .JSDocNonNullableType | .JSDocOptionalType => tx.serialize_type_node(mut c, c.a.ty(n), name_scope),
+        _ => c.new_identifier("Object"),
+    }
+}
+
+/// What all the types have in common. `get_entity_name_for_decorator_metadata` in the checker follows the same rules.
+priv fn MetadataTransformer.serialize_union_or_intersection_constituents(
+    mut tx: MetadataTransformer, mut c: EmitContext, types: [Node], is_intersection: bool, name_scope: Node,
+) -> Node {
+    let options = c.p.options
+    let strict_null_checks = options.get_strict_option_value(options.strict_null_checks)
+    let common = NIL
+    for t in types {
+        let n = c.a.skip_type_parentheses(t)
+        let k = c.a.kind(n)
+        if k is .NeverKeyword {
+            if is_intersection { return c.new_void_zero_expression() }
+            continue
+        }
+        if k is .UnknownKeyword {
+            if !is_intersection { return c.new_identifier("Object") }
+            continue
+        }
+        if k is .AnyKeyword { return c.new_identifier("Object") }
+        let is_nullish = k is .UndefinedKeyword || c.a.is_literal_type_node(n) && c.a.kind(c.a.literal(n)) is .NullKeyword
+        if is_nullish && !strict_null_checks { continue }
+        let serialized = tx.serialize_type_node(mut c, n, name_scope)
+        if c.a.is_identifier(serialized) && c.a.str(c.a.text(serialized)) == "Object" { return serialized }
+        if common.nil() { common = serialized }
+        else if !c.equate_serialized_type_nodes(common, serialized) { return c.new_identifier("Object") }
+    }
+    if common.some() { common } else { c.new_void_zero_expression() }
+}
+
+priv fn EmitContext.serialize_literal_of_literal_type_node(mut c: EmitContext, n: Node) -> Node {
+    match c.a.kind(n) {
+        .StringLiteral | .NoSubstitutionTemplateLiteral => c.new_identifier("String"),
+        .PrefixUnaryExpression => c.serialize_literal_of_literal_type_node(c.a.operand(n)),
+        .NumericLiteral => c.new_identifier("Number"),
+        .BigIntLiteral => c.serialize_big_int_constructor(),
+        .TrueKeyword | .FalseKeyword => c.new_identifier("Boolean"),
+        .NullKeyword => c.new_void_zero_expression(),
+        _ => unreachable("EmitContext.serialize_literal_of_literal_type_node"),
+    }
+}
+
+priv fn MetadataTransformer.serialize_type_reference_node(mut tx: MetadataTransformer, mut c: EmitContext, n: Node, name_scope: Node) -> Node {
+    let name = c.a.type_name(n)
+    let kind = c.check.get_type_reference_serialization_kind(c.parse_node(name), c.parse_node(name_scope))
+    match kind {
+        .Unknown => {
+            // In a branch of a conditional type, a name that can't be resolved is like `any`.
+            if tx.in_conditional_type_branch { return c.new_identifier("Object") }
+            let serialized = tx.serialize_entity_name_as_expression_fallback(mut c, name)
+            let temp = c.new_temp_variable()
+            c.add_variable_declaration(temp)
+            let check = c.new_type_check(c.new_assignment_expression(temp, serialized), "function")
+            c.new_conditional(check, temp, c.new_identifier("Object"))
+        }
+        .TypeWithConstructSignatureAndValue => tx.serialize_entity_name_as_expression(mut c, name),
+        .VoidNullableOrNeverType => c.new_void_zero_expression(),
+        .BigIntLikeType => c.serialize_big_int_constructor(),
+        .BooleanType => c.new_identifier("Boolean"),
+        .NumberLikeType => c.new_identifier("Number"),
+        .StringLikeType => c.new_identifier("String"),
+        .ArrayLikeType => c.new_identifier("Array"),
+        .ESSymbolType => c.new_identifier("Symbol"),
+        .TypeWithCallSignature => c.new_identifier("Function"),
+        .Promise => c.new_identifier("Promise"),
+        .ObjectType => c.new_identifier("Object"),
+    }
+}
+
+priv fn EmitContext.serialize_big_int_constructor(mut c: EmitContext) -> Node {
+    let name = c.new_identifier("BigInt")
+    if c.p.options.get_emit_script_target().value() >= ScriptTarget.ES2020.value() { return name }
+    let check = c.new_type_check(name, "function")
+    c.new_conditional(check, c.new_identifier("BigInt"), c.new_identifier("Object"))
+}
+
+/// The name as an expression that later transforms and the checker take for one in the source.
+priv fn MetadataTransformer.serialize_entity_name_as_expression(tx: MetadataTransformer, mut c: EmitContext, n: Node) -> Node {
+    if c.a.is_qualified_name(n) {
+        let left = tx.serialize_entity_name_as_expression(mut c, c.a.left(n))
+        return c.new_property_access(left, c.a.right(n))
+    }
+    let out = c.a.new_identifier(c.a.text(n))
+    c.set_loc(out, c.loc(n))
+    let scope = c.parse_node(tx.lexical_scope)
+    let _ = c.set_reference(out, scope)
+    out
+}
+
+/// The name as an expression that doesn't throw when a part of it is missing at runtime.
+priv fn MetadataTransformer.serialize_entity_name_as_expression_fallback(tx: MetadataTransformer, mut c: EmitContext, n: Node) -> Node {
+    if c.a.is_identifier(n) {
+        // typeof A !== "undefined" && A
+        let name = tx.serialize_entity_name_as_expression(mut c, n)
+        return c.create_checked_value(name, name)
+    }
+    if c.a.is_identifier(c.a.left(n)) {
+        // typeof A !== "undefined" && A.B
+        let left = tx.serialize_entity_name_as_expression(mut c, c.a.left(n))
+        let whole = tx.serialize_entity_name_as_expression(mut c, n)
+        return c.create_checked_value(left, whole)
+    }
+    // typeof A !== "undefined" && (_a = A.B) !== void 0 && _a.C
+    let left = tx.serialize_entity_name_as_expression_fallback(mut c, c.a.left(n))
+    let temp = c.new_temp_variable()
+    c.add_variable_declaration(temp)
+    let assigned = c.new_strict_inequality_expression(c.new_assignment_expression(temp, c.a.right(left)), c.new_void_zero_expression())
+    let access = c.new_property_access(temp, c.a.right(n))
+    c.new_logical_and_expression(c.new_logical_and_expression(c.a.left(left), assigned), access)
+}
+
+/// `typeof left !== "undefined" && right`, as `left` may not be declared.
+priv fn EmitContext.create_checked_value(mut c: EmitContext, left: Node, right: Node) -> Node {
+    let check = c.new_strict_inequality_expression(c.a.new_type_of_expression(left), c.new_string_literal("undefined"))
+    c.new_logical_and_expression(check, right)
+}
+
+priv fn EmitContext.equate_serialized_type_nodes(c: EmitContext, left: Node, right: Node) -> bool {
+    // Variables of the fallback.
+    if c.is_generated_identifier(left) { return c.is_generated_identifier(right) }
+    if c.a.kind(left).ix() != c.a.kind(right).ix() { return false }
+    match c.a.kind(left) {
+        .Identifier | .StringLiteral | .NumericLiteral => c.a.text(left) == c.a.text(right),
+        .PropertyAccessExpression => c.equate_serialized_type_nodes(c.a.expression(left), c.a.expression(right))
+            && c.equate_serialized_type_nodes(c.a.name(left), c.a.name(right)),
+        .VoidExpression | .TypeOfExpression | .ParenthesizedExpression =>
+            c.equate_serialized_type_nodes(c.a.expression(left), c.a.expression(right)),
+        .ConditionalExpression => c.equate_serialized_type_nodes(c.a.condition(left), c.a.condition(right))
+            && c.equate_serialized_type_nodes(c.a.when_true(left), c.a.when_true(right))
+            && c.equate_serialized_type_nodes(c.a.when_false(left), c.a.when_false(right)),
+        .BinaryExpression => c.a.kind(c.a.operator_token(left)).ix() == c.a.kind(c.a.operator_token(right)).ix()
+            && c.equate_serialized_type_nodes(c.a.left(left), c.a.left(right))
+            && c.equate_serialized_type_nodes(c.a.right(left), c.a.right(right)),
+        _ => false,
+    }
+}
