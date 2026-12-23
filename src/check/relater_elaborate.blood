@@ -1,0 +1,242 @@
+// Finding the part of an expression that an assignability error is about (relater.go, the `elaborate` functions).
+namespace ts
+
+pub fn Checker.check_type_assignable_to_and_optionally_elaborate(mut c: Checker, source: Type, target: Type, error_node: Node, expr: Node, head_message: Msg, diagnostic_output: DiagOut) -> bool {
+    c.check_type_related_to_and_optionally_elaborate(source, target, .Assignable, error_node, expr, head_message, diagnostic_output)
+}
+
+pub fn Checker.check_type_related_to_and_optionally_elaborate(mut c: Checker, source: Type, target: Type, relation: Relation, error_node: Node, expr: Node, head_message: Msg, diagnostic_output: DiagOut) -> bool {
+    if c.is_type_related_to(source, target, relation) { return true }
+    if error_node.some() && !c.elaborate_error(expr, source, target, relation, head_message, diagnostic_output) {
+        return c.check_type_related_to_ex(source, target, relation, error_node, head_message, diagnostic_output)
+    }
+    false
+}
+
+pub fn Checker.elaborate_error(mut c: Checker, node: Node, source: Type, target: Type, relation: Relation, head_message: Msg, diagnostic_output: DiagOut) -> bool {
+    if node.nil() || c.is_or_has_generic_conditional(target) || c.options.no_check.is_true() { return false }
+    if c.elaborate_did_you_mean_to_call_or_construct(node, source, target, relation, SignatureKindConstruct, head_message, diagnostic_output) ||
+        c.elaborate_did_you_mean_to_call_or_construct(node, source, target, relation, SignatureKindCall, head_message, diagnostic_output) { return true }
+    match c.a.kind(node) {
+        .AsExpression => c.a.is_const_assertion(node) && c.elaborate_error(c.a.expression(node), source, target, relation, head_message, diagnostic_output),
+        .JsxExpression | .ParenthesizedExpression => c.elaborate_error(c.a.expression(node), source, target, relation, head_message, diagnostic_output),
+        .BinaryExpression => {
+            let operator = c.a.kind(c.a.operator_token(node))
+            (operator is .EqualsToken || operator is .CommaToken) && c.elaborate_error(c.a.right(node), source, target, relation, head_message, diagnostic_output)
+        }
+        .ObjectLiteralExpression => c.elaborate_object_literal(node, source, target, relation, diagnostic_output),
+        .ArrayLiteralExpression => c.elaborate_array_literal(node, source, target, relation, diagnostic_output),
+        .ArrowFunction => c.elaborate_arrow_function(node, source, target, relation, diagnostic_output),
+        .JsxAttributes => c.elaborate_jsx_components(node, source, target, relation, diagnostic_output),
+        _ => false,
+    }
+}
+
+pub fn Checker.is_or_has_generic_conditional(c: Checker, t: Type) -> bool {
+    if c.type_flags(t) & TypeFlagsConditional != 0 { return true }
+    if c.type_flags(t) & TypeFlagsIntersection == 0 { return false }
+    let types = c.type_types(t)
+    for i in 0..c.len(types) { if c.is_or_has_generic_conditional(c.at(types, i)) { return true } }
+    false
+}
+
+pub fn Checker.elaborate_did_you_mean_to_call_or_construct(mut c: Checker, node: Node, source: Type, target: Type, relation: Relation, kind: u32, head_message: Msg, diagnostic_output: DiagOut) -> bool {
+    let signatures = c.get_signatures_of_type(source, kind)
+    let found = false
+    for i in 0..c.len(signatures) {
+        let return_type = c.get_return_type_of_signature(c.at(signatures, i).clone())
+        if c.type_flags(return_type) & (TypeFlagsAny | TypeFlagsNever) == 0 && c.check_type_related_to(return_type, target, relation, NIL) {
+            found = true
+            break
+        }
+    }
+    if !found { return false }
+    let out = c.new_out()
+    let related = c.check_type_related_to_ex(source, target, relation, node, head_message, out)
+    let diags = c.take_out(out)
+    if related { return false }
+    let message: Msg = if kind == SignatureKindConstruct { .Did_you_mean_to_use_new_with_this_expression } else { .Did_you_mean_to_call_this_expression }
+    let info = c.create_diagnostic_for_node(node, message, [])
+    c.diag_add_related_info(diags[0], info)
+    c.report_diagnostic(diags[0], diagnostic_output)
+    true
+}
+
+pub fn Checker.elaborate_object_literal(mut c: Checker, node: Node, source: Type, target: Type, relation: Relation, diagnostic_output: DiagOut) -> bool {
+    if c.type_flags(target) & (TypeFlagsPrimitive | TypeFlagsNever) != 0 { return false }
+    let reported_error = false
+    let properties = c.a.properties(node)
+    for i in 0..c.a.len(properties) {
+        let prop = c.a.at(properties, i)
+        if c.a.is_spread_assignment(prop) { continue }
+        let symbol = c.get_symbol_of_declaration(prop)
+        let name_type = c.get_literal_type_from_property(symbol, TypeFlagsStringOrNumberLiteralOrUnique, false)
+        if name_type.nil() || c.type_flags(name_type) & TypeFlagsNever != 0 { continue }
+        let name = c.a.name(prop)
+        match c.a.kind(prop) {
+            .SetAccessor | .GetAccessor | .MethodDeclaration | .ShorthandPropertyAssignment => {
+                if c.elaborate_element(source, target, relation, name, NIL, name_type, .None, JsxTextError.default(), diagnostic_output) { reported_error = true }
+            }
+            .PropertyAssignment => {
+                let message: Msg = if c.a.is_computed_non_literal_name(name) { .Type_of_computed_property_s_value_is_0_which_is_not_assignable_to_type_1 } else { .None }
+                if c.elaborate_element(source, target, relation, name, c.a.initializer(prop), name_type, message, JsxTextError.default(), diagnostic_output) { reported_error = true }
+            }
+            _ => {}
+        }
+    }
+    reported_error
+}
+
+pub fn Checker.elaborate_array_literal(mut c: Checker, node: Node, source: Type, target: Type, relation: Relation, diagnostic_output: DiagOut) -> bool {
+    if c.type_flags(target) & (TypeFlagsPrimitive | TypeFlagsNever) != 0 { return false }
+    let source = source
+    if !c.is_tuple_like_type(source) {
+        c.push_contextual_type(node, target, false)
+        source = c.check_array_literal(node, CheckModeContextual | CheckModeForceTuple)
+        c.pop_contextual_type()
+        if !c.is_tuple_like_type(source) { return false }
+    }
+    let reported_error = false
+    let elements = c.a.elements(node)
+    for i in 0..c.a.len(elements) {
+        let element = c.a.at(elements, i)
+        if c.a.is_omitted_expression(element) { continue }
+        if c.is_tuple_like_type(target) {
+            let name = c.a.intern("${i}")
+            if c.get_property_of_type(target, name).nil() { continue }
+        }
+        let name_type = c.get_number_literal_type(i.to_f64())
+        let check_node = c.get_effective_check_node(element)
+        if c.elaborate_element(source, target, relation, check_node, check_node, name_type, .None, JsxTextError.default(), diagnostic_output) { reported_error = true }
+    }
+    reported_error
+}
+
+/// `text_error` stands for the reference's `diagnosticFactory`: when its `component` is set, the error is that one.
+pub fn Checker.elaborate_element(
+    mut c: Checker, source: Type, target: Type, relation: Relation, prop: Node, next: Node, name_type: Type, error_message: Msg,
+    text_error: JsxTextError, diagnostic_output: DiagOut,
+) -> bool {
+    let target_prop_type = c.get_best_match_indexed_access_type_or_undefined(source, target, name_type)
+    // Don't elaborate on indexes on generic variables
+    if target_prop_type.nil() || c.type_flags(target_prop_type) & TypeFlagsIndexedAccess != 0 { return false }
+    let source_prop_type = c.get_indexed_access_type_or_undefined(source, name_type, AccessFlagsNone, NIL, NIL_ALIAS)
+    // Don't elaborate on indexes on generic variables or when types match
+    if source_prop_type.nil() || c.check_type_related_to(source_prop_type, target_prop_type, relation, NIL) { return false }
+    if next.some() && c.elaborate_error(next, source_prop_type, target_prop_type, relation, .None, diagnostic_output) { return true }
+    // Issue error on the prop itself, since the prop couldn't elaborate the error
+    // Use the expression type, if available
+    let specific_source = if next.some() { c.check_expression_for_mutable_location_with_contextual_type(next, source_prop_type) } else { source_prop_type }
+    let diagnostic = NIL_DIAG
+    if text_error.component.some() {
+        // Use the custom diagnostic if provided (e.g., for JSX text children with dynamic error messages)
+        diagnostic = c.new_jsx_text_error(prop, text_error)
+    } else if c.exact_optional_property_types && c.is_exact_optional_property_mismatch(specific_source, target_prop_type) {
+        let source_text = c.type_to_string(specific_source)
+        let target_text = c.type_to_string(target_prop_type)
+        diagnostic = c.create_diagnostic_for_node(prop, .Type_0_is_not_assignable_to_type_1_with_exactOptionalPropertyTypes_Colon_true_Consider_adding_2412, [source_text, target_text])
+    } else {
+        let prop_name = c.get_property_name_from_index(name_type, NIL)
+        let target_prop = c.get_property_of_type(target, prop_name)
+        let target_is_optional = target_prop.some() && c.a.sym_flags(target_prop) & SymbolFlagsOptional != 0
+        let source_prop = c.get_property_of_type(source, prop_name)
+        let source_is_optional = source_prop.some() && c.a.sym_flags(source_prop) & SymbolFlagsOptional != 0
+        target_prop_type = c.remove_missing_type(target_prop_type, target_is_optional)
+        source_prop_type = c.remove_missing_type(source_prop_type, target_is_optional && source_is_optional)
+        let out = c.new_out()
+        let result = c.check_type_related_to_ex(specific_source, target_prop_type, relation, prop, error_message, out)
+        if result && specific_source != source_prop_type {
+            // If for whatever reason the expression type doesn't yield an error, make sure we still issue an error on the source_prop_type
+            c.check_type_related_to_ex(source_prop_type, target_prop_type, relation, prop, error_message, out)
+        }
+        let diags = c.take_out(out)
+        if diags.is_empty() { return false }
+        diagnostic = diags[0]
+    }
+    c.add_expected_type_info(diagnostic, target, name_type)
+    c.report_diagnostic(diagnostic, diagnostic_output)
+    true
+}
+
+/// Adds to an error about a property or element the place that its type comes from.
+priv fn Checker.add_expected_type_info(mut c: Checker, diagnostic: Diag, target: Type, name_type: Type) {
+    let property_name = Atom.EMPTY
+    let target_prop = NIL_SYMBOL
+    if c.is_type_usable_as_property_name(name_type) {
+        property_name = c.get_property_name_from_type(name_type)
+        target_prop = c.get_property_of_type(target, property_name)
+    }
+    if target_prop.nil() {
+        let index_info = c.get_applicable_index_info(target, name_type)
+        if index_info.some() && c.index_info_declaration(index_info).some() && !c.is_in_default_library(c.index_info_declaration(index_info)) {
+            let info = c.create_diagnostic_for_node(c.index_info_declaration(index_info).clone(), .The_expected_type_comes_from_this_index_signature, [])
+            c.diag_add_related_info(diagnostic, info)
+            return
+        }
+    }
+    let target_node = NIL
+    if target_prop.some() { target_node = c.a.first(c.a.sym_declarations(target_prop)) }
+    if target_node.nil() && c.type_symbol(target).some() { target_node = c.a.first(c.a.sym_declarations(c.type_symbol(target))) }
+    if target_node.nil() { return }
+    let name = if property_name == Atom.EMPTY || c.type_flags(name_type) & TypeFlagsUniqueESSymbol != 0 { c.type_to_string(name_type) } else { c.str(property_name) }
+    if c.is_in_default_library(target_node) { return }
+    let target_text = c.type_to_string(target)
+    let info = c.create_diagnostic_for_node(target_node, .The_expected_type_comes_from_property_0_which_is_declared_here_on_type_1, [name, target_text])
+    c.diag_add_related_info(diagnostic, info)
+}
+
+pub fn Checker.get_best_match_indexed_access_type_or_undefined(mut c: Checker, source: Type, target: Type, name_type: Type) -> Type {
+    let idx = c.get_indexed_access_type_or_undefined(target, name_type, AccessFlagsNone, NIL, NIL_ALIAS)
+    if idx.some() || c.type_flags(target) & TypeFlagsUnion == 0 { return idx }
+    let best = c.get_best_matching_type(source, target, .Assignable)
+    if best.nil() { return NIL_TYPE }
+    c.get_indexed_access_type_or_undefined(best, name_type, AccessFlagsNone, NIL, NIL_ALIAS)
+}
+
+pub fn Checker.check_expression_for_mutable_location_with_contextual_type(mut c: Checker, next: Node, source_prop_type: Type) -> Type {
+    c.push_contextual_type(next, source_prop_type, false)
+    let result = c.check_expression_for_mutable_location(next, CheckModeContextual)
+    c.pop_contextual_type()
+    result
+}
+
+pub fn Checker.elaborate_arrow_function(mut c: Checker, node: Node, source: Type, target: Type, relation: Relation, diagnostic_output: DiagOut) -> bool {
+    // Don't elaborate blocks or functions with annotated parameter types
+    let return_expression = c.a.body(node)
+    if c.a.is_block(return_expression) { return false }
+    let parameters = c.a.parameters(node)
+    for i in 0..c.a.len(parameters) { if c.a.ty(c.a.at(parameters, i)).some() { return false } }
+    let source_sig = c.get_single_call_signature(source)
+    if source_sig.nil() { return false }
+    let target_signatures = c.get_signatures_of_type(target, SignatureKindCall)
+    if c.len(target_signatures) == 0 { return false }
+    let source_return = c.get_return_type_of_signature(source_sig)
+    let returns: Vec<Type> = []
+    for i in 0..c.len(target_signatures) { returns.push(c.get_return_type_of_signature(c.at(target_signatures, i).clone())) }
+    let target_return = c.get_union_type(c.list(returns))
+    if c.check_type_related_to(source_return, target_return, relation, NIL) { return false }
+    if c.elaborate_error(return_expression, source_return, target_return, relation, .None, diagnostic_output) { return true }
+    let out = c.new_out()
+    c.check_type_related_to_ex(source_return, target_return, relation, return_expression, .None, out)
+    let diags = c.take_out(out)
+    if diags.is_empty() { return false }
+    let diagnostic = diags[0]
+    if c.type_symbol(target).some() {
+        let declaration = c.a.first(c.a.sym_declarations(c.type_symbol(target)))
+        if declaration.some() {
+            let info = c.create_diagnostic_for_node(declaration, .The_expected_type_comes_from_the_return_type_of_this_signature, [])
+            c.diag_add_related_info(diagnostic, info)
+        }
+    }
+    if c.a.get_function_flags(node) & FunctionFlagsAsync == 0 && c.get_type_of_property_of_type(source_return, Atom.THEN).nil() {
+        let promise = c.create_promise_type(source_return)
+        if c.check_type_related_to(promise, target_return, relation, NIL) {
+            let info = c.create_diagnostic_for_node(node, .Did_you_mean_to_mark_this_function_as_async, [])
+            c.diag_add_related_info(diagnostic, info)
+        }
+    }
+    c.report_diagnostic(diagnostic, diagnostic_output)
+    true
+}
+
+priv fn Checker.is_in_default_library(c: Checker, node: Node) -> bool { c.p.is_source_file_default_library(c.p.file_of(c.program_node(node))) }
