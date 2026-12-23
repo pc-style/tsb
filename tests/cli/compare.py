@@ -2,7 +2,7 @@
 """Compares the tsb command with tsc: standard output, exit status and written files.
 
 usage: python3 tests/cli/compare.py [-v] [GROUP ...]
-  baselines   the first command of each of the reference's tsc baselines, on a file system in memory
+  baselines   the commands of each of the reference's tsc baselines, and the edits between them, on a file system in memory
   help        --help, --all, --version and no arguments, in terminals of several widths and kinds, beside tsc itself
   init        --init with random options, beside tsc itself
   config      --showConfig and errors in random config files, on disk, beside tsc itself
@@ -34,6 +34,7 @@ CLI_RUN = os.environ.get("CLI_RUN", "/tmp/cli-run")
 STATUS = ["Success", "DiagnosticsPresent_OutputsSkipped", "DiagnosticsPresent_OutputsGenerated", "InvalidProject_OutputsSkipped",
           "ProjectReferenceCycle_OutputsSkipped", "NotImplemented"]
 VERSION = "7.1.2"
+READABLE = ".tsbuildinfo.readable.baseline.txt"
 
 
 def in_parallel(function, items):
@@ -68,7 +69,7 @@ def test_environments():
 def file_entries(text):
     """`//// [path] *new*` and the text that follows, for each file. A blank line follows the last one."""
     text = text.removesuffix("\n")
-    parts = re.split(r"^//// \[([^\]\n]+)\] ?(.*)\n", text, flags=re.M)
+    parts = re.split(r"^//// \[([^\]\n]+)\] ?(.*)(?:\n|\Z)", text, flags=re.M)
     return [(parts[i], parts[i + 1].strip(), parts[i + 2].removesuffix("\n")) for i in range(1, len(parts), 3)]
 
 
@@ -80,30 +81,74 @@ def fake_version(output):
     return output.replace(f"Version {VERSION}", "Version FakeTSVersion").replace(f"'{VERSION}'", "'FakeTSVersion'")
 
 
+def reword_lookups(output):
+    """`TracerForBaselining`: a trace's first line about a file reads as if nothing had looked for it before, and later ones don't."""
+    seen = set()
+
+    def reworded(found):
+        file = found[1] or found[3]
+        exists = found[2] == "exists according to earlier cached lookups" or bool(found[3])
+        if file in seen:
+            return f"File '{file}' {'exists' if exists else 'does not exist'} according to earlier cached lookups."
+        seen.add(file)
+        return f"Found 'package.json' at '{file}'." if exists else f"File '{file}' does not exist."
+
+    return re.sub(r"^(?:File '([^'\n]*)' ((?:exists|does not exist) according to earlier cached lookups|does not exist)"
+                  r"|Found 'package\.json' at '([^'\n]*)')\.$", reworded, output, flags=re.M)
+
+
+def real_version(name, text):
+    """The reference's tests replace the version in the .tsbuildinfo files that they write."""
+    return text.replace('"FakeTSVersion"', f'"{VERSION}"', 1) if name.endswith(".tsbuildinfo") else text
+
+
+def input_files(entries):
+    files = []
+    for name, state, content in entries:
+        target = re.match(r"-> (.*?) \*new\*", state)
+        if name.endswith(READABLE) or state == "*mTime changed*":
+            continue
+        files.append({"name": name, "text": "" if target else real_version(name, content), "target": target[1] if target else "",
+                      "is_deleted": state == "*deleted*"})
+    return files
+
+
+def program_state(text):
+    """Splits off what follows the output and the files: which files of an incremental program were checked."""
+    found = re.search(r"^[^\n]*::\nSemanticDiagnostics::\n|^SemanticDiagnostics::\n", text, re.M)
+    return (text[: found.start()], text[found.start() :].rstrip("\n")) if found else (text, "")
+
+
+def baseline_step(text):
+    edits, command, status, after = re.fullmatch(
+        r"(?:(.*?)\n)??tsc ([^\n]*)\nExitStatus:: (\w+)\nOutput::\n(.*)", text, re.S).groups()
+    # What a build from nothing would have done otherwise.
+    after, program = program_state(re.split(r"\n\nDiff:: ", after)[0])
+    output = re.split(r"^//// \[", after, maxsplit=1, flags=re.M)[0]
+    entries = file_entries(after)
+    want = {
+        "status": status, "output": output.rstrip("\n"),
+        "files": {name: content for name, state, content in entries if state in ("*new*", "*modified*") and not name.endswith(READABLE)},
+        "written again": [name for name, state, _ in entries if state.startswith("*rewrite") and not name.endswith(READABLE)],
+        "program": program,
+    }
+    return file_entries(edits or ""), command.split(" ") if command else [], entries, want
+
+
 def baseline_case(item):
     path, environments = item
     text = path.read_bytes().decode()
-    head, rest = re.fullmatch(r"(.*?)\n(tsc .*)", text, re.S).groups() if "\ntsc " in text else (None, None)
-    if head is None:
+    if "\ntsc " not in text:
         return "skipped", "no command"
-    # Later commands work on what earlier ones wrote.
-    rest = re.split(r"\n\nEdit \[0\]::", rest)[0]
-    cwd, sensitive, inputs = re.match(r"currentDirectory::(.*?)\nuseCaseSensitiveFileNames::(\w+)\nInput::\n(.*)", head + "\n", re.S).groups()
-    command, status, after = re.fullmatch(r"tsc (.*?)\nExitStatus:: (\w+)\nOutput::\n(.*)", rest, re.S).groups()
-    output = re.split(r"^//// \[", after, maxsplit=1, flags=re.M)[0]
-    # The state of the incremental program comes after the files.
-    program = re.search(r"^[^\n]*::\nSemanticDiagnostics::\n|^SemanticDiagnostics::\n", after, re.M)
-    if program:
-        output, after = output[: program.start()], after[: program.start()]
+    first, *later = re.split(r"\n\nEdit \[\d+\]:: [^\n]*\n", text)
+    cwd, sensitive, first = re.match(r"currentDirectory::(.*?)\nuseCaseSensitiveFileNames::(\w+)\nInput::\n(.*)", first, re.S).groups()
+    steps = [baseline_step(step) for step in [first, *later]]
     env, is_tty = environments.get(path.stem, ({}, True))
     # The lib files are in the file system from the start, and shown once they've been read.
-    libs = [{"name": name, "text": content, "target": ""} for name, state, content in file_entries(after) if state == "*Lib*"]
-    files = libs
-    for name, state, content in file_entries(inputs):
-        target = re.match(r"-> (.*?) \*new\*", state)
-        files.append({"name": name, "text": "" if target else content, "target": target[1] if target else ""})
+    libs = input_files(e for _, _, entries, _ in steps for e in entries if e[1] == "*Lib*")
     case = {
-        "cwd": cwd, "case_sensitive": sensitive == "true", "files": files, "args": command.split(" ") if command else [],
+        "cwd": cwd, "case_sensitive": sensitive == "true", "files": libs + input_files(steps[0][0]),
+        "steps": [{"edits": input_files(edits) if i else [], "args": args} for i, (edits, args, _, _) in enumerate(steps)],
         "env": [{"name": n, "value": v} for n, v in env.items()], "is_tty": is_tty, "width": int(env.get("TS_TEST_TERMINAL_WIDTH", 0)),
         "lib_path": os.path.dirname(libs[0]["name"]) if libs else "/home/src/tslibs/TS/Lib",
     }
@@ -111,17 +156,30 @@ def baseline_case(item):
         f.write(json.dumps(case))
         f.flush()
         ran = subprocess.run([CLI_RUN, f.name], capture_output=True, text=True)
+    files = {f["name"]: f["text"] for f in case["files"]}
+    wants, haves = [], []
+    reason = None
+    for step, line in zip(case["steps"], ran.stdout.splitlines()):
+        got = json.loads(line)
+        if reason := stopped_at("", got["status"]):
+            break
+        for f in step["edits"]:
+            files[f["name"]] = f["text"]
+        output, program = program_state(got["output"])
+        changed = {n: c.replace(f'"version":"{VERSION}"', '"version":"FakeTSVersion"', 1) if n.endswith(".tsbuildinfo") else c
+                   for n, c in got["files"].items() if files.get(n) != c}
+        haves.append({
+            "status": STATUS[got["status"]], "output": reword_lookups(fake_version(output)).rstrip("\n"), "files": changed,
+            "written again": sorted(n for n in got["written"] if n not in changed), "program": program,
+        })
+        wants.append(steps[len(wants)][3])
+        files = got["files"]
     if ran.returncode:
-        return "unanswered", stopped_at(ran.stderr, 0) or "crash: " + ran.stderr.strip()[-200:]
-    got = json.loads(ran.stdout)
-    if reason := stopped_at("", got["status"]):
+        reason = stopped_at(ran.stderr, 0) or "crash: " + ran.stderr.strip()[-200:]
+    # What was answered before it stopped counts when it's wrong.
+    if reason and wants == haves:
         return "unanswered", reason
-    before = {f["name"]: f["text"] for f in files}
-    written = {name: content for name, content in got["files"].items() if before.get(name) != content}
-    want_written = {name: content for name, state, content in file_entries(after) if state in ("*new*", "*modified*")}
-    want = {"status": status, "output": output.rstrip("\n"), "files": want_written}
-    have = {"status": STATUS[got["status"]], "output": fake_version(got["output"]).rstrip("\n"), "files": written}
-    return "compared", (want, have)
+    return "compared", (wants, haves)
 
 
 def baselines():
@@ -254,9 +312,11 @@ def main():
         for name, want, got in sorted(bad, key=lambda r: len(r[0]))[:20]:
             print(f"  differs: {name[:700]}")
             if verbose:
-                for key in want:
-                    if want[key] != got[key]:
-                        print(f"    {key}\n      want {want[key]!r}\n      got  {got[key]!r}")
+                steps = zip(want, got) if isinstance(want, list) else [(want, got)]
+                for i, (want, got) in enumerate(steps):
+                    for key in want:
+                        if want[key] != got[key]:
+                            print(f"    {key} of command {i}\n      want {want[key]!r}\n      got  {got[key]!r}")
     sys.exit(failed)
 
 

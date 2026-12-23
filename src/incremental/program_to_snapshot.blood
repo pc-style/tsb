@@ -1,0 +1,229 @@
+// Comparing a program with the last build: internal/execute/incremental/programtosnapshot.go.
+namespace ts.incremental
+
+/// What is known about the files of `p` before any of them is checked. `old` is the last build's snapshot.
+pub fn program_to_snapshot(p: ts.Program, old: Option<view Snapshot>, hash_with_text: bool, mut c: ts.Checker) -> Snapshot {
+    let s = Snapshot { options: p.options.clone(), hash_with_text, check_pending: p.options.no_check.is_true() }
+    for f in p.files {
+        s.by_path.insert(f.path.clone(), s.paths.len().to_u32())
+        s.paths.push(f.path.clone())
+        s.files.push(FileState {})
+    }
+    if !s.can_use_incremental_state() { return s }
+    c.start()
+    if old is .Some(o) {
+        s.reuse_from_old_program(o)
+        s.compute_program_file_changes(p, o, mut c)
+        s.handle_global_file_order_change(o)
+        let global_file_removed = s.handle_file_delete(p, o)
+        if !global_file_removed {
+            s.handle_global_scope_change(p, o)
+            s.handle_pending_emit(o)
+        }
+        if !s.has_all_semantic_diagnostics() && o.check_pending != s.check_pending { s.build_info_emit_pending = true }
+    } else {
+        s.build_info_emit_pending = s.options.is_incremental()
+        let all = get_file_emit_kind(s.options)
+        for i in 0..s.files.len().to_u32() {
+            s.files[i].info = s.compute_file_info(p, i)
+            s.files[i].info.signature = s.files[i].info.version.clone()
+            s.files[i].references = s.get_referenced_files(p, i, mut c)
+            s.add_file_to_affected_files_pending_emit(i, all)
+        }
+    }
+    s
+}
+
+fn Snapshot.reuse_from_old_program(mut s: Snapshot, old: Snapshot) {
+    if s.options.composite.is_true() { s.latest_changed_dts_file = old.latest_changed_dts_file.clone() }
+    s.build_info_emit_pending = old.build_info_emit_pending
+    s.old_has_errors = old.has_errors
+    s.old_has_semantic_errors = old.has_semantic_errors
+    if old.package_jsons is .Some(list) { s.old_package_jsons = list.clone() }
+    s.old_missing_package_jsons = old.missing_package_jsons.clone()
+    for i in 0..old.files.len() {
+        let was: view FileState = old.files[i]
+        if !was.is_changed && was.pending_emit.is_none() { continue }
+        if s.find_file(old.paths[i]) is .Some(at) {
+            s.files[at].is_changed = was.is_changed
+            s.files[at].pending_emit = was.pending_emit
+        } else {
+            s.build_info_emit_pending = true
+        }
+    }
+}
+
+/// The file's hash and kind, without a signature.
+fn Snapshot.compute_file_info(s: Snapshot, p: ts.Program, file: u32) -> FileInfo {
+    FileInfo {
+        version: compute_hash(p.files[file].text, s.hash_with_text),
+        affects_global_scope: file_affects_global_scope(p, p.files[file]),
+        implied_node_format: p.get_source_file_meta_data(ts.FileId { i: file }).implied_node_format,
+    }
+}
+
+fn Snapshot.compute_program_file_changes(mut s: Snapshot, p: ts.Program, old: Snapshot, mut c: ts.Checker) {
+    let copy_semantic = !ts.compiler_options_affect_semantic_diagnostics(old.options, s.options)
+    // The signatures of declaration files are still right when only options changed that don't move the files.
+    let copy_emit_signatures = s.options.composite.is_true() && !ts.compiler_options_affect_declaration_path(old.options, s.options)
+    let copy_of_declarations = copy_semantic && s.options.skip_lib_check.is_true() == old.options.skip_lib_check.is_true()
+    let copy_of_libs = copy_of_declarations
+        && s.options.skip_default_lib_check.is_true() == old.options.skip_default_lib_check.is_true()
+
+    for i in 0..s.files.len().to_u32() {
+        let info = s.compute_file_info(p, i)
+        let references = s.get_referenced_files(p, i, mut c)
+        let .Some(before) = old.find_file(p.files[i].path) else {
+            s.files[i].info = info
+            s.files[i].references = references
+            s.add_file_to_change_set(i)
+            continue
+        }
+        let was: view FileState = old.files[before]
+        if info.version != was.info.version || info.affects_global_scope != was.info.affects_global_scope
+            || info.implied_node_format != was.info.implied_node_format || s.references_changed(p, references, old, was.references) {
+            s.add_file_to_change_set(i)
+        }
+        info.signature = was.info.signature.clone()
+        s.files[i].info = info
+        s.files[i].references = references
+        if !s.files[i].is_changed {
+            if was.emit_diagnostics is .Some(d) { s.files[i].emit_diagnostics = .Some(d.carry_over(old, mut s, mut c)) }
+            let is_lib = p.is_source_file_default_library(ts.FileId { i })
+            if copy_semantic && (!p.files[i].is_declaration_file || copy_of_declarations) && (!is_lib || copy_of_libs) {
+                if was.semantic_diagnostics is .Some(d) { s.files[i].semantic_diagnostics = .Some(d.carry_over(old, mut s, mut c)) }
+            }
+        }
+        if copy_emit_signatures && was.emit_signature is .Some(e) {
+            s.files[i].emit_signature = .Some(e.get_new_emit_signature(old.options, s.options))
+        }
+    }
+}
+
+/// Whether a file refers to other files than before, or to one that is gone.
+fn Snapshot.references_changed(s: Snapshot, p: ts.Program, references: Vec<u32>, old: Snapshot, old_references: Vec<u32>) -> bool {
+    if references.len() != old_references.len() { return true }
+    for r in references {
+        let .Some(before) = old.by_path.lookup(s.paths[r]) else { return true }
+        if !old_references.contains(before) { return true }
+        if before.to_u64() < old.files.len() && p.get_source_file_by_path(s.paths[r]).is_none() { return true }
+    }
+    false
+}
+
+/// Handles the files that are gone. Answers whether one of them affected the global scope.
+fn Snapshot.handle_file_delete(mut s: Snapshot, p: ts.Program, old: Snapshot) -> bool {
+    let global_file_removed = false
+    for i in 0..old.files.len() {
+        if s.find_file(old.paths[i]).is_some() { continue }
+        s.build_info_emit_pending = true
+        if old.files[i].info.affects_global_scope { global_file_removed = true }
+    }
+    if global_file_removed { s.invalidate_global_scope(p) }
+    global_file_removed
+}
+
+fn Snapshot.invalidate_global_scope(mut s: Snapshot, p: ts.Program) {
+    s.build_info_emit_pending = true
+    for i in 0..s.files.len().to_u32() {
+        let file = ts.FileId { i }
+        if !p.is_source_file_default_library(file) {
+            s.add_file_to_change_set(i)
+        } else if !p.skip_type_checking(file, true) {
+            s.files[i].semantic_diagnostics = .None
+        }
+    }
+}
+
+/// Declarations in the global scope merge in the order of the files, so another order can change every type.
+fn Snapshot.handle_global_file_order_change(mut s: Snapshot, old: Snapshot) {
+    if !s.global_file_order_changed(old) { return }
+    for i in 0..s.files.len().to_u32() {
+        s.add_file_to_change_set(i)
+        s.files[i].semantic_diagnostics = .None
+        s.files[i].emit_diagnostics = .None
+    }
+}
+
+fn Snapshot.global_file_order_changed(s: Snapshot, old: Snapshot) -> bool {
+    let last = 0u32
+    for i in 0..s.files.len() {
+        if !s.files[i].info.affects_global_scope { continue }
+        let .Some(before) = old.find_file(s.paths[i]) else { continue }
+        if !old.files[before].info.affects_global_scope { continue }
+        // The files that affect it in both programs must ascend in the old one too.
+        if before < last { return true }
+        last = before
+    }
+    false
+}
+
+fn Snapshot.handle_global_scope_change(mut s: Snapshot, p: ts.Program, old: Snapshot) {
+    for i in 0..old.files.len() {
+        if !old.files[i].info.affects_global_scope { continue }
+        if s.find_file(old.paths[i]) is .Some(now) && !s.files[now].info.affects_global_scope {
+            s.invalidate_global_scope(p)
+            return
+        }
+    }
+}
+
+/// Other options can ask for outputs that haven't been written, or make all of them different.
+fn Snapshot.handle_pending_emit(mut s: Snapshot, old: Snapshot) {
+    let kind = if ts.compiler_options_affect_emit(old.options, s.options) { get_file_emit_kind(s.options) }
+        else { get_pending_emit_kind_with_options(s.options, old.options) }
+    if kind == FILE_EMIT_KIND_NONE { return }
+    for i in 0..s.files.len().to_u32() {
+        // A changed file is written in full anyway.
+        if !s.files[i].is_changed { s.add_file_to_affected_files_pending_emit(i, kind) }
+    }
+    s.build_info_emit_pending = true
+}
+
+// ---- One file
+
+fn file_affects_global_scope(p: ts.Program, f: ts.SourceFile) -> bool {
+    // A module that adds to the global scope counts as a global file too.
+    for name in f.module_augmentations { if p.ast.is_global_scope_augmentation(p.ast.parent(name)) { return true } }
+    if p.ast.is_external_or_commonjs_module(f.node) || p.ast.is_json_source_file(f.node) { return false }
+    // A script that only declares modules by name can be used by nothing but imports.
+    let statements = p.ast.statements(f.node)
+    for i in 0..p.ast.len(statements) {
+        if !p.ast.is_module_with_string_literal_name(p.ast.at(statements, i)) { return true }
+    }
+    false
+}
+
+/// The files that the file's imports, references and augmentations lead to.
+fn Snapshot.get_referenced_files(mut s: Snapshot, p: ts.Program, file: u32, mut c: ts.Checker) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let f: view ts.SourceFile = p.files[file]
+    for name in f.imports { add_referenced_files_from_symbol(file, c.get_api_symbol_at_location(name), c, mut out) }
+    let directory = ts.get_directory_path(f.file_name)
+    for r in f.referenced_files { out.push(s.add_path_of_file(p, ts.to_rooted_path(r.file_name, directory))) }
+    for r in p.facts[file].type_references {
+        if r.resolved.is_resolved() { out.push(s.add_path_of_file(p, r.resolved.resolved_file_name)) }
+    }
+    for name in f.module_augmentations {
+        if p.ast.is_string_literal(name) { add_referenced_files_from_symbol(file, c.get_api_symbol_at_location(name), c, mut out) }
+    }
+    for symbol in c.get_ambient_modules() { add_referenced_files_from_symbol(file, symbol, c, mut out) }
+    out.sort()
+    out.dedup()
+    out
+}
+
+fn Snapshot.add_path_of_file(mut s: Snapshot, p: ts.Program, file_name: str) -> u32 {
+    s.add_path(p.references.redirect(ts.path_key(file_name, p.case_sensitive), p.case_sensitive))
+}
+
+fn add_referenced_files_from_symbol(file: u32, symbol: ts.Symbol, c: ts.Checker, mut out: Vec<u32>) {
+    if symbol.nil() { return }
+    let declarations = c.a.sym_declarations(symbol)
+    for i in 0..c.a.len(declarations) {
+        let node = c.program_node(c.a.at(declarations, i))
+        if node.nil() { continue }
+        let at = c.p.file_of(node)
+        if at.i != file { out.push(at.i) }
+    }
+}

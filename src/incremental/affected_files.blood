@@ -1,0 +1,202 @@
+// Which files a change touches: internal/execute/incremental/affectedfileshandler.go.
+//
+// A file's signature is the hash of its declaration file. When a changed file keeps its signature, no other file can tell the
+// difference. When it doesn't, the files that refer to it are affected, and those that refer to them if their own signatures
+// change too.
+namespace ts.incremental
+
+struct AffectedFiles {
+    /// For each path of the snapshot, the files that refer to it.
+    referenced_by: Vec<Vec<u32>>
+    /// The signatures worked out now, "" for the other files.
+    signatures: Vec<str>
+    signature_kinds: Vec<SignatureUpdateKind>
+    /// The outputs to write again.
+    pending: Vec<u32>
+    /// The files whose errors have to be found again.
+    recheck: Vec<bool>
+    /// Whether the walk from an affected file has passed, without or with the JavaScript output of the files on the way.
+    seen: Vec<bool>
+    seen_with_js: Vec<bool>
+    /// The global scope changed, so every file but the libs is affected.
+    has_all_files: bool = false
+}
+
+/// Finds what the changed files affect, forgets the errors of those files, and notes the outputs to write again.
+fn Snapshot.collect_all_affected_files(mut s: Snapshot, mut c: ts.EmitContext) {
+    if !s.files.any({ f => f.is_changed }) { return }
+    let n = s.files.len()
+    let h = AffectedFiles {
+        referenced_by: s.get_referenced_by(), signatures: Vec.filled(n, ""), signature_kinds: Vec.filled(n, .None),
+        pending: Vec.filled(n, 0), recheck: Vec.filled(n, false), seen: Vec.filled(n, false), seen_with_js: Vec.filled(n, false),
+    }
+    let affected: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n.to_u32() { if s.files[i].is_changed { h.collect_files_affected_by(s, i, mut c, mut affected) } }
+    let all = get_file_emit_kind(s.options)
+    for i in 0..n.to_u32() {
+        if !affected[i] { continue }
+        h.pending[i] |= all
+        h.handle_dts_may_change_of_affected_file(s, i, mut c)
+    }
+    for i in 0..n.to_u32() {
+        if h.signature_kinds[i] != .None {
+            s.files[i].info.signature = h.signatures[i].clone()
+            s.files[i].signature_update = h.signature_kinds[i]
+        }
+        if h.recheck[i] { s.files[i].semantic_diagnostics = .None }
+        if affected[i] || h.pending[i] != 0 { s.add_file_to_affected_files_pending_emit(i, h.pending[i]) }
+        s.files[i].is_changed = false
+    }
+    s.build_info_emit_pending = true
+}
+
+fn AffectedFiles.collect_files_affected_by(mut h: AffectedFiles, s: Snapshot, file: u32, mut c: ts.EmitContext, mut affected: Vec<bool>) {
+    if h.update_shape_signature(s, file, false, mut c) && s.files[file].info.affects_global_scope {
+        h.has_all_files = true
+        for i in 0..s.files.len().to_u32() { if !is_lib(c.p, i) { affected[i] = true } }
+        return
+    }
+    affected[file] = true
+    if !h.is_changed_signature(s, file) || s.options.isolated_modules.is_true() { return }
+    let queue: Vec<u32> = [file]
+    while !queue.is_empty() {
+        for r in h.referenced_by[queue.pop() ?? 0].clone() {
+            if affected[r] { continue }
+            affected[r] = true
+            if h.update_shape_signature(s, r, false, mut c) { queue.push(r) }
+        }
+    }
+}
+
+fn is_lib(p: ts.Program, file: u32) -> bool { p.is_source_file_default_library(ts.FileId { i: file }) }
+
+/// Only for a file that `update_shape_signature` has seen.
+fn AffectedFiles.is_changed_signature(h: AffectedFiles, s: Snapshot, file: u32) -> bool {
+    h.signatures[file] != s.files[file].info.signature
+}
+
+/// Works out the signature of a file once, and answers whether it's another one than before. `use_version` takes the hash of the
+/// file's text for it, which is quicker and never wrong, only different more often.
+fn AffectedFiles.update_shape_signature(mut h: AffectedFiles, s: Snapshot, file: u32, use_version: bool, mut c: ts.EmitContext) -> bool {
+    if h.signature_kinds[file] == .None {
+        let f: view ts.SourceFile = c.p.files[file]
+        // JSON files have no declaration file.
+        if !f.is_declaration_file && !c.p.ast.is_json_source_file(f.node) && !use_version {
+            h.signatures[file] = s.compute_dts_signature(file, mut c)
+            h.signature_kinds[file] = .ComputedDts
+        }
+        if h.signatures[file].is_empty() {
+            h.signatures[file] = s.files[file].info.version.clone()
+            h.signature_kinds[file] = .UsedVersion
+        }
+    }
+    h.is_changed_signature(s, file)
+}
+
+/// The hash of the declaration file that `file` would get.
+fn Snapshot.compute_dts_signature(s: Snapshot, file: u32, mut c: ts.EmitContext) -> str { ts.todo("emitDeclarationFile") }
+
+/// Handles the files that refer to modules which export things from `file`. Their JavaScript stays the same, but their
+/// declaration files and their errors can change.
+fn AffectedFiles.handle_dts_may_change_of_affected_file(mut h: AffectedFiles, s: Snapshot, file: u32, mut c: ts.EmitContext) {
+    h.recheck[file] = true
+    if h.has_all_files {
+        h.remove_diagnostics_of_library_files(s, c.p)
+        // Every file counts as affected without a look at its signature, which can be out of date now.
+        let _ = h.update_shape_signature(s, file, false, mut c)
+        return
+    }
+    if s.options.assume_changes_only_affect_direct_dependencies.is_true() { return }
+    if !s.files[file].is_changed || !h.is_changed_signature(s, file) { return }
+
+    if s.options.isolated_modules.is_true() && !h.handle_isolated_modules(s, file, mut c) { return }
+    let with_js = h.exports_const_enum(file, mut c)
+    for r in h.referenced_by[file].clone() {
+        if h.handle_dts_may_change_of_global_scope(s, r, with_js, mut c) { return }
+        // The files that refer to `file` are affected files themselves. Those that refer to them are left.
+        for next in h.referenced_by[r].clone() {
+            if h.handle_dts_may_change_of_file_and_references(s, next, with_js, mut c) { return }
+        }
+    }
+}
+
+/// With isolated modules only the changed file counts as affected, so the files that refer to it are handled here. Answers false
+/// when every file has been handled.
+fn AffectedFiles.handle_isolated_modules(mut h: AffectedFiles, s: Snapshot, file: u32, mut c: ts.EmitContext) -> bool {
+    let seen: Vec<bool> = Vec.filled(s.files.len(), false)
+    seen[file] = true
+    let queue = h.referenced_by[file].clone()
+    while !queue.is_empty() {
+        let at = queue.pop() ?? 0
+        if seen[at] { continue }
+        seen[at] = true
+        if h.handle_dts_may_change_of_global_scope(s, at, false, mut c) { return true }
+        h.handle_dts_may_change_of(s, at, false, mut c)
+        if h.is_changed_signature(s, at) { queue.append_cloned(h.referenced_by[at]) }
+    }
+    true
+}
+
+/// Whether the file exports a `const enum`. The values of its members stand in the JavaScript of other files.
+fn AffectedFiles.exports_const_enum(h: AffectedFiles, file: u32, mut c: ts.EmitContext) -> bool {
+    let symbol = c.p.ast.symbol(c.p.files[file].node)
+    if symbol.nil() { return false }
+    let exports = c.p.ast.sym_exports(symbol)
+    for i in 0..c.p.ast.table_len(exports) {
+        let exported = c.p.ast.table_symbol_at(exports, i)
+        if c.p.ast.sym_flags(exported) & ts.SymbolFlagsConstEnum != 0 { return true }
+        c.check.start()
+        let aliased = c.check.skip_alias(exported)
+        if aliased == exported || c.check.a.sym_flags(aliased) & ts.SymbolFlagsConstEnum == 0 { continue }
+        let declarations = c.check.a.sym_declarations(aliased)
+        for d in 0..c.check.a.len(declarations) {
+            if c.p.file_of(c.check.program_node(c.check.a.at(declarations, d))).i == file { return true }
+        }
+    }
+    false
+}
+
+/// Goes through everything that refers to `file`, near or far. Answers whether it came to the global scope and so to all files.
+fn AffectedFiles.handle_dts_may_change_of_file_and_references(
+    mut h: AffectedFiles, s: Snapshot, file: u32, with_js: bool, mut c: ts.EmitContext,
+) -> bool {
+    let queue: Vec<u32> = [file]
+    while !queue.is_empty() {
+        let at = queue.pop() ?? 0
+        if h.seen_with_js[at] || h.seen[at] && !with_js { continue }
+        h.seen[at] = true
+        if with_js { h.seen_with_js[at] = true }
+        if h.handle_dts_may_change_of_global_scope(s, at, with_js, mut c) { return true }
+        h.handle_dts_may_change_of(s, at, with_js, mut c)
+        queue.append_cloned(h.referenced_by[at])
+    }
+    false
+}
+
+/// Handles all files when `file` affects the global scope, and answers whether it does.
+fn AffectedFiles.handle_dts_may_change_of_global_scope(
+    mut h: AffectedFiles, s: Snapshot, file: u32, with_js: bool, mut c: ts.EmitContext,
+) -> bool {
+    if !s.files[file].info.affects_global_scope { return false }
+    for i in 0..s.files.len().to_u32() { if !is_lib(c.p, i) { h.handle_dts_may_change_of(s, i, with_js, mut c) } }
+    h.remove_diagnostics_of_library_files(s, c.p)
+    true
+}
+
+fn AffectedFiles.handle_dts_may_change_of(mut h: AffectedFiles, s: Snapshot, file: u32, with_js: bool, mut c: ts.EmitContext) {
+    if s.files[file].is_changed { return }
+    h.recheck[file] = true
+    // A later build must not trust the signature from before. The hash of the text will do, without printing the file.
+    let _ = h.update_shape_signature(s, file, true, mut c)
+    if with_js {
+        h.pending[file] |= get_file_emit_kind(s.options)
+    } else if s.options.get_emit_declarations() {
+        h.pending[file] |= if s.options.declaration_map.is_true() { FILE_EMIT_KIND_ALL_DTS } else { FILE_EMIT_KIND_DTS }
+    }
+}
+
+fn AffectedFiles.remove_diagnostics_of_library_files(mut h: AffectedFiles, s: Snapshot, p: ts.Program) {
+    for i in 0..s.files.len().to_u32() {
+        if is_lib(p, i) && !p.skip_type_checking(ts.FileId { i }, true) { h.recheck[i] = true }
+    }
+}

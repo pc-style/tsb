@@ -1,0 +1,248 @@
+// Checking and writing only what a change calls for: internal/execute/incremental/program.go and emitfileshandler.go.
+//
+// `c` has the program's one checker, as in src/program/emit.blood.
+namespace ts.incremental
+
+/// The errors to report, as `LoadedProgram.get_diagnostics_of_any_program` finds them for a program without a snapshot.
+/// `for_emit` asks for the errors of declaration files too.
+pub fn Snapshot.get_diagnostics_of_any_program<F: ts.DiagFiles>(
+    mut s: Snapshot, p: ts.LoadedProgram, files: F, for_emit: bool, mut c: ts.EmitContext,
+) -> Vec<ts.Diagnostic> needs { ts.vfs.Fs } {
+    let (all, are_types_next) = p.get_diagnostics_before_types(files, mut c.check)
+    if are_types_next {
+        // The errors that belong to no file are kept with the file whose check found them. Asking the checker for them at the end
+        // would also bring up those that only came from working out signatures.
+        let found = s.get_semantic_diagnostics(p, mut c)
+        if found.is_empty() && (for_emit || s.options.no_emit.is_true()) && s.options.get_emit_declarations() {
+            found.append_move(s.get_declaration_diagnostics(p.program, mut c))
+        }
+        all.append_move(found)
+    }
+    ts.sort_and_deduplicate_diagnostics(files, move all)
+}
+
+/// The errors in types of all files. Only files without known errors are checked.
+fn Snapshot.get_semantic_diagnostics(mut s: Snapshot, p: ts.LoadedProgram, mut c: ts.EmitContext) -> Vec<ts.Diagnostic> {
+    if s.options.no_check.is_true() { return [] }
+    s.collect_semantic_diagnostics_of_affected_files(p.program, mut c)
+    let out: Vec<ts.Diagnostic> = []
+    for i in 0..s.files.len().to_u32() {
+        let .Some(known) = std.mem.take(mut s.files[i].semantic_diagnostics) else { return ts.unreachable("every file was checked") }
+        let found = known.get_diagnostics(s, i, mut c.check)
+        s.files[i].semantic_diagnostics = .Some(move known)
+        // Some are about what the output would be.
+        if s.options.no_emit.is_true() { found.retain { d => !d.skipped_on_no_emit } }
+        out.append_move(found)
+        out.append_move(p.get_include_processor_diagnostics(ts.FileId { i }))
+    }
+    out
+}
+
+fn Snapshot.collect_semantic_diagnostics_of_affected_files(mut s: Snapshot, p: ts.Program, mut c: ts.EmitContext) {
+    if s.can_use_incremental_state() {
+        s.collect_all_affected_files(mut c)
+        if s.has_all_semantic_diagnostics() { return }
+    }
+    for i in 0..s.files.len().to_u32() {
+        if s.files[i].semantic_diagnostics.is_some() { continue }
+        let found = p.get_bind_and_check_diagnostics(mut c.check, ts.FileId { i }, true)
+        let sorted = ts.sort_and_deduplicate_diagnostics(p, move found)
+        s.files[i].semantic_diagnostics = .Some(CachedDiagnostics { diagnostics: .Some(sorted), is_new: true })
+    }
+    s.check_pending = false
+    s.build_info_emit_pending = true
+}
+
+fn Snapshot.get_declaration_diagnostics(mut s: Snapshot, p: ts.Program, mut c: ts.EmitContext) -> Vec<ts.Diagnostic> needs { ts.vfs.Fs } {
+    if s.can_use_incremental_state() { return s.emit_affected_files(p, true, mut c).diagnostics }
+    let found = p.get_declaration_diagnostics(mut c.check)
+    if !found.is_empty() { s.has_emit_diagnostics = true }
+    found
+}
+
+// ---- Output
+
+/// Writes the output of the files that need it, and the `.tsbuildinfo` file when it changed.
+pub fn Snapshot.emit<F: ts.DiagFiles>(mut s: Snapshot, p: ts.LoadedProgram, files: F, mut c: ts.EmitContext) -> ts.EmitResult
+    needs { ts.vfs.Fs, ts.module.Cache }
+{
+    let out = ts.EmitResult {}
+    if s.options.no_emit.is_true() {
+        s.emit_build_info(p, mut c, mut out)
+        return out
+    }
+    if s.options.no_emit_on_error.is_true() {
+        out.diagnostics = s.get_diagnostics_of_any_program(p, files, true, mut c)
+        out.emit_skipped = !out.diagnostics.is_empty()
+    }
+    if !out.emit_skipped {
+        if s.can_use_incremental_state() {
+            out = s.emit_affected_files(p.program, false, mut c)
+        } else {
+            out = p.program.emit_files(p.program.get_source_files_to_emit(false, false), mut c)
+            if !out.diagnostics.is_empty() { s.has_emit_diagnostics = true }
+        }
+    }
+    s.emit_build_info(p, mut c, mut out)
+    out
+}
+
+/// Writes what is pending, and reports the errors in declaration files, those of earlier builds among them. With `only_errors`
+/// it only looks for those errors.
+fn Snapshot.emit_affected_files(mut s: Snapshot, p: ts.Program, only_errors: bool, mut c: ts.EmitContext) -> ts.EmitResult
+    needs { ts.vfs.Fs }
+{
+    s.collect_all_affected_files(mut c)
+    let n = s.files.len().to_u32()
+    let results: Vec<Option<ts.EmitResult>> = []
+    for _ in 0..n { results.push(.None) }
+    for at in 0..n {
+        // From the last file to the first, as in `Program.emit`.
+        let i = n - 1 - at
+        let .Some(kind) = s.files[i].pending_emit else { continue }
+        if !p.source_file_may_be_emitted(ts.FileId { i }) {
+            s.files[i].pending_emit = .None
+            s.build_info_emit_pending = true
+            continue
+        }
+        let due = if only_errors { kind & FILE_EMIT_KIND_DTS_ERRORS } else { kind }
+        if due == FILE_EMIT_KIND_NONE { continue }
+        let only: ts.EmitOnly = if due & FILE_EMIT_KIND_ALL_DTS == 0 { .Js } else if due & FILE_EMIT_KIND_ALL_JS == 0 { .Dts } else { .All }
+        let r = if only_errors { ts.EmitResult { emit_skipped: true } } else { p.emit_file(ts.FileId { i }, only, mut c) }
+        if only_errors { p.add_declaration_diagnostics_of_file(mut c.check, ts.FileId { i }, mut r.diagnostics) }
+        let left = get_pending_emit_kind(kind, due)
+        s.files[i].pending_emit = if left == FILE_EMIT_KIND_NONE { .None } else { .Some(left) }
+        s.build_info_emit_pending = true
+        if !r.diagnostics.is_empty() {
+            s.files[i].emit_diagnostics = .Some(CachedDiagnostics { diagnostics: .Some(r.diagnostics.clone()), is_new: true })
+        }
+        results[i] = .Some(move r)
+    }
+    let out = ts.EmitResult {}
+    for i in 0..n {
+        if std.mem.take(mut results[i]) is .Some(r) {
+            if r.emit_skipped { out.emit_skipped = true }
+            out.diagnostics.append_move(r.diagnostics)
+            out.emitted_files.append_move(r.emitted_files)
+            continue
+        }
+        let .Some(known) = std.mem.take(mut s.files[i].emit_diagnostics) else { continue }
+        if p.source_file_may_be_emitted(ts.FileId { i }) {
+            out.diagnostics.append_move(known.get_diagnostics(s, i, mut c.check))
+            out.emit_skipped = true
+        } else {
+            s.files[i].pending_emit = .None
+            s.build_info_emit_pending = true
+        }
+        s.files[i].emit_diagnostics = .Some(move known)
+    }
+    out
+}
+
+// ---- For tests
+
+/// Writes which files were checked and whose signatures were worked out, as the reference's tests do.
+pub fn Snapshot.describe_for_tests(s: Snapshot, p: ts.Program, current_directory: str, mut out: std.bytes.Bytes) {
+    if !s.options.config_file_path.is_empty() {
+        out.push_str(ts.get_relative_path_from_directory(current_directory, s.options.config_file_path, p.case_sensitive))
+        out.push_str("::\n")
+    }
+    out.push_str("SemanticDiagnostics::\n")
+    for i in 0..s.files.len() {
+        let kind = if s.files[i].semantic_diagnostics is .Some(d) { if d.is_new { "*refresh*    " } else { continue } } else { "*not cached* " }
+        out.push_str("$kind${p.files[i].file_name}\n")
+    }
+    out.push_str("Signatures::\n")
+    for i in 0..s.files.len() {
+        let kind = match s.files[i].signature_update {
+            .None => continue,
+            .ComputedDts => "(computed .d.ts) ",
+            .StoredAtEmit => "(stored at emit) ",
+            .UsedVersion => "(used version)   ",
+        }
+        out.push_str("$kind${p.files[i].file_name}\n")
+    }
+}
+
+// ---- The .tsbuildinfo file
+
+/// Writes the `.tsbuildinfo` file unless it would be the one that is there. Adds what came of it to `out`.
+fn Snapshot.emit_build_info(mut s: Snapshot, p: ts.LoadedProgram, mut c: ts.EmitContext, mut out: ts.EmitResult)
+    needs { ts.vfs.Fs, ts.module.Cache }
+{
+    let name = ts.get_build_info_file_name(s.options, p.program.case_sensitive)
+    if name.is_empty() || p.program.is_emit_blocked(name) { return }
+    if s.has_errors.is_unknown() {
+        s.ensure_has_errors_for_state(p, mut c)
+        if s.has_errors != s.old_has_errors || s.has_semantic_errors != s.old_has_semantic_errors { s.build_info_emit_pending = true }
+    }
+    if s.package_jsons.is_none() {
+        s.ensure_package_jsons_for_state(p)
+        if (s.package_jsons ?? []) != s.old_package_jsons || s.missing_package_jsons != s.old_missing_package_jsons {
+            s.build_info_emit_pending = true
+        }
+    }
+    if !s.build_info_emit_pending { return }
+    let text = s.to_build_info(p, name).to_json()
+    try {
+        ts.vfs.Fs.write_file(name, text)?
+        s.build_info_emit_pending = false
+        out.emitted_files.push(name.clone())
+    } catch {
+        e => {
+            out.emit_skipped = true
+            out.diagnostics.push(ts.new_compiler_diagnostic(.Could_not_write_file_0_Colon_1, [name.clone(), e.message.clone()]))
+        }
+    }
+}
+
+/// Whether the program has errors that the `.tsbuildinfo` file has no other place for.
+fn Snapshot.ensure_has_errors_for_state(mut s: Snapshot, p: ts.LoadedProgram, mut c: ts.EmitContext) {
+    let is_incremental = s.options.is_incremental()
+    let has_emit_diagnostics = if s.can_use_incremental_state() { s.files.any({ f => f.emit_diagnostics.is_some() }) }
+        else { s.has_emit_diagnostics }
+    s.has_semantic_errors = false
+    if has_emit_diagnostics {
+        s.has_errors = ts.Tristate.from_bool(!is_incremental)
+        return
+    }
+    s.has_errors = ts.Tristate.from_bool(s.has_errors_outside_types(p, mut c))
+    if s.has_errors.is_true() || is_incremental { return }
+    s.has_semantic_errors = s.files.any({ f => if f.semantic_diagnostics is .Some(d) { !d.is_empty() } else { false } })
+}
+
+fn Snapshot.has_errors_outside_types(s: Snapshot, p: ts.LoadedProgram, mut c: ts.EmitContext) -> bool {
+    for i in 0..s.files.len().to_u32() {
+        if !p.get_include_processor_diagnostics(ts.FileId { i }).is_empty() { return true }
+    }
+    if !p.config.get_config_file_parsing_diagnostics().is_empty() || !p.program.get_syntactic_diagnostics().is_empty() { return true }
+    if !p.program_diagnostics.is_empty() || p.include_diagnostics.any({ d => !d.has_file() }) { return true }
+    if s.files.is_empty() { return false }
+    c.check.start()
+    !c.check.get_global_diagnostics().is_empty()
+}
+
+/// Notes which package.json files module resolution found, and which it missed in node_modules.
+fn Snapshot.ensure_package_jsons_for_state(mut s: Snapshot, p: ts.LoadedProgram) needs { ts.vfs.Fs, ts.module.Cache } {
+    let found: Vec<str> = []
+    let missing: Vec<str> = []
+    if p.config.config_file.is_some() {
+        for (directory, _) in ts.module.Cache.package_json_entries() {
+            let .Some(entry) = ts.module.Cache.package_json(directory) else { continue }
+            match entry {
+                .Found(_) => found.push(ts.vfs.Fs.realpath(ts.resolve_in_directory(directory, "package.json"))),
+                .Missing { directory: name, directory_exists } => {
+                    let path = ts.resolve_in_directory(name, "package.json")
+                    if directory_exists { path = ts.vfs.Fs.realpath(path) }
+                    if path.contains("/node_modules/") { missing.push(path) }
+                }
+            }
+        }
+    }
+    found.sort()
+    found.dedup()
+    missing.sort()
+    missing.dedup()
+    s.package_jsons = .Some(found)
+    s.missing_package_jsons = missing
+}

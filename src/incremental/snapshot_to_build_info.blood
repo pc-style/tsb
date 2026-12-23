@@ -1,0 +1,218 @@
+// What the next build needs to know, for the `.tsbuildinfo` file: internal/execute/incremental/snapshottobuildinfo.go.
+namespace ts.incremental
+
+/// Gives files their numbers in the order in which they're first named.
+struct ToBuildInfo {
+    b: BuildInfo
+    directory: str
+    case_sensitive: bool
+    /// The number of each path of the snapshot, or 0.
+    ids: Vec<u32>
+    list_ids: Map<str, u32> = Map.new()
+}
+
+pub fn Snapshot.to_build_info(mut s: Snapshot, loaded: ts.LoadedProgram, build_info_file_name: str) -> BuildInfo {
+    let p: view ts.Program = loaded.program
+    let t = ToBuildInfo {
+        b: BuildInfo { version: ts.VERSION.clone() }, directory: ts.get_directory_path(build_info_file_name),
+        case_sensitive: p.case_sensitive, ids: [],
+    }
+    if s.options.is_incremental() {
+        // The path that the project names a file by, which can differ from the file's own.
+        let roots: Vec<Option<u32>> = Vec.filled(s.files.len(), .None)
+        for name in loaded.config.file_names {
+            let path = ts.path_key(name, p.case_sensitive)
+            if p.get_source_file_by_path(p.references.redirect(path, p.case_sensitive)) is .Some(file) { roots[file.i] = .Some(s.add_path(path)) }
+        }
+        t.ids = Vec.filled(s.paths.len(), 0)
+        t.set_file_infos_and_emit_signatures(s, p)
+        t.set_roots(s, p, roots)
+        t.set_compiler_options(s.options)
+        let order = s.files_by_path_order()
+        for i in order {
+            if s.files[i].references.is_empty() { continue }
+            let file_id = t.to_file_id(s, p, i)
+            let file_id_list_id = t.to_file_id_list_id(s, p, s.files[i].references)
+            t.b.referenced_map.push(BuildInfoReferences { file_id, file_id_list_id })
+        }
+        let changed: Vec<u32> = []
+        for i in order { if s.files[i].is_changed { changed.push(t.to_file_id(s, p, i)) } }
+        if !changed.is_empty() { t.b.change_file_set = .Some(changed) }
+        t.set_diagnostics(s, p, order)
+        t.set_affected_files_pending_emit(s, p, order)
+        if !s.latest_changed_dts_file.is_empty() { t.b.latest_changed_dts_file = t.relative_file_name(s.latest_changed_dts_file) }
+    } else {
+        t.b.root = .Some([BuildInfoRoot.Name { name: t.relative_path_key(ts.path_key(name, p.case_sensitive)) } for name in loaded.config.file_names])
+    }
+    t.b.errors = s.has_errors.is_true()
+    t.b.semantic_errors = s.has_semantic_errors
+    t.b.check_pending = s.check_pending
+    for path in s.package_jsons ?? [] { t.b.package_jsons.push(t.relative_file_name(path)) }
+    for path in s.missing_package_jsons { t.b.missing_package_jsons.push(t.relative_file_name(path)) }
+    let ToBuildInfo { b, .. } = move t
+    b
+}
+
+/// The path from the `.tsbuildinfo` file, or the path itself when that is on another drive.
+fn ToBuildInfo.relative_file_name(t: ToBuildInfo, path: str) -> str {
+    if ts.relative_path_from_directory(t.directory, path, t.case_sensitive) is .Some(relative) { ts.ensure_path_is_non_module_name(relative) }
+    else { path.clone() }
+}
+
+fn ToBuildInfo.relative_path_key(t: ToBuildInfo, path: str) -> str {
+    ts.ensure_path_is_non_module_name(ts.get_relative_path_from_directory(t.directory, path, t.case_sensitive))
+}
+
+fn ToBuildInfo.to_file_id(mut t: ToBuildInfo, s: Snapshot, p: ts.Program, at: u32) -> u32 {
+    if t.ids[at] != 0 { return t.ids[at] }
+    let name = t.relative_path_key(s.paths[at])
+    if at.to_u64() < s.files.len() && p.facts[at].is_default_library && !p.facts[at].is_replaced_library {
+        name = ts.get_base_file_name(p.files[at].file_name)
+    }
+    t.b.file_names.push(name)
+    t.ids[at] = t.b.file_names.len().to_u32()
+    t.ids[at]
+}
+
+fn ToBuildInfo.to_file_id_list_id(mut t: ToBuildInfo, s: Snapshot, p: ts.Program, files: Vec<u32>) -> u32 {
+    let ids: Vec<u32> = []
+    for at in files { ids.push(t.to_file_id(s, p, at)) }
+    ids.sort()
+    let key = ""
+    for id in ids { key.push("$id,") }
+    if t.list_ids.lookup(key) is .Some(known) { return known }
+    t.b.file_ids_list.push(ids)
+    let made = t.b.file_ids_list.len().to_u32()
+    t.list_ids.insert(key, made)
+    made
+}
+
+fn ToBuildInfo.set_file_infos_and_emit_signatures(mut t: ToBuildInfo, s: Snapshot, p: ts.Program) {
+    let infos: Vec<FileInfo> = []
+    for i in 0..s.files.len().to_u32() {
+        let f: view FileState = s.files[i]
+        let file_id = t.to_file_id(s, p, i)
+        infos.push(f.info.clone())
+        if !s.options.composite.is_true() || p.ast.is_json_source_file(p.files[i].node) { continue }
+        if !p.source_file_may_be_emitted(ts.FileId { i }) { continue }
+        let .Some(e) = f.emit_signature else {
+            t.b.emit_signatures.push(BuildInfoEmitSignature { file_id, signature: .NotEmitted })
+            continue
+        }
+        let is_own = e.signature == f.info.signature
+        if !e.with_different_options && is_own { continue }
+        let signature: EmitSignatureChange = if !e.with_different_options { .Different(e.signature.clone()) }
+            else if is_own { .DiffersOnlyInDtsMap }
+            else { .DiffersInOptions(e.signature.clone()) }
+        t.b.emit_signatures.push(BuildInfoEmitSignature { file_id, signature })
+    }
+    t.b.file_infos = .Some(infos)
+}
+
+fn ToBuildInfo.set_roots(mut t: ToBuildInfo, s: Snapshot, p: ts.Program, roots: Vec<Option<u32>>) {
+    let ranges: Vec<(u32, u32)> = []
+    for i in 0..roots.len().to_u32() {
+        let .Some(path) = roots[i] else { continue }
+        let root = t.to_file_id(s, p, path)
+        let resolved = t.to_file_id(s, p, i)
+        if !ranges.is_empty() && ranges[ranges.len() - 1].1 == resolved - 1 { ranges[ranges.len() - 1].1 = resolved }
+        else { ranges.push((resolved, resolved)) }
+        if root != resolved { t.b.resolved_root.push(BuildInfoResolvedRoot { resolved, root }) }
+    }
+    if !ranges.is_empty() { t.b.root = .Some([BuildInfoRoot.Files { start: r.0, end: r.1 } for r in ranges]) }
+}
+
+fn ToBuildInfo.set_compiler_options(mut t: ToBuildInfo, options: ts.CompilerOptions) {
+    let out = ts.ConfigObject.new()
+    for name in ts.BUILD_INFO_OPTIONS {
+        let value = options.get_option(name)
+        if value.is_null() { continue }
+        let .Some(id) = ts.OptionSet.Compiler.get(name) else { continue }
+        let option = id.decl()
+        if option.kind == .List {
+            let .Some(element) = option.element else { continue }
+            if element.decl().path_kind.is_rooted() && value is .Array(items) {
+                value = .Array([t.relative_option(item) for item in items])
+            }
+        } else if option.path_kind.is_rooted() {
+            value = t.relative_option(value)
+        }
+        out.set(name, move value)
+    }
+    // Where `paths` came from isn't an option of its own.
+    let base = options.get_paths_base_path("")
+    if !base.is_empty() { out.set("pathsBasePath", .Text(t.relative_file_name(base))) }
+    if !out.is_empty() { t.b.options = .Some(out) }
+}
+
+fn ToBuildInfo.relative_option(t: ToBuildInfo, value: ts.ConfigValue) -> ts.ConfigValue {
+    if value is .Text(path) { .Text(t.relative_file_name(path)) } else { value.clone() }
+}
+
+fn ToBuildInfo.set_affected_files_pending_emit(mut t: ToBuildInfo, s: Snapshot, p: ts.Program, order: Vec<u32>) {
+    let all = get_file_emit_kind(s.options)
+    let out: Vec<BuildInfoFilePendingEmit> = []
+    for i in order {
+        let .Some(kind) = s.files[i].pending_emit else { continue }
+        if !p.source_file_may_be_emitted(ts.FileId { i }) { continue }
+        out.push(BuildInfoFilePendingEmit { file_id: t.to_file_id(s, p, i), emit_kind: if kind == all { 0 } else { kind } })
+    }
+    if !out.is_empty() { t.b.affected_files_pending_emit = .Some(out) }
+}
+
+// ---- Errors
+
+/// Errors in types go in the order of the program's files, those of declaration files in the order of the paths.
+fn ToBuildInfo.set_diagnostics(mut t: ToBuildInfo, s: Snapshot, p: ts.Program, order: Vec<u32>) {
+    let semantic: Vec<BuildInfoSemanticDiagnostic> = []
+    for i in 0..s.files.len().to_u32() {
+        if s.files[i].semantic_diagnostics is .Some(d) {
+            if !d.is_empty() { semantic.push(.Diagnostics(t.to_diagnostics_of_file(s, p, i, d))) }
+        } else if !s.files[i].is_changed {
+            semantic.push(.NotCached(t.to_file_id(s, p, i)))
+        }
+    }
+    if !semantic.is_empty() { t.b.semantic_diagnostics_per_file = .Some(semantic) }
+    let emit: Vec<BuildInfoDiagnosticsOfFile> = []
+    for i in order {
+        if s.files[i].emit_diagnostics is .Some(d) { if !d.is_empty() { emit.push(t.to_diagnostics_of_file(s, p, i, d)) } }
+    }
+    if !emit.is_empty() { t.b.emit_diagnostics_per_file = .Some(emit) }
+}
+
+fn ToBuildInfo.to_diagnostics_of_file(
+    mut t: ToBuildInfo, s: Snapshot, p: ts.Program, file: u32, d: CachedDiagnostics,
+) -> BuildInfoDiagnosticsOfFile {
+    let file_id = t.to_file_id(s, p, file)
+    let out: Vec<BuildInfoDiagnostic> = []
+    if d.diagnostics is .Some(found) && !found.is_empty() {
+        for e in found { out.push(t.to_build_info_diagnostic(s, p, file, e)) }
+    } else {
+        for e in d.stored { out.push(t.renumber(s, p, e)) }
+    }
+    BuildInfoDiagnosticsOfFile { file_id, diagnostics: out }
+}
+
+fn ToBuildInfo.to_build_info_diagnostic(
+    mut t: ToBuildInfo, s: Snapshot, p: ts.Program, file: u32, d: ts.Diagnostic,
+) -> BuildInfoDiagnostic {
+    let out = BuildInfoDiagnostic {
+        file: if d.has_file() && d.file.i != file { t.to_file_id(s, p, d.file.i) } else { 0 },
+        no_file: !d.has_file(), pos: d.pos, end: d.end, msg: d.msg, category: d.category, message_args: d.args.clone(),
+        skipped_on_no_emit: d.skipped_on_no_emit,
+    }
+    if d.repopulate_info is .Some(info) { out.repopulate_info = .Some(info.get().clone()) }
+    for e in d.message_chain { out.message_chain.push(t.to_build_info_diagnostic(s, p, file, e)) }
+    for e in d.related_information { out.related_information.push(t.to_build_info_diagnostic(s, p, file, e)) }
+    out
+}
+
+fn ToBuildInfo.renumber(mut t: ToBuildInfo, s: Snapshot, p: ts.Program, d: BuildInfoDiagnostic) -> BuildInfoDiagnostic {
+    let out = d.clone()
+    if d.file != 0 { out.file = t.to_file_id(s, p, d.file - 1) }
+    out.message_chain.clear()
+    for e in d.message_chain { out.message_chain.push(t.renumber(s, p, e)) }
+    out.related_information.clear()
+    for e in d.related_information { out.related_information.push(t.renumber(s, p, e)) }
+    out
+}
