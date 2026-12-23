@@ -7,7 +7,9 @@
 // and --ask take lists of kinds from random_steps.mjs and questions.mjs, and --skip has edits and questions to leave out.
 // A run notes the first difference of each kind and shrinks --most of them (3), because one cause often changes many answers. It
 // writes the steps that are left to a file in --out, for --replay. --full shows whole answers, and --keep leaves the edited copy.
-// tsb only hears of changes on disk that it asked the editor to watch, or of all with --all-events. What a difference can be:
+// tsb only hears of changes on disk that it asked the editor to watch, or of all with --all-events. Before some questions, --cancel
+// percent of them (20), the running servers get the same question and are told after a while to stop; before as many edits they get a
+// question that nobody waits for. What a difference can be:
 //   wrong        a new tsb answers something else than a new reference, or every tsb something else than every reference
 //   stale        the running tsb answers something else than a new one and than the running reference
 //   stale-both   the running servers agree, and so do the new ones. Questions that go through several projects aren't reported here,
@@ -25,7 +27,7 @@ import { compareAnswers, followUps, questions, supported } from "./questions.mjs
 import { Steps } from "./random_steps.mjs";
 import { Workspace } from "./workspace.mjs";
 
-const options = { tsb: "build/tsb", ref: `${process.env.HOME}/ref/tsc/node_modules/@typescript/typescript-linux-x64/lib/tsc`, seed: "1", runs: "1", steps: "60", most: "3", refs: "3", out: join(tmpdir(), "lsp-findings"), profile: "", edits: "", ask: "", skip: "", width: "300", timeout: "60" };
+const options = { tsb: "build/tsb", ref: `${process.env.HOME}/ref/tsc/node_modules/@typescript/typescript-linux-x64/lib/tsc`, seed: "1", runs: "1", steps: "60", most: "3", refs: "3", cancel: "20", out: join(tmpdir(), "lsp-findings"), profile: "", edits: "", ask: "", skip: "", width: "300", timeout: "60" };
 const flags = new Set(), names = [];
 for (let i = 2; i < process.argv.length; i++) {
     const a = process.argv[i];
@@ -88,10 +90,19 @@ class Server {
     }
     /** `matters` is false for a question that only leads to a difference. Then nobody waits for what the server publishes. */
     async ask(step, matters = true) {
+        const stopAfter = this.isFresh ? undefined : step.stopAfter ?? step.leaveAfter;
         const ws = this.workspace, uri = uriOf(ws.path(step.file)), at = ws.isOpen(step.file) ? ws.position(step.file, step.at) : undefined;
         if (!at) return undefined;
         const follow = followUps[step.kind], [, method, params] = table[follow?.[0] ?? step.kind];
-        const first = await this.request(method, { textDocument: { uri }, ...params(at, step.name, ws.text(step.file), uri) });
+        const asked = [method, { textDocument: { uri }, ...params(at, step.name, ws.text(step.file), uri) }];
+        if (stopAfter !== undefined) {
+            const id = this.client.next++, stopped = this.request(...asked, id);
+            await new Promise(done => setTimeout(done, stopAfter));
+            if (step.leaveAfter !== undefined) return undefined;
+            this.client.notify("$/cancelRequest", { id });
+            await stopped;
+        }
+        const first = await this.request(...asked);
         if (step.kind === "published") return matters ? this.published() : undefined;
         if (!follow) return first;
         const next = first.error ? [] : follow[1](first.result, uri);
@@ -103,10 +114,10 @@ class Server {
         const last = new Map(this.client.notifications.filter(n => n.method === "textDocument/publishDiagnostics").map(n => [n.params.uri, n.params]));
         return { result: [...last.values()].filter(p => p.diagnostics.length).sort((a, b) => a.uri < b.uri ? -1 : 1) };
     }
-    request(method, params) {
+    request(method, params, id) {
         let timer;
         const late = new Promise(done => { timer = setTimeout(() => done({ error: { code: "timeout", message: `no answer after ${options.timeout} s` } }), +options.timeout * 1000); });
-        return Promise.race([this.client.request(method, params), late]).finally(() => clearTimeout(timer));
+        return Promise.race([this.client.request(method, params, id), late]).finally(() => clearTimeout(timer));
     }
     stop() { this.client.process.kill("SIGKILL"); }
 }
@@ -122,6 +133,8 @@ function openProject(project) {
 }
 
 const start = (command, workspace) => new Server(command, workspace).start();
+/** A server that knows nothing of what came before, and so gets no question that is canceled. */
+const startFresh = async (command, workspace) => Object.assign(await start(command, workspace), { isFresh: true });
 const same = (step, a, b) => compareAnswers(step.kind, a, b) !== "different";
 /** Nobody types faster than this. Some mistakes only show when a server has gone on with one edit before the next one comes. */
 const breath = () => new Promise(done => setTimeout(done, 20));
@@ -131,14 +144,14 @@ const throughProjects = /^(references|groupedReferences|implementation|rename|fi
 /** What the answers to the last of the steps are, and what that means. `verdict` is undefined when there is no difference. */
 async function judge(workspace, steps, refs = 1) {
     workspace.reset();
-    const last = steps.at(-1), servers = () => Promise.all([options.tsb, ...Array(refs).fill(options.ref)].map(command => start(command, workspace)));
-    const running = await servers(), all = [...running];
+    const last = steps.at(-1), servers = how => Promise.all([options.tsb, ...Array(refs).fill(options.ref)].map(command => how(command, workspace)));
+    const running = await servers(start), all = [...running];
     try {
         for (const step of steps.slice(0, -1)) {
             if (step.do === "ask") await Promise.all(running.map(s => s.ask(step, false)));
             else { const messages = workspace.apply(step); for (const s of running) s.tell(messages); await breath(); }
         }
-        all.push(...await servers());
+        all.push(...await servers(startFresh));
         const written = all.map(s => s.client.stderr.length);
         const [ours, ...rest] = await Promise.all(all.map(s => s.ask(last))), theirs = rest.slice(0, refs), [newOurs, ...newTheirs] = rest.slice(refs);
         const answers = { tsb: ours, "new tsb": newOurs, reference: theirs[0], "new reference": newTheirs[0] };
@@ -166,8 +179,9 @@ async function shrink(workspace, steps, verdict) {
     let tries = 0;
     const fails = async some => { tries++; return (await judge(workspace, [...some, last])).verdict === verdict; };
     let rest = steps.slice(0, -1);
-    const edits = rest.filter(s => s.do !== "ask");
+    const edits = rest.filter(s => s.do !== "ask"), withStopped = rest.filter(s => s.do !== "ask" || s.stopAfter !== undefined || s.leaveAfter !== undefined);
     if (await fails(edits)) rest = edits;
+    else if (withStopped.length > edits.length && await fails(withStopped)) rest = withStopped;
     for (let size = Math.ceil(rest.length / 2), changed = false; rest.length;) {
         for (let end = rest.length; end > 0; end -= size) {
             const some = [...rest.slice(0, Math.max(0, end - size)), ...rest.slice(end)];
@@ -184,7 +198,7 @@ const quoted = text => JSON.stringify(text.length > 120 && !flags.has("--full") 
 function describe(s) {
     const at = s.at && `${s.at.line + 1}:${s.at.character + 1}`;
     switch (s.do) {
-        case "ask": return `ask ${s.kind} ${s.file} ${at}${s.name === undefined ? "" : " " + quoted(s.name)}  in ${quoted(s.at.text)}`;
+        case "ask": return `${s.stopAfter !== undefined ? `cancel after ${s.stopAfter} ms, then ` : s.leaveAfter !== undefined ? `for ${s.leaveAfter} ms only ` : ""}ask ${s.kind} ${s.file} ${at}${s.name === undefined ? "" : " " + quoted(s.name)}  in ${quoted(s.at.text)}`;
         case "type": return `type ${s.file} ${at} in ${quoted(s.at.text)}${s.remove ? ` remove ${s.remove}` : ""}${s.insert ? ` insert ${quoted(s.insert)}` : ""}${s.disk ? " on disk" : ""}`;
         case "set": return `set ${s.file} ${s.key.join(".")} = ${JSON.stringify(s.value)}`;
         case "rename": return `rename ${s.file} to ${s.to}`;
@@ -210,6 +224,9 @@ function show(title, steps, answers, root) {
     for (const [who, text] of texts) console.log(`  ${(who + ":").padEnd(15)}${flags.has("--full") ? text : (at ? "…" : "") + text.slice(at, at + +options.width)}`);
 }
 
+/** How long a question that is canceled runs, in milliseconds. A checker answers most within the shortest, or while it is still being made. */
+const DELAYS = [0, 1, 2, 5, 10, 20, 50, 100, 300];
+
 /** Runs one seed, and returns the first difference of each kind with the steps up to it. */
 async function explore(workspace, seed, times) {
     workspace.reset();
@@ -227,16 +244,25 @@ async function explore(workspace, seed, times) {
     try {
         for (const file of chooser.files.slice(0, 3)) act({ do: "open", file });
         for (let edits = 0, tries = 0; edits < +options.steps && tries < 20 * +options.steps; tries++) {
+            if (edits > 0 && chooser.r.chance(+options.cancel)) {
+                const left = chooser.question();
+                if (left && left.kind !== "published") {
+                    left.leaveAfter = chooser.r.pick(DELAYS);
+                    await Promise.all(running.map(s => s.ask(left, false)));
+                    steps.push(left);
+                }
+            }
             const step = edits === 0 ? undefined : chooser.edit();
             if (edits > 0 && (!step || !act(step))) continue;
             edits++;
             await breath();
             // Several edits can come before the next question.
             if (edits > 1 && chooser.r.chance(20)) continue;
-            const fresh = await start(options.tsb, workspace);
+            const fresh = await startFresh(options.tsb, workspace);
             for (let i = 0; i < 7; i++) {
                 const question = chooser.question();
                 if (!question) continue;
+                if (question.kind !== "published" && chooser.r.chance(+options.cancel)) question.stopAfter = chooser.r.pick(DELAYS);
                 const begun = performance.now(), [got, want, renewed] = await Promise.all([running[0], running[1], fresh].map(async (s, k) => {
                     const answer = await s.ask(question);
                     if (i === 0 && question.kind !== "published") times.push([k, step?.do ?? "start", performance.now() - begun]);

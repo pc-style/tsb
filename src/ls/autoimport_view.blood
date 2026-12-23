@@ -98,7 +98,8 @@ pub struct ImportView {
     /// Whether the file imports `node:fs` or `fs`.
     prefixes_node: ts.Tristate
     uses_require: bool
-    /// The specifiers by the path key of the module's file, empty for one that can't be imported, and whether they're relative.
+    /// The specifiers by the name of a module's file in the project, or by the path key of a file in a package. A specifier is empty when
+    /// the module can't be imported. With each is whether it's relative.
     specifiers: Map<str, (str, bool)>
     /// With the bucket that it's from.
     merged: Vec<(Export, u32)> = []
@@ -237,23 +238,32 @@ pub fn ImportView.get_completions(mut v: ImportView, prefix: str, position: u32,
             groups[row].push(r)
         }
     }
-    let out: Vec<FixAndExport> = []
+    // With its rank, because sorting asks for that about 15 times.
+    let out: Vec<(u64, FixAndExport)> = []
     for group in groups {
         let found: Vec<FixAndExport> = []
+        let ranks: Vec<u64> = []
         for export in group {
-            for fix in move v.get_fixes(export, is_jsx, is_type_only_location, .Some(position)) { found.push(FixAndExport { fix, export }) }
+            for fix in move v.get_fixes(export, is_jsx, is_type_only_location, .Some(position)) {
+                ranks.push(v.rank(fix))
+                found.push(FixAndExport { fix, export })
+            }
         }
-        let best: u64 = 0
-        for i in 1..std.num.max(found.len(), 1) { if v.compare_for_ranking(found[i].fix, found[best].fix) == .Less { best = i } }
-        let kept = [i for i in 0..found.len() if v.compare_for_ranking(found[i].fix, found[best].fix) == .Equal]
+        let best = u64.MAX
+        for r in ranks { best = std.num.min(best, r) }
         let at: u64 = 0
         for one in move found {
-            if kept.contains(at) { out.push(move one) }
+            if ranks[at] == best { out.push((best, move one)) }
             at += 1
         }
     }
-    out.sort_by({ (x: FixAndExport, y: FixAndExport) -> std.Ordering => v.compare_for_sorting(x.fix, y.fix) })
-    out
+    out.sort_by({ (x: (u64, FixAndExport), y: (u64, FixAndExport)) -> std.Ordering =>
+        let order = x.0.cmp(y.0)
+        if order == .Equal { compare_equal_ranks(x.1.fix, y.1.fix) } else { order }
+    })
+    let sorted: Vec<FixAndExport> = []
+    for (_, one) in move out { sorted.push(move one) }
+    sorted
 }
 
 /// One record of an export for two that have the same id, with the names of the second.
@@ -281,13 +291,15 @@ fn ImportView.get_module_specifier(mut v: ImportView, r: ExportRef) -> (str, boo
         return if v.is_excluded(specifier) { ("", false) } else { (specifier, true) }
     }
     if e.id.module.is_ambient { return if v.is_excluded(e.id.module.value) { ("", false) } else { (e.id.module.value.clone(), false) } }
-    if v.specifiers.get_cloned(e.path) is .Some(known) {
+    // An export that augments another module of the project is imported from that one. The reference remembers its specifier for the file
+    // that has the augmentation, so what it offers for the other exports of that file depends on the order of a Go map.
+    let key = if e.package_name.is_empty() { e.module_file_name.clone() } else { e.path.clone() }
+    if v.specifiers.get_cloned(key) is .Some(known) {
         // The reference counts a specifier it remembers as relative, whatever it was when it was found.
         return if e.package_name.is_empty() { (known.0.clone(), !known.0.is_empty()) } else { known }
     }
-    let path = e.path.clone()
     let found = v.find_module_specifier(r)
-    let _ = v.specifiers.insert(path, found.clone())
+    let _ = v.specifiers.insert(key, found.clone())
     found
 }
 
@@ -523,23 +535,28 @@ fn should_use_require(p: ts.Program, file: ts.FileId) -> bool {
 
 // ---- The best fix
 
+/// A lower one is better: the comparisons of `View.CompareFixesForRanking` from the top bits down.
+fn ImportView.rank(v: ImportView, fix: ImportFix) -> u64 {
+    let kind: u64 = match fix.kind { .UseNamespace => 0, .JSDocTypeImport => 1, .AddToExisting => 2, .AddNew => 3, .PromoteTypeOnly => 4 }
+    let is_far = v.preferences.relativity is .NonRelative | .RelativeInProject && fix.is_relative
+    let has_wrong_prefix = v.prefixes_node != .Unknown && fix.module_specifier.starts_with("node:") != (v.prefixes_node == .True)
+    kind << 35 | (if is_far { 1 << 34 } else { 0 }) | (if has_wrong_prefix { 1 << 33 } else { 0 })
+        | (if fix.may_reexport_this_file { 1 << 32 } else { 0 }) | ts.module.count_byte(fix.module_specifier, '/')
+}
+
 /// `View.CompareFixesForRanking`
 pub fn ImportView.compare_for_ranking(v: ImportView, a: ImportFix, b: ImportFix) -> std.Ordering {
-    let order = a.kind.cmp(b.kind)
-    if order != .Equal { return order }
-    if v.preferences.relativity is .NonRelative | .RelativeInProject { order = a.is_relative.cmp(b.is_relative) }
-    if order != .Equal { return order }
-    let (a_node, b_node) = (a.module_specifier.starts_with("node:"), b.module_specifier.starts_with("node:"))
-    if a_node != b_node && v.prefixes_node != .Unknown { return if a_node == (v.prefixes_node == .True) { .Less } else { .Greater } }
-    order = a.may_reexport_this_file.cmp(b.may_reexport_this_file)
-    if order != .Equal { return order }
-    ts.module.count_byte(a.module_specifier, '/').cmp(ts.module.count_byte(b.module_specifier, '/'))
+    v.rank(a).cmp(v.rank(b))
 }
 
 /// `View.CompareFixesForSorting`
 pub fn ImportView.compare_for_sorting(v: ImportView, a: ImportFix, b: ImportFix) -> std.Ordering {
     let order = v.compare_for_ranking(a, b)
-    if order == .Equal { order = b.module_specifier.starts_with("./").cmp(a.module_specifier.starts_with("./")) }
+    if order == .Equal { compare_equal_ranks(a, b) } else { order }
+}
+
+fn compare_equal_ranks(a: ImportFix, b: ImportFix) -> std.Ordering {
+    let order = b.module_specifier.starts_with("./").cmp(a.module_specifier.starts_with("./"))
     if order == .Equal { order = ts.compare_strings_case_sensitive(a.module_specifier, b.module_specifier) }
     if order == .Equal { a.import_kind.cmp(b.import_kind) } else { order }
 }

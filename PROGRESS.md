@@ -176,6 +176,9 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   `types_N.json` files of `--generateTrace` list those types too, so they are longer than those of `tsc`.
 - `tsc --lsp` keeps the module names that it found for an open file, even when the imports of that file change. `tsb --lsp` looks them up
   again, so the imports it offers can have another name or order, those of a freshly started `tsc`.
+- When a file has a `declare module` for another file of the project, `tsc --lsp` can offer the exports of the one from the other:
+  `asNoContent` of effect from `effect/Schema`, which doesn't have it, in 2 of 8 runs. `tsb --lsp` always names the right module. For
+  names that a package exports from several files, such as `Service` of `protobufjs`, `tsc` also changes from run to run.
 - The error TS4118 can name a property such as `__@hasInstance@281474976713156`. `tsc` prints another number in each run.
 - References, implementations, renames, callers and workspace symbols come from the projects that are loaded. An earlier request can load
   more, so the same question can get another answer later, in both compilers. When many requests arrive at once, `tsb` answers them all
@@ -224,6 +227,8 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 - `node tests/lsp/random.mjs --seed N --runs 10 ~/ref/corpora/modules` edits a copy of a project at random, compares the answers of
   `tsb --lsp` with those of `tsc --lsp` and of a new `tsb --lsp`, and shrinks what it finds to a few steps.
   `node tests/lsp/random.mjs --replay tests/lsp/findings/*.json` runs those steps again for the differences that are still open.
+  It also cancels a part of the questions and asks them again. Effect needs more than 8 GB for that; `tests/lsp/edits.mjs` works there.
+- `node tests/lsp/latency.mjs PROJECT...` prints a table of how long `tsb --lsp` and `tsc --lsp` take to answer.
 - `tests/differential/packages.py` compares 371 npm packages, and `tests/differential/repositories.py` the configs of 17 large
   repositories. Both download what they need with `--install`.
 - `python3 -I benchmarks/corpora.py fetch`, then `python3 -I benchmarks/run.py zod --compilers tsc,tsb` compares a real project.
