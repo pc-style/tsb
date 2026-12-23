@@ -189,8 +189,8 @@ func files(b *strings.Builder, tag string, list []*ast.FileReference) {
 }
 
 func fields(b *strings.Builder, f *ast.SourceFile) {
-	fmt.Fprintf(b, "kind %d variant %d decl %t identifiers %d uri %d\n", f.ScriptKind, f.LanguageVariant, f.IsDeclarationFile,
-		f.IdentifierCount, f.UsesUriStyleNodeCoreModules)
+	fmt.Fprintf(b, "kind %d variant %d decl %t identifiers %d uri %d nodes %d\n", f.ScriptKind, f.LanguageVariant, f.IsDeclarationFile,
+		f.IdentifierCount, f.UsesUriStyleNodeCoreModules, f.NodeCount)
 	ref(b, "module", f.ExternalModuleIndicator)
 	ref(b, "commonjs", f.CommonJSModuleIndicator)
 	for _, n := range f.Imports() {
