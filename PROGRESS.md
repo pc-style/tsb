@@ -136,11 +136,11 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 
 ## Missing
 
-- The editor: `tsb --lsp` refuses requests for source definition, call hierarchy, workspace symbols, linked editing, code lens and
-  multi-document highlights. Of the code actions it offers only type annotations for `isolatedDeclarations`: import fixes, implementing an
-  interface and organizing imports are left out of the answer, with a line on standard error.
-  Colored text for Visual Studio, the user's `locale`, stopping a request that
-  is under way and content mappers are missing too, and a new import loads the whole program again.
+- The editor: `tsb --lsp` refuses requests for source definition. Incoming calls, code lenses, workspace symbols and the grouped
+  references of Visual Studio (`_vs_references`) only look at one project. Of the code actions it offers only type annotations for
+  `isolatedDeclarations`: import fixes, implementing an interface and organizing imports are left out of the answer, with a line on
+  standard error. Colored text for Visual Studio, the user's `locale`, stopping a request that is under way and content mappers are
+  missing too, and a new import loads the whole program again.
 - Completions in the editor don't import names. A class member that needs an import gets `import("./a").T`, and such `case` clauses stay out.
 - `--api`, the server that the npm package `typescript` talks to. `ts.api` is a library for Blood programs and doesn't replace it.
 - `--watch` works on Linux only. Nothing has run on macOS or Windows.

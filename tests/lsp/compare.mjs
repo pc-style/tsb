@@ -35,6 +35,7 @@ const atIdentifiers = {
     implementation: ["textDocument/implementation", position],
     references: ["textDocument/references", p => ({ position: p, context: { includeDeclaration: true } })],
     referencesOnly: ["textDocument/references", p => ({ position: p, context: { includeDeclaration: false } })],
+    groupedReferences: ["textDocument/_vs_references", p => ({ position: p, context: { includeDeclaration: true } })],
     documentHighlight: ["textDocument/documentHighlight", position],
     linkedEditingRange: ["textDocument/linkedEditingRange", position],
     prepareCallHierarchy: ["textDocument/prepareCallHierarchy", position],
