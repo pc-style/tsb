@@ -1,0 +1,261 @@
+// Checking and emitting a program with several checkers at once: internal/compiler/checkerpool.go, and what
+// internal/compiler/program.go does with it.
+//
+// A checker belongs to one task, because Blood 0.0.19 lets nothing that holds a view of the program leave its thread. So the task
+// does all that its checker is needed for: it checks its files and then prints their output, and hands back plain data.
+namespace ts
+
+/// What came of checking and emitting a program.
+pub struct Compilation {
+    /// Every error to report, sorted, but for those of writing the output.
+    pub diagnostics: Vec<Diagnostic>
+    pub emitted: EmitResult
+    pub counts: CheckerCounts
+    /// When the last checker had checked its files, by `std.sys.Clock`.
+    pub checked_at: u64
+}
+
+/// What the checkers made, together.
+@derive(Copy, Default)
+pub struct CheckerCounts { pub symbols: u64 = 0, pub types: u64 = 0, pub instantiations: u64 = 0 }
+
+/// The files of one checker, in the program's order.
+struct CheckerJob { check: Vec<FileId> = [], emit: Vec<FileId> = [] }
+
+/// What the checkers are asked for.
+@derive(Copy)
+struct CheckerTasks {
+    checks_globals: bool
+    checks_files: bool
+    /// The errors of the declaration files, though none are written. They count only when there are no others.
+    checks_declarations: bool
+    prints: bool
+    /// Whether any error means that nothing is written.
+    stops_at_errors: bool
+}
+
+/// What one checker found and printed.
+struct CheckerResult {
+    diagnostics: Vec<Diagnostic> = []
+    declaration_diagnostics: Vec<Diagnostic> = []
+    outputs: Vec<(FileId, FileOutput)> = []
+    counts: CheckerCounts = CheckerCounts {}
+    checked_at: u64 = 0
+}
+
+/// Finds the errors to report for the whole program, as `GetDiagnosticsOfAnyProgram` does, and writes its output, as
+/// `Program.Emit` does. `files` has the program's files and its config files.
+pub fn LoadedProgram.check_and_emit<F: DiagFiles>(p: LoadedProgram, files: F) -> Compilation
+    needs { std.tasks.Tasks, std.sys.Clock, ts.vfs.Fs }
+{
+    let program: view Program = p.program
+    let options: view CompilerOptions = program.options
+    let early = p.get_early_diagnostics(files)
+    let no_emit = options.no_emit.is_true()
+    let stops_at_errors = options.no_emit_on_error.is_true() && !no_emit
+    let skips_emit = options.list_files_only.is_true() || stops_at_errors && !early.diagnostics.is_empty()
+    let tasks = CheckerTasks {
+        checks_globals: early.checks_globals, checks_files: early.checks_files,
+        checks_declarations: early.checks_files && (no_emit || stops_at_errors) && options.get_emit_declarations(),
+        prints: !no_emit && !skips_emit, stops_at_errors,
+    }
+    let jobs = if tasks.checks_globals || tasks.prints { program.get_checker_jobs(tasks) } else { [] }
+    let results = std.tasks.par_map_dynamic(jobs, 1) { job => p.run_checker(job, tasks) }
+
+    let found: Vec<Diagnostic> = []
+    let declarations: Vec<Diagnostic> = []
+    let counts = CheckerCounts {}
+    let checked_at: u64 = 0
+    let outputs: Vec<Option<FileOutput>> = []
+    for _ in 0..program.files.len() { outputs.push(.None) }
+    for r in move results {
+        let CheckerResult { diagnostics, declaration_diagnostics, outputs: printed, counts: made, checked_at: at } = move r
+        found.append_move(move diagnostics)
+        declarations.append_move(move declaration_diagnostics)
+        for (file, output) in move printed { outputs[file.i] = .Some(move output) }
+        counts.symbols += made.symbols
+        counts.types += made.types
+        counts.instantiations += made.instantiations
+        if at > checked_at { checked_at = at }
+    }
+    let diagnostics = finish_diagnostics(files, move early, move found, move declarations)
+    // A checker that found nothing has printed its files, but another one may have found an error.
+    if stops_at_errors && !diagnostics.is_empty() { skips_emit = true }
+    if !no_emit && !skips_emit && options.get_emit_declarations() { todo<()>("emitDeclarationFile") }
+    let emitted = if skips_emit { EmitResult { emit_skipped: true } } else { write_outputs(move outputs) }
+    Compilation { diagnostics, emitted, counts, checked_at }
+}
+
+/// One job for each checker. A checker without files still finds the errors in the globals.
+fn Program.get_checker_jobs(p: Program, tasks: CheckerTasks) -> Vec<CheckerJob> {
+    let count = p.checker_count()
+    let checkers = p.get_checker_associations(count)
+    let jobs: Vec<CheckerJob> = []
+    for _ in 0..count { jobs.push(CheckerJob {}) }
+    if tasks.checks_files { for i in 0..checkers.len() { jobs[checkers[i]].check.push(FileId { i: i.to_u32() }) } }
+    if tasks.prints || tasks.checks_declarations {
+        for file in p.get_source_files_to_emit(false, false) { jobs[checkers[file.i]].emit.push(file) }
+    }
+    jobs
+}
+
+/// Everything that one checker does, from start to end.
+fn LoadedProgram.run_checker(p: LoadedProgram, job: CheckerJob, tasks: CheckerTasks) -> CheckerResult needs { std.sys.Clock } {
+    let program: view Program = p.program
+    let out = CheckerResult {}
+    let c = EmitContext.new(program)
+    // Every checker finds the same errors in the globals, and then none of them checks its files.
+    if tasks.checks_globals { out.diagnostics = p.get_checker_diagnostics(mut c.check, job.check) }
+    if tasks.checks_declarations && out.diagnostics.is_empty() {
+        out.declaration_diagnostics = program.get_declaration_diagnostics(mut c.check, job.emit)
+    }
+    out.checked_at = std.sys.Clock.now()
+    if tasks.prints && !(tasks.stops_at_errors && !(out.diagnostics.is_empty() && out.declaration_diagnostics.is_empty())) {
+        // From the last file to the first, as the reference goes. The checker's answers can depend on the order.
+        for i in 0..job.emit.len() {
+            let file = job.emit[job.emit.len() - 1 - i]
+            // Declaration files are refused in `check_and_emit`, once it's known that there is output.
+            out.outputs.push((file, program.print_file(file, .Js, mut c)))
+        }
+    }
+    out.counts = c.check.counts()
+    out
+}
+
+pub fn Checker.counts(c: Checker) -> CheckerCounts {
+    CheckerCounts { symbols: c.a.syms.len(), types: c.types.len() - 1, instantiations: c.total_instantiation_count.to_u64() }
+}
+
+// ---- Which checker gets which file: `getCheckerAssociationsInOrder` and what is around it.
+//
+// Files that import each other should share a checker, as each checker works out for itself the types that its files use. But
+// the slowest checker decides how long checking takes, so none should get too much. The reference weighs the two with FENNEL, a
+// way to partition a graph in one pass, and explains there how its constants were measured. An error can depend on what its
+// checker saw before, so this has to answer exactly what the reference does.
+
+const DEFAULT_CHECKERS: i64 = 4
+const MAX_CHECKERS: i64 = 256
+const TEXT_WEIGHT_DIVISOR: u64 = 100
+const SOURCE_FILE_WEIGHT_MULTIPLIER: u64 = 4
+const BALANCE_PENALTY_MULTIPLIER: u64 = 16
+const PRIORITIZED_SOURCE_PENALTY: u64 = 12
+const STRONG_BALANCE_MIN_CHECKER_COUNT: u64 = 4
+const NO_CHECKER: u32 = 0xffff_ffff
+
+/// How many checkers the program is checked with: `--checkers`, but one with `--singleThreaded` and never more than files.
+pub fn Program.checker_count(p: Program) -> u64 {
+    if p.options.single_threaded.is_true() || p.files.is_empty() { return 1 }
+    let count = p.options.checkers ?? DEFAULT_CHECKERS
+    if count > MAX_CHECKERS { count = MAX_CHECKERS }
+    if count < 1 { return 1 }
+    if count.to_u64() > p.files.len() { p.files.len() } else { count.to_u64() }
+}
+
+/// The checker of each file, out of `count`.
+pub fn Program.get_checker_associations(p: Program, count: u64) -> Vec<u32> {
+    if count <= 1 { return Vec.filled(p.files.len(), 0u32) }
+    let weights: Vec<u64> = []
+    let total: u64 = 0
+    let declarations: u64 = 0
+    let imports: u64 = 0
+    for f in p.files {
+        let weight = f.node_count.to_u64() + f.text.len() / TEXT_WEIGHT_DIVISOR
+        if weight == 0 { weight = 1 }
+        weights.push(weight)
+        total += weight
+        if f.is_declaration_file { declarations += weight }
+        imports += f.imports.len()
+    }
+
+    // With few declarations, source files go first. Otherwise the program's order keeps related files together.
+    let source_files_first = declarations * count * 2 <= total
+    let penalty: u64 = if source_files_first { PRIORITIZED_SOURCE_PENALTY }
+        else if count >= STRONG_BALANCE_MIN_CHECKER_COUNT { BALANCE_PENALTY_MULTIPLIER }
+        else { 1 }
+    if !source_files_first && count >= STRONG_BALANCE_MIN_CHECKER_COUNT {
+        total = declarations + (total - declarations) * SOURCE_FILE_WEIGHT_MULTIPLIER
+        for i in 0..weights.len() { if !p.files[i].is_declaration_file { weights[i] *= SOURCE_FILE_WEIGHT_MULTIPLIER } }
+    }
+    // The imports weigh as much as the syntax, all together.
+    if imports > 0 {
+        let import_weight = total / imports
+        if import_weight == 0 { import_weight = 1 }
+        for i in 0..weights.len() { weights[i] += p.files[i].imports.len() * import_weight }
+    }
+
+    let order: Vec<u32> = []
+    for i in 0..weights.len() { order.push(i.to_u32()) }
+    if source_files_first {
+        order.sort_by_key { i =>
+            // Heavy files first; no file weighs as much as 2^62.
+            (p.files[i].is_declaration_file, (1u64 << 62) - weights[i], i)
+        }
+    }
+    partition_files(weights, p.get_import_adjacency(), order, count, penalty)
+}
+
+/// Puts each file where most of its neighbors are already, less a penalty that grows with the weight there. Ties go to the
+/// lighter checker, then to the first.
+fn partition_files(weights: [u64], adjacent: [Vec<u32>], order: [u32], count: u64, penalty_multiplier: u64) -> Vec<u32> {
+    let total: u64 = 0
+    let heaviest: u64 = 0
+    let edges: u64 = 0
+    for i in 0..weights.len() {
+        total += weights[i]
+        if weights[i] > heaviest { heaviest = weights[i] }
+        edges += adjacent[i].len()
+    }
+    let average = (total + count - 1) / count
+    let limit = average + average / 100
+    if heaviest > limit { limit = heaviest }
+    let w = total.to_f64()
+    let alpha = penalty_multiplier.to_f64() * (edges / 2).to_f64() * count.to_f64().sqrt() / (w * w.sqrt())
+
+    let out: Vec<u32> = Vec.filled(weights.len(), NO_CHECKER)
+    let loads: Vec<u64> = Vec.filled(count, 0u64)
+    let neighbors: Vec<u64> = Vec.filled(count, 0u64)
+    for file in order {
+        for k in 0..count { neighbors[k] = 0 }
+        for other in adjacent[file] { if out[other] != NO_CHECKER { neighbors[out[other]] += 1 } }
+
+        let best = NO_CHECKER
+        let best_score = 0.0
+        for k in 0..count {
+            let load = loads[k] + weights[file]
+            if load > limit { continue }
+            let before = loads[k].to_f64()
+            let after = load.to_f64()
+            let score = neighbors[k].to_f64() - alpha * (after * after.sqrt() - before * before.sqrt())
+            if best == NO_CHECKER || score > best_score || score == best_score && loads[k] < loads[best] {
+                best = k.to_u32()
+                best_score = score
+            }
+        }
+        if best == NO_CHECKER {
+            best = 0
+            for k in 1..count { if loads[k] < loads[best] { best = k.to_u32() } }
+        }
+        out[file] = best
+        loads[best] += weights[file]
+    }
+    out
+}
+
+/// The files that each file imports or is imported by, once for every import that leads from one to the other.
+fn Program.get_import_adjacency(p: Program) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    for _ in 0..p.files.len() { out.push([]) }
+    p.resolved_module_rows.for_each { key, row =>
+        let resolved: view ts.module.ResolvedModule = p.resolved_modules[row]
+        if resolved.is_resolved() {
+            if p.get_source_file_for_resolved_module(resolved) is .Some(imported) {
+                let file = (key >> 34).to_u32()
+                if imported.i != file {
+                    out[file].push(imported.i)
+                    out[imported.i].push(file)
+                }
+            }
+        }
+    }
+    out
+}

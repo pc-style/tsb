@@ -79,6 +79,9 @@ loan was live`; so does `if xs[k] is .Some(x) { all.add(x) }`. `for k in 0..xs.l
 const field type`. `Ast.into_parts` and `Atoms.into_parts` move the owned fields into a struct without the view, and
 `from_parts` puts them back. Reading a shared store from workers, and making overlays on it there, is fine.
 
+So a `Checker` lives and dies in one task: `LoadedProgram.run_checker` checks its files, prints their output and returns plain data.
+Work that needs all checkers in between, like holding back output when any of them found an error, is done early and dropped later.
+
 ## `replace` on a slice counts as a view of it
 
 ```blood
@@ -260,7 +263,11 @@ extern service StackSys { fn setrlimit(resource: i32, lim: RLimit) -> i32 = "set
 The manifest needs `ffi: Ffi { symbols: ["setrlimit"] }`. For workers, replacing `pthread_attr_setstacksize` works only from C: an
 `@export` with that name is refused (`export symbol collides with a global the unit route's own writers own`), and `--wrap` isn't
 an allowed linker flag. A 10-line C file in `c_sources` that maps 1 GiB per worker and calls `pthread_attr_setstack` did work
-(recursion used 256 MiB). tsb does neither yet. `par_map` also runs work on the calling thread, so both limits matter.
+(recursion used 256 MiB). `par_map` also runs work on the calling thread, so both limits matter.
+
+tsb does neither, because a worker has as much as the main thread gets by default and real code needs little. The most that a project
+in `benchmarks/` takes, all on one checker, is 381 KiB (`zod` and `trpc`). Generated code overflows somewhere between 3,000 and 10,000
+nested object types, or between 10,000 and 30,000 operands of `+` or nested parentheses, where tsc still answers.
 
 ## Many small heap blocks don't scale over threads
 

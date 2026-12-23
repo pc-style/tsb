@@ -14,8 +14,9 @@ That gives small records, cheap copies, no reference counting, and a program tha
    consecutive range of them, so `Program.file_of` is a binary search.
 4. **Check.** N checkers share a `view Program`. Each has its own `Ast.over(program.ast)` overlay for synthetic nodes,
    transient symbols and new names, and its own types, signatures and caches. Files are assigned to checkers as in
-   the reference. No type crosses from one checker to another.
-5. **Emit.** Transforms add nodes to an overlay of their own and the printer writes text.
+   the reference (`src/program/checker_pool.blood`). No type crosses from one checker to another.
+5. **Emit.** Transforms add nodes to an overlay of their own and the printer makes text, in the task of the file's checker. The
+   texts are written once all checkers are done.
 
 ## Handles
 
