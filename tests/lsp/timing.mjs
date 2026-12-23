@@ -88,6 +88,22 @@ for (let i = 0; i < 5 && !after?.result && !survivor.exit; i++) after = await Pr
 check("the server goes on without a project's process", !survivor.exit && places(after) === right);
 if (!survivor.exit) await survivor.close();
 
+const processes = ({ process: { pid } }) => readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8").trim().split(" ").filter(Boolean).map(Number);
+/** Waits for a process of the server that isn't among `known`, without a pause, so that it has only just begun. */
+const newProcess = (client, known) => { for (const end = Date.now() + 5000; Date.now() < end; ) { const found = processes(client).find(p => !known.includes(p)); if (found) return found; } };
+
+// It ends while the server asks it whether it has the file that was just opened. Without the file's own project, a search would leave out
+// places and not say so, and so would all later ones. `children` says at once when the process is there.
+for (let round = 0; round < 5; round++) {
+    const asker = await start("b"), child = newProcess(asker, []);
+    if (child) process.kill(child, "SIGKILL");
+    for (let i = 0; i < 2; i++) {
+        const answer = await ask(asker, "b", 0);
+        check(`search ${i} after a process ended early finds ${places(answer)}, not ${right}`, child && (answer.error || places(answer) === right));
+    }
+    await asker.close();
+}
+
 // An import has looked for the folder of the new file.
 const creator = await start(), errors = async () => (await creator.request("textDocument/diagnostic", { textDocument: { uri: uriOf(file("b")) } })).result?.items.map(d => d.code).join();
 creator.open(file("b"), `import { two } from "./new/two";\nexport const one: string = two;\n`);
