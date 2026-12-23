@@ -47,10 +47,14 @@ blood --db "$work/db-record" build --release --lto thin --pgo generate="$work/ra
   || { tail -20 "$work/log" >&2; fail "the instrumented build failed"; }
 
 # Runs the instrumented tsb. Its exit status is 1 or 2 when the program has errors, which some of these do.
+# A finished check ends with `_exit` (src/cli/memory.blood), which skips the handler that writes the recording. With --runExternalCode
+# it ends the usual way, because content mappers would have to be stopped. These projects have none, so nothing else changes.
+runs=0
 record() {
-  local status=0
-  LLVM_PROFILE_FILE="$work/raw/%p.profraw" "$work/tsb-record" "$@" --pretty false >"$work/log" 2>&1 || status=$?
+  local status=0 raw=$work/raw/$((++runs)).profraw
+  LLVM_PROFILE_FILE="$raw" "$work/tsb-record" "$@" --pretty false --runExternalCode >"$work/log" 2>&1 || status=$?
   [ "$status" -le 2 ] || { tail -20 "$work/log" >&2; fail "tsb ended with status $status while recording: $*"; }
+  [ -s "$raw" ] || fail "tsb wrote no profile while recording: $*"
 }
 
 step "2/4 recording"
@@ -92,6 +96,11 @@ record -p "$work/types.json" --checkers 4
 
 step "3/4 merging the profiles with $profdata"
 "$profdata" merge -o "$work/tsb.profdata" "$work"/raw/*.profraw || fail "$profdata can't merge the profiles; its version must match clang's"
+# The total of a profile includes functions that never ran, so a second, sparse one leaves them out to be counted. All the runs
+# together reach 7,500 functions, and `tsb --version` 465.
+"$profdata" merge --sparse -o "$work/ran.profdata" "$work"/raw/*.profraw
+ran=$("$profdata" show "$work/ran.profdata" | sed -n 's/^Total functions: //p')
+[ "${ran:-0}" -ge 6000 ] || fail "the profile has counts for only ${ran:-0} functions, so the recorded runs didn't check what they should"
 
 step "4/4 building with the profile"
 mkdir -p "$(dirname "$out")"
