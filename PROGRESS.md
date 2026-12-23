@@ -45,8 +45,7 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 **The goal since 15:00Z is to be faster than tsrs.** The table under "Speed" in ROADMAP.md says which thread has which part of the work.
 
 - Lead: timings of release builds.
-- 01: starting dependent projects of `-b` from .d.ts files that are printed right after loading, with `isolatedDeclarations`. Then checker.ts, the slowest checker of
-  the TypeScript 5.9 solution.
+- 01: checker.ts, the slowest checker of the TypeScript 5.9 solution. `-b` starts dependent projects early now, with `isolatedDeclarations`.
 - 07: the memory that huge pages cost, above all in small programs, and with it the first `-b` run. All loading threads fill one store now (064ff6f).
 - 08: the blocks that growing symbol tables leave behind in the checkers, then smaller symbols and lists. Parsing and scanning (a1dd6e2), formatting and organizing imports are done;
   `src/ls/format*.blood` and `src/ls/organize_imports.blood` stay with 08.
