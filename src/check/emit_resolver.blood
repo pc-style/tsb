@@ -1,0 +1,171 @@
+namespace ts
+
+// All that JavaScript output asks the checker (checker/emitresolver.go, binder/referenceresolver.go). Every node is one of the
+// program's own: a transform passes `EmitContext.parse_node` or `most_original` of what it holds.
+
+// ---- What an identifier refers to
+
+/// The symbol that an identifier in an expression refers to, before aliases are followed.
+priv fn Checker.get_referenced_value_symbol(mut c: Checker, reference: Node, start_in_declaration_container: bool) -> Symbol {
+    let resolved = c.get_resolved_symbol_or_nil(reference)
+    if resolved.some() { return resolved }
+    let location = reference
+    let parent = c.a.parent(reference)
+    if start_in_declaration_container && parent.some() && c.a.is_declaration(parent) && c.a.name(parent) == reference {
+        location = c.a.get_declaration_container(parent)
+    }
+    c.resolve_name(location, c.a.text(reference), SymbolFlagsExportValue | SymbolFlagsValue | SymbolFlagsAlias, .None, false, false)
+}
+
+/// The file, namespace or enum in whose scope the identifier names an export, so that it is printed as `ns.name`; nil when
+/// it is printed as it stands. Without `prefix_locals`, exports that also have a local name, such as functions, are left alone.
+pub fn Checker.get_referenced_export_container(mut c: Checker, n: Node, prefix_locals: bool) -> Node {
+    if n.nil() { return NIL }
+    // The name of a namespace or enum is resolved from outside it: it may contain an export with the same name.
+    let parent = c.a.parent(n)
+    let names_container = c.a.is_module_or_enum_declaration(parent) && c.a.name(parent) == n
+    let symbol = c.get_referenced_value_symbol(n, names_container)
+    if symbol.nil() { return NIL }
+    if c.a.sym_flags(symbol) & SymbolFlagsExportValue != 0 {
+        let export_symbol = c.get_merged_symbol(c.a.sym_export_symbol(symbol))
+        let flags = c.a.sym_flags(export_symbol)
+        if !prefix_locals && flags & SymbolFlagsExportHasLocal != 0 && flags & SymbolFlagsVariable == 0 { return NIL }
+        symbol = export_symbol
+    }
+    let parent_symbol = c.get_parent_of_symbol(symbol)
+    if parent_symbol.nil() { return NIL }
+    let container = c.a.sym_value_declaration(parent_symbol)
+    if c.a.sym_flags(parent_symbol) & SymbolFlagsValueModule != 0 && c.a.is_source_file(container) {
+        // An export of another file can be seen here only as a global of a UMD module.
+        return if container == c.a.get_source_file_of_node(n) { container } else { NIL }
+    }
+    let at = parent
+    while at.some() {
+        if c.a.is_module_or_enum_declaration(at) && c.get_symbol_of_declaration(at) == parent_symbol { return at }
+        at = c.a.parent(at)
+    }
+    NIL
+}
+
+/// The import that the identifier refers to, when it is one that has a value.
+pub fn Checker.get_referenced_import_declaration(mut c: Checker, n: Node) -> Node {
+    if n.nil() { return NIL }
+    let symbol = c.get_referenced_value_or_alias_symbol(n)
+    if c.a.is_non_local_alias(symbol, SymbolFlagsValue) && c.get_type_only_alias_declaration_ex(symbol, SymbolFlagsValue).nil() {
+        return c.get_declaration_of_alias_symbol(symbol)
+    }
+    NIL
+}
+
+pub fn Checker.get_referenced_value_declaration(mut c: Checker, n: Node) -> Node {
+    if n.nil() { return NIL }
+    let symbol = c.get_referenced_value_symbol(n, false)
+    if symbol.nil() { return NIL }
+    symbol = c.get_export_symbol_of_value_symbol_if_exported(symbol)
+    c.a.sym_value_declaration(symbol)
+}
+
+/// All declarations of the variable, function, class, enum or namespace that the identifier refers to.
+pub fn Checker.get_referenced_value_declarations(mut c: Checker, n: Node) -> Vec<Node> {
+    let out: Vec<Node> = []
+    if n.nil() { return out }
+    let symbol = c.get_referenced_value_symbol(n, false)
+    if symbol.nil() { return out }
+    symbol = c.get_export_symbol_of_value_symbol_if_exported(symbol)
+    for d in c.a.nodes(c.a.sym_declarations(symbol)) {
+        match c.a.kind(d) {
+            .VariableDeclaration | .Parameter | .BindingElement | .PropertyDeclaration | .PropertyAssignment
+                | .ShorthandPropertyAssignment | .EnumMember | .ObjectLiteralExpression | .FunctionDeclaration
+                | .FunctionExpression | .ArrowFunction | .ClassDeclaration | .ClassExpression | .EnumDeclaration
+                | .MethodDeclaration | .GetAccessor | .SetAccessor | .ModuleDeclaration => out.push(d),
+            _ => {}
+        }
+    }
+    out
+}
+
+// ---- Which imports and exports have a value
+
+/// Whether an import is used as a value, so that it stays. True when the program keeps all imports.
+pub fn Checker.is_referenced_alias_declaration(mut c: Checker, n: Node) -> bool {
+    if !c.can_collect_symbol_alias_accessibility_data || n.nil() { return true }
+    if !c.a.is_alias_symbol_declaration(n) { return false }
+    let symbol = c.get_symbol_of_declaration(n)
+    if symbol.nil() { return false }
+    let links = c.alias_symbol_links.at(symbol.i)
+    if c.alias_symbol_links.rows[links].referenced { return true }
+    let target = c.alias_symbol_links.rows[links].alias_target
+    target.some() && c.a.modifier_flags(n) & ModifierFlagsExport != 0 && c.get_symbol_flags(target) & SymbolFlagsValue != 0
+        && (c.p.options.should_preserve_const_enums() || !c.is_const_enum_or_const_enum_only_module(target))
+}
+
+/// Whether an import, or an export of a name, stands for a value.
+pub fn Checker.is_value_alias_declaration(mut c: Checker, n: Node) -> bool {
+    if !c.can_collect_symbol_alias_accessibility_data || n.nil() { return true }
+    match c.a.kind(n) {
+        .ImportEqualsDeclaration => c.is_alias_resolved_to_value(c.get_symbol_of_declaration(n), false),
+        .ImportClause | .NamespaceImport | .ImportSpecifier | .ExportSpecifier =>
+            c.is_alias_resolved_to_value(c.get_symbol_of_declaration(n), true),
+        .ExportDeclaration => {
+            let clause = c.a.export_clause(n)
+            if clause.nil() { return false }
+            if c.a.is_namespace_export(clause) { return true }
+            for e in c.a.nodes(c.a.elements(clause)) { if c.is_value_alias_declaration(e) { return true } }
+            false
+        }
+        .ExportAssignment => !c.a.is_identifier(c.a.expression(n)) || c.is_alias_resolved_to_value(c.get_symbol_of_declaration(n), true),
+        .BinaryExpression => c.is_commonjs_module_exports(n) && c.a.is_identifier(c.a.right(n))
+            && c.is_alias_resolved_to_value(c.get_symbol_of_declaration(n), true),
+        _ => false,
+    }
+}
+
+priv fn Checker.is_alias_resolved_to_value(mut c: Checker, symbol: Symbol, exclude_type_only_values: bool) -> bool {
+    if symbol.nil() { return false }
+    let declaration = c.a.sym_value_declaration(symbol)
+    if declaration.some() {
+        let container = c.a.get_source_file_of_node(declaration)
+        if container.some() {
+            // The symbol may stand for the file itself. Resolving the file's `export =` merges into it what the flags below
+            // are to show.
+            let file_symbol = c.get_symbol_of_declaration(container)
+            let _ = c.resolve_external_module_symbol(file_symbol, false)
+        }
+    }
+    let target = c.get_export_symbol_of_value_symbol_if_exported(c.resolve_alias(symbol))
+    if target == c.unknown_symbol { return !exclude_type_only_values || c.get_type_only_alias_declaration(symbol).nil() }
+    // Const enums, and namespaces with nothing else in them, leave no value behind unless they are preserved.
+    c.get_symbol_flags_ex(symbol, exclude_type_only_values, true) & SymbolFlagsValue != 0
+        && (c.p.options.should_preserve_const_enums() || !c.is_const_enum_or_const_enum_only_module(target))
+}
+
+/// Whether `n` is `import x = a.b` at the top of a file and `a.b` has a value.
+pub fn Checker.is_top_level_value_import_equals_with_entity_name(mut c: Checker, n: Node) -> bool {
+    if !c.can_collect_symbol_alias_accessibility_data { return true }
+    if n.nil() || !c.a.is_import_equals_declaration(n) || !c.a.is_source_file(c.a.parent(n)) { return false }
+    let reference = c.a.module_reference(n)
+    if c.a.node_is_missing(reference) || c.a.is_external_module_reference(reference) { return false }
+    c.is_alias_resolved_to_value(c.get_symbol_of_declaration(n), false)
+}
+
+/// Marks every import that something in the file uses as a value.
+pub fn Checker.mark_linked_references_recursively(mut c: Checker, n: Node) {
+    let k = c.a.kind(n)
+    for i in 0..child_slot_count(k) {
+        let s = c.a.visit_slot(n, k, i)
+        let v = c.a.slot(n, s.to_u8())
+        if v == 0 { continue }
+        if slot_class(k, s) == 'N' {
+            c.mark_linked_references_at(Node { i: v })
+        } else {
+            for child in c.a.nodes(NodeList { i: v }) { c.mark_linked_references_at(child) }
+        }
+    }
+}
+
+priv fn Checker.mark_linked_references_at(mut c: Checker, n: Node) {
+    // Imports are what the other nodes mark; those of the form `import x = a.b` are marked in a chain when used.
+    if c.a.is_import_declaration(n) || c.a.is_import_equals_declaration(n) && c.a.modifier_flags(n) & ModifierFlagsExport == 0 { return }
+    c.mark_linked_references(n, ReferenceHintUnspecified, NIL_SYMBOL, NIL_TYPE)
+    c.mark_linked_references_recursively(n)
+}

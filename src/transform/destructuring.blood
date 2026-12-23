@@ -1,0 +1,387 @@
+namespace ts
+
+// Taking patterns such as `{ a, b: [c] } = value` apart into single assignments or declarations (transformers/destructuring.go).
+
+/// How much of a pattern is taken apart: all of it, or only what stands in the way of an object rest element.
+@derive(Copy, Eq)
+pub enum FlattenLevel { All, ObjectRest }
+
+/// How a pattern is taken apart. With `custom_assignments`, the transform's `create_assignment` makes the assignments to
+/// variables.
+@derive(Copy)
+pub struct FlattenOptions {
+    pub level: FlattenLevel = .All
+    pub custom_assignments: bool = false
+    /// Declare temporary variables at the start of the function, not in between.
+    pub hoist_temp_variables: bool = false
+    /// The caller has dealt with the initializer of the outermost element.
+    pub skip_initializer: bool = false
+}
+
+/// Turns a destructuring assignment, or a declaration whose variables others declare, into an expression that assigns one
+/// by one. With `needs_value`, the expression has the value of the assignment.
+pub fn flatten_destructuring_assignment<T: Visitor>(
+    mut t: T, mut c: EmitContext, n: Node, needs_value: bool, options: FlattenOptions,
+) -> Node {
+    let f = Flattener { options: FlattenOptions { hoist_temp_variables: true, ..options }, declares: false }
+    f.flatten_destructuring_assignment(mut t, mut c, n, needs_value)
+}
+
+/// Turns a declaration with a pattern into declarations of its variables: a `.VariableDeclaration`, a `.SyntaxList` of them
+/// or nil. `rval` is the value taken apart, or nil for the declaration's own initializer.
+pub fn flatten_destructuring_binding<T: Visitor>(mut t: T, mut c: EmitContext, n: Node, rval: Node, options: FlattenOptions) -> Node {
+    let f = Flattener { options, declares: true }
+    f.flatten_destructuring_binding(mut t, mut c, n, rval)
+}
+
+/// A variable declaration to be, and what runs before its value is computed.
+priv struct PendingDeclaration {
+    pending_expressions: Vec<Node> = []
+    name: Node
+    value: Node
+    location: TextRange
+    original: Node
+}
+
+priv struct Flattener {
+    options: FlattenOptions
+    /// Whether it makes declarations rather than assignments.
+    declares: bool
+    expressions: Vec<Node> = []
+    declarations: Vec<PendingDeclaration> = []
+    has_transformed_prior_element: bool = false
+}
+
+// ---- What differs between assignments and declarations
+
+priv fn Flattener.emit_binding_or_assignment<T: Visitor>(
+    mut f: Flattener, mut t: T, mut c: EmitContext, target: Node, value: Node, location: TextRange, original: Node,
+) {
+    if f.declares {
+        let value = value
+        if !f.expressions.is_empty() {
+            f.expressions.push(value)
+            value = c.inline_expressions(f.expressions)
+            f.expressions.clear()
+        }
+        f.declarations.push(PendingDeclaration { name: target, value, location, original })
+        return
+    }
+    let expression = NIL
+    if f.options.custom_assignments && c.a.is_identifier(target) {
+        expression = t.create_assignment(mut c, target, value, location)
+    } else {
+        let visited = visit_node(mut t, mut c, .Visit, target)
+        expression = c.new_assignment_expression(visited, value)
+        c.set_loc(expression, location)
+    }
+    c.set_original(expression, original)
+    f.expressions.push(expression)
+}
+
+priv fn Flattener.create_pattern(f: Flattener, mut c: EmitContext, elements: [Node], is_array: bool) -> Node {
+    let list = c.new_node_list(elements)
+    if f.declares { return c.a.new_binding_pattern(if is_array { .ArrayBindingPattern } else { .ObjectBindingPattern }, list) }
+    if is_array { c.a.new_array_literal_expression(list, false) } else { c.a.new_object_literal_expression(list, false) }
+}
+
+// ---- Values used more than once
+
+/// An identifier with the value: `value` itself when it is one and may be reused, else a temporary variable.
+priv fn Flattener.ensure_identifier<T: Visitor>(
+    mut f: Flattener, mut t: T, mut c: EmitContext, value: Node, reuse_identifier_expressions: bool, location: TextRange,
+) -> Node {
+    if reuse_identifier_expressions && c.a.is_identifier(value) { return value }
+    let temp = c.new_temp_variable()
+    if f.options.hoist_temp_variables {
+        c.add_variable_declaration(temp)
+        let assign = c.new_assignment_expression(temp, value)
+        c.set_loc(assign, location)
+        f.expressions.push(assign)
+    } else {
+        f.emit_binding_or_assignment(mut t, mut c, temp, value, location, NIL)
+    }
+    temp
+}
+
+/// `value === void 0 ? default_value : value`
+priv fn Flattener.create_default_value_check<T: Visitor>(
+    mut f: Flattener, mut t: T, mut c: EmitContext, value: Node, default_value: Node, location: TextRange,
+) -> Node {
+    let value = f.ensure_identifier(mut t, mut c, value, true, location)
+    let condition = c.new_type_check(value, "undefined")
+    c.a.new_conditional_expression(condition, c.a.new_token(.QuestionToken), default_value, c.a.new_token(.ColonToken), value)
+}
+
+priv fn Flattener.create_destructuring_property_access<T: Visitor>(
+    mut f: Flattener, mut t: T, mut c: EmitContext, value: Node, property_name: Node,
+) -> Node {
+    if c.a.is_computed_property_name(property_name) {
+        let key = visit_node(mut t, mut c, .Visit, c.a.expression(property_name))
+        let argument = f.ensure_identifier(mut t, mut c, key, false, c.loc(property_name))
+        return c.a.new_element_access_expression(value, NIL, argument, NodeFlagsNone)
+    }
+    if c.a.is_string_or_numeric_literal_like(property_name) || c.a.is_big_int_literal(property_name) {
+        return c.a.new_element_access_expression(value, NIL, c.clone_node(property_name), NodeFlagsNone)
+    }
+    c.new_property_access(value, c.a.new_identifier(c.a.text(property_name)))
+}
+
+// ---- Whole assignments and declarations
+
+priv fn Flattener.flatten_destructuring_assignment<T: Visitor>(
+    mut f: Flattener, mut t: T, mut c: EmitContext, n: Node, needs_value: bool,
+) -> Node {
+    let n = n
+    let location = c.loc(n)
+    let value = NIL
+    if c.a.is_destructuring_assignment(n) {
+        value = c.a.right(n)
+        while c.a.is_empty_array_literal(c.a.left(n)) || c.a.is_empty_object_literal(c.a.left(n)) {
+            if !c.a.is_destructuring_assignment(value) { return visit_node(mut t, mut c, .Visit, value) }
+            n = value
+            location = c.loc(n)
+            value = c.a.right(n)
+        }
+    }
+    if value.some() {
+        value = visit_node(mut t, mut c, .Visit, value)
+        if c.a.is_identifier(value) && c.a.binding_or_assignment_element_assigns_to_name(n, c.a.text(value))
+            || c.a.binding_or_assignment_element_contains_non_literal_computed_name(n) {
+            // If the right-hand side is assigned to by the pattern, its value has to be kept.
+            value = f.ensure_identifier(mut t, mut c, value, false, location)
+        } else if needs_value {
+            value = f.ensure_identifier(mut t, mut c, value, true, location)
+        } else if c.a.node_is_synthesized(n) {
+            // The assignment was made from a declaration without a position, so the value gives the position.
+            location = c.loc(value)
+        }
+    }
+    f.flatten_element(mut t, mut c, n, value, location, c.a.is_destructuring_assignment(n))
+    if value.some() && needs_value {
+        if f.expressions.is_empty() { return value }
+        f.expressions.push(value)
+    }
+    let out = c.inline_expressions(f.expressions)
+    if out.some() { out } else { c.a.new_omitted_expression() }
+}
+
+priv fn Flattener.flatten_destructuring_binding<T: Visitor>(mut f: Flattener, mut t: T, mut c: EmitContext, n: Node, rval: Node) -> Node {
+    let n = n
+    if c.a.is_variable_declaration(n) {
+        let initializer = c.a.get_initializer_of_binding_or_assignment_element(n)
+        if initializer.some()
+            && (c.a.is_identifier(initializer) && c.a.binding_or_assignment_element_assigns_to_name(n, c.a.text(initializer))
+                || c.a.binding_or_assignment_element_contains_non_literal_computed_name(n)) {
+            // If the right-hand side is assigned to by the pattern, its value has to be kept.
+            let visited = visit_node(mut t, mut c, .Visit, initializer)
+            initializer = f.ensure_identifier(mut t, mut c, visited, false, c.loc(initializer))
+            n = c.update(n, c.a.new_variable_declaration(c.a.name(n), NIL, NIL, initializer))
+        }
+    }
+    f.flatten_element(mut t, mut c, n, rval, c.loc(n), f.options.skip_initializer)
+    if !f.expressions.is_empty() {
+        let temp = c.new_temp_variable()
+        if f.options.hoist_temp_variables {
+            let value = c.inline_expressions(f.expressions)
+            f.expressions.clear()
+            f.emit_binding_or_assignment(mut t, mut c, temp, value, TextRange { pos: 0, end: 0 }, NIL)
+        } else {
+            c.add_variable_declaration(temp)
+            let last = f.declarations.len() - 1
+            f.declarations[last].pending_expressions.push(c.new_assignment_expression(temp, f.declarations[last].value))
+            push_nodes(mut f.declarations[last].pending_expressions, f.expressions)
+            f.declarations[last].value = temp
+        }
+    }
+    let out: Vec<Node> = []
+    for d in f.declarations {
+        let value = d.value
+        if !d.pending_expressions.is_empty() {
+            let all = d.pending_expressions.clone()
+            all.push(value)
+            value = c.inline_expressions(all)
+        }
+        let declaration = c.a.new_variable_declaration(d.name, NIL, NIL, value)
+        c.set_loc(declaration, d.location)
+        if d.original.some() { c.set_original(declaration, d.original) }
+        out.push(declaration)
+    }
+    if out.is_empty() { NIL } else { c.single_or_many(out) }
+}
+
+// ---- Elements and patterns
+
+priv fn Flattener.flatten_element<T: Visitor>(
+    mut f: Flattener, mut t: T, mut c: EmitContext, element: Node, value: Node, location: TextRange, skip_initializer: bool,
+) {
+    let target = c.a.get_target_of_binding_or_assignment_element(element)
+    if target.nil() { return }
+    let value = value
+    if !skip_initializer {
+        let initializer = visit_node(mut t, mut c, .Visit, c.a.get_initializer_of_binding_or_assignment_element(element))
+        if initializer.some() {
+            if value.some() {
+                // Combine value and initializer
+                value = f.create_default_value_check(mut t, mut c, value, initializer, location)
+                // If `value` is not a simple expression, the pattern below would evaluate it more than once.
+                if !c.a.is_simple_copiable_expression(initializer) && (c.a.is_binding_pattern(target) || c.a.is_assignment_pattern(target)) {
+                    value = f.ensure_identifier(mut t, mut c, value, true, location)
+                }
+            } else {
+                value = initializer
+            }
+        } else if value.nil() {
+            // Use 'void 0' in absence of value and initializer
+            value = c.new_void_zero_expression()
+        }
+    }
+    match c.a.kind(target) {
+        .ObjectBindingPattern | .ObjectLiteralExpression => f.flatten_object_pattern(mut t, mut c, element, target, value, location),
+        .ArrayBindingPattern | .ArrayLiteralExpression => f.flatten_array_pattern(mut t, mut c, element, target, value, location),
+        _ => f.emit_binding_or_assignment(mut t, mut c, target, value, location, element),
+    }
+}
+
+/// Emits what was collected of the pattern so far as a smaller pattern.
+priv fn Flattener.emit_kept_elements<T: Visitor>(
+    mut f: Flattener, mut t: T, mut c: EmitContext, mut kept: Vec<Node>, is_array: bool, value: Node, location: TextRange, pattern: Node,
+) {
+    if kept.is_empty() { return }
+    let smaller = f.create_pattern(mut c, kept, is_array)
+    kept.clear()
+    f.emit_binding_or_assignment(mut t, mut c, smaller, value, location, pattern)
+}
+
+priv fn Flattener.flatten_object_pattern<T: Visitor>(
+    mut f: Flattener, mut t: T, mut c: EmitContext, parent: Node, pattern: Node, value: Node, location: TextRange,
+) {
+    let value = value
+    let elements = c.a.nodes(c.a.get_elements_of_binding_or_assignment_pattern(pattern))
+    let count = elements.len()
+    if count != 1 {
+        // For anything other than a single-element pattern, a temporary holds the value, so that it isn't evaluated more than
+        // once. An empty pattern needs one because it still evaluates the value.
+        value = f.ensure_identifier(mut t, mut c, value, !c.a.is_declaration_binding_element(parent) || count != 0, location)
+    }
+    let kept: Vec<Node> = []
+    let computed_temp_variables: Vec<Node> = []
+    let rest = SubtreeContainsRestOrSpread | SubtreeContainsObjectRestOrSpread
+    for i in 0..count {
+        let element = elements[i]
+        if c.a.get_rest_indicator_of_binding_or_assignment_element(element).nil() {
+            let property_name = c.a.try_get_property_name_of_binding_or_assignment_element(element)
+            let target = c.a.get_target_of_binding_or_assignment_element(element)
+            if f.options.level == .ObjectRest && c.subtree_facts(element) & rest == 0 && c.subtree_facts(target) & rest == 0
+                && !c.a.is_computed_property_name(property_name) {
+                kept.push(visit_node(mut t, mut c, .Visit, element))
+                continue
+            }
+            f.emit_kept_elements(mut t, mut c, mut kept, false, value, location, pattern)
+            let rhs = f.create_destructuring_property_access(mut t, mut c, value, property_name)
+            if c.a.is_computed_property_name(property_name) { computed_temp_variables.push(c.a.argument_expression(rhs)) }
+            f.flatten_element(mut t, mut c, element, rhs, c.loc(element), false)
+        } else if i + 1 == count {
+            f.emit_kept_elements(mut t, mut c, mut kept, false, value, location, pattern)
+            let rhs = c.new_rest_helper(value, elements, computed_temp_variables, c.loc(pattern))
+            f.flatten_element(mut t, mut c, element, rhs, c.loc(element), false)
+        }
+    }
+    f.emit_kept_elements(mut t, mut c, mut kept, false, value, location, pattern)
+}
+
+priv fn Flattener.flatten_array_pattern<T: Visitor>(
+    mut f: Flattener, mut t: T, mut c: EmitContext, parent: Node, pattern: Node, value: Node, location: TextRange,
+) {
+    let value = value
+    let elements = c.a.nodes(c.a.get_elements_of_binding_or_assignment_pattern(pattern))
+    let count = elements.len()
+    let all_omitted = true
+    for e in elements { if !c.a.is_omitted_expression(e) { all_omitted = false } }
+    if count != 1 && (f.options.level == .All || count == 0) || all_omitted {
+        value = f.ensure_identifier(mut t, mut c, value, !c.a.is_declaration_binding_element(parent) || count != 0, location)
+    }
+    let kept: Vec<Node> = []
+    // The elements with an object rest inside, each with the variable that holds its value.
+    let rest_containing: Vec<(Node, Node)> = []
+    for i in 0..count {
+        let element = elements[i]
+        if f.options.level == .ObjectRest {
+            // An array pattern reads an iterator, which can't be done in pieces. So elements that have to be taken apart go
+            // into temporaries, and so does everything after them that has side effects, to keep the order.
+            if c.subtree_facts(element) & SubtreeContainsObjectRestOrSpread != 0
+                || f.has_transformed_prior_element && !c.a.is_simple_binding_or_assignment_element(element) {
+                f.has_transformed_prior_element = true
+                let temp = c.new_temp_variable()
+                if f.options.hoist_temp_variables { c.add_variable_declaration(temp) }
+                rest_containing.push((temp, element))
+                kept.push(if f.declares { c.a.new_binding_element(NIL, NIL, temp, NIL) } else { temp })
+            } else {
+                kept.push(element)
+            }
+        } else if c.a.is_omitted_expression(element) {
+            continue
+        } else if c.a.get_rest_indicator_of_binding_or_assignment_element(element).nil() {
+            let rhs = c.a.new_element_access_expression(value, NIL, c.new_numeric_literal("$i"), NodeFlagsNone)
+            f.flatten_element(mut t, mut c, element, rhs, c.loc(element), false)
+        } else if i + 1 == count {
+            let rhs = c.new_array_slice_call(value, i)
+            f.flatten_element(mut t, mut c, element, rhs, c.loc(element), false)
+        }
+    }
+    f.emit_kept_elements(mut t, mut c, mut kept, true, value, location, pattern)
+    for (temp, element) in rest_containing { f.flatten_element(mut t, mut c, element, temp, c.loc(element), false) }
+}
+
+// ---- Questions about patterns
+
+/// Whether the pattern or declaration assigns to a variable of this name.
+pub fn Ast.binding_or_assignment_element_assigns_to_name(a: Ast, element: Node, name: Atom) -> bool {
+    let target = a.get_target_of_binding_or_assignment_element(element)
+    if target.nil() { return false }
+    if !a.is_binding_pattern(target) && !a.is_assignment_pattern(target) { return a.is_identifier(target) && a.text(target) == name }
+    let l = a.get_elements_of_binding_or_assignment_pattern(target)
+    for i in 0..a.len(l) { if a.binding_or_assignment_element_assigns_to_name(a.at(l, i), name) { return true } }
+    false
+}
+
+/// Whether a property name in it runs code.
+pub fn Ast.binding_or_assignment_element_contains_non_literal_computed_name(a: Ast, element: Node) -> bool {
+    let property_name = a.try_get_property_name_of_binding_or_assignment_element(element)
+    if property_name.some() && a.is_computed_property_name(property_name) && !a.is_literal_expression(a.expression(property_name)) {
+        return true
+    }
+    let target = a.get_target_of_binding_or_assignment_element(element)
+    if target.nil() || !a.is_binding_pattern(target) && !a.is_assignment_pattern(target) { return false }
+    let l = a.get_elements_of_binding_or_assignment_pattern(target)
+    for i in 0..a.len(l) { if a.binding_or_assignment_element_contains_non_literal_computed_name(a.at(l, i)) { return true } }
+    false
+}
+
+/// `1` in `a = 1`, `{ b: a = 1 }` and `{ a = 1 }`.
+pub fn Ast.get_initializer_of_binding_or_assignment_element(a: Ast, element: Node) -> Node {
+    if element.nil() { return NIL }
+    if a.is_declaration_binding_element(element) { return a.initializer(element) }
+    if a.is_property_assignment(element) {
+        let initializer = a.initializer(element)
+        return if a.is_assignment_expression(initializer, true) { a.right(initializer) } else { NIL }
+    }
+    if a.is_shorthand_property_assignment(element) { return a.object_assignment_initializer(element) }
+    if a.is_assignment_expression(element, true) { return a.right(element) }
+    if a.is_spread_element(element) { return a.get_initializer_of_binding_or_assignment_element(a.expression(element)) }
+    NIL
+}
+
+/// Whether taking the element apart has no side effects that could be noticed.
+pub fn Ast.is_simple_binding_or_assignment_element(a: Ast, element: Node) -> bool {
+    let target = a.get_target_of_binding_or_assignment_element(element)
+    if target.nil() || a.is_omitted_expression(target) { return true }
+    let property_name = a.try_get_property_name_of_binding_or_assignment_element(element)
+    if property_name.some() && !a.is_property_name_literal(property_name) { return false }
+    let initializer = a.get_initializer_of_binding_or_assignment_element(element)
+    if initializer.some() && !a.is_simple_inlineable_expression(initializer) { return false }
+    if !a.is_binding_pattern(target) && !a.is_assignment_pattern(target) { return a.is_identifier(target) }
+    let l = a.get_elements_of_binding_or_assignment_pattern(target)
+    for i in 0..a.len(l) { if !a.is_simple_binding_or_assignment_element(a.at(l, i)) { return false } }
+    true
+}

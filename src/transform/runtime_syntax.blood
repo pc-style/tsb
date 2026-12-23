@@ -1,0 +1,592 @@
+namespace ts
+
+/// Turns the TypeScript syntax that runs code into JavaScript: enums, namespaces, parameter properties and
+/// `import x = a.b` (tstransforms/runtimesyntax.go).
+pub struct RuntimeSyntaxTransformer {
+    parent: Node = NIL
+    current: Node = NIL
+    /// The innermost `.SourceFile`, `.Block`, `.ModuleBlock` or `.CaseBlock`.
+    scope: Node = NIL
+    /// The first declaration of each name in that scope. A later one with the same name gets no `var` of its own.
+    first_declarations: Map<Atom, Node> = Map.new()
+    /// The enum and the namespace being emitted.
+    enum_: Node = NIL
+    namespace_: Node = NIL
+}
+
+impl Visitor for RuntimeSyntaxTransformer {
+    fn visit_as(mut tx: Self, mut c: EmitContext, how: VisitorKind, n: Node) -> Node {
+        let grandparent = tx.push_node(n)
+        let out = NIL
+        if c.a.kind(n) is .SourceFile | .CaseBlock | .ModuleBlock | .Block {
+            let (scope, first_declarations) = tx.push_scope(n)
+            out = tx.visit_if_needed(mut c, n)
+            tx.pop_scope(scope, move first_declarations)
+        } else {
+            if c.a.kind(n) is .FunctionDeclaration | .ClassDeclaration | .VariableStatement { tx.record_declaration_in_scope(c, n) }
+            out = tx.visit_if_needed(mut c, n)
+        }
+        tx.pop_node(grandparent)
+        out
+    }
+
+    /// Exports a variable from the namespace.
+    fn create_assignment(mut tx: Self, mut c: EmitContext, name: Node, value: Node, location: TextRange) -> Node {
+        let member = tx.get_namespace_qualified_property(mut c, name)
+        let expression = c.new_assignment_expression(member, value)
+        c.set_loc(expression, location)
+        expression
+    }
+}
+
+// ---- Where the visitor is
+
+priv fn RuntimeSyntaxTransformer.push_node(mut tx: RuntimeSyntaxTransformer, n: Node) -> Node {
+    let grandparent = tx.parent
+    tx.parent = tx.current
+    tx.current = n
+    grandparent
+}
+
+priv fn RuntimeSyntaxTransformer.pop_node(mut tx: RuntimeSyntaxTransformer, grandparent: Node) {
+    tx.current = tx.parent
+    tx.parent = grandparent
+}
+
+priv fn RuntimeSyntaxTransformer.push_scope(mut tx: RuntimeSyntaxTransformer, n: Node) -> (Node, Map<Atom, Node>) {
+    let scope = tx.scope
+    tx.scope = n
+    (scope, std.mem.take(mut tx.first_declarations))
+}
+
+priv fn RuntimeSyntaxTransformer.pop_scope(mut tx: RuntimeSyntaxTransformer, scope: Node, move first_declarations: Map<Atom, Node>) {
+    tx.scope = scope
+    tx.first_declarations = first_declarations
+}
+
+/// Notes the names that `n` declares in the current scope, where they aren't declared yet.
+priv fn RuntimeSyntaxTransformer.record_declaration_in_scope(mut tx: RuntimeSyntaxTransformer, c: EmitContext, n: Node) {
+    match c.a.kind(n) {
+        .VariableStatement => {
+            for d in c.a.nodes(c.a.declarations(c.a.declaration_list(n))) { tx.record_declaration_in_scope(c, d) }
+            return
+        }
+        .ArrayBindingPattern | .ObjectBindingPattern => {
+            for e in c.a.nodes(c.a.elements(n)) { tx.record_declaration_in_scope(c, e) }
+            return
+        }
+        _ => {}
+    }
+    let name = c.a.name(n)
+    if name.nil() { return }
+    if c.a.is_binding_pattern(name) {
+        tx.record_declaration_in_scope(c, name)
+    } else if c.a.is_identifier(name) {
+        let text = c.a.text(name)
+        if !tx.first_declarations.contains(text) { tx.first_declarations.insert(text, n) }
+    }
+}
+
+priv fn RuntimeSyntaxTransformer.is_first_declaration_in_scope(tx: RuntimeSyntaxTransformer, c: EmitContext, n: Node) -> bool {
+    let name = c.a.name(n)
+    name.some() && c.a.is_identifier(name) && (tx.first_declarations.get_cloned(c.a.text(name)) ?? NIL) == n
+}
+
+/// Whether statements of the namespace itself are being visited, not those of a block inside it.
+priv fn RuntimeSyntaxTransformer.is_directly_in_namespace(tx: RuntimeSyntaxTransformer, c: EmitContext) -> bool {
+    tx.namespace_.some() && !(c.a.kind(tx.scope) is .Block)
+}
+
+priv fn RuntimeSyntaxTransformer.is_export_of_namespace(tx: RuntimeSyntaxTransformer, c: EmitContext, n: Node) -> bool {
+    tx.is_directly_in_namespace(c) && c.a.modifier_flags(n) & ModifierFlagsExport != 0
+}
+
+// ---- The visitor
+
+priv fn RuntimeSyntaxTransformer.visit_if_needed(mut tx: RuntimeSyntaxTransformer, mut c: EmitContext, n: Node) -> Node {
+    let facts = c.subtree_facts(n)
+    // Inside an enum or a namespace, any identifier may refer to a member of it.
+    let has_members = (tx.namespace_.some() || tx.enum_.some()) && facts & SubtreeContainsIdentifier != 0
+    if facts & SubtreeContainsTypeScript == 0 && !has_members { return n }
+    match c.a.kind(n) {
+        // Parameter property modifiers. The other modifiers were erased before.
+        .PublicKeyword | .PrivateKeyword | .ProtectedKeyword | .ReadonlyKeyword | .OverrideKeyword => NIL,
+        .EnumDeclaration => tx.visit_enum_or_module_declaration(mut c, n),
+        .ModuleDeclaration => tx.visit_enum_or_module_declaration(mut c, n),
+        .ClassDeclaration => tx.visit_class_declaration(mut c, n),
+        .ClassExpression => tx.visit_class_expression(mut c, n),
+        .Constructor => {
+            let modifiers = visit_modifiers(mut tx, mut c, .Visit, c.a.modifiers(n))
+            let parameters = visit_parameters(mut tx, mut c, .Visit, c.a.parameters(n))
+            let body = tx.visit_constructor_body(mut c, c.a.body(n), n)
+            c.update(n, c.a.new_constructor_declaration(modifiers, NIL_LIST, parameters, NIL, NIL, body))
+        }
+        .FunctionDeclaration => tx.visit_function_declaration(mut c, n),
+        .VariableStatement => tx.visit_variable_statement(mut c, n),
+        .ExportDeclaration | .ImportDeclaration | .ImportClause => {
+            // ES imports and exports are illegal inside a namespace.
+            if tx.is_directly_in_namespace(c) { return NIL }
+            visit_each_child(mut tx, mut c, .Visit, n)
+        }
+        .ImportEqualsDeclaration => {
+            let is_external = c.a.kind(c.a.module_reference(n)) is .ExternalModuleReference
+            if tx.namespace_.some() && is_external == tx.is_directly_in_namespace(c) { return NIL }
+            tx.visit_import_equals_declaration(mut c, n)
+        }
+        .Identifier => if c.a.is_identifier_reference(n, tx.parent) { tx.visit_expression_identifier(mut c, n) } else { n },
+        .ShorthandPropertyAssignment => tx.visit_shorthand_property_assignment(mut c, n),
+        _ => visit_each_child(mut tx, mut c, .Visit, n),
+    }
+}
+
+// ---- Names
+
+/// `"foo"` for the enum member `foo`.
+priv fn RuntimeSyntaxTransformer.get_expression_for_property_name(mut tx: RuntimeSyntaxTransformer, mut c: EmitContext, member: Node) -> Node {
+    let name = c.a.name(member)
+    match c.a.kind(name) {
+        .PrivateIdentifier => c.new_identifier(""),
+        .ComputedPropertyName => visit_node(mut tx, mut c, .Visit, c.a.expression(name)),
+        .Identifier | .StringLiteral => c.a.new_string_literal(c.a.text(name), TokenFlagsNone),
+        .NumericLiteral => c.a.new_numeric_literal(c.a.text(name), TokenFlagsNone),
+        _ => name,
+    }
+}
+
+/// `ns.name`, where `ns` is the parameter that stands for the current namespace.
+priv fn RuntimeSyntaxTransformer.get_namespace_qualified_property(tx: RuntimeSyntaxTransformer, mut c: EmitContext, name: Node) -> Node {
+    c.get_namespace_member_name(c.new_generated_name_for_node(tx.namespace_), name, NameOptions { allow_source_maps: true })
+}
+
+/// How the scope around the declaration refers to it: `ns.name` when the namespace exports it, else `name`.
+priv fn RuntimeSyntaxTransformer.get_export_qualified_reference_to_declaration(tx: RuntimeSyntaxTransformer, mut c: EmitContext, n: Node) -> Node {
+    if tx.is_export_of_namespace(c, n) {
+        return c.get_external_module_or_namespace_export_name(c.new_generated_name_for_node(tx.namespace_), n, false, true)
+    }
+    c.get_declaration_name_ex(n, NameOptions { allow_source_maps: true })
+}
+
+/// `ns.x` for an identifier `x` that refers to an export of a namespace or a member of an enum around it.
+priv fn RuntimeSyntaxTransformer.visit_expression_identifier(tx: RuntimeSyntaxTransformer, mut c: EmitContext, n: Node) -> Node {
+    if tx.enum_.nil() && tx.namespace_.nil() || c.is_generated_identifier(n) || c.is_local_name(n) { return n }
+    let original = c.parse_node(n)
+    let container = c.check.get_referenced_export_container(original, false)
+    if !c.a.is_module_or_enum_declaration(container) { return n }
+    let member = c.clone_node(n)
+    c.set_emit_flags(member, EFNoComments | EFNoSourceMap)
+    let expression = c.get_namespace_member_name(c.new_generated_name_for_node(container), member, NameOptions { allow_source_maps: true })
+    c.assign_comment_and_source_map_ranges(expression, n)
+    expression
+}
+
+priv fn RuntimeSyntaxTransformer.visit_shorthand_property_assignment(mut tx: RuntimeSyntaxTransformer, mut c: EmitContext, n: Node) -> Node {
+    let name = c.a.name(n)
+    let expression = tx.visit_expression_identifier(mut c, name)
+    let initializer = visit_node(mut tx, mut c, .Visit, c.a.object_assignment_initializer(n))
+    let equals_token = c.a.equals_token(n)
+    if expression == name {
+        return c.update(n, c.a.new_shorthand_property_assignment(NIL_LIST, name, NIL, NIL, equals_token, initializer))
+    }
+    if initializer.some() {
+        if equals_token.nil() { equals_token = c.a.new_token(.EqualsToken) }
+        expression = c.a.new_binary_expression(NIL_LIST, expression, NIL, equals_token, initializer)
+    }
+    let updated = c.a.new_property_assignment(NIL_LIST, name, NIL, NIL, expression)
+    c.set_loc(updated, c.loc(n))
+    c.set_original(updated, n)
+    c.assign_comment_and_source_map_ranges(updated, n)
+    updated
+}
+
+// ---- Enums and namespaces
+
+/// Adds `var name;` to the statements, unless the scope declares the name already.
+priv fn RuntimeSyntaxTransformer.add_var_for_declaration(
+    mut tx: RuntimeSyntaxTransformer, mut c: EmitContext, mut statements: Vec<Node>, n: Node,
+) -> bool {
+    tx.record_declaration_in_scope(c, n)
+    if !tx.is_first_declaration_in_scope(c, n) { return false }
+    let declaration = c.a.new_variable_declaration(c.get_local_name_ex(n, NameOptions { allow_source_maps: true }), NIL, NIL, NIL)
+    let flags = if c.a.is_source_file(tx.scope) { NodeFlagsNone } else { NodeFlagsLet }
+    let declarations = c.a.new_variable_declaration_list(c.new_node_list([declaration]), flags)
+    let allowed = ~(ModifierFlagsTypeScriptModifier | ModifierFlagsDecorator)
+    if tx.namespace_.some() { allowed = allowed & ~ModifierFlagsExport }
+    let statement = c.a.new_variable_statement(c.extract_modifiers(c.a.modifiers(n), allowed), declarations)
+    c.set_original(declaration, n)
+    c.set_original(statement, n)
+    // Adjust the source map emit to match the old emitter.
+    c.set_source_map_range(if c.a.is_enum_declaration(n) { declarations } else { statement }, c.loc(n))
+    // Leading comments go to the variable, and trailing ones after the function:
+    //
+    //     /** Leading comment*/
+    //     var E;
+    //     (function (E) {
+    //         E[E["A"] = 0] = "A";
+    //     })(E || (E = {})); // trailing comment
+    c.set_comment_range(statement, c.loc(n))
+    c.add_emit_flags(statement, EFNoTrailingComments)
+    statements.push(statement)
+    true
+}
+
+priv fn RuntimeSyntaxTransformer.visit_enum_or_module_declaration(mut tx: RuntimeSyntaxTransformer, mut c: EmitContext, n: Node) -> Node {
+    let is_enum = c.a.is_enum_declaration(n)
+    let preserve_const_enums = c.p.options.should_preserve_const_enums()
+    if is_enum {
+        if c.a.is_enum_const(n) && !preserve_const_enums { return c.new_not_emitted_statement(n) }
+    } else {
+        // A namespace that isn't in the program is taken to be instantiated.
+        let original = c.parse_node(n)
+        if original.some() && !c.a.is_instantiated_module(original, preserve_const_enums) { return c.new_not_emitted_statement(n) }
+    }
+    //  var name;
+    let statements: Vec<Node> = []
+    let flags = EFNone
+    // The variable takes the leading comments, except in a System module, which hoists it.
+    if tx.add_var_for_declaration(mut c, mut statements, n)
+        && (c.p.options.get_emit_module_kind() != .System || !c.a.is_source_file(tx.scope)) { flags = EFNoLeadingComments }
+
+    //  name || (name = {})
+    //  ns.name || (ns.name = {})
+    let left = tx.get_export_qualified_reference_to_declaration(mut c, n)
+    let target = tx.get_export_qualified_reference_to_declaration(mut c, n)
+    let empty = c.a.new_object_literal_expression(c.new_node_list([]), false)
+    let argument = c.new_logical_or_expression(left, c.new_assignment_expression(target, empty))
+    if tx.is_export_of_namespace(c, n) {
+        //  name = ns.name || (ns.name = {})
+        argument = c.new_assignment_expression(c.get_local_name_ex(n, NameOptions { allow_source_maps: true }), argument)
+    }
+
+    //  (function (name) { ... })(argument)
+    let parameter_name = c.new_generated_name_for_node(n)
+    c.set_source_map_range(parameter_name, c.loc(c.a.name(n)))
+    let parameter = c.a.new_parameter_declaration(NIL_LIST, NIL, parameter_name, NIL, NIL, NIL)
+    let body = if is_enum { tx.transform_enum_body(mut c, n) } else { tx.transform_module_body(mut c, n) }
+    let function = c.a.new_function_expression(NIL_LIST, NIL, NIL, NIL_LIST, c.new_node_list([parameter]), NIL, NIL, body)
+    let call = c.new_call(c.a.new_parenthesized_expression(function), [argument])
+    let statement = c.a.new_expression_statement(call)
+    c.set_original(statement, n)
+    c.assign_comment_and_source_map_ranges(statement, n)
+    c.add_emit_flags(statement, flags)
+    statements.push(statement)
+    c.new_syntax_list(statements)
+}
+
+priv fn RuntimeSyntaxTransformer.transform_enum_body(mut tx: RuntimeSyntaxTransformer, mut c: EmitContext, n: Node) -> Node {
+    let outer = tx.enum_
+    tx.enum_ = n
+    // Visiting the enum first puts `E.` in front of references to its members.
+    let visited = visit_each_child(mut tx, mut c, .Visit, n)
+    let statements: Vec<Node> = []
+    for member in c.a.nodes(c.a.members(visited)) { statements.push(tx.transform_enum_member(mut c, visited, member)) }
+    let list = c.new_node_list_like(statements, c.a.members(n))
+    tx.enum_ = outer
+    c.a.new_block(list, true)
+}
+
+/// `E[E["A"] = 0] = "A";` or, for a string, `E["A"] = "text";`. The members of the enum have been visited.
+priv fn RuntimeSyntaxTransformer.transform_enum_member(mut tx: RuntimeSyntaxTransformer, mut c: EmitContext, n: Node, member: Node) -> Node {
+    let grandparent = tx.push_node(member)
+    let original = c.parse_node(member)
+    let result = if original.some() { c.check.get_enum_member_value(original) } else { EvalResult.default() }
+    let value = c.new_constant_expression(result.value)
+    if value.nil() { value = c.a.initializer(member) }
+    if value.nil() { value = c.new_void_zero_expression() }
+
+    //  E["A"] = value
+    let key = tx.get_expression_for_property_name(mut c, member)
+    let property = c.a.new_element_access_expression(c.new_generated_name_for_node(n), NIL, key, NodeFlagsNone)
+    c.assign_comment_and_source_map_ranges(property, key)
+    c.add_emit_flags(property, EFNoComments | EFNoNestedComments | EFNoSourceMap | EFNoNestedSourceMaps)
+    let expression = c.new_assignment_expression(property, value)
+
+    let has_reverse_mapping = match result.value { .Num(_) => true, .Str(_) => false, _ => !result.is_syntactically_string }
+    if has_reverse_mapping {
+        //  E[E["A"] = value] = "A"
+        let mapping = c.a.new_element_access_expression(c.new_generated_name_for_node(n), NIL, expression, NodeFlagsNone)
+        expression = c.new_assignment_expression(mapping, tx.get_expression_for_property_name(mut c, member))
+    }
+    let statement = c.a.new_expression_statement(expression)
+    c.assign_comment_and_source_map_ranges(expression, member)
+    c.assign_comment_and_source_map_ranges(statement, member)
+    tx.pop_node(grandparent)
+    statement
+}
+
+/// A string or number the checker computed, as an expression; nil for any other value.
+pub fn EmitContext.new_constant_expression(mut c: EmitContext, value: Value) -> Node {
+    match value {
+        .Str(text) => {
+            let text = c.check.a.str(text).to_owned()
+            c.new_string_literal(text)
+        }
+        .Num(_) => {
+            let x = value.as_number()
+            if x.is_nan() { return c.new_identifier("NaN") }
+            let magnitude = x.abs()
+            let out = if magnitude == std.f64.INFINITY { c.new_identifier("Infinity") } else { c.new_numeric_literal(number_to_string(magnitude)) }
+            if x < 0.0 { c.a.new_prefix_unary_expression(.MinusToken, out) } else { out }
+        }
+        _ => NIL,
+    }
+}
+
+priv fn RuntimeSyntaxTransformer.transform_module_body(mut tx: RuntimeSyntaxTransformer, mut c: EmitContext, n: Node) -> Node {
+    let outer = tx.namespace_
+    tx.namespace_ = n
+    let outer_scope = tx.scope
+    let (scope, first_declarations) = tx.push_scope(outer_scope)
+    c.start_variable_environment()
+    let statements: Vec<Node> = []
+    let statements_location = NO_RANGE
+    let block_location = NO_RANGE
+    let has_block = c.a.is_module_block(c.a.body(n))
+    if has_block {
+        // Visiting the namespace first puts `ns.` in front of references to its exports.
+        let visited = visit_each_child(mut tx, mut c, .Visit, n)
+        let body = c.a.body(visited)
+        statements = c.a.nodes(c.a.statements(body))
+        statements_location = c.list_loc(c.a.statements(body))
+        block_location = c.loc(body)
+    } else if c.a.body(n).some() {
+        statements = visit_slice(mut tx, mut c, .Visit, [c.a.body(n)])
+        let innermost = c.a.get_innermost_module_declaration_from_dotted_module(n)
+        statements_location = c.list_loc(c.a.statements(c.a.body(innermost))).with_pos(-1)
+    }
+    tx.namespace_ = outer
+    tx.pop_scope(scope, move first_declarations)
+    let list = c.new_node_list(c.end_and_merge_variable_environment(statements))
+    c.set_list_loc(list, statements_location)
+    let block = c.a.new_block(list, true)
+    c.set_loc(block, block_location)
+    //  namespace hello.hi {
+    //       function foo() {}
+    //       // TODO, blah
+    //  }
+    //
+    // becomes
+    //
+    //  var hello;
+    //  (function (hello) {
+    //      var hi;
+    //      (function (hi) {
+    //          function foo() { }
+    //          // TODO, blah
+    //      })(hi = hello.hi || (hello.hi = {}));
+    //  })(hello || (hello = {}));
+    //
+    // so only the innermost namespace, which has the block, may print the comments.
+    if !has_block { c.add_emit_flags(block, EFNoComments) }
+    block
+}
+
+/// `import x = a.b` as `var x = a.b`, or `ns.x = a.b` when the namespace exports it.
+priv fn RuntimeSyntaxTransformer.visit_import_equals_declaration(mut tx: RuntimeSyntaxTransformer, mut c: EmitContext, n: Node) -> Node {
+    if c.a.kind(c.a.module_reference(n)) is .ExternalModuleReference { return visit_each_child(mut tx, mut c, .Visit, n) }
+    let reference = c.create_expression_from_entity_name(c.a.module_reference(n))
+    reference = if c.a.is_identifier(reference) { tx.visit_expression_identifier(mut c, reference) }
+        else { visit_node(mut tx, mut c, .Visit, reference) }
+    c.set_emit_flags(reference, EFNoComments | EFNoNestedComments)
+    if tx.is_export_of_namespace(c, n) {
+        let member = tx.get_namespace_qualified_property(mut c, c.a.name(n))
+        let assignment = c.new_assignment_expression(member, reference)
+        c.set_original(assignment, n)
+        c.set_source_map_range(assignment, c.loc(n))
+        let statement = c.a.new_expression_statement(assignment)
+        c.set_original(statement, n)
+        c.set_source_map_range(statement, c.loc(n))
+        c.set_loc(statement, c.loc(n))
+        return statement
+    }
+    let declaration = c.a.new_variable_declaration(c.a.name(n), NIL, NIL, reference)
+    c.set_original(declaration, n)
+    let declarations = c.a.new_variable_declaration_list(c.new_node_list([declaration]), NodeFlagsNone)
+    let statement = c.a.new_variable_statement(c.extract_modifiers(c.a.modifiers(n), ModifierFlagsExport), declarations)
+    c.set_original(statement, n)
+    c.assign_comment_and_source_map_ranges(statement, n)
+    statement
+}
+
+// ---- Exported variables, functions and classes of a namespace
+
+/// `export var x = 1, { y } = z` becomes `ns.x = 1, ns.y = z.y`.
+priv fn RuntimeSyntaxTransformer.visit_variable_statement(mut tx: RuntimeSyntaxTransformer, mut c: EmitContext, n: Node) -> Node {
+    if !tx.is_export_of_namespace(c, n) { return visit_each_child(mut tx, mut c, .Visit, n) }
+    let expressions: Vec<Node> = []
+    for declaration in c.a.nodes(c.a.declarations(c.a.declaration_list(n))) {
+        if c.a.initializer(declaration).nil() { continue }
+        if c.a.is_binding_pattern(c.a.name(declaration)) {
+            let visited = visit_node(mut tx, mut c, .Visit, declaration)
+            let options = FlattenOptions { custom_assignments: true }
+            expressions.push(flatten_destructuring_assignment(mut tx, mut c, visited, false, options))
+        } else {
+            expressions.push(c.convert_variable_declaration_to_assignment_expression(declaration))
+        }
+    }
+    if expressions.is_empty() { return NIL }
+    let statement = c.a.new_expression_statement(c.inline_expressions(expressions))
+    c.set_original(statement, n)
+    c.assign_comment_and_source_map_ranges(statement, n)
+    // Visit again, with the names now where they are references.
+    let current = tx.current
+    tx.current = statement
+    statement = visit_each_child(mut tx, mut c, .Visit, statement)
+    tx.current = current
+    statement
+}
+
+/// `ns.f = f;` after the declaration of an exported function or class.
+priv fn RuntimeSyntaxTransformer.create_export_statement_for_declaration(tx: RuntimeSyntaxTransformer, mut c: EmitContext, n: Node) -> Node {
+    let export_name = c.get_external_module_or_namespace_export_name(c.new_generated_name_for_node(tx.namespace_), n, false, true)
+    let expression = c.new_assignment_expression(export_name, c.get_local_name(n))
+    let name = c.a.name(n)
+    c.set_source_map_range(expression, if name.some() { c.loc(n).with_pos(c.pos(name)) } else { c.loc(n) })
+    let statement = c.a.new_expression_statement(expression)
+    c.set_source_map_range(statement, c.loc(n).with_pos(-1))
+    statement
+}
+
+priv fn RuntimeSyntaxTransformer.visit_function_declaration(mut tx: RuntimeSyntaxTransformer, mut c: EmitContext, n: Node) -> Node {
+    if !tx.is_export_of_namespace(c, n) { return visit_each_child(mut tx, mut c, .Visit, n) }
+    let modifiers = c.extract_modifiers(c.a.modifiers(n), ~ModifierFlagsExport)
+    modifiers = visit_modifiers(mut tx, mut c, .Visit, modifiers)
+    let name = visit_node(mut tx, mut c, .Visit, c.a.name(n))
+    let parameters = visit_nodes(mut tx, mut c, .Visit, c.a.parameters(n))
+    let body = visit_node(mut tx, mut c, .Visit, c.a.body(n))
+    let updated = c.update(n, c.a.new_function_declaration(modifiers, c.a.asterisk_token(n), name, NIL_LIST, parameters, NIL, NIL, body))
+    c.new_syntax_list([updated, tx.create_export_statement_for_declaration(mut c, n)])
+}
+
+priv fn RuntimeSyntaxTransformer.visit_class_declaration(mut tx: RuntimeSyntaxTransformer, mut c: EmitContext, n: Node) -> Node {
+    let exported = tx.is_export_of_namespace(c, n)
+    let flags = c.a.modifier_flags(n)
+    let legacy = c.p.options.experimental_decorators.is_true()
+    let modifiers = if exported { c.extract_modifiers(c.a.modifiers(n), ~ModifierFlagsExportDefault) } else { c.a.modifiers(n) }
+    modifiers = visit_modifiers(mut tx, mut c, .Visit, modifiers)
+    let name = visit_node(mut tx, mut c, .Visit, c.a.name(n))
+    if name.nil() && (exported || child_is_decorated(c.a, legacy, n, NIL)
+        || flags & ModifierFlagsExportDefault != ModifierFlagsExportDefault && node_is_decorated(c.a, legacy, n, NIL, NIL)) {
+        name = c.new_generated_name_for_node(n)
+    }
+    let heritage_clauses = visit_nodes(mut tx, mut c, .Visit, c.a.heritage_clauses(n))
+    let members = tx.visit_class_members(mut c, n)
+    let updated = c.update(n, c.a.new_class_declaration(modifiers, name, NIL_LIST, heritage_clauses, members))
+    if exported { return c.new_syntax_list([updated, tx.create_export_statement_for_declaration(mut c, n)]) }
+    updated
+}
+
+priv fn RuntimeSyntaxTransformer.visit_class_expression(mut tx: RuntimeSyntaxTransformer, mut c: EmitContext, n: Node) -> Node {
+    let modifiers = c.extract_modifiers(c.a.modifiers(n), ~ModifierFlagsExportDefault)
+    modifiers = visit_modifiers(mut tx, mut c, .Visit, modifiers)
+    let name = visit_node(mut tx, mut c, .Visit, c.a.name(n))
+    let heritage_clauses = visit_nodes(mut tx, mut c, .Visit, c.a.heritage_clauses(n))
+    let members = tx.visit_class_members(mut c, n)
+    c.update(n, c.a.new_class_expression(modifiers, name, NIL_LIST, heritage_clauses, members))
+}
+
+// ---- Parameter properties
+
+/// The parameters of the constructor that declare properties.
+priv fn Ast.get_parameter_properties(a: Ast, constructor: Node) -> Vec<Node> {
+    let out: Vec<Node> = []
+    if constructor.nil() { return out }
+    for p in a.nodes(a.parameters(constructor)) { if a.is_parameter_property_declaration(p, constructor) { out.push(p) } }
+    out
+}
+
+/// Visits the members, and puts a property first for each one that a constructor parameter declares.
+priv fn RuntimeSyntaxTransformer.visit_class_members(mut tx: RuntimeSyntaxTransformer, mut c: EmitContext, n: Node) -> NodeList {
+    let members = visit_nodes(mut tx, mut c, .Visit, c.a.members(n))
+    let constructor = NIL
+    for m in c.a.nodes(c.a.members(n)) { if constructor.nil() && c.a.is_constructor_declaration(m) { constructor = m } }
+    let properties: Vec<Node> = []
+    for parameter in c.a.get_parameter_properties(constructor) {
+        if !c.a.is_identifier(c.a.name(parameter)) { continue }
+        let property = c.a.new_property_declaration(NIL_LIST, c.clone_node(c.a.name(parameter)), NIL, NIL, NIL)
+        c.set_original(property, parameter)
+        properties.push(property)
+    }
+    if properties.is_empty() { return members }
+    push_nodes(mut properties, c.a.nodes(members))
+    c.new_node_list_like(properties, c.a.members(n))
+}
+
+priv fn RuntimeSyntaxTransformer.visit_constructor_body(mut tx: RuntimeSyntaxTransformer, mut c: EmitContext, body: Node, constructor: Node) -> Node {
+    let parameters = c.a.get_parameter_properties(constructor)
+    if parameters.is_empty() { return visit_function_body(mut tx, mut c, .Visit, body) }
+    let grandparent = tx.push_node(body)
+    let (scope, first_declarations) = tx.push_scope(body)
+    // As in the reference, this leaves open the environment that visiting the parameters started.
+    c.start_variable_environment()
+    let all = c.a.nodes(c.a.statements(body))
+    let prologue = c.standard_prologue_len(all)
+    let statements = all[..prologue].to_vec()
+
+    //  constructor (public x, public y) { }
+    // becomes
+    //  constructor (x, y) {
+    //      this.x = x;
+    //      this.y = y;
+    //  }
+    let assignments: Vec<Node> = []
+    for parameter in parameters {
+        let name = c.a.name(parameter)
+        if !c.a.is_identifier(name) { continue }
+        // With their parents set, the names are printed as the source spells them.
+        let property_name = c.clone_node(name)
+        c.a.set_parent(property_name, c.a.parent(name))
+        c.add_emit_flags(property_name, EFNoComments | EFNoSourceMap)
+        let local_name = c.clone_node(name)
+        c.a.set_parent(local_name, c.a.parent(name))
+        c.add_emit_flags(local_name, EFNoComments)
+        let property = c.new_property_access(c.new_this_expression(), property_name)
+        let statement = c.a.new_expression_statement(c.new_assignment_expression(property, local_name))
+        c.set_original(statement, parameter)
+        c.add_emit_flags(statement, EFStartOnNewLine)
+        assignments.push(statement)
+    }
+    let path = c.a.find_super_statement_index_path(all[prologue..], 0)
+    if path.is_empty() {
+        push_nodes(mut statements, assignments)
+        push_nodes(mut statements, visit_slice(mut tx, mut c, .Visit, all[prologue..]))
+    } else {
+        push_nodes(mut statements, tx.transform_constructor_body_worker(mut c, all[prologue..], path, assignments))
+    }
+    let list = c.new_node_list_like(c.end_and_merge_variable_environment(statements), c.a.statements(body))
+    tx.pop_scope(scope, move first_declarations)
+    tx.pop_node(grandparent)
+    let updated = c.a.new_block(list, true)
+    c.set_original(updated, body)
+    c.set_loc(updated, c.loc(body))
+    updated
+}
+
+/// Visits the statements and puts `initializers` after the one with the `super()` call, which `super_path` leads to.
+priv fn RuntimeSyntaxTransformer.transform_constructor_body_worker(
+    mut tx: RuntimeSyntaxTransformer, mut c: EmitContext, statements: [Node], super_path: [u64], initializers: [Node],
+) -> Vec<Node> {
+    let at = super_path[0]
+    let out = visit_slice(mut tx, mut c, .Visit, statements[..at])
+    let statement = statements[at]
+    if c.a.is_try_statement(statement) {
+        let block = c.a.try_block(statement)
+        let grandparent_of_statement = tx.push_node(statement)
+        let grandparent_of_block = tx.push_node(block)
+        let (scope, first_declarations) = tx.push_scope(block)
+        let inner = c.a.nodes(c.a.statements(block))
+        let transformed = tx.transform_constructor_body_worker(mut c, inner, super_path[1..], initializers)
+        tx.pop_scope(scope, move first_declarations)
+        tx.pop_node(grandparent_of_block)
+        let list = c.new_node_list_like(transformed, c.a.statements(block))
+        let try_block = c.update(block, c.a.new_block(list, c.a.multi_line(block)))
+        let catch_clause = visit_node(mut tx, mut c, .Visit, c.a.catch_clause(statement))
+        let finally_block = visit_node(mut tx, mut c, .Visit, c.a.finally_block(statement))
+        out.push(c.update(statement, c.a.new_try_statement(try_block, catch_clause, finally_block)))
+        tx.pop_node(grandparent_of_statement)
+    } else {
+        push_nodes(mut out, visit_slice(mut tx, mut c, .Visit, statements[at..at + 1]))
+        push_nodes(mut out, initializers)
+    }
+    push_nodes(mut out, visit_slice(mut tx, mut c, .Visit, statements[at + 1..]))
+    out
+}
