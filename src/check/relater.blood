@@ -1,7 +1,13 @@
 // Subtype, assignability, comparability and identity (relater.go).
 namespace ts
 
+@inline
 pub fn Checker.is_type_identical_to(mut c: Checker, source: Type, target: Type) -> bool {
+    if source == target { return true }
+    // Types that can't simplify have to be of one kind, which most pairs aren't.
+    let source_flags = c.type_flags(source)
+    let target_flags = c.type_flags(target)
+    if source_flags != target_flags && (source_flags | target_flags) & MAY_SIMPLIFY == 0 { return false }
     c.is_type_related_to(source, target, .Identity)
 }
 
@@ -314,8 +320,12 @@ pub fn Checker.check_type_related_to_ex(mut c: Checker, source: Type, target: Ty
 /// structurally equal to at least maxDepth levels, but unequal at some level beyond that.
 ///
 /// The entries of `stack` keep their identities, since every push searches the stack again.
+@inline
 pub fn Checker.is_deeply_nested_type(mut c: Checker, t: Type, mut stack: Vec<Stacked>, max_depth: u32) -> bool {
-    if stack.len() < max_depth.to_u64() { return false }
+    stack.len() >= max_depth.to_u64() && c.is_deeply_nested_in(t, mut stack, max_depth)
+}
+@inline(never)
+priv fn Checker.is_deeply_nested_in(mut c: Checker, t: Type, mut stack: Vec<Stacked>, max_depth: u32) -> bool {
     let key = c.recursion_key(t)
     let top = stack.len() - 1
     if stack[top].t == t { stack[top].key = key }
@@ -366,9 +376,13 @@ priv fn Checker.has_matching_recursion_key(mut c: Checker, of_type: u32, key: u3
 /// The recursion identity of a type as a word that is never 0: a handle, and above it which kind. An intersection has the
 /// identities of its constituents, so its word says which intersection it is. What an identity depends on is set when the type
 /// is made, or computed once, so the checker keeps the word.
+@inline
 priv fn Checker.recursion_key(mut c: Checker, t: Type) -> u32 {
     let known = c.recursion_keys.get(t.i)
-    if known != 0 { return known }
+    if known != 0 { known } else { c.make_recursion_key(t) }
+}
+@inline(never)
+priv fn Checker.make_recursion_key(mut c: Checker, t: Type) -> u32 {
     let target = c.get_recursion_identity_target(t)
     let kind = 0u32
     let handle = target.i
@@ -481,10 +495,7 @@ pub fn Checker.put_relater(mut c: Checker, move r: Vec<Relater>) {
 }
 @inline
 priv fn Relater.reset(mut r: Relater) {
-    if r.maybe_keys.len() != 0 {
-        r.maybe_keys_map.clear()
-        r.maybe_keys.clear()
-    }
+    if r.maybe_keys.len() != 0 { r.drop_maybe_keys(0) }
     r.source_stack.clear()
     r.target_stack.clear()
     if r.errors.len() != 0 { r.errors.clear() }
@@ -875,8 +886,7 @@ pub fn Checker.recursive_type_related_to(mut c: Checker, mut r: Relater, source:
     // levels deep, but those are exceedingly rare.
     if r.source_stack.len() == 100 || r.target_stack.len() == 100 { return TernaryMaybe }
     let maybe_start = r.maybe_keys.len()
-    if maybe_start >= MAYBE_KEYS_LISTED { r.maybe_keys_map.set(id, 1) }
-    r.maybe_keys.push(id)
+    r.push_maybe_key(id)
     let save_expanding_flags = r.expanding_flags
     if recursion_flags & RecursionFlagsSource != 0 {
         r.source_stack.push(Stacked { t: source })
@@ -926,15 +936,13 @@ pub fn Checker.recursive_type_related_to(mut c: Checker, mut r: Relater, source:
 
 priv fn Checker.reset_maybe_stack(mut c: Checker, mut r: Relater, maybe_start: u64, propagating_variance_flags: u32, mark_all_as_succeeded: bool) {
     let results = r.relation.ix()
-    for i in maybe_start..r.maybe_keys.len() {
-        let key = r.maybe_keys[i]
-        if i >= MAYBE_KEYS_LISTED { r.maybe_keys_map.remove(key) }
-        if mark_all_as_succeeded {
-            c.relations[results].set(key, RelationComparisonResultSucceeded | propagating_variance_flags)
+    if mark_all_as_succeeded {
+        for i in maybe_start..r.maybe_keys.len() {
+            c.relations[results].set(r.maybe_keys[i], RelationComparisonResultSucceeded | propagating_variance_flags)
             r.relation_count -= 1
         }
     }
-    r.maybe_keys.truncate(maybe_start)
+    r.drop_maybe_keys(maybe_start)
 }
 
 pub fn Checker.structured_type_related_to(mut c: Checker, mut r: Relater, source: Type, target: Type, report_errors: bool, intersection_state: u32) -> i32 {
@@ -1197,10 +1205,12 @@ pub struct Relater {
     pub errors: Vec<ErrorChain> = []
     pub related_info: Vec<Diag> = []
     pub maybe_keys: Vec<u64> = []
-    /// The keys in `maybe_keys` from `MAYBE_KEYS_LISTED` up.
-    pub maybe_keys_map: U64Map = U64Map {}
+    /// How many of `maybe_keys` are in each of `MAYBE_BUCKETS` buckets.
+    priv maybe_counts: Vec<u32> = []
     pub source_stack: Vec<Stacked> = []
     pub target_stack: Vec<Stacked> = []
+    /// What `find_unmatched_property` found, for each comparison of properties under way.
+    pub found: Vec<Symbol> = []
     pub expanding_flags: u32 = 0
     pub overflow: bool = false
     pub relation_count: i64 = 0
@@ -1208,14 +1218,27 @@ pub struct Relater {
     pub compare_state: u32 = 0
 }
 
-/// How many keys `maybe_related` searches one by one. Most comparisons have only a few.
-priv const MAYBE_KEYS_LISTED: u64 = 24
+/// Nearly every key that `maybe_related` is asked for is new, and then its bucket is mostly empty.
+priv const MAYBE_BUCKETS: u64 = 512
+
+@inline
+@overflow(wrap)
+priv fn maybe_bucket(key: u64) -> u64 { (key * 0x9E37_79B9_7F4A_7C15) >> 55 }
 
 /// Whether the types with this key are being compared, or were and may be related.
+@inline
 fn Relater.maybe_related(r: Relater, key: u64) -> bool {
-    let n = r.maybe_keys.len()
-    for i in 0..(if n < MAYBE_KEYS_LISTED { n } else { MAYBE_KEYS_LISTED }) { if r.maybe_keys[i] == key { return true } }
-    n > MAYBE_KEYS_LISTED && r.maybe_keys_map.get(key) != 0
+    r.maybe_keys.len() != 0 && r.maybe_counts[maybe_bucket(key)] != 0 && r.maybe_keys.contains(key)
+}
+fn Relater.push_maybe_key(mut r: Relater, key: u64) {
+    if r.maybe_counts.len() == 0 { r.maybe_counts = Vec.filled(MAYBE_BUCKETS, 0) }
+    r.maybe_counts[maybe_bucket(key)] += 1
+    r.maybe_keys.push(key)
+}
+/// Forgets the keys from `start` up.
+fn Relater.drop_maybe_keys(mut r: Relater, start: u64) {
+    for i in start..r.maybe_keys.len() { r.maybe_counts[maybe_bucket(r.maybe_keys[i])] -= 1 }
+    r.maybe_keys.truncate(start)
 }
 
 impl std.Default for Relater {
@@ -1319,12 +1342,20 @@ priv fn ternary(related: bool) -> i32 { if related { TernaryTrue } else { Ternar
 
 /// The exact key of a comparison, and whether it depends on the constraints of type parameters. Two plain types are the
 /// key themselves; a pair of generic references goes through the key table, under a first half no type has.
+@inline
 pub fn Checker.get_relation_key(mut c: Checker, source: Type, target: Type, intersection_state: u32, is_identity: bool, ignore_constraints: bool) -> (u64, bool) {
     let swap = is_identity && source.i > target.i
     let first = if swap { target } else { source }
     let second = if swap { source } else { target }
-    if c.type_object_flags(first) & c.type_object_flags(second) & ObjectFlagsReference != 0
-        && c.is_type_reference_with_generic_arguments(first) && c.is_type_reference_with_generic_arguments(second) {
+    if c.type_object_flags(first) & c.type_object_flags(second) & ObjectFlagsReference != 0 {
+        return c.get_reference_relation_key(first, second, intersection_state, ignore_constraints)
+    }
+    assert first.i < 0x3fff_ffff
+    (pair(first.i | intersection_state << 30, second.i), false)
+}
+@inline(never)
+priv fn Checker.get_reference_relation_key(mut c: Checker, first: Type, second: Type, intersection_state: u32, ignore_constraints: bool) -> (u64, bool) {
+    if c.is_type_reference_with_generic_arguments(first) && c.is_type_reference_with_generic_arguments(second) {
         let words = std.mem.take(mut c.relation_key_words)
         let parameters: Vec<Type> = []
         words.clear()

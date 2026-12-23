@@ -1,27 +1,46 @@
 // Relating the properties, signatures and index signatures of structured types (relater.go).
 namespace ts
 
+/// An object type or an intersection that is known not to be weak. Only tsb has this flag. It says what the members are, so a type that is
+/// made with the flags of another mustn't have it, and neither must one whose members are resolved again.
+pub const ObjectFlagsIsNotWeak: u32 = 2147483648
+
 /// A type is 'weak' if it is an object type with at least one optional property
 /// and no required properties, call/construct signatures or index signatures
-pub fn Checker.is_weak_type(mut c: Checker, t: Type) -> bool {
+@inline
+pub fn Checker.is_weak_type(mut c: Checker, t: Type) -> bool { c.type_object_flags(t) & ObjectFlagsIsNotWeak == 0 && c.has_weak_members(t) }
+
+@inline(never)
+priv fn Checker.has_weak_members(mut c: Checker, t: Type) -> bool {
     let flags = c.type_flags(t)
+    if flags & TypeFlagsSubstitution != 0 { return c.is_weak_type(c.substitution_base_type(t)) }
+    if flags & (TypeFlagsObject | TypeFlagsIntersection) == 0 { return false }
+    let weak = true
     if flags & TypeFlagsObject != 0 {
         let resolved = c.resolve_structured_type_members(t)
-        if c.structured_has_signatures(resolved) || c.len(c.structured_index_infos(resolved)) != 0 { return false }
-        let properties = c.get_layout_properties_of_type(t)
-        if c.len(properties) == 0 { return false }
-        for i in 0..c.len(properties) {
-            if c.a.sym_flags(c.at(properties, i)) & SymbolFlagsOptional == 0 { return false }
+        weak = !c.structured_has_signatures(resolved) && c.len(c.structured_index_infos(resolved)) == 0
+        if weak {
+            let properties = c.get_layout_properties_of_type(t)
+            weak = c.len(properties) != 0
+            for i in 0..c.len(properties) {
+                if c.a.sym_flags(c.at(properties, i)) & SymbolFlagsOptional == 0 {
+                    weak = false
+                    break
+                }
+            }
         }
-        return true
-    }
-    if flags & TypeFlagsSubstitution != 0 { return c.is_weak_type(c.substitution_base_type(t)) }
-    if flags & TypeFlagsIntersection != 0 {
+    } else {
         let types = c.type_types(t)
-        for i in 0..c.len(types) { if !c.is_weak_type(c.at(types, i)) { return false } }
-        return true
+        for i in 0..c.len(types) {
+            if !c.is_weak_type(c.at(types, i)) {
+                weak = false
+                break
+            }
+        }
     }
-    false
+    // While members are being resolved, a type may have only some of them.
+    if !weak && c.members_in_progress == 0 { c.add_object_flags(t, ObjectFlagsIsNotWeak) }
+    weak
 }
 
 pub fn Checker.has_common_properties(mut c: Checker, source: Type, target: Type, is_comparing_jsx_attributes: bool) -> bool {
@@ -110,6 +129,24 @@ pub fn Checker.get_unmatched_properties(mut c: Checker, source: Type, target: Ty
     let props: Vec<Symbol> = []
     c.get_unmatched_properties_worker(source, target, require_optional_properties, match_discriminant_properties, false, mut props)
     c.list(props)
+}
+
+/// `get_unmatched_property` that also adds to `found`, for each of the target's properties in order, the source's property of
+/// that name, or nil where it didn't look for one.
+priv fn Checker.find_unmatched_property(mut c: Checker, mut found: Vec<Symbol>, source: Type, target: Type, require_optional_properties: bool) -> Symbol {
+    let properties = c.get_layout_properties_of_type(target)
+    for i in 0..c.len(properties) {
+        let target_prop = c.at(properties, i)
+        let source_prop = NIL_SYMBOL
+        if require_optional_properties || c.a.sym_flags(target_prop) & SymbolFlagsOptional == 0 && c.a.sym_check_flags(target_prop) & CheckFlagsPartial == 0 {
+            let name = c.a.sym_name(target_prop)
+            source_prop = c.get_property_of_type(source, name)
+            // TODO: remove this when we support static private identifier fields and find other solutions to get privateNamesAndStaticFields test to pass
+            if source_prop.nil() && !c.is_static_private_identifier_property(target_prop) { return c.get_property_of_type(target, name) }
+        }
+        found.push(source_prop)
+    }
+    NIL_SYMBOL
 }
 
 /// Adds the target's unmatched properties to `out`, stopping at the first one when `only_first`.
@@ -484,11 +521,14 @@ pub fn Checker.properties_related_to(mut c: Checker, mut r: Relater, source: Typ
         }
     }
     let require_optional_properties = (r.relation == .Subtype || r.relation == .StrictSubtype) && !c.is_object_literal_type(source) && !c.is_empty_array_literal_type(source) && !c.is_tuple_type(source)
-    let unmatched_property = c.get_unmatched_property(source, target, require_optional_properties, false)
+    // The comparisons below nest, so each keeps what it found above what the ones around it did.
+    let found = r.found.len()
+    let unmatched_property = c.find_unmatched_property(mut r.found, source, target, require_optional_properties)
     if unmatched_property.some() {
         if report_errors && c.should_report_unmatched_property_error(source, target) {
             c.report_unmatched_property(mut r, source, target, unmatched_property, require_optional_properties)
         }
+        r.found.truncate(found)
         return TernaryFalse
     }
     if c.is_object_literal_type(target) {
@@ -499,6 +539,7 @@ pub fn Checker.properties_related_to(mut c: Checker, mut r: Relater, source: Typ
                 if report_errors {
                     c.report_error(mut r, .Property_0_does_not_exist_on_type_1, [c.symbol_to_string(source_prop), c.type_to_string(target)])
                 }
+                r.found.truncate(found)
                 return TernaryFalse
             }
         }
@@ -508,20 +549,25 @@ pub fn Checker.properties_related_to(mut c: Checker, mut r: Relater, source: Typ
     let properties = c.get_properties_of_type(target)
     let numeric_names_only = c.is_tuple_type(source) && c.is_tuple_type(target)
     let list49 = c.exclude_properties(properties, excluded_properties)
+    // The search went over the same properties, unless some are excluded here.
+    let all_found = c.len(list49).to_u64() == r.found.len() - found
     for i49 in 0..c.len(list49) {
         let target_prop = c.at(list49, i49)
         let name = c.a.sym_name(target_prop)
         if c.a.sym_flags(target_prop) & SymbolFlagsPrototype == 0 && (!numeric_names_only || is_numeric_literal_name(c.a.str(name)) || name == Atom.LENGTH) && (!optionals_only || c.a.sym_flags(target_prop) & SymbolFlagsOptional != 0) {
-            let source_prop = c.get_property_of_type(source, name)
+            let source_prop = if all_found { r.found[found + i49.to_u64()] } else { NIL_SYMBOL }
+            if source_prop.nil() { source_prop = c.get_property_of_type(source, name) }
             if source_prop.some() && source_prop != target_prop {
                 let related = c.property_related_to(mut r, source, target, source_prop, target_prop, NIL_TYPE, report_errors, intersection_state, r.relation == .Comparable)
                 if related == TernaryFalse {
+                    r.found.truncate(found)
                     return TernaryFalse
                 }
                 result &= related
             }
         }
     }
+    r.found.truncate(found)
     result
 }
 
