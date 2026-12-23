@@ -42,11 +42,12 @@ error and needs a message to go on.
 
 A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-23T13:00Z; the others are done:
 
-- Lead: the speed of checking against tsrs, in `src/check`.
+- Lead: huge pages for malloc, then the speed of checking.
+- 28: where the instructions go that tsrs doesn't need, then the largest part of that.
 - 01: memory and CPU time of `-b`: first how malloc keeps freed memory, then sharing parsed files between projects.
 - 07: what loading keeps in memory, and loading speed.
 - 18: TypeScript's own editor tests. `tests/conformance/editor/failing.txt` lists those that don't pass, by group.
-- 20: edits that change imports, or a `package.json` that the program itself imports.
+- 20: edits that change imports. Left: a file created after its import, and closing one.
 - 21: the `--api` server. Then code that nothing calls in `src/ls`, once the editor threads are done.
 - 25: content mappers in the language server, and their other gaps.
 - 32: a model of what an edit makes stale, and a review of `--watch` and content mappers.
@@ -57,7 +58,6 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
   - 24: call hierarchy, workspace symbols, linked editing, code lens, multi-document highlights, `_vs_*`.
   - 26: declaration maps, project references, file renames; also stopping requests, `locale`, and `src/lsp/server.blood`.
   - 27: the change tracker, and code actions other than import fixes and organizing imports.
-  - 28: names in JSDoc, colored text for Visual Studio.
   - 29: auto-imports, import fixes, ignored preferences.
 
 macOS and Windows wait: testing on a Mac needs a machine that costs money.
@@ -125,7 +125,7 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 - `--extendedDiagnostics` has no "Bind time", because each file is bound right after it is parsed, and no times of content mappers.
   The traces of `--generateTrace` have no `bindSourceFiles` for the same reason, and miss some short events.
 - `tsc --watch` keeps its old answer when a program imports its own `package.json` and an edit changes `exports` or `type` there.
-  `tsb --watch` reports what a fresh run of either compiler reports. `tsb --lsp` still has the bug (20).
+  `tsb --watch` reports what a fresh run of either compiler reports.
 - `--explainFiles` can list the importers of a referenced project's source in another order. `tsc`'s order varies between runs.
 - `changeFileSet` in a `.tsbuildinfo` had another order after one edit sequence with `--incremental --noEmit`. We don't know why, or
   whether `tsc`'s own order is stable there.
