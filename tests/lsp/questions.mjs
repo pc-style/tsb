@@ -127,6 +127,7 @@ export function compareAnswers(kind, got, want) {
     // The reference has no order for what it finds in projects that it only loads for a request, nor for the names of a JavaScript file.
     const unordered = answer => {
         const r = answer?.result, key = Array.isArray(r) ? undefined : r?.items ? "items" : "documentChanges", list = key ? r?.[key] : withoutNumbers(r);
+        if (r?.changes) return canonical(Object.entries(r.changes).map(([uri, edits]) => [canonical(uri), sorted(edits)]).sort());
         return canonical(Array.isArray(list) ? key ? { ...r, [key]: sorted(list) } : sorted(list) : answer);
     };
     if (/^(references|groupedReferences|implementation|rename|fileRename|workspaceSymbol|completion$)/.test(kind) && unordered(a) === unordered(b)) return "reordered";
