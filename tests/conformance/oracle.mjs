@@ -203,7 +203,33 @@ function checkerDiagnostics(program, order, createProgram) {
   return [...program.getSemanticDiagnostics(), ...program.getGlobalDiagnostics()];
 }
 
+/**
+ * What the parser says about every TypeScript and JavaScript file of the case. The options are always the same, so the
+ * answer depends on the text and the name only: `noResolve` with every file a root parses each file and nothing else,
+ * `checkJs` leaves out errors that the program adds for JavaScript, and `legacy` makes only `import` and `export` make a module.
+ */
+function syntaxErrors(request) {
+  const files = new Map(request.units.filter(u => /\.[cm]?[jt]sx?$/.test(u.name)).map(u => [u.name, u.text]));
+  if (files.size === 0) return [];
+  const compilerOptions = {
+    allowJs: true, checkJs: true, noLib: true, noResolve: true, types: [],
+    target: enumTypes.ScriptTarget.ESNext, module: enumTypes.ModuleKind.ESNext, moduleDetection: enumTypes.ModuleDetectionKind.Legacy,
+  };
+  const snapshot = apiFor("compile", request.cwd, request.case_sensitive).createSnapshot({
+    fileSystem: createFileSystemWithLib(files, {}),
+    createPrograms: [{ rootFiles: [...files.keys()], compilerOptions }],
+  });
+  try { return snapshot.operation.createdPrograms[0].getSyntacticDiagnostics().map(plain); } finally { snapshot.dispose(); }
+}
+
 function run(request) {
+  const response = { id: request.id };
+  if (request.syntax) response.syntactic = syntaxErrors(request);
+  if (request.errors || request.emit) compile(request, response);
+  return response;
+}
+
+function compile(request, response) {
   const texts = new Map(request.units.map(u => [u.name, u.text]));
   const links = Object.fromEntries(request.symlinks.map(s => [s.link, s.target]));
   const settings = {};
@@ -224,8 +250,8 @@ function run(request) {
   if (request.config < 0) {
     configNames = new Set((request.only_last ? unitsLeft.slice(-1) : unitsLeft).map(u => u.name));
   }
-  const skip = unsupported(options);
-  if (skip !== "") return { id: request.id, skip };
+  response.skip = unsupported(options);
+  if (response.skip !== "") return;
   const compiled = unitsLeft.filter(u => configNames.has(u.name));
   const roots = compiled.map(u => u.name).filter(n => !/\.(json|tsbuildinfo)$/.test(n));
   let withLib = compiled.some(u => u.text.includes("/.lib/"));
@@ -239,31 +265,24 @@ function run(request) {
   const symlinks = Object.fromEntries(Object.entries(links).map(([link, target]) => [link, { target }]));
 
   const fileSystem = createFileSystemWithLib(new Map(files), { symlinks });
-  function withProgram(use, rootFiles = roots, compilerOptions = options) {
+  function withProgram(use) {
     const snapshot = apiFor("compile", request.cwd, request.case_sensitive).createSnapshot({
       fileSystem,
       createPrograms: [{
-        rootFiles,
-        compilerOptions,
+        rootFiles: roots,
+        compilerOptions: options,
         options: { projectReferences: references, configFileParsingDiagnostics: configErrors },
       }],
     });
     try { return use(snapshot.operation.createdPrograms[0]); } finally { snapshot.dispose(); }
   }
-  const response = { id: request.id, compiled: request.units.map(u => configNames.has(u.name)), pretty: options.pretty === true };
-  if (request.syntax) {
-    // Every file is a root, so that what is parsed doesn't depend on resolving modules. `checkJs` leaves out the errors
-    // that the program, not the parser, adds for JavaScript.
-    const sources = new Set(unitsLeft.map(u => u.name).filter(n => /\.[cm]?[jt]sx?$/.test(n)));
-    response.syntactic = sources.size === 0 ? [] : withProgram(
-      program => program.getSyntacticDiagnostics().filter(d => sources.has(d.fileName)).map(plain),
-      [...sources], { ...options, allowJs: true, checkJs: true, noLib: true, noResolve: true });
-  }
+  response.compiled = request.units.map(u => configNames.has(u.name));
+  response.pretty = options.pretty === true;
   if (request.units.some(u => u.text.includes('"contentMappers"'))) response.unsupported = "content mappers, which the binary's API doesn't take";
   if (request.check_order === "typesfirst" || request.check_order === "editorfirst") {
     response.unsupported = `@checkOrder: ${request.check_order}, which queries the checker in ways the binary's API can't`;
   }
-  if (!response.unsupported && (request.errors || request.emit)) withProgram(program => {
+  if (!response.unsupported) withProgram(program => {
     if (request.errors) {
       const all = [
         ...program.getConfigFileParsingDiagnostics(), ...program.getProgramDiagnostics(), ...program.getSyntacticDiagnostics(),
@@ -277,7 +296,6 @@ function run(request) {
       response.outputs = [...program.emitToString().outputFiles].map(([name, file]) => ({ name, text: file.text }));
     }
   });
-  return response;
 }
 
 const [requestsPath, responsesPath] = process.argv.slice(2);
