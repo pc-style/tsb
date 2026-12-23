@@ -1,0 +1,472 @@
+// Removes unused imports, joins the imports and exports of the same module, and sorts them: internal/ls/organizeimports.go.
+namespace ts.ls
+
+struct ImportOrganizer {
+    file: ts.FileId
+    removes: bool
+    sorts: bool
+    modules: NameOrder
+    specifiers: SpecifierOrder
+    tracker: ChangeTracker
+}
+
+/// What `kind` does to a file: `ORGANIZE_IMPORTS`, `SORT_IMPORTS`, which removes nothing, or `REMOVE_UNUSED_IMPORTS`, which does
+/// nothing else.
+fn organize_imports(
+    p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, kind: str, format: FormatCodeSettings, preferences: OrganizeImportsPreferences,
+) -> Vec<RenameEdit> {
+    let source = source_of(p, file)
+    let statements = c.a.nodes(c.a.statements(source.node))
+    let imports = of_kind(c.a, statements, .ImportDeclaration)
+    let groups = group_by_newline_contiguous(c.a, source, imports)
+
+    let orders = preferences.name_orders()
+    let modules = orders[0]
+    let specifiers = SpecifierOrder { names: modules, types: preferences.type_order }
+    let detects_names = preferences.resolve_sort() == .Auto
+    if detects_names {
+        modules = detect_import_order(c.a, groups, orders).0
+        specifiers.names = .Ordinal { ignores_case: false }
+    }
+    if detects_names || preferences.type_order == .Auto {
+        if detect_specifier_order(c.a, imports, orders, preferences.type_orders()) is .Some((found, _)) {
+            if detects_names { specifiers.names = found.names }
+            if preferences.type_order == .Auto { specifiers.types = found.types }
+        }
+    }
+    let o = ImportOrganizer {
+        file, removes: kind != SORT_IMPORTS, sorts: kind != REMOVE_UNUSED_IMPORTS, modules, specifiers, tracker: ChangeTracker.new(p, format),
+    }
+
+    for group in groups { o.organize_imports(p, mut c, group) }
+    if o.sorts {
+        for group in get_top_level_export_groups(c.a, source, statements) { o.organize_exports(p, mut c, group) }
+    }
+    for statement in statements {
+        if !c.a.is_ambient_module(statement) || c.a.body(statement).nil() { continue }
+        let inner = c.a.nodes(c.a.statements(c.a.body(statement)))
+        for group in group_by_newline_contiguous(c.a, source, of_kind(c.a, inner, .ImportDeclaration)) { o.organize_imports(p, mut c, group) }
+        if o.sorts { o.organize_exports(p, mut c, of_kind(c.a, inner, .ExportDeclaration)) }
+    }
+    let edits = o.tracker.get_changes(p, mut c)
+    // The flags on nodes of the file were for this printing only.
+    c.e.drop_shared_notes()
+    edits
+}
+
+fn of_kind(a: ts.Ast, nodes: [ts.Node], kind: ts.Kind) -> Vec<ts.Node> { [n for n in nodes if a.kind(n) == kind] }
+
+fn ImportOrganizer.organize_imports(mut o: ImportOrganizer, p: ts.LoadedProgram, mut c: ts.Checker, declarations: [ts.Node]) {
+    let kept = if o.removes { o.remove_unused_imports(p, mut c, declarations) } else { declarations.to_vec() }
+    if !o.sorts { return o.replace(p, mut c, declarations, kept) }
+
+    let by_module = group_by(kept, { d => get_external_module_name(c.a, c.a.module_specifier(d)).to_owned() })
+    by_module.sort_by { x, y => compare_module_specifiers(c.a, c.a.module_specifier(x[0]), c.a.module_specifier(y[0]), o.modules) }
+    let organized: Vec<ts.Node> = []
+    for group in by_module {
+        let joined = o.coalesce_imports(mut c, group)
+        joined.sort_by { x, y => compare_imports(c.a, x, y, o.modules) }
+        for d in joined { organized.push(d) }
+    }
+    o.replace(p, mut c, declarations, organized)
+}
+
+/// Puts new declarations where the first of the old ones is, and deletes the others.
+fn ImportOrganizer.replace(mut o: ImportOrganizer, p: ts.LoadedProgram, mut c: ts.Checker, old: [ts.Node], new: [ts.Node]) {
+    // The comments before the first one stay: they may be the header of the file.
+    if new.is_empty() { return o.tracker.delete_node_range(p, c.a, o.file, old[0], old[old.len() - 1], .Exclude, .Include) }
+    for d in new { c.e.set_emit_flags(d, ts.EFNoLeadingComments) }
+    o.tracker.replace_node_with_nodes(p, c.a, o.file, old[0], new, NodeOptions { leading: .Exclude, trailing: .Include, suffix: "\n" })
+    for i in 1..old.len() { o.tracker.delete(o.file, old[i]) }
+}
+
+/// Lists of the nodes with the same key, in the order of their first nodes.
+fn group_by(nodes: [ts.Node], key_of: ts.Node -> str) -> Vec<Vec<ts.Node>> {
+    let groups: Vec<Vec<ts.Node>> = []
+    let rows: Map<str, u64> = Map.new()
+    for n in nodes {
+        let key = key_of(n)
+        if rows.lookup(key) is .Some(row) {
+            groups[row].push(n)
+        } else {
+            rows.insert(move key, groups.len())
+            groups.push([n])
+        }
+    }
+    groups
+}
+
+// ---- Removing
+
+fn ImportOrganizer.remove_unused_imports(o: ImportOrganizer, p: ts.LoadedProgram, mut c: ts.Checker, declarations: [ts.Node]) -> Vec<ts.Node> {
+    let source = source_of(p, o.file)
+    let needs_jsx_names = p.config.options.jsx is .React | .ReactNative && contains_jsx(c.a, source.node)
+    let used: Vec<ts.Node> = []
+    for declaration in declarations {
+        let clause = c.a.import_clause(declaration)
+        if clause.nil() {
+            used.push(declaration)
+            continue
+        }
+        let name = c.a.name(clause)
+        if name.some() && !is_declaration_used(mut c, source, name, needs_jsx_names) { name = ts.NIL }
+        let bindings = c.a.named_bindings(clause)
+        if bindings.some() && c.a.kind(bindings) is .NamespaceImport {
+            if !is_declaration_used(mut c, source, c.a.name(bindings), needs_jsx_names) { bindings = ts.NIL }
+        } else if bindings.some() {
+            let elements = c.a.nodes(c.a.elements(bindings))
+            let used_elements: Vec<ts.Node> = []
+            for e in elements { if is_declaration_used(mut c, source, c.a.name(e), needs_jsx_names) { used_elements.push(e) } }
+            if used_elements.is_empty() {
+                bindings = ts.NIL
+            } else {
+                let is_multi_line = o.is_multi_line(c, bindings)
+                if used_elements.len() < elements.len() {
+                    let list = c.new_nodes(used_elements)
+                    bindings = update_named_bindings(mut c.a, bindings, list)
+                }
+                if is_multi_line { c.e.set_emit_flags(bindings, ts.EFMultiLine) }
+            }
+        }
+
+        if name.some() || bindings.some() {
+            let new_clause = update_import_clause(mut c.a, clause, name, bindings)
+            used.push(update_import_declaration(mut c.a, declaration, new_clause))
+        } else if has_module_declaration_matching_specifier(c.a, source, c.a.module_specifier(declaration)) {
+            // The module that the file adds to has to stay imported.
+            used.push(if source.is_declaration_file { update_import_declaration(mut c.a, declaration, ts.NIL) } else { declaration })
+        }
+    }
+    used
+}
+
+/// Whether the file has JSX in code that is emitted.
+fn contains_jsx(a: ts.Ast, node: ts.Node) -> bool {
+    if a.is_erased_entirely(node) { return false }
+    if a.kind(node) is .JsxElement | .JsxSelfClosingElement | .JsxFragment { return true }
+    let children = a.child_cursor(node)
+    loop {
+        let child = a.next_child(mut children)
+        if child.nil() { return false }
+        if contains_jsx(a, child) { return true }
+    }
+}
+
+/// `IsDeclarationUsed`. `needs_jsx_names` is for a file with JSX that turns into calls of functions by their names.
+fn is_declaration_used(mut c: ts.Checker, source: ts.SourceFile, name: ts.Node, needs_jsx_names: bool) -> bool {
+    if needs_jsx_names {
+        let text = c.a.text(name)
+        let fragment_factory = c.get_jsx_fragment_factory(source.node)
+        if text == c.get_jsx_namespace(source.node) || fragment_factory != "" && c.a.str(text) == fragment_factory { return true }
+    }
+    let symbol = c.get_api_symbol_at_location(name)
+    symbol.nil() || is_symbol_referenced_in_file(mut c, source, name, symbol)
+}
+
+/// Whether the file refers to a symbol somewhere else than in its definition: `IsSymbolReferencedInFile`.
+fn is_symbol_referenced_in_file(mut c: ts.Checker, source: ts.SourceFile, definition: ts.Node, symbol: ts.Symbol) -> bool {
+    let name = c.a.str(c.a.text(definition)).to_owned()
+    for token in get_possible_symbol_reference_nodes(mut c.a, source, name, source.node) {
+        if !c.a.is_identifier(token) || token == definition || c.a.text(token) != c.a.text(definition) { continue }
+        let referred = c.get_api_symbol_at_location(token)
+        if referred == symbol { return true }
+        let parent = c.a.parent(token)
+        if c.a.is_shorthand_property_assignment(parent) && c.get_shorthand_assignment_value_symbol(parent) == symbol { return true }
+        if c.a.is_export_specifier(parent) && c.get_local_symbol_for_export_specifier(token, referred, parent) == symbol { return true }
+    }
+    false
+}
+
+fn has_module_declaration_matching_specifier(a: ts.Ast, source: ts.SourceFile, specifier: ts.Node) -> bool {
+    if specifier.nil() || !a.is_string_literal(specifier) { return false }
+    for name in source.module_augmentations { if a.is_string_literal(name) && a.text(name) == a.text(specifier) { return true } }
+    false
+}
+
+// ---- Groups
+
+/// Splits declarations where a blank line is between two of them.
+fn group_by_newline_contiguous(a: ts.Ast, source: ts.SourceFile, declarations: [ts.Node]) -> Vec<Vec<ts.Node>> {
+    let groups: Vec<Vec<ts.Node>> = []
+    for d in declarations {
+        if groups.is_empty() || is_new_group(a, source, d) { groups.push([]) }
+        let last = groups.len() - 1
+        groups[last].push(d)
+    }
+    groups
+}
+
+/// Whether two line breaks come before a declaration, not counting those inside comments.
+fn is_new_group(a: ts.Ast, source: ts.SourceFile, declaration: ts.Node) -> bool {
+    let full_start = a.pos(declaration)
+    let trivia: view str = source.text[full_start.to_u64()..ts.skip_trivia(source.text, full_start).to_u64()]
+    let s = ts.Scanner.new(trivia.to_owned())
+    s.skip_trivia = false
+    let line_breaks: u32 = 0
+    while s.token_start().to_u64() < trivia.len() {
+        if s.scan() is .NewLineTrivia { line_breaks += 1 }
+        if line_breaks == 2 { return true }
+    }
+    false
+}
+
+/// Exports that are next to each other without a blank line between them.
+fn get_top_level_export_groups(a: ts.Ast, source: ts.SourceFile, statements: [ts.Node]) -> Vec<Vec<ts.Node>> {
+    let out: Vec<Vec<ts.Node>> = []
+    let current: Vec<ts.Node> = []
+    for i in 0..statements.len() {
+        if a.is_export_declaration(statements[i]) { current.push(statements[i]) }
+        if i + 1 < statements.len() && a.is_export_declaration(statements[i + 1]) { continue }
+        for group in group_by_newline_contiguous(a, source, current) { out.push(group.clone()) }
+        current.clear()
+    }
+    out
+}
+
+// ---- Imports
+
+/// The declarations of one module by what they import. One with a default import may be in two of the lists.
+struct ImportGroup {
+    default_imports: Vec<ts.Node> = []
+    namespace_imports: Vec<ts.Node> = []
+    named_imports: Vec<ts.Node> = []
+}
+
+/// Joins imports of one module that can be one declaration.
+fn ImportOrganizer.coalesce_imports(o: ImportOrganizer, mut c: ts.Checker, declarations: [ts.Node]) -> Vec<ts.Node> {
+    let out: Vec<ts.Node> = []
+    for same_attributes in group_by(declarations, { d => get_import_attributes_key(c.a, c.a.attributes(d)) }) {
+        let without_clause = ts.NIL
+        let source_phase_imports: Vec<ts.Node> = []
+        let (regular, type_only) = (ImportGroup {}, ImportGroup {})
+        for d in same_attributes {
+            let clause = c.a.import_clause(d)
+            if clause.nil() {
+                if without_clause.nil() { without_clause = d }
+            } else if c.a.phase_modifier(clause) is .SourceKeyword {
+                source_phase_imports.push(d)
+            } else if c.a.is_type_only(clause) {
+                type_only.add(c.a, d)
+            } else {
+                regular.add(c.a, d)
+            }
+        }
+        if without_clause.some() { out.push(without_clause) }
+        source_phase_imports.sort_by { x, y =>
+            let (first, second) = (c.a.import_clause(x), c.a.import_clause(y))
+            if c.a.name(first).nil() || c.a.name(second).nil() { return c.a.name(first).nil().cmp(c.a.name(second).nil()) }
+            o.specifiers.compare(c.a, first, second)
+        }
+        for d in source_phase_imports { out.push(d) }
+        o.coalesce_import_group(mut c, regular, false, mut out)
+        o.coalesce_import_group(mut c, type_only, true, mut out)
+    }
+    out
+}
+
+fn ImportGroup.add(mut g: ImportGroup, a: ts.Ast, declaration: ts.Node) {
+    let clause = a.import_clause(declaration)
+    if a.name(clause).some() { g.default_imports.push(declaration) }
+    let bindings = a.named_bindings(clause)
+    if bindings.nil() { return }
+    if a.kind(bindings) is .NamespaceImport { g.namespace_imports.push(declaration) } else { g.named_imports.push(declaration) }
+}
+
+fn ImportOrganizer.coalesce_import_group(o: ImportOrganizer, mut c: ts.Checker, g: ImportGroup, is_type_only: bool, mut out: Vec<ts.Node>) {
+    // Normally, we don't combine default and namespace imports, but it would be silly to
+    // produce two import declarations in this special case.
+    if !is_type_only && g.default_imports.len() == 1 && g.namespace_imports.len() == 1 && g.named_imports.is_empty() {
+        let declaration = g.default_imports[0]
+        let clause = c.a.import_clause(declaration)
+        let bindings = c.a.named_bindings(c.a.import_clause(g.namespace_imports[0]))
+        let new_clause = update_import_clause(mut c.a, clause, c.a.name(clause), bindings)
+        out.push(update_import_declaration(mut c.a, declaration, new_clause))
+        return
+    }
+
+    let namespace_imports = g.namespace_imports.clone()
+    namespace_imports.sort_by { x, y =>
+        let (first, second) = (c.a.name(c.a.named_bindings(c.a.import_clause(x))), c.a.name(c.a.named_bindings(c.a.import_clause(y))))
+        o.modules.compare(c.a.str(c.a.text(first)), c.a.str(c.a.text(second)))
+    }
+    for declaration in namespace_imports {
+        // Drop the name, if any
+        let clause = c.a.import_clause(declaration)
+        let new_clause = update_import_clause(mut c.a, clause, ts.NIL, c.a.named_bindings(clause))
+        out.push(update_import_declaration(mut c.a, declaration, new_clause))
+    }
+
+    let first_named_import = if g.named_imports.is_empty() { ts.NIL } else { g.named_imports[0] }
+    let declaration = if g.default_imports.is_empty() { first_named_import } else { g.default_imports[0] }
+    if declaration.nil() { return }
+
+    let default_import = ts.NIL
+    let specifiers: Vec<ts.Node> = []
+    if g.default_imports.len() == 1 {
+        default_import = c.a.name(c.a.import_clause(g.default_imports[0]))
+    } else {
+        for d in g.default_imports {
+            let property_name = c.a.new_identifier(c.a.intern("default"))
+            specifiers.push(c.a.new_import_specifier(false, property_name, c.a.name(c.a.import_clause(d))))
+        }
+    }
+    for d in g.named_imports {
+        for e in c.a.nodes(c.a.elements(c.a.named_bindings(c.a.import_clause(d)))) { specifiers.push(without_repeated_name(mut c.a, e)) }
+    }
+    specifiers.sort_by { x, y => o.specifiers.compare(c.a, x, y) }
+
+    let bindings = ts.NIL
+    if specifiers.is_empty() {
+        if default_import.nil() {
+            let none = c.new_nodes([])
+            bindings = c.a.new_named_imports(none)
+        }
+    } else {
+        let list = c.new_nodes(specifiers)
+        if first_named_import.some() {
+            let old = c.a.named_bindings(c.a.import_clause(first_named_import))
+            let (pos, end) = (c.a.list_pos(c.a.elements(old)), c.a.list_end(c.a.elements(old)))
+            let has_trailing_comma = c.a.len(c.a.elements(old)) > 0 && end != ts.NO_POS && c.a.end(c.a.last(c.a.elements(old))) < end
+            if has_trailing_comma { c.a.set_list_range(list, pos, end) }
+            bindings = update_named_bindings(mut c.a, old, list)
+        } else {
+            bindings = c.a.new_named_imports(list)
+        }
+    }
+    if bindings.some() && first_named_import.some() && o.is_multi_line(c, c.a.named_bindings(c.a.import_clause(first_named_import))) {
+        c.e.set_emit_flags(bindings, ts.EFMultiLine)
+    }
+
+    // Type-only imports are not allowed to mix default, namespace, and named imports in any combination.
+    // We could rewrite a default import as a named import (`import { default as name }`), but we currently
+    // choose not to as a stylistic preference.
+    if is_type_only && default_import.some() && bindings.some() {
+        let default_clause = c.a.new_import_clause(.TypeKeyword, default_import, ts.NIL)
+        out.push(update_import_declaration(mut c.a, declaration, default_clause))
+        let named_clause = c.a.new_import_clause(.TypeKeyword, ts.NIL, bindings)
+        out.push(update_import_declaration(mut c.a, if first_named_import.some() { first_named_import } else { declaration }, named_clause))
+    } else {
+        let clause = update_import_clause(mut c.a, c.a.import_clause(declaration), default_import, bindings)
+        out.push(update_import_declaration(mut c.a, declaration, clause))
+    }
+}
+
+/// `{ a }` for `{ a as a }`.
+fn without_repeated_name(mut a: ts.Ast, specifier: ts.Node) -> ts.Node {
+    if a.property_name(specifier).nil() || a.text(a.property_name(specifier)) != a.text(a.name(specifier)) { return specifier }
+    let node = a.new_import_specifier(a.is_type_only(specifier), ts.NIL, a.name(specifier))
+    update(mut a, node, specifier)
+}
+
+/// Tells imports apart that differ in their attributes, whatever the order of these.
+fn get_import_attributes_key(a: ts.Ast, attributes: ts.Node) -> str {
+    if attributes.nil() { return "" }
+    let sorted = a.nodes(a.attribute_list(attributes))
+    sorted.sort_by { x, y => ts.compare_strings_case_sensitive(a.str(a.text(a.name(x))), a.str(a.text(a.name(y)))) }
+    let key = "${a.token(attributes).name()} "
+    for each in sorted {
+        let quote = if a.is_string_literal_like(a.value(each)) { "\"" } else { "" }
+        key = "$key${a.str(a.text(a.name(each)))}:$quote${text_of(a, a.value(each))}$quote "
+    }
+    key
+}
+
+/// `Node.Text`, for a place where only a text or a name is right. It stops at anything else, as the reference does: taken for an
+/// empty text, that would join declarations that aren't alike, and lose a part of the code.
+fn text_of(a: ts.Ast, node: ts.Node) -> str {
+    let named = if a.kind(node) is .MetaProperty { a.name(node) } else { node }
+    if !a.is_literal_expression(named) && !a.is_identifier(named) {
+        return ts.unreachable("Unhandled case in Node.Text: ${a.kind(named).name()}")
+    }
+    a.str(a.text(named)).to_owned()
+}
+
+// ---- Exports
+
+fn ImportOrganizer.organize_exports(mut o: ImportOrganizer, p: ts.LoadedProgram, mut c: ts.Checker, declarations: [ts.Node]) {
+    if declarations.is_empty() { return }
+    let by_module = group_by(declarations, { d => module_name_of_export(c.a, d) })
+    by_module.sort_by { x, y =>
+        let (first, second) = (module_name_of_export(c.a, x[0]), module_name_of_export(c.a, y[0]))
+        if first == "" || second == "" { (first == "").cmp(second == "") } else { o.modules.compare(first, second) }
+    }
+    let organized: Vec<ts.Node> = []
+    for group in by_module { o.coalesce_exports(mut c, group, mut organized) }
+    o.replace(p, mut c, declarations, organized)
+}
+
+fn module_name_of_export(a: ts.Ast, declaration: ts.Node) -> str {
+    let specifier = a.module_specifier(declaration)
+    if specifier.nil() { "" } else { text_of(a, specifier) }
+}
+
+/// Joins exports from one module that can be one declaration. Of several `export *` only the first is left, as in the reference.
+fn ImportOrganizer.coalesce_exports(o: ImportOrganizer, mut c: ts.Checker, declarations: [ts.Node], mut out: Vec<ts.Node>) {
+    let without_clause = ts.NIL
+    let named_exports: Vec<ts.Node> = []
+    let type_only_exports: Vec<ts.Node> = []
+    for d in declarations {
+        if c.a.export_clause(d).nil() {
+            if without_clause.nil() { without_clause = d }
+        } else if c.a.is_type_only(d) {
+            type_only_exports.push(d)
+        } else {
+            named_exports.push(d)
+        }
+    }
+    if without_clause.some() { out.push(without_clause) }
+    for group in [move named_exports, move type_only_exports] {
+        if group.is_empty() { continue }
+        let specifiers: Vec<ts.Node> = []
+        for d in group {
+            let clause = c.a.export_clause(d)
+            if c.a.kind(clause) is .NamedExports { for e in c.a.nodes(c.a.elements(clause)) { specifiers.push(e) } }
+        }
+        specifiers.sort_by { x, y => o.specifiers.compare(c.a, x, y) }
+        let declaration = group[0]
+        let clause = c.a.export_clause(declaration)
+        if !(c.a.kind(clause) is .NamedExports) {
+            out.push(declaration)
+            continue
+        }
+        let list = c.new_nodes(specifiers)
+        let new_clause = update_named_bindings(mut c.a, clause, list)
+        if o.is_multi_line(c, clause) { c.e.set_emit_flags(new_clause, ts.EFMultiLine) }
+        let node = c.a.new_export_declaration(
+            c.a.modifiers(declaration), c.a.is_type_only(declaration), new_clause, c.a.module_specifier(declaration), c.a.attributes(declaration))
+        out.push(update(mut c.a, node, declaration))
+    }
+}
+
+// ---- Changed copies of nodes
+
+fn ImportOrganizer.is_multi_line(o: ImportOrganizer, c: ts.Checker, node: ts.Node) -> bool {
+    let reader = ts.PrintContext { a: c.a, e: c.e, p: c.p }
+    !c.a.node_is_synthesized(node) && !reader.range_is_on_single_line(reader.loc(node), o.file)
+}
+
+/// Gives a new node the place of the one that it replaces. The printer looks there for comments and line breaks.
+fn update(mut a: ts.Ast, node: ts.Node, original: ts.Node) -> ts.Node {
+    a.set_flags(node, a.node_flags(original))
+    a.set_range(node, a.pos(original), a.end(original))
+    node
+}
+
+fn update_import_declaration(mut a: ts.Ast, declaration: ts.Node, clause: ts.Node) -> ts.Node {
+    if clause == a.import_clause(declaration) { return declaration }
+    let node = a.new_import_declaration(
+        .ImportDeclaration, a.modifiers(declaration), clause, a.module_specifier(declaration), a.attributes(declaration))
+    update(mut a, node, declaration)
+}
+
+fn update_import_clause(mut a: ts.Ast, clause: ts.Node, name: ts.Node, bindings: ts.Node) -> ts.Node {
+    if name == a.name(clause) && bindings == a.named_bindings(clause) { return clause }
+    let node = a.new_import_clause(a.phase_modifier(clause), name, bindings)
+    update(mut a, node, clause)
+}
+
+/// Another list of names in `{` and `}` for an import or export.
+fn update_named_bindings(mut a: ts.Ast, bindings: ts.Node, elements: ts.NodeList) -> ts.Node {
+    let node = if a.kind(bindings) is .NamedImports { a.new_named_imports(elements) } else { a.new_named_exports(elements) }
+    update(mut a, node, bindings)
+}

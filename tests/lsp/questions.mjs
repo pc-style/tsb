@@ -26,6 +26,8 @@ const position = p => ({ position: p });
 const nothing = () => ({});
 /** Two lines from a place on. */
 const twoLines = p => ({ range: { start: p, end: { line: p.line + 2, character: 0 } } });
+const wholeFile = (start, text) => ({ range: { start, end: { line: linesOf(text).length, character: 0 } } });
+const sourceAction = kind => (p, _, text) => ({ ...wholeFile(p, text), context: { diagnostics: [], only: [kind] } });
 
 /** By kind: where to ask, the request, and its parameters besides the document, from the place, its name, the file's text and URI. */
 export const questions = formattingOptions => ({
@@ -33,9 +35,12 @@ export const questions = formattingOptions => ({
     diagnostic: [once, "textDocument/diagnostic", nothing],
     documentSymbol: [once, "textDocument/documentSymbol", nothing],
     codeLens: [once, "textDocument/codeLens", nothing],
-    inlayHint: [once, "textDocument/inlayHint", (p, _, text) => ({ range: { start: p, end: { line: linesOf(text).length, character: 0 } } })],
+    inlayHint: [once, "textDocument/inlayHint", (p, _, text) => wholeFile(p, text)],
     foldingRange: [once, "textDocument/foldingRange", nothing],
     semanticTokens: [once, "textDocument/semanticTokens/full", nothing],
+    organizeImports: [once, "textDocument/codeAction", sourceAction("source.organizeImports.ts")],
+    sortImports: [once, "textDocument/codeAction", sourceAction("source.sortImports.ts")],
+    removeUnusedImports: [once, "textDocument/codeAction", sourceAction("source.removeUnusedImports.ts")],
     fileRename: [once, "workspace/willRenameFiles", (_p, _name, _text, uri) => ({ files: [{ oldUri: uri, newUri: uri.replace(/(\.d)?\.\w+$/, "Renamed$&") }] })],
 
     hover: [names, "textDocument/hover", position],

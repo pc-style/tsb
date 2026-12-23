@@ -1,9 +1,9 @@
 // A small LSP client over stdio, enough to ask two servers the same questions.
 import { spawn } from "node:child_process";
-import { pathToFileURL } from "node:url";
 
-/** The URI of a path as Visual Studio Code writes it: `@` and other punctuation is escaped too. */
-export const uriOf = path => pathToFileURL(path).href.replace(/[@!$&'()*+,;=]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+/** The URI of a path as Visual Studio Code writes it: all punctuation is escaped but `-`, `.`, `_` and `~`. */
+export const uriOf = path => "file://" + path.split("/").map(encodeURIComponent).join("/")
+    .replace(/[!'()*]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase());
 
 export class Client {
     constructor(command, args, cwd) {

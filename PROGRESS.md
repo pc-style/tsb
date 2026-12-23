@@ -53,7 +53,8 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 25: content mappers in the language server, and their other gaps.
 - 32: a model of what an edit makes stale, and a review of `--watch` and content mappers.
 - The groups of failing editor tests:
-  - 08: organizing imports. Formatting is done; `src/ls/format*.blood` stays with 08.
+  - 08: formatting in content-mapped files, once 25 can start a mapper. Formatting and organizing imports are done;
+    `src/ls/format*.blood` and `src/ls/organize_imports.blood` stay with 08.
   - 15: import fixes in code actions.
   - 22: the import adder, which 29 lands together with the registry.
   - 24: six editor tests that stopped passing by 1cc8828, then `workspaceSymbolNewInferredProject`.
@@ -140,8 +141,8 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 
 ## Missing
 
-- The editor: of the code actions, `tsb --lsp` leaves out import fixes, organizing imports and implementing an interface whose members need
-  an import, with a line on standard error. Content mappers are missing too, and a new import loads the whole program again.
+- The editor: of the code actions, `tsb --lsp` leaves out import fixes and implementing an interface whose members need an import,
+  with a line on standard error. Content mappers are missing too, and a new import loads the whole program again.
 - Completions in the editor don't import names. A class member that needs an import gets `import("./a").T`, and such `case` clauses stay out.
 - The language server doesn't download type packages for JavaScript files (`js/ts.tsserver.automaticTypeAcquisition.enabled`, on by
   default). `tsc` runs `npm` for them, so names of an untyped package get types there and stay `any` in `tsb`.
