@@ -1,0 +1,200 @@
+// Runs the tools of content mappers as child processes and talks JSON-RPC with them over their stdin and stdout: the `ipc` and
+// `jsonrpc` packages, as far as content mappers use them. A tool answers one request at a time.
+namespace ts.contentmapper
+
+/// One tool that was started.
+priv struct RunningTool {
+    child: std.sys.IoChild
+    /// What it wrote that isn't read yet.
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    requests: u64 = 0
+    /// Why it can't be used any more.
+    failure: Option<ToolFailure> = .None
+}
+
+priv struct RunningTools {
+    /// The rows of `tools` by the identity of the mapper.
+    rows: Map<str, u64> = Map.new()
+    tools: Vec<RunningTool> = []
+    greetings: Map<str, Greeting> = Map.new()
+    projects: u64 = 0
+}
+
+/// Starts a tool at the first request to it. The tools end with the layer.
+pub layer Tools.Live: Tools needs { std.sys.Process, std.sys.Clock } {
+    let state: Mutex<RunningTools> = Mutex.new(RunningTools {});
+    defer end_tools(move state);
+
+    fn request(mapper: Mapper, method: str, params: str) -> std.Result<str, ToolFailure> {
+        state.with { mut s => s.request(mapper, method, params) }
+    }
+    fn greeting(identity: str) -> Option<Greeting> { state.with { mut s => s.greetings.get_cloned(identity) } }
+    fn put_greeting(identity: str, greeting: Greeting) {
+        state.with { mut s => s.greetings.insert(identity.clone(), greeting.clone()) }
+    }
+    fn next_project() -> u64 {
+        state.with { mut s =>
+            s.projects += 1
+            s.projects
+        }
+    }
+}
+
+priv fn end_tools(move state: Mutex<RunningTools>) needs { std.sys.Process } {
+    let RunningTools { tools, .. } = Mutex.into_inner(move state)
+    for tool in move tools {
+        let RunningTool { child, .. } = move tool
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+priv fn RunningTools.request(mut s: RunningTools, mapper: Mapper, method: str, params: str) -> std.Result<str, ToolFailure>
+    needs { std.sys.Process, std.sys.Clock }
+{
+    let identity = mapper.identity()
+    let row = s.tools.len()
+    if s.rows.lookup(identity) is .Some(known) { row = known } else {
+        let child = start(mapper) catch { e => return .Err(.NotStarted { detail: start_error(mapper, e) }) }
+        s.tools.push(RunningTool { child: move child })
+        s.rows.insert(identity, row)
+    }
+    if s.tools[row].failure is .Some(failure) { return .Err(failure.clone()) }
+    // Only the greeting has a time limit: a file may take as long as it takes.
+    let deadline: Option<u64> = .None
+    if method == "initialize" { deadline = .Some(std.sys.Clock.now() + INITIALIZE_TIMEOUT_SECONDS * 1_000_000_000) }
+    s.tools[row].call(method, params, deadline)
+}
+
+priv fn start(mapper: Mapper) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(mapper.exec[0])
+    command.args = mapper.exec.view_of()[1..].to_vec()
+    command.cwd = mapper.package_directory.clone()
+    command.stderr = .Null
+    std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true,
+    })?
+}
+
+/// Go's text of the error.
+priv fn start_error(mapper: Mapper, e: std.sys.IoError) -> str {
+    let program = mapper.exec[0].clone()
+    if e.kind == .NotFound && !program.contains("/") { return "exec: ${std.json.encode(program)}: executable file not found in $$PATH" }
+    let reason = e.kind.message()
+    let out = "fork/exec $program: "
+    out.push_byte(std.text.ascii_lower(reason.byte(0)))
+    out.push(reason[1..])
+    out
+}
+
+/// Sends a request and waits for its result.
+priv fn RunningTool.call(mut t: RunningTool, method: str, params: str, deadline: Option<u64>) -> std.Result<str, ToolFailure>
+    needs { std.sys.Clock }
+{
+    t.requests += 1
+    let id = "api${t.requests}"
+    t.send("{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"method\":\"$method\",\"params\":$params}")
+    loop {
+        if t.failure is .Some(failure) { return .Err(failure.clone()) }
+        let .Some(text) = t.read_message(deadline) else { continue }
+        let message = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => {
+            t.failure = .Some(.Refused { message: "ipc: connection closed\njsonrpc: invalid message" })
+            continue
+        } }
+        if message.get_view("method") is .Some(asked) {
+            // Tools have nothing to ask for, and what they announce doesn't matter.
+            if message.get_view("id") is .Some(their_id) {
+                let problem = std.json.encode("content mapper sent an unexpected request: ${asked.as_str() ?? ""}")
+                t.send("{\"jsonrpc\":\"2.0\",\"id\":${std.json.encode(their_id)},\"error\":{\"code\":-32603,\"message\":$problem}}")
+            }
+            continue
+        }
+        // An answer that came too late for its request isn't this one's.
+        let is_ours = if message.get_view("id") is .Some(answered) { (answered.as_str() ?? "") == id } else { false }
+        if !is_ours { continue }
+        if message.get_view("error") is .Some(error) && !error.is_null() {
+            let code = if error.get_view("code") is .Some(c) { std.json.encode(c) } else { "0" }
+            let problem = if error.get_view("message") is .Some(m) { m.as_str() ?? "" } else { "" }
+            return .Err(.Refused { message: "ipc: remote error [$code]: $problem" })
+        }
+        return .Ok(if message.get_view("result") is .Some(result) { std.json.encode(result) } else { "null" })
+    }
+}
+
+priv fn RunningTool.send(mut t: RunningTool, message: str) {
+    let bytes: [u8] = message
+    try {
+        t.child.write_all("Content-Length: ${bytes.len()}\r\n\r\n")?
+        t.child.write_all(message)?
+    } catch { _ => t.failure = .Some(t.ended()) }
+}
+
+/// The next message, or `.None` when there won't be one: then `failure` is set.
+priv fn RunningTool.read_message(mut t: RunningTool, deadline: Option<u64>) -> Option<str> needs { std.sys.Clock } {
+    loop {
+        match t.take_message() {
+            .Whole(text) => return .Some(text.clone()),
+            .Malformed(problem) => {
+                t.failure = .Some(.Refused { message: "ipc: connection closed\n$problem" })
+                return .None
+            }
+            .Partial => {}
+        }
+        let count: u64 = try {
+            if deadline is .Some(at) {
+                let now = std.sys.Clock.now()
+                t.child.read_stdout_within(mut t.input, if at > now { at - now } else { 0 })?
+            } else { t.child.read_stdout_some(mut t.input)? }
+        } catch { e => {
+            t.failure = .Some(if e.kind == .TimedOut { ToolFailure.NoAnswer } else { t.ended() })
+            return .None
+        } }
+        if count == 0 {
+            t.failure = .Some(t.ended())
+            return .None
+        }
+    }
+}
+
+/// What becomes of requests once the pipes are closed. A tool that closed them is about to exit.
+priv fn RunningTool.ended(mut t: RunningTool) -> ToolFailure {
+    let exit: Option<std.sys.Exit> = t.child.wait_within(1_000_000_000) catch { _ => .None }
+    match exit {
+        .Some(.Code { code }) => .Exited { code: code.to_i64() },
+        .Some(_) => .Exited { code: -1 },
+        .None => .Refused { message: "ipc: connection closed" },
+    }
+}
+
+priv enum Taken {
+    Whole(str)
+    /// The rest is still to come.
+    Partial
+    Malformed(str)
+}
+
+/// Takes the first message out of `input`: `Content-Length: LENGTH`, an empty line, and as many bytes.
+priv fn RunningTool.take_message(mut t: RunningTool) -> Taken {
+    let input = t.input.view_of()
+    let length: Option<u64> = .None
+    let at: u64 = 0
+    loop {
+        let end = at
+        while end < input.len() && input[end] != '\n' { end += 1 }
+        if end == input.len() { return .Partial }
+        let line = std.text.from_utf8(input[at..end + 1].to_vec()) catch { _ => return .Malformed("jsonrpc: invalid header") }
+        at = end + 1
+        if line == "\r\n" { break }
+        let colon = line.find(":") ?? return .Malformed("jsonrpc: invalid header: ${std.json.encode(line)}")
+        if line[..colon] == "Content-Length" {
+            length = .Some(std.num.parse_u64(line[colon + 1..].trim()) ?? return .Malformed("jsonrpc: invalid content length"))
+        }
+    }
+    let size = length ?? 0
+    if size == 0 { return .Malformed("jsonrpc: no content length") }
+    if input.len() - at < size { return .Partial }
+    let text = std.text.from_utf8(input[at..at + size].to_vec()) catch { _ => return .Malformed("jsonrpc: invalid message") }
+    let rest = input[at + size..].to_vec()
+    t.input.clear()
+    t.input.push_bytes(rest)
+    .Whole(text)
+}
