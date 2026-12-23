@@ -133,8 +133,12 @@ def main():
     def check_package(package, mode):
         entries = entry_points(options.folder, package)
         file = f"check_{package.replace('/', '+')}.ts"
-        (options.folder / file).write_text("".join(f"import * as m{i} from {json.dumps(e)};\n" for i, e in enumerate(entries))
-                                           + f"export default {{ {', '.join(f'm{i}' for i in range(len(entries)))} }};\n")
+        text = "".join(f"import * as m{i} from {json.dumps(e)};\n" for i, e in enumerate(entries)) + \
+               f"export default {{ {', '.join(f'm{i}' for i in range(len(entries)))} }};\n"
+        # The check of the other mode can be reading the file now, so it mustn't be empty for a moment.
+        new = options.folder / f"{file}.{mode}"
+        new.write_text(text)
+        new.replace(options.folder / file)
         flags = ["--strict", "--skipLibCheck", "false", "--target", "esnext", "--types", "node", *MODES[mode]]
         return check(package, mode, options.folder, [*flags, file])
 
