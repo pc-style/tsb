@@ -88,3 +88,24 @@ fn count(t: Tree, mut n: u64) {
 
 `blood check` accepts it and `blood build` refuses it: `[solve] unsupported link: bad_callback (count)`. Recursive walks use
 index loops instead of `for_each`.
+
+## A program besides the manifest's `entry` can't use host services
+
+`blood build ts.smoke.main`, with a `main` that only calls `std.sys.Stdio.write_out`, answers `[solve] unsupported generics`
+unless `ts.smoke.main` is the `entry` of a `package.blood`. The same source builds as `ts.cli.main`. Each test program under
+`tests/` is therefore a workspace member with its own manifest, and a member can't be a symbolic link.
+
+## A struct with a view field refuses `fn(mut T)` callbacks in a loop
+
+```blood
+struct P { text: [u8], at: u64 }
+fn P.next(mut p: P) -> bool { p.at += 1; p.at < p.text.len() }
+fn P.many(mut p: P, f: fn(mut P) -> bool) { while f(mut p) {} }
+fn main() {
+    let p = P { text: b"abc", at: 0 }
+    p.many(P.next)
+}
+```
+
+`rejected cannot_mutate_immutable_borrow: cannot mutate read parameter p`, at `f(mut p)`, although `p` is `mut`. It passes with
+`text: Vec<u8>`, so the scanner owns a copy of the source text and `Parser` has no view field.
