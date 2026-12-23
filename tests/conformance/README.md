@@ -1,7 +1,8 @@
 # Conformance tests
 
 `tsb-test` runs the reference's own compiler and conformance tests (13,213 files, 15,896 cases once option variations are
-expanded) and compares tsb's output with the reference's baselines. It also runs the 775 tests of whole command lines. The runner is in
+expanded) and compares tsb's output with the reference's baselines. It also runs the 775 tests of whole command lines and the 41 of
+transpiling one file. The runner is in
 `src/testrunner/`.
 
 ```sh
