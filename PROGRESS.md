@@ -8,7 +8,7 @@ ROADMAP.md has the order of the remaining work, and COMPATIBILITY.md has the mea
   source maps, and runs `-b`, `--incremental`, `--watch`, `--generateTrace` and content mappers. `--lsp` serves editors, and
   `ts.api` is a library for linters and codemods. "Missing" below has what isn't there.
 - COMPATIBILITY.md has the results of TypeScript's own tests for the compiler and the command line: no case fails. 53 have no answer
-  for one kind of output, because `tsc`'s binary can't tell us the right one. Of TypeScript's 4,726 editor tests, 3,411 pass; `tests/conformance/editor/failing.txt` lists the others. BENCHMARKS.md has the times: faster than `tsc` on every project, slower than tsrs on most.
+  for one kind of output, because `tsc`'s binary can't tell us the right one. Of TypeScript's 4,726 editor tests, 3,815 pass; `tests/conformance/editor/failing.txt` lists the others. BENCHMARKS.md has the times: faster than `tsc` on every project, slower than tsrs on most.
 - The binaries that were timed are from 69256bc. Later commits add `--generateTrace` and fix two rare differences in output.
 - What else we compared with `tsc` 7.1.2, all on December 23:
 
@@ -56,7 +56,7 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 23: the speed of expressions, statements, contextual types and calls.
 - 24: a run of the whole suite after landings, then the speed of writing files.
 - 31: four checkers: page faults and memory.
-- 18: the pass list of the editor tests. Of the 13 bugs that random edits and requests found, 26 has fixed its eight (b030011), and 20 has five.
+- 18: the pass list of the editor tests. Of the 13 bugs that random edits and requests found, 26 has fixed its eight (b030011) and 20 four of its five (6375d82). Left: `tests/lsp/findings/files-listed-before-open.json`.
 - 26: the speed of indexed and property access. Its open list for the language server is done (b030011).
 - 20: edits that change imports. Left: a file created after its import, and closing one.
 - 21: the `--api` server: symbols, types and signatures next. Then code that nothing calls in `src/ls`, once the editor threads are done.

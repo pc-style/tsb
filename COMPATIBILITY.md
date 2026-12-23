@@ -37,10 +37,10 @@ cases divided by discovered ones.
 | Watching (`tsc -w`) | 42 | 42 | 42 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | Watching builds (`tsc -b -w`) | 65 | 65 | 65 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | Transpiling one file | 41 | 41 | 41 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
-| Editor tests (`fourslash`) | 4726 | 3702 | 3411 | 72.1% | 291 | 616 | 0 | 0 | 408 | 0 |
+| Editor tests (`fourslash`) | 4726 | 3988 | 3815 | 80.7% | 173 | 330 | 0 | 0 | 408 | 0 |
 | Tokens at a position (`astnav`) | 7 | 7 | 7 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | Projects of the server (`project`) | 2 | 2 | 2 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
-| Syntax trees in binary (`api`) | 2 | 0 | 0 | 0.0% | 0 | 2 | 0 | 0 | 0 | 0 |
+| Syntax trees in binary (`api`) | 2 | 2 | 2 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | Stack traces of the server (`lsp`) | 3 | 0 | 0 | 0.0% | 0 | 3 | 0 | 0 | 0 | 0 |
 
 ## Syntax errors by area
@@ -570,36 +570,36 @@ cases divided by discovered ones.
 | Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
 | `fourslash/_vs_onAutoInsert` | 4 | 4 | 4 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
-| `fourslash/_vs_references` | 5 | 0 | 0 | 0.0% | 0 | 5 | 0 | 0 | 0 | 0 |
-| `fourslash/codeAction` | 555 | 105 | 105 | 18.9% | 0 | 450 | 0 | 0 | 0 | 0 |
-| `fourslash/codeLens` | 15 | 15 | 10 | 66.6% | 5 | 0 | 0 | 0 | 0 | 0 |
-| `fourslash/completion` | 1081 | 1081 | 833 | 77.0% | 248 | 0 | 0 | 0 | 0 | 0 |
-| `fourslash/definition` | 230 | 226 | 223 | 96.9% | 3 | 4 | 0 | 0 | 0 | 0 |
-| `fourslash/diagnostic` | 154 | 154 | 148 | 96.1% | 6 | 0 | 0 | 0 | 0 | 0 |
-| `fourslash/documentHighlight` | 139 | 139 | 138 | 99.2% | 1 | 0 | 0 | 0 | 0 | 0 |
-| `fourslash/documentSymbol` | 86 | 86 | 85 | 98.8% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `fourslash/_vs_references` | 5 | 5 | 5 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `fourslash/codeAction` | 555 | 294 | 294 | 52.9% | 0 | 261 | 0 | 0 | 0 | 0 |
+| `fourslash/codeLens` | 15 | 15 | 15 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `fourslash/completion` | 1081 | 1081 | 908 | 83.9% | 173 | 0 | 0 | 0 | 0 | 0 |
+| `fourslash/definition` | 230 | 230 | 230 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `fourslash/diagnostic` | 154 | 154 | 154 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `fourslash/documentHighlight` | 139 | 139 | 139 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `fourslash/documentSymbol` | 86 | 86 | 86 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fourslash/edits` | 17 | 17 | 17 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
-| `fourslash/foldingRange` | 41 | 41 | 38 | 92.6% | 3 | 0 | 0 | 0 | 0 | 0 |
+| `fourslash/foldingRange` | 41 | 41 | 41 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fourslash/formatting` | 169 | 165 | 165 | 97.6% | 0 | 4 | 0 | 0 | 0 | 0 |
-| `fourslash/hover` | 530 | 466 | 461 | 86.9% | 5 | 64 | 0 | 0 | 0 | 0 |
-| `fourslash/implementation` | 68 | 68 | 66 | 97.0% | 2 | 0 | 0 | 0 | 0 | 0 |
-| `fourslash/inlayHint` | 71 | 71 | 70 | 98.5% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `fourslash/hover` | 530 | 466 | 466 | 87.9% | 0 | 64 | 0 | 0 | 0 | 0 |
+| `fourslash/implementation` | 68 | 68 | 68 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `fourslash/inlayHint` | 71 | 71 | 71 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fourslash/linkedEditingRange` | 12 | 12 | 12 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fourslash/multiDocumentHighlight` | 7 | 7 | 7 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fourslash/onTypeFormatting` | 97 | 97 | 97 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fourslash/prepareCallHierarchy` | 43 | 43 | 43 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fourslash/prepareRename` | 26 | 26 | 26 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fourslash/rangeFormatting` | 26 | 25 | 25 | 96.1% | 0 | 1 | 0 | 0 | 0 | 0 |
-| `fourslash/references` | 361 | 361 | 358 | 99.1% | 3 | 0 | 0 | 0 | 0 | 0 |
-| `fourslash/rename` | 163 | 163 | 161 | 98.7% | 2 | 0 | 0 | 0 | 0 | 0 |
-| `fourslash/selectionRange` | 37 | 37 | 36 | 97.2% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `fourslash/references` | 361 | 361 | 361 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `fourslash/rename` | 163 | 163 | 163 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `fourslash/selectionRange` | 37 | 37 | 37 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fourslash/semanticTokens` | 46 | 46 | 46 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
-| `fourslash/signatureHelp` | 174 | 174 | 171 | 98.2% | 3 | 0 | 0 | 0 | 0 | 0 |
+| `fourslash/signatureHelp` | 174 | 174 | 174 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fourslash/skipped` | 408 | 0 | 0 | 0.0% | 0 | 0 | 0 | 0 | 408 | 0 |
-| `fourslash/sourceDefinition` | 88 | 0 | 0 | 0.0% | 0 | 88 | 0 | 0 | 0 | 0 |
-| `fourslash/symbol` | 15 | 15 | 12 | 80.0% | 3 | 0 | 0 | 0 | 0 | 0 |
-| `fourslash/typeDefinition` | 21 | 21 | 20 | 95.2% | 1 | 0 | 0 | 0 | 0 | 0 |
-| `fourslash/willRenameFiles` | 37 | 37 | 34 | 91.8% | 3 | 0 | 0 | 0 | 0 | 0 |
+| `fourslash/sourceDefinition` | 88 | 88 | 88 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `fourslash/symbol` | 15 | 15 | 15 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `fourslash/typeDefinition` | 21 | 21 | 21 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `fourslash/willRenameFiles` | 37 | 37 | 37 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 
 ## Tokens at a position (`astnav`) by area
 
@@ -615,7 +615,9 @@ cases divided by discovered ones.
 
 ## Syntax trees in binary (`api`) by area
 
-No case has been attempted. "What stops the cases without an answer" says why.
+| Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| `api` | 2 | 2 | 2 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 
 ## Stack traces of the server (`lsp`) by area
 
@@ -625,17 +627,14 @@ No case has been attempted. "What stops the cases without an answer" says why.
 
 | Cases | Reason | Example |
 |--:|---|---|
-| 249 | todo getImportCodeActions | `fourslash/codeAction/addAllMissingImportsNoCrash` |
-| 108 | todo OrganizeImports | `fourslash/codeAction/organizeImports1` |
-| 92 | todo getCodeActionsToFixClassIncorrectlyImplementsInterface | `fourslash/codeAction/autoImportFileExcludePatterns12` |
-| 91 | tsb --lsp doesn't answer custom/textDocument/sourceDefinition | `fourslash/definition/goToDefinitionPreferSourceDefinition` |
+| 250 | todo getImportCodeActions | `fourslash/codeAction/addAllMissingImportsNoCrash` |
 | 64 | the baseline lists the reference server's own projects, which no request asks for | `fourslash/hover/callHierarchyAcrossProject` |
 | 53 | content mappers, which the binary's API doesn't take | `compiler/contentMapperAliasDiagnostic.ts` |
-| 6 | tsb --lsp doesn't answer textDocument/_vs_references | `fourslash/_vs_references/constructorFindAllReferences1VS` |
-| 5 | todo getFormattingEditsForMappedRange | `fourslash/formatting/contentMapperFormatsEachSupplementalVerbatimRange` |
+| 10 | todo ImportAdder.Edits | `fourslash/codeAction/autoImportFileExcludePatterns12` |
+| 4 | tsb --lsp doesn't answer textDocument/formatting | `fourslash/formatting/contentMapperFormatsEachSupplementalVerbatimRange` |
 | 3 | removes file paths from stack traces of the Go runtime, and tsb has no such traces | `lsp/stackSanitizer/completionsDebugStackTrace.md` |
-| 2 | tsb has no `--api` server, which sends syntax trees in this binary form | `api/encodeSourceFile.txt` |
-| 1 | todo getAllCodeActionsToFixClassIncorrectlyImplementsInterface | `fourslash/codeAction/sourceFixAllCodeAction` |
+| 1 | todo getAllImportCodeActions | `fourslash/codeAction/sourceFixAllCodeAction` |
+| 1 | tsb --lsp doesn't answer textDocument/rangeFormatting | `fourslash/rangeFormatting/contentMapperFormatsSupplementalOriginalSelection` |
 
 ## Baselines outside of these tables
 
