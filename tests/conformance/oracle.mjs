@@ -228,6 +228,16 @@ function syntaxErrors(request) {
   try { return snapshot.operation.createdPrograms[0].getSyntacticDiagnostics().map(plain); } finally { snapshot.dispose(); }
 }
 
+/** The syntax errors of a config file, which `parseConfigFile` leaves out: those of the same text as a JSON module. */
+function configSyntaxErrors(request, config) {
+  const compilerOptions = { noLib: true, noResolve: true, types: [], resolveJsonModule: true, module: enumTypes.ModuleKind.ESNext };
+  const snapshot = apiFor("compile", request.cwd, request.case_sensitive).createSnapshot({
+    fileSystem: createFileSystemWithLib(new Map([[config.name, config.text]]), {}),
+    createPrograms: [{ rootFiles: [config.name], compilerOptions }],
+  });
+  try { return [...snapshot.operation.createdPrograms[0].getSyntacticDiagnostics()]; } finally { snapshot.dispose(); }
+}
+
 function run(request) {
   const response = { id: request.id };
   if (request.syntax) response.syntactic = syntaxErrors(request);
@@ -248,7 +258,7 @@ function compile(request, response) {
     configFs = new MemoryFs(texts, links);
     const parsed = apiFor("config", request.cwd, request.case_sensitive).parseConfigFile(config.name);
     options = parsed.options ?? parsed.compilerOptions ?? {};
-    configErrors = parsed.errors ?? [];
+    configErrors = [...configSyntaxErrors(request, config), ...parsed.errors ?? []];
     options.configFilePath = config.name;
     references = parsed.projectReferences;
     configNames = new Set(parsed.fileNames);

@@ -6,6 +6,7 @@ expanded) and compares tsb's output with the reference's baselines. The runner i
 ```sh
 blood build tsb_test.main -o build/tsb-test --dev --opt 2   # --dev keeps the names that todo("...") prints
 build/tsb-test run --kind syntax                            # the parser alone, on every file
+build/tsb-test run --kind load,trace,js                     # what needs no type checker; all of it takes under a minute
 build/tsb-test run conformance/jsx --diff                   # cases whose name contains the text; - expected, + actual
 build/tsb-test run --failed --diff                          # what did not pass in the last run
 build/tsb-test check                                        # exit 1 when a case in passing.txt stopped passing
@@ -19,8 +20,13 @@ processes: a trap, a stack overflow or a case over `--timeout` costs that case o
 
 - `passing.txt`: the kinds each case passes. Written by `accept`.
 - `syntax.txt`: what the 7.1.2 binary's parser reports for each file. The reference has no such baseline. Written by
-  `write-syntax`. Options don't count here, and only `import` and `export` make a file a module.
-- `oracle.mjs`: compiles cases with the 7.1.2 binary, for `--engine oracle`, `write-syntax` and `reduce`.
+  `write-answers --kind syntax`. Options don't count here, and only `import` and `export` make a file a module.
+- `load.txt`: every error the binary reports before it checks types: config file, options, finding files, syntax and binding.
+  Written by `write-answers --kind load`. Errors in JSON files have no position here.
+- `oracle.mjs`: compiles cases with the 7.1.2 binary, for `--engine oracle`, `write-answers` and `reduce`.
+
+A case can be right about one kind and stop in unported code at a later one: `syntax`, `trace`, `load`, `js`, then `errors`.
+Each kind is recorded as soon as it is known.
 
 ## The harness against the real compiler
 
@@ -38,6 +44,11 @@ The 26 come from how the API differs from the reference's harness:
 
 The 161 are 108 cases with `@checkOrder: typesfirst` or `editorfirst`, which query the checker before checking, and 53 with
 content mappers, which run inside the reference's harness.
+
+The oracle also gives 12,283 of 12,353 JavaScript baselines, 1,811 of 1,833 of declarations and 150 of 153 source maps; 64, 16
+and 3 need the same things the API can't do. Four cases differ because of the API: `commonSourceDirectory` and
+`declarationEmitToDeclarationDirWithDeclarationOption` have an error in a config file, `noFlakyDeclarationEmitSharedCheckerOrder`
+depends on checking and emitting with one checker, and `checkOrderSpreadCycle(checkorder=isolated)` on a new program for each file.
 
 tsb is compared with the baselines themselves, so none of these is an excuse for tsb. **To get the `errors` baselines right,
 tsb must emit first and then check with the same checkers.**
