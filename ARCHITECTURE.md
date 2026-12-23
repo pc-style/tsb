@@ -48,11 +48,17 @@ in visit order, then values, then the binder's fields. `SLOT_<field>` maps a kin
 children, shifting handles and setting parents are each one loop, not one function per kind.
 
 What every node has lies in three columns of eight-byte records, each pairing what is read together: `heads` (where the slots
-start, and the kind), `links` (flags and parent) and `spans` (start and end). Eight bytes is what one instruction can address.
+start, the kind, and which of its first slots hold children), `links` (flags and parent) and `spans` (start and end). Eight bytes is
+what one instruction can address.
 
-The parser doesn't set parents. `Ast.adopt_from` does it for all nodes of a file at once when the tree is complete, so nothing that
-runs during parsing, JSDoc and reparsing included, may call `a.parent(n)` on a node of that file. Code that adds nodes to a finished
-tree sets their parents itself, with `set_parent` or `adopt_children`.
+While a file is parsed, from `Ast.start_file` to `Ast.end_file`, the three columns and `extra` end in blank rows, added 128 at a time,
+so that a new node only writes the fields that aren't zero. In that time `a.next_node()` says how many nodes there are, and the length
+of a column doesn't. `end_file` cuts the blank rows off. At any other time the length of each column is the number of nodes, which
+`Ast.over` and every read through an overlay rely on, and an overlay never has blank rows.
+
+The parser doesn't set parents either. `end_file` does it for all nodes of the file at once, so nothing that runs during parsing, JSDoc
+and reparsing included, may call `a.parent(n)` on a node of that file. Code that adds nodes to a finished tree sets their parents
+itself, with `set_parent` or `adopt_children`.
 
 Children are visited with `let it = a.child_cursor(n)` and `a.next_child(mut it)`. The cursor holds no borrow, so the loop body
 may change the store or the checker.

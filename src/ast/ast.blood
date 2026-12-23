@@ -109,9 +109,10 @@ pub struct FlowCell { pub flow: FlowNode, pub next: FlowList }
 // What every node has lies in three columns. Each pairs what is read together in eight bytes, which one instruction can address
 // and which a new node costs a single store.
 
-/// `data` says where the node's field slots start in `extra`; the kind says which slot is which field.
+/// `data` says where the node's field slots start in `extra`; the kind says which slot is which field. `children` is what
+/// `CHILD_SLOTS` says about the kind, so that a walk passes over nodes without children after one look.
 @derive(Copy)
-pub struct NodeHead { pub data: u32, pub kind: Kind }
+pub struct NodeHead { pub data: u32, pub kind: Kind, children: u16 }
 
 @derive(Copy)
 pub struct NodeLink { pub flags: u32, pub parent: Node }
@@ -132,6 +133,11 @@ pub struct Ast {
     /// takes one comparison, which says who owns the handle and that it's in bounds.
     pub up: Option<view Ast>
 
+    /// While a file is parsed, from `start_file` to `end_file`, `heads`, `links`, `spans` and `extra` end in blank rows that wait for new
+    /// nodes, and these say where the first ones are. At any other time there are none: `next_row` is `NO_ROW`, and the length of a
+    /// column says how many nodes there are.
+    priv next_row: u32 = NO_ROW
+    priv next_slot: u32 = 0
     pub heads: Vec<NodeHead> = []
     pub links: Vec<NodeLink> = []
     pub spans: Vec<NodeSpan> = []
@@ -168,6 +174,8 @@ const TAGGED_INDEX_MAX: u32 = 0x1_0000
 
 /// An empty store with its nil records in place.
 pub fn Ast.new() -> Ast {
+    // One instruction addresses a head, and a new node writes it with one.
+    assert std.mem.size_of<NodeHead>() == 8
     let a = Ast { up: .None, atoms: Atoms.new() }
     let _ = a.new_node(.Unknown)
     a.lists.push(0)
@@ -257,7 +265,7 @@ pub fn Ast.field(a: Ast, n: Node, slots: [u8; 351]) -> u32 {
 @inline(always)
 @overflow(wrap)
 pub fn Ast.own_field(a: Ast, at: u32, slots: [u8; 351]) -> u32 {
-    let NodeHead { data, kind } = a.heads[at]
+    let NodeHead { data, kind, .. } = a.heads[at]
     let s = slots[kind.ix()]
     if s == 255 { return 0 }
     a.extra[data + s.to_u32()]
@@ -272,34 +280,98 @@ pub fn Ast.set_slot(mut a: Ast, n: Node, s: u8, v: u32) {
 
 /// Adds a node with every field zero. A node of an overlay stands at no position until it gets one, so that
 /// `node_is_synthesized` holds for it; the parser sets the range of each node it makes.
+@inline(always)
 pub fn Ast.new_node(mut a: Ast, kind: Kind) -> Node {
-    let n = a.new_row(kind)
-    for _ in 0..slot_count(kind) { a.extra.push(0) }
+    let (n, _) = a.new_row(kind, slot_count(kind))
     n
 }
 
 /// The handle that the next new node gets.
-pub fn Ast.next_node(a: Ast) -> Node { Node { i: a.lo + a.heads.len().to_u32() } }
-
-/// A node without its field slots; the caller pushes exactly `slot_count(kind)` of them to `extra`.
-@inline
-fn Ast.new_row(mut a: Ast, kind: Kind) -> Node {
-    let n = Node { i: a.lo + a.heads.len().to_u32() }
-    let (at, flags): (u32, u32) = if a.up.is_some() { (NO_POS, NodeFlagsSynthesized) } else { (0, 0) }
-    a.heads.push(NodeHead { data: a.extra.len().to_u32(), kind })
-    a.links.push(NodeLink { flags, parent: NIL })
-    a.spans.push(NodeSpan { pos: at, end: at })
-    n
+pub fn Ast.next_node(a: Ast) -> Node {
+    Node { i: a.lo + if a.next_row == NO_ROW { a.heads.len().to_u32() } else { a.next_row } }
 }
 
-/// Makes room in the node columns for the tree of a source text of `bytes` bytes, so that they rarely grow while it is parsed.
-/// Code has a node for every 7 to 10 bytes and three field slots per node; declaration files with long comments have far fewer.
-pub fn Ast.reserve(mut a: Ast, bytes: u64) {
+/// A node and where its field slots, `slots` of them, start in `extra`. All of them are zero.
+@inline(always)
+fn Ast.new_row(mut a: Ast, kind: Kind, slots: u32) -> (Node, u64) {
+    if a.next_row.to_u64() >= a.heads.len() || a.next_slot.to_u64() + slots.to_u64() > a.extra.len() { return a.add_rows(kind, slots) }
+    a.take_blank_row(kind, slots)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Ast.take_blank_row(mut a: Ast, kind: Kind, slots: u32) -> (Node, u64) {
+    let (at, data) = (a.next_row, a.next_slot)
+    a.heads[at] = NodeHead { data, kind, children: CHILD_SLOTS[kind.ix()] }
+    a.next_row = at + 1
+    a.next_slot = data + slots
+    (Node { i: a.lo + at }, data.to_u64())
+}
+
+/// The blank rows that a file being parsed gets at a time, so that most of its nodes only write the fields that aren't zero. No copy
+/// is over 2 KB, which keeps `memcpy` on its short path.
+priv const BLANK_ROWS: u32 = 128
+priv const NO_ROW: u32 = std.u32.MAX
+priv const BLANK_SLOTS: u32 = 512
+priv const NEW_HEADS: Vec<NodeHead> = Vec.filled(BLANK_ROWS.to_u64(), NodeHead { data: 0, kind: .Unknown, children: 0 })
+priv const NEW_LINKS: Vec<NodeLink> = Vec.filled(BLANK_ROWS.to_u64(), NodeLink { flags: 0, parent: NIL })
+priv const NEW_SPANS: Vec<NodeSpan> = Vec.filled(BLANK_ROWS.to_u64(), NodeSpan { pos: 0, end: 0 })
+priv const NEW_SLOTS: Vec<u32> = Vec.filled(BLANK_SLOTS.to_u64(), 0u32)
+
+/// `new_row` when there is no blank row: adds one, or many while a file is parsed.
+@inline(never)
+priv fn Ast.add_rows(mut a: Ast, kind: Kind, slots: u32) -> (Node, u64) {
+    if a.next_row != NO_ROW {
+        // `take_blank_row` counts without checks, which is safe up to here.
+        assert_program_fits(a.heads.len() + BLANK_ROWS.to_u64())
+        append_blank(mut a.heads, NEW_HEADS)
+        append_blank(mut a.links, NEW_LINKS)
+        append_blank(mut a.spans, NEW_SPANS)
+        append_blank(mut a.extra, NEW_SLOTS)
+        return a.take_blank_row(kind, slots)
+    }
+    let n = a.next_node()
+    let data = a.extra.len()
+    let (at, flags): (u32, u32) = if a.up.is_some() { (NO_POS, NodeFlagsSynthesized) } else { (0, 0) }
+    a.heads.push(NodeHead { data: data.to_u32(), kind, children: CHILD_SLOTS[kind.ix()] })
+    a.links.push(NodeLink { flags, parent: NIL })
+    a.spans.push(NodeSpan { pos: at, end: at })
+    for _ in 0..slots { a.extra.push(0) }
+    (n, data)
+}
+
+@inline
+priv fn append_blank<T: std.Copy>(mut column: Vec<T>, blank: Vec<T>) {
+    // `append_copy` alone would make room for no more than it needs.
+    if column.cap() < column.len() + blank.len() { column.reserve(std.num.max(blank.len(), column.len())) }
+    column.append_copy(blank)
+}
+
+/// Makes room in the node columns for the tree of a source text of `bytes` bytes, so that they rarely grow while it is parsed, and
+/// lets them have blank rows until `end_file`. Code has a node for every 7 to 10 bytes and three field slots per node; declaration
+/// files with long comments have far fewer.
+pub fn Ast.start_file(mut a: Ast, bytes: u64) {
+    assert a.up is .None && a.next_row == NO_ROW
     let nodes = bytes / 8 + 16
     a.heads.reserve(nodes)
     a.links.reserve(nodes)
     a.spans.reserve(nodes)
     a.extra.reserve(nodes * 3)
+    a.next_row = a.heads.len().to_u32()
+    a.next_slot = a.extra.len().to_u32()
+}
+
+/// Ends the tree that starts at `first`: cuts off the blank rows and sets every parent.
+pub fn Ast.end_file(mut a: Ast, first: Node) {
+    let nodes = a.next_row.to_u64()
+    a.heads.truncate(nodes)
+    a.links.truncate(nodes)
+    a.spans.truncate(nodes)
+    a.extra.truncate(a.next_slot.to_u64())
+    a.next_row = NO_ROW
+    // Whatever reads the tree takes the length of these columns for the number of nodes.
+    assert a.heads.len() == nodes && a.links.len() == nodes && a.spans.len() == nodes
+    a.adopt_from(first)
 }
 
 /// Makes room for what binding a tree of `nodes` nodes adds. Trees have a symbol for every 4 to 5 nodes, most of them in a table
@@ -322,12 +394,23 @@ pub fn Ast.set_range(mut a: Ast, n: Node, pos: u32, end: u32) {
 }
 
 /// `set_range` and `add_flags` in one.
-@inline
+@inline(always)
 pub fn Ast.finish(mut a: Ast, n: Node, pos: u32, end: u32, flags: u32) {
     let at = n.i - a.lo
-    a.spans[at].pos = pos
-    a.spans[at].end = end
-    a.links[at].flags |= flags
+    a.spans[at] = NodeSpan { pos, end }
+    // Most nodes have none.
+    if flags != 0 { a.links[at].flags |= flags }
+}
+
+/// `new_identifier` and `finish` in one, only while a file is parsed: a third of its nodes are names.
+@inline(always)
+pub fn Ast.new_identifier_at(mut a: Ast, text: Atom, pos: u32, end: u32, flags: u32) -> Node {
+    let at = a.next_row
+    let (n, data) = a.new_row(.Identifier, slot_count(.Identifier))
+    a.extra[data] = text.i
+    a.spans[at] = NodeSpan { pos, end }
+    if flags != 0 { a.links[at].flags = flags }
+    n
 }
 
 /// Makes `n` the parent of each of its immediate children.
@@ -353,22 +436,28 @@ pub fn Ast.adopt_children(mut a: Ast, n: Node) {
 }
 
 /// Makes `first` and every node after it the parent of its children, in a root store. Where two nodes have the same child, the
-/// later one gets it. The parser calls this once at the end of a file, for less than `adopt_children` costs at each node, so
-/// nothing may ask for a parent while a file is being parsed.
-pub fn Ast.adopt_from(mut a: Ast, first: Node) {
+/// later one gets it. This happens once at the end of a file, for less than `adopt_children` costs at each node, so nothing may
+/// ask for a parent while a file is being parsed.
+@inline(never)
+priv fn Ast.adopt_from(mut a: Ast, first: Node) {
     assert a.up is .None
     let links = a.links.view_of_mut()
     let heads: [NodeHead] = a.heads
     let extra: [u32] = a.extra
     let lists: [u32] = a.lists
     for i in first.i.to_u64()..heads.len() {
-        let NodeHead { data, kind } = heads[i]
-        let count = child_slot_count(kind)
-        if count == 0 { continue }
+        let NodeHead { data, children, .. } = heads[i]
+        if children == 0 { continue }
+        let count = children & 0xf
         let n = Node { i: i.to_u32() }
-        let mask = list_slots(kind)
-        for v in extra[data.to_u64()..data.to_u64() + count.to_u64()] {
-            // An empty field makes the nil node a child, which is put right below.
+        let mask = children >> 4
+        let fields = extra[data.to_u64()..data.to_u64() + count.to_u64()]
+        // An empty field makes the nil node a child, which is put right below.
+        if mask == 0 {
+            for v in fields { links[v].parent = n }
+            continue
+        }
+        for v in fields {
             if mask & 1 == 0 {
                 links[v].parent = n
             } else if v != 0 {
@@ -400,12 +489,12 @@ pub struct Children {
 }
 
 pub fn Ast.child_cursor(a: Ast, n: Node) -> Children {
-    let k = a.kind(n)
-    let count = child_slot_count(k)
-    if count == 0 { return Children { fields: 0, count } }
     let below = n.i < a.lo
-    let fields = if !below { a.heads[n.i - a.lo].data } else if a.up is .Some(u) { u.heads[n.i].data } else { 0 }
-    Children { fields, below, swapped: a.visit_slot(n, k, 1) != 1, count, lists: list_slots(k) }
+    let NodeHead { data, kind, children } = if a.up is .Some(u) && below { u.heads[n.i] } else { a.heads[n.i - a.lo] }
+    if children == 0 { return Children { fields: 0, count: 0 } }
+    Children {
+        fields: data, below, swapped: a.visit_slot(n, kind, 1) != 1, count: (children & 0xf).to_u32(), lists: (children >> 4).to_u32(),
+    }
 }
 
 /// The slot that a visitor of `n`, a node of kind `k`, goes to after `i` others: slot `i`, except that a JSDoc parameter or
@@ -925,12 +1014,12 @@ pub struct AstParts {
 
 /// Everything in a root store.
 pub fn Ast.into_parts(move a: Ast) -> AstParts from {} {
-    assert a.up is .None
+    assert a.up is .None && a.next_row == NO_ROW
     let Ast {
         heads, links, spans, extra, lists, jsdoc_hosts, jsdoc_lists, syms, sym_data, tables,
         entries, table_index, flows, flow_cells, atoms,
         // Named, not `..`, so that a column added to `Ast` can't be forgotten here.
-        lo: _, list_lo: _, sym_lo: _, data_lo: _, table_lo: _, flow_lo: _, cell_lo: _, up: _,
+        next_row: _, next_slot: _, lo: _, list_lo: _, sym_lo: _, data_lo: _, table_lo: _, flow_lo: _, cell_lo: _, up: _,
     } = move a
     AstParts {
         heads, links, spans, extra, lists, jsdoc_hosts, jsdoc_lists, syms, sym_data, tables,
@@ -1220,7 +1309,7 @@ pub fn Ast.merged(move stores: Vec<AstParts>) -> (Ast, Vec<Shift>) needs { std.t
     assert_program_fits(nodes[last])
     let a = Ast {
         up: .None, atoms: move all,
-        heads: Vec.filled(nodes[last], NodeHead { data: 0, kind: .Unknown }),
+        heads: Vec.filled(nodes[last], NodeHead { data: 0, kind: .Unknown, children: 0 }),
         links: Vec.filled(nodes[last], NodeLink { flags: 0, parent: NIL }),
         spans: Vec.filled(nodes[last], NodeSpan { pos: 0, end: 0 }),
         extra: Vec.filled(extras[last], 0u32),
