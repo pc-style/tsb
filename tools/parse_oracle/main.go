@@ -8,11 +8,13 @@
 //
 // The dump has four sections. T is the tree in preorder: "depth kind pos end flags [extra]", with "depth [ pos end count"
 // before the elements of each node list. D is the diagnostics, F the source file's own fields, J the eager JSDoc trees.
-// tsb's `parse-dump` command prints the same text.
+// tests/parse/dump.blood prints the same text for tsb: `blood build parse_dump.main -o OUT`.
 package main
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/binary"
 	"fmt"
 	"hash/fnv"
 	"os"
@@ -20,6 +22,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"github.com/microsoft/TypeScript/tsc/internal/ast"
 	"github.com/microsoft/TypeScript/tsc/internal/core"
@@ -43,8 +46,22 @@ func parse(path string, text string) *ast.SourceFile {
 func read(path string) string {
 	data, err := os.ReadFile(path)
 	check(err)
-	// The reference's file system drops a UTF-8 byte order mark before the parser sees the text.
-	return strings.TrimPrefix(string(data), "\xef\xbb\xbf")
+	// The reference's file system does this before the parser sees the text (decodeBytes in internal/vfs/internal).
+	// Its own functions can't read the corpus: they take the backslashes in some unit names for separators.
+	var order binary.ByteOrder
+	switch {
+	case bytes.HasPrefix(data, []byte{0xFF, 0xFE}):
+		order = binary.LittleEndian
+	case bytes.HasPrefix(data, []byte{0xFE, 0xFF}):
+		order = binary.BigEndian
+	default:
+		return strings.TrimPrefix(string(data), "\xef\xbb\xbf")
+	}
+	units := make([]uint16, len(data)/2-1)
+	for i := range units {
+		units[i] = order.Uint16(data[2+2*i:])
+	}
+	return string(utf16.Decode(units))
 }
 
 func quote(b *strings.Builder, s string) {
