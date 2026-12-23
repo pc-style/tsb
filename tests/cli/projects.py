@@ -3,6 +3,7 @@
 
 usage: python3 tests/cli/projects.py [-v] [--seed N] [--count N] [--show N] [GROUP ...]
   references  tsc builds some of the projects, then each compiler compiles the one that refers to them
+  build       each compiler builds the folder with --build, files change, and it builds again
   status      tsc builds the folder, files change, then each compiler says what is out of date, or cleans it
 Every case is a random folder. Both compilers get it at the same path, one after the other, so that absolute paths in the
 output are equal. Build tsb first: blood build --dev -o /tmp/tsb-cli (or set TSB)."""
@@ -215,6 +216,8 @@ def play(at, files, links, steps):
                 continue
             before = read_times(at)
             output, status, stderr = run(ORACLE if who == "tsc" else compiler, args, at)
+            if "panic: " in stderr:
+                return "stopped", "tsc crashes"
             if compiler == TSB and who != "tsc":
                 if reason := stopped_at(stderr, status):
                     return "stopped", reason
@@ -285,10 +288,9 @@ def build_arguments(r, files, projects):
     return ["-b", *([] if roots == ["."] and r.random() < 0.5 else roots)]
 
 
-def status_case(r):
-    files, links, projects = random_folder(r)
+def without_composite(r, files, chance):
     for name in files:
-        if name.endswith("/tsconfig.json") and r.random() < 0.25:
+        if name.endswith("/tsconfig.json") and r.random() < chance:
             config = json.loads(files[name])
             config["compilerOptions"].pop("composite", None)
             if r.random() < 0.5:
@@ -296,6 +298,28 @@ def status_case(r):
             if r.random() < 0.2:
                 config["compilerOptions"]["tsBuildInfoFile"] = "./info/build.tsbuildinfo"
             files[name] = json.dumps(config, indent=2)
+
+
+def build_case(r):
+    files, links, projects = random_folder(r)
+    without_composite(r, files, r.choice([0.2, 1]))
+    steps = []
+    for i in range(r.choice([1, 2, 3, 4])):
+        if i and (edits := random_edits(r, files, projects)):
+            steps.append(("change", edits))
+        args = build_arguments(r, files, projects)
+        for option, chance in [("--verbose", 0.6), ("--force", 0.1), ("--stopBuildOnErrors", 0.15), ("--listFiles", 0.05), ("--clean", 0.05),
+                               ("--explainFiles", 0.05), ("--listEmittedFiles", 0.2), ("--pretty", 0.1), ("--noEmit", 0.07), ("--incremental", 0.05),
+                               ("--noEmitOnError", 0.1), ("--noCheck", 0.05), ("--sourceMap", 0.05), ("--traceResolution", 0.05)]:
+            if r.random() < chance:
+                args.append(option)
+        steps.append(("both", args))
+    return files, links, steps
+
+
+def status_case(r):
+    files, links, projects = random_folder(r)
+    without_composite(r, files, 0.25)
     steps = [("tsc", build_arguments(r, files, projects))] if r.random() < 0.95 else []
     for _ in range(r.choice([1, 1, 2])):
         if edits := random_edits(r, files, projects):
@@ -312,7 +336,7 @@ def status_case(r):
     return files, links, steps
 
 
-GROUPS = {"references": references_case, "status": status_case}
+GROUPS = {"references": references_case, "build": build_case, "status": status_case}
 
 
 def main():

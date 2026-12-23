@@ -30,6 +30,8 @@ struct BuildTask {
     status: Option<UpToDateStatus> = .None
     build_info: Option<BuildInfoEntry> = .None
     errors: Vec<ts.Diagnostic> = []
+    /// How long it took to read the config, in nanoseconds.
+    config_time: u64 = 0
 }
 
 /// The state of the command: `Orchestrator`.
@@ -48,6 +50,11 @@ struct Builder {
     files: ts.DiagFileList = ts.DiagFileList {}
     times: FileTimes = FileTimes {}
     files_to_delete: Vec<str> = []
+    /// When the command started, by the clock of `CompileTimes`.
+    start: u64
+    statistics: Statistics = Statistics {}
+    /// Which files of each program were checked. For tests.
+    program_states: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 /// Builds or cleans, and reports on it: `Orchestrator.Start`.
@@ -56,16 +63,18 @@ fn build_projects(
 ) -> ExitStatus needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs } {
     if command.compiler_options.watch.is_true() { ts.todo<()>("Orchestrator.Watch") }
     let b = Builder {
-        command, sys: sys.clone(), reporter, case_sensitive: ts.vfs.Fs.use_case_sensitive_file_names(),
+        start: std.sys.Clock.now(), command, sys: sys.clone(), reporter, case_sensitive: ts.vfs.Fs.use_case_sensitive_file_names(),
         projects: ts.ProjectConfigs.new(),
     }
     b.generate_graph()
-    b.build_or_clean(mut out)
+    let status = b.build_or_clean(mut out)
+    out.push_bytes(b.program_states.view_of())
+    status
 }
 
 // ---- The graph
 
-fn Builder.generate_graph(mut b: Builder) needs { ts.vfs.Fs } {
+fn Builder.generate_graph(mut b: Builder) needs { std.sys.Clock, ts.vfs.Fs } {
     let roots: Vec<u32> = []
     for name in b.command.resolved_project_paths() { roots.push(b.add_task(name)) }
     // This list grows while it is walked.
@@ -83,12 +92,14 @@ fn Builder.generate_graph(mut b: Builder) needs { ts.vfs.Fs } {
 }
 
 /// The row of a project. Its config is read when it's new, with the command line's options over its own.
-fn Builder.add_task(mut b: Builder, file_name: str) -> u32 needs { ts.vfs.Fs } {
+fn Builder.add_task(mut b: Builder, file_name: str) -> u32 needs { std.sys.Clock, ts.vfs.Fs } {
     if b.projects.find(file_name, b.case_sensitive) is .Some(known) { return known }
     let raw = ts.ConfigObject.new()
     raw.set("compilerOptions", .Object(b.command.raw.clone()))
-    b.tasks.push(BuildTask { config: file_name.clone() })
-    b.projects.read(file_name, b.case_sensitive, b.command.compiler_options, raw, mut b.files)
+    let start = std.sys.Clock.now()
+    let row = b.projects.read(file_name, b.case_sensitive, b.command.compiler_options, raw, mut b.files)
+    b.tasks.push(BuildTask { config: file_name.clone(), config_time: std.sys.Clock.now() - start })
+    row
 }
 
 /// Puts the project into `order`, after those it refers to. Returns `.None` when it is being visited already, which makes a
@@ -171,7 +182,11 @@ fn Builder.build_or_clean(mut b: Builder, mut out: std.bytes.Bytes) -> ExitStatu
         b.reporter.report_status(.A_non_dry_build_would_delete_the_following_files_Colon_0, [names], mut out)
     }
     let options: view ts.CompilerOptions = b.command.compiler_options
-    if options.diagnostics.is_true() || options.extended_diagnostics.is_true() { ts.todo<()>("Statistics.Aggregate") }
+    if (options.diagnostics.is_true() || options.extended_diagnostics.is_true()) && !b.sys.testing {
+        b.statistics.projects = if b.errors.is_empty() { b.order.len() } else { 0 }
+        b.statistics.times.start = b.start
+        b.statistics.report(mut out)
+    }
     status
 }
 
@@ -241,6 +256,7 @@ fn Builder.handle_status_that_doesnt_require_build(mut b: Builder, t: u32, mut o
             b.reporter.report_status(.A_non_dry_build_would_update_timestamps_for_output_of_project_0, [config], mut out)
         } else {
             b.update_time_stamps(t, [], .Updating_output_timestamps_of_project_0, mut out)
+            b.statistics.timestamp_updates += 1
         }
         if b.tasks[t.to_u64()].status is .Some(s) {
             // What was compared stays, for the projects that refer to this one.
@@ -297,10 +313,57 @@ fn Builder.set_build_info_time(mut b: Builder, t: u32, time: std.time.Timestamp)
 fn Builder.compile_and_emit(mut b: Builder, t: u32, mut out: std.bytes.Bytes) -> ExitStatus
     needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs }
 {
+    b.tasks[t.to_u64()].errors = []
     if b.command.build_options.verbose.is_true() {
         b.reporter.report_status(.Building_project_0, [b.relative(b.tasks[t.to_u64()].config)], mut out)
     }
-    ts.todo("BuildTask.compileAndEmit")
+    let times = CompileTimes { start: b.start, config: b.tasks[t.to_u64()].config_time }
+    let files = std.mem.take(mut b.files)
+    let c = provide { ts.module.Cache.Live } {
+        compile(b.config(t).to_owned(), mut files, .Some(b.projects), !b.command.build_options.force.is_true(), b.sys, b.reporter,
+            times, mut out)
+    }
+    // The program goes, and the count of errors at the end still names their files.
+    b.tasks[t.to_u64()].errors = files.adopt(c.loaded.program, c.errors)
+    b.files = move files
+
+    let emitted: view ts.EmitResult = c.emitted
+    if b.sys.testing { b.set_emit_times(emitted.emitted_files) }
+    if c.snapshot is .Some(s) && s.written_build_info is .Some(build_info) {
+        b.note_build_info(t, build_info.clone(), s.has_changed_dts_file)
+    }
+    if (!b.config(t).options.no_emit_on_error.is_true() || c.errors.is_empty())
+        && (!emitted.emitted_files.is_empty() || b.status_kind(t) != .OutOfDateBuildInfoWithErrors) {
+        b.update_time_stamps(t, emitted.emitted_files, .Updating_unchanged_output_timestamps_of_project_0, mut out)
+    }
+    if c.statistics is .Some(own) { b.statistics.add(own) }
+    b.statistics.projects_built += 1
+    if b.sys.testing && c.snapshot is .Some(s) {
+        if !b.program_states.is_empty() { b.program_states.push_byte('\n') }
+        s.describe_for_tests(c.loaded.program, b.sys.current_directory, mut b.program_states)
+    }
+    b.tasks[t.to_u64()].status = .Some(UpToDateStatus.new(if c.status == .Success { .UpToDate } else { .BuildErrors }))
+    c.status
+}
+
+/// Remembers the `.tsbuildinfo` file that was just written: `onBuildInfoEmit`.
+fn Builder.note_build_info(mut b: Builder, t: u32, move build_info: ts.incremental.BuildInfo, has_changed_dts_file: bool)
+    needs { std.sys.Clock }
+{
+    let time = std.sys.Clock.wall()
+    let dts_time: Option<std.time.Timestamp> = if has_changed_dts_file { .Some(time) } else if b.tasks[t.to_u64()].build_info is .Some(e) { e.dts_time } else { .None }
+    let file_name = ts.get_build_info_file_name(b.config(t).options, b.case_sensitive)
+    let path = ts.path_key(file_name, b.case_sensitive)
+    b.tasks[t.to_u64()].build_info = .Some(BuildInfoEntry { build_info: .Some(build_info), file_name, path, time, dts_time })
+}
+
+/// Gives the files that a project wrote times in the order of their list, as the reference's tests do: `OnEmittedFiles`.
+fn Builder.set_emit_times(mut b: Builder, names: Vec<str>) needs { std.sys.Clock, ts.vfs.Fs } {
+    for name in names {
+        let now = std.sys.Clock.wall()
+        ts.vfs.Fs.chtimes(name, now) ?? ()
+        b.times.replace(name, b.case_sensitive, now)
+    }
 }
 
 // ---- --clean
