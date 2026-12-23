@@ -145,7 +145,7 @@ open(path, "w", encoding="utf-8").write("\n".join([
     "    }",
     "}",
     "",
-    "/// `text` is in base64, because Blood 0.0.19 needs kilobytes of memory for each byte of a constant array.",
+    "/// `text` is in base64, because constant byte arrays of this size took `blood check` 130 MB more in a small program.",
     "priv fn decompress_messages(text: str, length: u64) -> Vec<u8> {",
     "    std.compress.zstd.decompress(std.enc.base64_decode_vec(text, .Standard) ?? [], length) ?? []",
     "}",
