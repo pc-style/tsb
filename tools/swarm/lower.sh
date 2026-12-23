@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Finds the ownership errors that `blood check` misses: lowers every function of the given files, called or not.
 # usage: tools/swarm/lower.sh src/check/flow.blood ...      (run it before you land; the tree must pass `blood check`)
+# The files must have one namespace.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-gen=src/check/reach_gen.blood
+gen=$(dirname "$1")/reach_gen.blood
 trap 'rm -f "$gen"' EXIT
 python3 tools/port/reach.py "$gen" "$@"
 if blood test "$gen" >/tmp/lower.log 2>&1; then echo "all lower"; exit 0; fi
