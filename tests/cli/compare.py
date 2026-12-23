@@ -2,7 +2,8 @@
 """Compares the tsb command with tsc: standard output, exit status and written files.
 
 usage: python3 tests/cli/compare.py [-v] [GROUP ...]
-  baselines   the commands of each of the reference's tsc baselines, and the edits between them, on a file system in memory
+  baselines   the commands of each of the reference's tsc and tsbuild baselines, and the edits between them, on a file system in
+              memory
   help        --help, --all, --version and no arguments, in terminals of several widths and kinds, beside tsc itself
   init        --init with random options, beside tsc itself
   config      --showConfig and errors in random config files, on disk, beside tsc itself
@@ -26,8 +27,8 @@ import termios
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-BASELINES = Path.home() / "ref/ts/tsc/testdata/baselines/reference/tsc"
-TESTS = Path.home() / "ref/ts/tsc/internal/execute/tsctests/tsc_test.go"
+BASELINES = Path.home() / "ref/ts/tsc/testdata/baselines/reference"
+TESTS = Path.home() / "ref/ts/tsc/internal/execute/tsctests"
 ORACLE = Path.home() / "ref/tsc/node_modules/@typescript/typescript-linux-x64/lib/tsc"
 TSB = os.environ.get("TSB", "/tmp/tsb-cli")
 CLI_RUN = os.environ.get("CLI_RUN", "/tmp/cli-run")
@@ -56,7 +57,7 @@ def stopped_at(stderr, status):
 
 def test_environments():
     """The variables and terminal of the tests that set them, which the baselines don't show."""
-    text = TESTS.read_text()
+    text = "".join((TESTS / name).read_text() for name in ("tsc_test.go", "tscbuild_test.go"))
     found = {}
     for name, env, tty in re.findall(r'colorTest\("([^"]+)", map\[string\]string\{(.*?)\}, (true|false)\)', text):
         found[name] = (dict(re.findall(r'"(\w+)": "(\w*)"', env)), tty == "true")
@@ -81,18 +82,20 @@ def fake_version(output):
     def padded(found):
         return f"{'Version FakeTSVersion':<{len(found[0])}}"
 
+    output = re.sub(r"\d\d:\d\d:\d\d [AP]M", "HH:MM:SS AM", output)
     output = without_symbol_ids(re.sub(rf"Version {re.escape(VERSION)} {{2,}}", padded, output))
     return output.replace(f"Version {VERSION}", "Version FakeTSVersion").replace(f"'{VERSION}'", "'FakeTSVersion'")
 
 
-def reword_lookups(output):
-    """`TracerForBaselining`: a trace's first line about a file reads as if nothing had looked for it before, and later ones don't."""
+def reword_lookups(output, is_build):
+    """`TracerForBaselining`: a trace's first line about a file reads as if nothing had looked for it before, and later ones don't.
+    With --build all of them do, because the reference's projects look in any order."""
     seen = set()
 
     def reworded(found):
         file = found[1] or found[3]
         exists = found[2] == "exists according to earlier cached lookups" or bool(found[3])
-        if file in seen:
+        if file in seen and not is_build:
             return f"File '{file}' {'exists' if exists else 'does not exist'} according to earlier cached lookups."
         seen.add(file)
         return f"Found 'package.json' at '{file}'." if exists else f"File '{file}' does not exist."
@@ -110,10 +113,10 @@ def input_files(entries):
     files = []
     for name, state, content in entries:
         target = re.match(r"-> (.*?) \*new\*", state)
-        if name.endswith(READABLE) or state == "*mTime changed*":
+        if name.endswith(READABLE):
             continue
         files.append({"name": name, "text": "" if target else real_version(name, content), "target": target[1] if target else "",
-                      "is_deleted": state == "*deleted*"})
+                      "is_deleted": state == "*deleted*", "is_touched": state in ("*mTime changed*", "*rewrite with same content*")})
     return files
 
 
@@ -133,7 +136,8 @@ def baseline_step(text):
     want = {
         "status": status, "output": output.rstrip("\n"),
         "files": {name: content for name, state, content in entries if state in ("*new*", "*modified*") and not name.endswith(READABLE)},
-        "written again": [name for name, state, _ in entries if state.startswith("*rewrite") and not name.endswith(READABLE)],
+        "new time": [name for name, state, _ in entries if state.startswith(("*rewrite", "*mTime")) and not name.endswith(READABLE)],
+        "deleted": [name for name, state, _ in entries if state == "*deleted*" and not name.endswith(READABLE)],
         "program": program,
     }
     return file_entries(edits or ""), command.split(" ") if command else [], entries, want
@@ -160,7 +164,8 @@ def baseline_case(item):
         f.write(json.dumps(case))
         f.flush()
         ran = subprocess.run([CLI_RUN, f.name], capture_output=True, text=True)
-    files = {f["name"]: f["text"] for f in case["files"]}
+    is_build = any(re.fullmatch("--?b(uild)?", arg) for arg in steps[0][1])
+    files = {f["name"]: f["text"] for f in case["files"] if not f["target"]}
     wants, haves = [], []
     reason = None
     for step, line in zip(case["steps"], ran.stdout.splitlines()):
@@ -168,13 +173,17 @@ def baseline_case(item):
         if reason := stopped_at("", got["status"]):
             break
         for f in step["edits"]:
-            files[f["name"]] = f["text"]
+            if f["is_deleted"]:
+                files = {n: c for n, c in files.items() if n != f["name"] and not n.startswith(f["name"] + "/")}
+            elif not f["is_touched"]:
+                files[f["name"]] = f["text"]
         output, program = program_state(got["output"])
         changed = {n: without_symbol_ids(c.replace(f'"version":"{VERSION}"', '"version":"FakeTSVersion"', 1) if n.endswith(".tsbuildinfo") else c)
                    for n, c in got["files"].items() if files.get(n) != c}
         haves.append({
-            "status": STATUS[got["status"]], "output": reword_lookups(fake_version(output)).rstrip("\n"), "files": changed,
-            "written again": sorted(n for n in got["written"] if n not in changed), "program": program,
+            "status": STATUS[got["status"]], "output": reword_lookups(fake_version(output), is_build).rstrip("\n"), "files": changed,
+            "new time": sorted(n for n in got["written"] if n not in changed), "deleted": sorted(files.keys() - got["files"].keys()),
+            "program": program,
         })
         wants.append(steps[len(wants)][3])
         files = got["files"]
@@ -188,7 +197,7 @@ def baseline_case(item):
 
 def baselines():
     environments = test_environments()
-    paths = sorted(BASELINES.rglob("*.js"))
+    paths = sorted(path for folder in ("tsc", "tsbuild") for path in (BASELINES / folder).rglob("*.js"))
     results, unanswered = [], collections.Counter()
     for path, (kind, value) in zip(paths, in_parallel(baseline_case, [(p, environments) for p in paths])):
         if kind == "compared":

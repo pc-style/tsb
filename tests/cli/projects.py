@@ -3,6 +3,7 @@
 
 usage: python3 tests/cli/projects.py [-v] [--seed N] [--count N] [--show N] [GROUP ...]
   references  tsc builds some of the projects, then each compiler compiles the one that refers to them
+  status      tsc builds the folder, files change, then each compiler says what is out of date, or cleans it
 Every case is a random folder. Both compilers get it at the same path, one after the other, so that absolute paths in the
 output are equal. Build tsb first: blood build --dev -o /tmp/tsb-cli (or set TSB)."""
 import argparse
@@ -15,12 +16,14 @@ import random
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 ORACLE = Path.home() / "ref/tsc/node_modules/@typescript/typescript-linux-x64/lib/tsc"
 TSB = os.environ.get("TSB", "/tmp/tsb-cli")
 WORK = Path("/tmp/tsb-projects")
 # Explanations show the path of a lib file from the current directory.
+CLOCK = re.compile(r"\d\d:\d\d:\d\d [AP]M")
 LIB = re.compile(r"(?:(?:\.\./)*\.\.)?" + re.escape(str(ORACLE.parent)))
 
 
@@ -147,10 +150,42 @@ def read_folder(at):
     return {str(f.relative_to(at)): f.read_bytes() for f in sorted(at.rglob("*")) if f.is_file() and "node_modules" not in f.parts}
 
 
+def read_times(at):
+    return {str(f.relative_to(at)): f.stat().st_mtime_ns for f in at.rglob("*") if f.is_file() and "node_modules" not in f.parts}
+
+
+def same_times(at, all_times, step, compiler):
+    if compiler == ORACLE:
+        all_times.append(read_times(at))
+        return
+    for name, ns in all_times[step].items():
+        if (at / name).is_file():
+            os.utime(at / name, ns=(ns, ns))
+
+
+def change(at, edits):
+    """Applies ("write", file, text), ("append", file, text), ("remove", file), ("touch", file) and ("age", file)."""
+    time.sleep(0.02)
+    for kind, name, *text in edits:
+        for file in [at / name] if "*" not in name else sorted(at.glob(name)):
+            if kind == "write":
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(text[0])
+            elif not file.exists():
+                continue
+            elif kind == "append":
+                file.write_text(file.read_text() + text[0])
+            elif kind == "remove":
+                file.unlink()
+            else:
+                os.utime(file, None if kind == "touch" else (10**9, 10**9))
+    time.sleep(0.02)
+
+
 def run(compiler, args, at):
     environment = {**os.environ, "NO_COLOR": "1"}
     p = subprocess.run([str(compiler), *args], cwd=at, capture_output=True, timeout=120, env=environment)
-    text = p.stdout.decode(errors="replace")
+    text = CLOCK.sub("HH:MM:SS AM", p.stdout.decode(errors="replace"))
     return re.sub(r"(?:\.\./)*bundled:///libs", "bundled:///libs", LIB.sub("bundled:///libs", text)), p.returncode, p.stderr.decode(errors="replace")
 
 
@@ -165,17 +200,28 @@ def difference(expected, actual):
 
 
 def play(at, files, links, steps):
-    """Runs the steps with tsc, then from the same start with tsb. Returns "same", or what stopped tsb, or the first difference."""
-    seen = []
+    """Runs the steps with tsc, then from the same start with tsb. A step is the arguments of a compiler, of tsc in both runs
+    for "tsc", or the changes to make to files, for "change". Files that are written together may get equal times or not, and
+    status messages depend on it, so the second run sets the times that the first one had. Returns "same", or what stopped tsb, or the first difference."""
+    seen, all_times = [], []
     for compiler in (ORACLE, TSB):
         write_folder(at, files, links)
         results = []
-        for who, args in steps:
+        same_times(at, all_times, 0, compiler)
+        for i, (who, args) in enumerate(steps):
+            if who == "change":
+                change(at, args)
+                same_times(at, all_times, i + 1, compiler)
+                continue
+            before = read_times(at)
             output, status, stderr = run(ORACLE if who == "tsc" else compiler, args, at)
             if compiler == TSB and who != "tsc":
                 if reason := stopped_at(stderr, status):
                     return "stopped", reason
-            results.append((args, output, status, read_folder(at)))
+            times = read_times(at)
+            written = "".join(f"{name}\n" for name in sorted(times) if times[name] != before.get(name))
+            results.append((args, output, status, {**read_folder(at), "(files with a new time)": written.encode()}))
+            same_times(at, all_times, i + 1, compiler)
         seen.append(results)
     for (args, output, status, tree), (_, own_output, own_status, own_tree) in zip(*seen):
         where = " ".join(args)
@@ -210,7 +256,63 @@ def references_case(r):
     return files, links, [*steps, ("both", args)]
 
 
-GROUPS = {"references": references_case}
+def random_edits(r, files, projects):
+    edits = []
+    for _ in range(r.choice([0, 1, 1, 2, 3])):
+        project = r.choice(projects)["name"]
+        source = r.choice([f for f in files if f.startswith(project + "/") and f.endswith((".ts", ".tsx"))])
+        config = f"{project}/tsconfig.json"
+        edits.append(r.choice([
+            ("touch", source), ("touch", source), ("append", source, "// a comment\n"), ("append", source, "export const more = 1;\n"),
+            ("remove", source), ("age", source), ("write", f"{project}/{r.choice(['', 'src/'])}added.ts", "export const added = 1;\n"),
+            ("touch", config), ("append", config, " "), ("remove", config), ("write", config, files[config].replace("{", '{ "files": 1,', 1)),
+            ("write", config, files[config].replace('"compilerOptions": {', '"compilerOptions": { "removeComments": true, ')),
+            ("touch", f"{project}/package.json"), ("write", f"{project}/package.json", json.dumps({"name": "renamed"})),
+            ("remove", f"{project}/**/*.tsbuildinfo"), ("age", f"{project}/**/*.tsbuildinfo"), ("touch", f"{project}/**/*.tsbuildinfo"),
+            ("write", f"{project}/tsconfig.tsbuildinfo", "{ not json"), ("remove", f"{project}/**/*.d.ts"), ("age", f"{project}/**/*.js"),
+            ("touch", f"{project}/**/*.d.ts"), ("remove", f"{project}/**/*.js"),
+        ]))
+    return edits
+
+
+def build_arguments(r, files, projects):
+    roots = ["."] if "tsconfig.json" in files and r.random() < 0.5 else [f"p{len(projects) - 1}"]
+    if r.random() < 0.2:
+        roots = r.sample([f"p{p}" for p in range(len(projects))], r.randint(1, len(projects)))
+        roots = [root + r.choice(["", "/", "/tsconfig.json"]) for root in roots]
+    if r.random() < 0.05:
+        roots.insert(r.randint(0, len(roots)), r.choice(["nowhere", "p0/f0.ts", "p1/other.json"]))
+    return ["-b", *([] if roots == ["."] and r.random() < 0.5 else roots)]
+
+
+def status_case(r):
+    files, links, projects = random_folder(r)
+    for name in files:
+        if name.endswith("/tsconfig.json") and r.random() < 0.25:
+            config = json.loads(files[name])
+            config["compilerOptions"].pop("composite", None)
+            if r.random() < 0.5:
+                config["compilerOptions"]["incremental"] = True
+            if r.random() < 0.2:
+                config["compilerOptions"]["tsBuildInfoFile"] = "./info/build.tsbuildinfo"
+            files[name] = json.dumps(config, indent=2)
+    steps = [("tsc", build_arguments(r, files, projects))] if r.random() < 0.95 else []
+    for _ in range(r.choice([1, 1, 2])):
+        if edits := random_edits(r, files, projects):
+            steps.append(("change", edits))
+        args = build_arguments(r, files, projects)
+        args += r.choice([["--dry"], ["--dry", "--verbose"], ["--dry", "--verbose"], ["--clean"], ["--clean", "--dry"], ["--verbose"], ["--verbose"],
+                          ["--clean", "--verbose"], ["--dry", "--force"], ["--dry", "--force", "--verbose"]])
+        for option, chance in [("--stopBuildOnErrors", 0.15), ("--listFiles", 0.05), ("--listEmittedFiles", 0.1), ("--pretty", 0.1),
+                               ("--noEmit", 0.05), ("--incremental", 0.05), ("--declaration", 0.05),
+                               ("--noCheck", 0.05), ("--sourceMap", 0.05)]:
+            if r.random() < chance:
+                args.append(option)
+        steps.append(("both", args))
+    return files, links, steps
+
+
+GROUPS = {"references": references_case, "status": status_case}
 
 
 def main():
