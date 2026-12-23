@@ -216,7 +216,7 @@ pub fn Ast.parent(a: Ast, n: Node) -> Node {
 pub fn Ast.owns(a: Ast, n: Node) -> bool { n.i >= a.lo }
 
 /// Reads one field slot; 255 means the kind has no such field.
-@inline
+@inline(always)
 pub fn Ast.slot(a: Ast, n: Node, s: u8) -> u32 {
     if s == 255 { return 0 }
     if n.i >= a.lo { return a.extra[a.data[n.i - a.lo] + s.to_u32()] }
@@ -362,10 +362,10 @@ pub fn Ast.for_each_child(a: Ast, n: Node, f: Node -> bool) -> bool {
 // ---- Node lists
 
 pub fn Ast.new_list(mut a: Ast, items: [Node], pos: u32, end: u32) -> NodeList {
-    let l = a.new_list_with_capacity(items.len().to_u32(), pos, end)
-    let at = l.i - a.list_lo
-    a.lists[at + 1] = items.len().to_u32()
-    for i in 0..items.len().to_u32() { a.lists[at + LIST_HEAD + i] = items[i].i }
+    let l = NodeList { i: a.list_lo + a.lists.len().to_u32() }
+    let len = items.len().to_u32()
+    for word in [len, len, pos, end] { a.lists.push(word) }
+    for n in items { a.lists.push(n.i) }
     l
 }
 
@@ -471,13 +471,13 @@ pub fn Ast.new_symbol_sharing(mut a: Ast, flags: u32, check_flags: u32, of: Symb
     s
 }
 
-@inline
+@inline(always)
 pub fn Ast.sym_rec(a: Ast, s: Symbol) -> SymbolRec {
     if s.i >= a.sym_lo { return a.syms[s.i - a.sym_lo] }
     if a.up is .Some(u) { u.syms[s.i] } else { SymbolRec { flags: 0, check_flags: 0, data: 0 } }
 }
 
-@inline
+@inline(always)
 pub fn Ast.sym_data_of(a: Ast, s: Symbol) -> SymbolData {
     let d = a.sym_rec(s).data
     if d >= a.data_lo { return a.sym_data[d - a.data_lo] }
@@ -648,13 +648,13 @@ priv fn Ast.index_entry(mut a: Ast, ti: u32, i: u32) {
 }
 
 priv fn Ast.index_table(mut a: Ast, ti: u32) {
-    let len = a.tables[ti].len
+    let r = a.tables[ti]
     let size: u32 = 16
-    while size * 3 < len * 6 { size *= 2 }
+    while size * 3 < std.num.max(r.len * 6, r.cap * 4) { size *= 2 }
     a.tables[ti].index = a.table_index.len().to_u32()
     a.tables[ti].index_len = size
     for _ in 0..size { a.table_index.push(0) }
-    for i in 0..len { a.index_entry(ti, i) }
+    for i in 0..r.len { a.index_entry(ti, i) }
 }
 
 /// Removes a name, keeping the others in order.
@@ -833,6 +833,46 @@ pub fn Ast.reserve_stores(mut a: Ast, s: StoreSize) {
     a.flow_cells.reserve(s.cells)
 }
 
+// The columns of a file are copied whole and then corrected in place, which LLVM turns into vector code where it can. That
+// needs `@overflow(wrap)`: a check at each element rules it out, so `absorb` checks the totals.
+
+@overflow(wrap)
+priv fn shift_words(mut column: [u32], by: u32) { for i in 0..column.len() { column[i] += by } }
+
+@overflow(wrap)
+priv fn shift_nodes(mut column: [Node], by: u32) {
+    for i in 0..column.len() { column[i].i += if column[i].i == 0 { 0 } else { by } }
+}
+
+/// The slots of a file's nodes follow each other in the order of the nodes.
+@overflow(wrap)
+priv fn shift_slots(mut slots: [u32], kinds: [Kind], shifts: [u32; 6], atoms: [u32]) {
+    let at: u64 = 0
+    for k in kinds {
+        let first = first_slot(k)
+        for s in 0..slot_count(k) {
+            let v = slots[at]
+            if v != 0 {
+                let by = slot_shift(first + s)
+                slots[at] = if by == 6 { atoms[v] } else { v + shifts[by] }
+            }
+            at += 1
+        }
+    }
+    assert at == slots.len()
+}
+
+@overflow(wrap)
+priv fn shift_lists(mut lists: [u32], by: u32) {
+    let at: u64 = 1
+    while at < lists.len() {
+        let items = at + LIST_HEAD.to_u64()
+        let end = items + lists[at].to_u64()
+        for i in items..end { lists[i] += if lists[i] == 0 { 0 } else { by } }
+        at = end
+    }
+}
+
 /// Appends a file's root store to a program's root store. Returns the shift and the atom remap table.
 /// Loop over stores by index: Blood builds `for k in 0..v.len() { a.absorb(v[k]) }` and refuses `for f in v`.
 pub fn Ast.absorb(mut a: Ast, f: Ast) -> (Shift, Vec<u32>) {
@@ -852,29 +892,19 @@ pub fn Ast.absorb(mut a: Ast, f: Ast) -> (Shift, Vec<u32>) {
     a.flags.append_copy(f.flags)
     a.starts.append_copy(f.starts)
     a.ends.append_copy(f.ends)
-    for p in f.parents { a.parents.push(Node { i: moved(p.i, node) }) }
-    for d in f.data { a.data.push(d + extra) }
-    // The slots of a file's nodes follow each other in the order of the nodes.
-    let shifts: [u32; 6] = [0, node, list, sym, table, flow]
-    let at: u64 = 0
-    for k in f.kinds {
-        let first = first_slot(k)
-        for s in 0..slot_count(k) {
-            let v = f.extra[at]
-            at += 1
-            let by = slot_shift(first + s)
-            a.extra.push(if v == 0 { 0 } else if by == 6 { atoms[v] } else { v + shifts[by] })
-        }
-    }
-    assert at == f.extra.len()
-    a.lists.push(0)
-    at = 1
-    while at < f.lists.len() {
-        let cap = f.lists[at].to_u64()
-        for i in 0..LIST_HEAD.to_u64() { a.lists.push(f.lists[at + i]) }
-        for i in 0..cap { a.lists.push(moved(f.lists[at + LIST_HEAD.to_u64() + i], node)) }
-        at += LIST_HEAD.to_u64() + cap
-    }
+    // No handle can overflow below when the number after the last one fits.
+    for total in [
+        node.to_u64() + f.kinds.len(), extra.to_u64() + f.extra.len(), list.to_u64() + f.lists.len(),
+        sym.to_u64() + f.syms.len(), table.to_u64() + f.tables.len(), flow.to_u64() + f.flows.len(),
+    ] { assert total <= 0xffff_ffff }
+    a.parents.append_copy(f.parents)
+    shift_nodes(mut a.parents[node.to_u64()..], node)
+    a.data.append_copy(f.data)
+    shift_words(mut a.data[node.to_u64()..], extra)
+    a.extra.append_copy(f.extra)
+    shift_slots(mut a.extra[extra.to_u64()..], f.kinds, [0, node, list, sym, table, flow], atoms)
+    a.lists.append_copy(f.lists)
+    shift_lists(mut a.lists[list.to_u64()..], node)
     for i in 0..f.jsdoc_hosts.len() {
         a.jsdoc_hosts.push(Node { i: moved(f.jsdoc_hosts[i].i, node) })
         a.jsdoc_lists.push(NodeList { i: moved(f.jsdoc_lists[i].i, list) })
