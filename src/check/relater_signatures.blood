@@ -1,0 +1,800 @@
+// Comparing signatures and type predicates, and reading their parameters (relater.go).
+namespace ts
+
+pub fn Checker.is_signature_assignable_to(mut c: Checker, source: Signature, target: Signature, ignore_return_types: bool) -> bool {
+    let r = c.get_relater()
+    let mode = if ignore_return_types { SignatureCheckModeIgnoreReturnTypes } else { SignatureCheckModeNone }
+    let result = c.compare_signatures_related(mut r, source, target, mode, false, .Assignable, NIL_MAPPER)
+    c.put_relater(move r)
+    result != TernaryFalse
+}
+
+pub fn Checker.compare_signatures_related(mut c: Checker, mut r: Relater, source: Signature, target: Signature, check_mode: u32, report_errors: bool, compare: TypeComparer, report_unreliable_markers: TypeMapper) -> i32 {
+    let target = target
+    let source = source
+    if source == target {
+        return TernaryTrue
+    }
+    if !(check_mode & SignatureCheckModeStrictTopSignature != 0 && c.is_top_signature(source)) && c.is_top_signature(target) {
+        return TernaryTrue
+    }
+    if check_mode & SignatureCheckModeStrictTopSignature != 0 && c.is_top_signature(source) && !c.is_top_signature(target) {
+        return TernaryFalse
+    }
+    let target_count = c.get_parameter_count(target)
+    let source_has_more_parameters: bool = false
+    if !c.has_effective_rest_parameter(target) {
+        if check_mode & SignatureCheckModeStrictArity != 0 {
+            source_has_more_parameters = c.has_effective_rest_parameter(source) || c.get_parameter_count(source) > target_count
+        } else {
+            source_has_more_parameters = c.get_min_argument_count(source) > target_count
+        }
+    }
+    if source_has_more_parameters {
+        if report_errors && check_mode & SignatureCheckModeStrictArity == 0 {
+            // the second condition should be redundant, because there is no error reporting when comparing signatures by strict arity
+            // since it is only done for subtype reduction
+            c.report_error(mut r, .Target_signature_provides_too_few_arguments_Expected_0_or_more_but_got_1, ["${c.get_min_argument_count(source)}", "${target_count}"])
+        }
+        return TernaryFalse
+    }
+    if c.len(c.signature_type_parameters(source)) != 0 && c.signature_type_parameters(source) != c.signature_type_parameters(target) {
+        target = c.get_canonical_signature(target)
+        let state = r.compare_state
+        let saved = c.begin_lending(mut r, state)
+        source = c.instantiate_signature_in_context_of(source, target, NIL_INFERENCE, compare)
+        c.end_lending(mut r, saved)
+    }
+    let source_count = c.get_parameter_count(source)
+    let source_rest_type = c.get_non_array_rest_type(source)
+    let target_rest_type = c.get_non_array_rest_type(target)
+    if source_rest_type.some() || target_rest_type.some() {
+        c.instantiate_type((if source_rest_type.some() { source_rest_type } else { target_rest_type }), report_unreliable_markers)
+    }
+    let kind = Kind.Unknown
+    if c.signature_declaration(target).some() {
+        kind = c.a.kind(c.signature_declaration(target))
+    }
+    let strict_variance = check_mode & SignatureCheckModeCallback == 0 && c.strict_function_types && !(kind is .MethodDeclaration) && !(kind is .MethodSignature) && !(kind is .Constructor)
+    let result: i32 = TernaryTrue
+    let source_this_type = c.get_this_type_of_signature(source)
+    if source_this_type.some() && source_this_type != c.void_type {
+        let target_this_type = c.get_this_type_of_signature(target)
+        if target_this_type.some() {
+            // void sources are assignable to anything.
+            let related: i32 = 0
+            if !strict_variance {
+                related = c.compare_with_relater(mut r, compare, source_this_type, target_this_type, false)
+            }
+            if related == TernaryFalse {
+                related = c.compare_with_relater(mut r, compare, target_this_type, source_this_type, report_errors)
+            }
+            if related == TernaryFalse {
+                if report_errors {
+                    c.report_error(mut r, .The_this_types_of_each_signature_are_incompatible, [])
+                }
+                return TernaryFalse
+            }
+            result &= related
+        }
+    }
+    let param_count: i32 = 0
+    if source_rest_type.some() || target_rest_type.some() {
+        param_count = std.num.min(source_count, target_count)
+    } else {
+        param_count = std.num.max(source_count, target_count)
+    }
+    let rest_index: i32 = 0
+    if source_rest_type.some() || target_rest_type.some() {
+        rest_index = param_count - 1
+    } else {
+        rest_index = -1
+    }
+    for i in 0..param_count {
+        let source_type: Type = NIL_TYPE
+        if i == rest_index {
+            source_type = c.get_rest_or_any_type_at_position(source, i)
+        } else {
+            source_type = c.try_get_type_at_position(source, i)
+        }
+        let target_type: Type = NIL_TYPE
+        if i == rest_index {
+            target_type = c.get_rest_or_any_type_at_position(target, i)
+        } else {
+            target_type = c.try_get_type_at_position(target, i)
+        }
+        if source_type.some() && target_type.some() && (source_type != target_type || check_mode & SignatureCheckModeStrictArity != 0) {
+            // In order to ensure that any generic type Foo<T> is at least co-variant with respect to T no matter
+            // how Foo uses T, we need to relate parameters bi-variantly (given that parameters are input positions,
+            // they naturally relate only contra-variantly). However, if the source and target parameters both have
+            // function types with a single call signature, we know we are relating two callback parameters. In
+            // that case it is sufficient to only relate the parameters of the signatures co-variantly because,
+            // similar to return values, callback parameters are output positions. This means that a Promise<T>,
+            // where T is used only in callback parameter positions, will be co-variant (as opposed to bi-variant)
+            // with respect to T.
+            let source_sig: Signature = NIL_SIGNATURE
+            let target_sig: Signature = NIL_SIGNATURE
+            if check_mode & SignatureCheckModeCallback == 0 && !c.is_instantiated_generic_parameter(source, i) {
+                source_sig = c.get_single_call_signature(c.get_non_nullable_type(source_type))
+            }
+            if check_mode & SignatureCheckModeCallback == 0 && !c.is_instantiated_generic_parameter(target, i) {
+                target_sig = c.get_single_call_signature(c.get_non_nullable_type(target_type))
+            }
+            let callbacks = source_sig.some() && target_sig.some() && c.get_type_predicate_of_signature(source_sig).nil() && c.get_type_predicate_of_signature(target_sig).nil() && c.get_type_facts(source_type, TypeFactsIsUndefinedOrNull) == c.get_type_facts(target_type, TypeFactsIsUndefinedOrNull)
+            let related: i32 = 0
+            if callbacks {
+                related = c.compare_signatures_related(mut r, target_sig, source_sig, check_mode & SignatureCheckModeStrictArity | (if strict_variance { SignatureCheckModeStrictCallback } else { SignatureCheckModeBivariantCallback }), report_errors, compare, report_unreliable_markers)
+            } else {
+                if check_mode & SignatureCheckModeCallback == 0 && !strict_variance {
+                    related = c.compare_with_relater(mut r, compare, source_type, target_type, false)
+                }
+                if related == TernaryFalse {
+                    related = c.compare_with_relater(mut r, compare, target_type, source_type, report_errors)
+                }
+            }
+            // With strict arity, (x: number | undefined) => void is a subtype of (x?: number | undefined) => void
+            if related != TernaryFalse && check_mode & SignatureCheckModeStrictArity != 0 && i >= c.get_min_argument_count(source) && i < c.get_min_argument_count(target) && c.compare_with_relater(mut r, compare, source_type, target_type, false) != TernaryFalse {
+                related = TernaryFalse
+            }
+            if related == TernaryFalse {
+                if report_errors {
+                    c.report_error(mut r, .Types_of_parameters_0_and_1_are_incompatible, [c.get_parameter_name_at_position(source, i), c.get_parameter_name_at_position(target, i)])
+                }
+                return TernaryFalse
+            }
+            result &= related
+        }
+    }
+    if check_mode & SignatureCheckModeIgnoreReturnTypes == 0 {
+        // If a signature resolution is already in-flight, skip issuing a circularity error
+        // here and just use the `any` type directly
+        let target_return_type = c.get_non_circular_return_type_of_signature(target)
+        if target_return_type == c.void_type || target_return_type == c.any_type {
+            return result
+        }
+        let source_return_type = c.get_non_circular_return_type_of_signature(source)
+        // The following block preserves behavior forbidding boolean returning functions from being assignable to type guard returning functions
+        let target_type_predicate = c.get_type_predicate_of_signature(target)
+        if target_type_predicate.some() {
+            let source_type_predicate = c.get_type_predicate_of_signature(source)
+            if source_type_predicate.some() {
+                result &= c.compare_type_predicate_related_to(mut r, source_type_predicate, target_type_predicate, report_errors, compare)
+            } else if c.predicate_kind(target_type_predicate) == TypePredicateKindIdentifier || c.predicate_kind(target_type_predicate) == TypePredicateKindThis {
+                if report_errors {
+                    c.report_error(mut r, .Signature_0_must_be_a_type_predicate, [c.signature_to_string(source)])
+                }
+                return TernaryFalse
+            }
+        } else {
+            // When relating callback signatures, we still need to relate return types bi-variantly as otherwise
+            // the containing type wouldn't be co-variant. For example, interface Foo<T> { add(cb: () => T): void }
+            // wouldn't be co-variant for T without this rule.
+            let related: i32 = 0
+            if check_mode & SignatureCheckModeBivariantCallback != 0 {
+                related = c.compare_with_relater(mut r, compare, target_return_type, source_return_type, false)
+            }
+            if related == TernaryFalse {
+                related = c.compare_with_relater(mut r, compare, source_return_type, target_return_type, report_errors)
+            }
+            result &= related
+            if result == TernaryFalse && report_errors {
+                // The errors reported here serve as markers that trigger error chain reduction in the (*Relater).reportError
+                // method. The markers are elided in the final diagnostic chain and never actually reported.
+                let message: Msg = .Call_signature_return_types_0_and_1_are_incompatible
+                if c.len(c.signature_parameters(source)) == 0 && c.len(c.signature_parameters(target)) == 0 {
+                    message = (if c.signature_flags(source) & SignatureFlagsConstruct != 0 { .Construct_signatures_with_no_arguments_have_incompatible_return_types_0_and_1 } else { .Call_signatures_with_no_arguments_have_incompatible_return_types_0_and_1 })
+                } else {
+                    message = (if c.signature_flags(source) & SignatureFlagsConstruct != 0 { .Construct_signature_return_types_0_and_1_are_incompatible } else { .Call_signature_return_types_0_and_1_are_incompatible })
+                }
+                c.report_error(mut r, message, [c.type_to_string(source_return_type), c.type_to_string(target_return_type)])
+            }
+        }
+    }
+    result
+}
+
+pub fn Checker.compare_type_predicate_related_to(mut c: Checker, mut r: Relater, source: TypePredicate, target: TypePredicate, report_errors: bool, compare: TypeComparer) -> i32 {
+    if c.predicate_kind(source) != c.predicate_kind(target) {
+        if report_errors {
+            c.report_error(mut r, .A_this_based_type_guard_is_not_compatible_with_a_parameter_based_type_guard, [])
+            c.report_error(mut r, .Type_predicate_0_is_not_assignable_to_1, [c.type_predicate_to_string(source), c.type_predicate_to_string(target)])
+        }
+        return TernaryFalse
+    }
+    if c.predicate_kind(source) == TypePredicateKindIdentifier || c.predicate_kind(source) == TypePredicateKindAssertsIdentifier {
+        if c.predicate_parameter_index(source) != c.predicate_parameter_index(target) {
+            if report_errors {
+                c.report_error(mut r, .Parameter_0_is_not_in_the_same_position_as_parameter_1, [c.str(c.predicate_parameter_name(source)), c.str(c.predicate_parameter_name(target))])
+                c.report_error(mut r, .Type_predicate_0_is_not_assignable_to_1, [c.type_predicate_to_string(source), c.type_predicate_to_string(target)])
+            }
+            return TernaryFalse
+        }
+    }
+    let related: i32 = 0
+    if c.predicate_ty(source) == c.predicate_ty(target) {
+        related = TernaryTrue
+    } else if c.predicate_ty(source).some() && c.predicate_ty(target).some() {
+        related = c.compare_with_relater(mut r, compare, c.predicate_ty(source), c.predicate_ty(target), report_errors)
+    } else {
+        related = TernaryFalse
+    }
+    if related == TernaryFalse && report_errors {
+        c.report_error(mut r, .Type_predicate_0_is_not_assignable_to_1, [c.type_predicate_to_string(source), c.type_predicate_to_string(target)])
+    }
+    related
+}
+
+/// Returns true if `s` is `(...args: A) => R` where `A` is `any`, `any[]`, `never`, or `never[]`, and `R` is `any` or `unknown`.
+pub fn Checker.is_top_signature(mut c: Checker, s: Signature) -> bool {
+    if c.len(c.signature_type_parameters(s)) == 0 && (c.signature_this_parameter(s).nil() || { let x = c.get_type_of_parameter(c.signature_this_parameter(s)); c.is_type_any(x) }) && c.len(c.signature_parameters(s)) == 1 && c.signature_has_rest_parameter(s) {
+        let param_type = c.get_type_of_parameter(c.at(c.signature_parameters(s), 0))
+        let rest_type: Type = NIL_TYPE
+        if c.is_array_type(param_type) {
+            rest_type = { let x = c.get_type_arguments(param_type); c.at(x, 0) }
+        } else {
+            rest_type = param_type
+        }
+        return c.type_flags(rest_type) & (TypeFlagsAny | TypeFlagsNever) != 0 && { let x = c.get_return_type_of_signature(s); c.type_flags(x) } & TypeFlagsAnyOrUnknown != 0
+    }
+    false
+}
+
+/// Return the number of parameters in a signature. The rest parameter, if present, counts as one
+/// parameter. For example, the parameter count of (x: number, y: number, ...z: string[]) is 3 and
+/// the parameter count of (x: number, ...args: [number, ...string[], boolean])) is also 3. In the
+/// latter example, the effective rest type is [...string[], boolean].
+pub fn Checker.get_parameter_count(mut c: Checker, signature: Signature) -> i32 {
+    let length = c.len(c.signature_parameters(signature)).to_i32()
+    if c.signature_has_rest_parameter(signature) {
+        let rest_type = c.get_type_of_symbol(c.at(c.signature_parameters(signature), (length - 1).to_u32()))
+        if c.is_tuple_type(rest_type) {
+            return length + c.tuple_fixed_length(c.object_target(rest_type)).to_i32() - (if c.tuple_combined_flags(c.object_target(rest_type)) & ElementFlagsVariable != 0 { 0 } else { 1 })
+        }
+    }
+    length
+}
+
+pub fn Checker.get_min_argument_count(mut c: Checker, signature: Signature) -> i32 {
+    c.get_min_argument_count_ex(signature, MinArgumentCountFlagsNone)
+}
+
+pub fn Checker.get_min_argument_count_ex(mut c: Checker, signature: Signature, flags: u32) -> i32 {
+    let strong_arity_for_untyped_js = flags & MinArgumentCountFlagsStrongArityForUntypedJS != 0
+    let void_is_non_optional = flags & MinArgumentCountFlagsVoidIsNonOptional != 0
+    if !void_is_non_optional && c.signature_resolved_min_argument_count(signature) != -1 {
+        return c.signature_resolved_min_argument_count(signature)
+    }
+    let min_argument_count: i32 = -1
+    if c.signature_has_rest_parameter(signature) {
+        let rest_type = c.get_type_of_symbol(c.last(c.signature_parameters(signature)))
+        if c.is_tuple_type(rest_type) {
+            let target = c.object_target(rest_type)
+            let infos = c.tuple_element_infos(target)
+            let required_count = c.tuple_fixed_length(target)
+            for i in 0..c.len(infos) {
+                if c.at(infos, i).flags() & ElementFlagsRequired == 0 {
+                    required_count = i
+                    break
+                }
+            }
+            if required_count > 0 {
+                min_argument_count = (c.len(c.signature_parameters(signature)) + required_count).to_i32() - 1
+            }
+        }
+    }
+    if min_argument_count == -1 {
+        if !strong_arity_for_untyped_js && c.signature_flags(signature) & SignatureFlagsIsUntypedSignatureInJSFile != 0 { return 0 }
+        min_argument_count = c.signature_min_argument_count(signature).to_i32()
+    }
+    if void_is_non_optional { return min_argument_count }
+    let i = min_argument_count - 1
+    while i >= 0 {
+        let t = c.get_type_at_position(signature, i)
+        if !c.some_type(t, { mut c, t => c.type_flags(t) & TypeFlagsVoid != 0 }) { break }
+        min_argument_count = i
+        i -= 1
+    }
+    c.set_signature_resolved_min_argument_count(signature, min_argument_count)
+    min_argument_count
+}
+
+pub fn Checker.has_effective_rest_parameter(mut c: Checker, signature: Signature) -> bool {
+    if c.signature_has_rest_parameter(signature) {
+        let rest_type = c.get_type_of_symbol(c.at(c.signature_parameters(signature), c.len(c.signature_parameters(signature)) - 1))
+        return !c.is_tuple_type(rest_type) || c.tuple_combined_flags(c.object_target(rest_type)) & ElementFlagsVariable != 0
+    }
+    false
+}
+
+pub fn Checker.get_type_at_position(mut c: Checker, signature: Signature, pos: i32) -> Type {
+    let t = c.try_get_type_at_position(signature, pos)
+    if t.some() {
+        return t
+    }
+    c.any_type
+}
+
+pub fn Checker.try_get_type_at_position(mut c: Checker, signature: Signature, pos: i32) -> Type {
+    let param_count = c.len(c.signature_parameters(signature)).to_i32() - (if c.signature_has_rest_parameter(signature) { 1 } else { 0 })
+    if pos < param_count {
+        return c.get_type_of_parameter(c.at(c.signature_parameters(signature), pos.to_u32()))
+    }
+    if c.signature_has_rest_parameter(signature) {
+        // We want to return the value undefined for an out of bounds parameter position,
+        // so we need to check bounds here before calling getIndexedAccessType (which
+        // otherwise would return the type 'undefined').
+        let rest_type = c.get_type_of_symbol(c.at(c.signature_parameters(signature), param_count.to_u32()))
+        let index = pos - param_count
+        if !c.is_tuple_type(rest_type) || c.tuple_combined_flags(c.object_target(rest_type)) & ElementFlagsVariable != 0 || index < c.tuple_fixed_length(c.object_target(rest_type)).to_i32() {
+            return c.get_indexed_access_type(rest_type, c.get_number_literal_type(index.to_f64()))
+        }
+    }
+    NIL_TYPE
+}
+
+/// Return the rest type at the given position, transforming `any[]` into just `any`. We do this because
+/// in signatures we want `any[]` in a rest position to be compatible with anything, but `any[]` isn't
+/// assignable to tuple types with required elements.
+pub fn Checker.get_rest_or_any_type_at_position(mut c: Checker, source: Signature, pos: i32) -> Type {
+    let rest_type = c.get_rest_type_at_position(source, pos, false)
+    if rest_type.some() {
+        let element_type = c.get_element_type_of_array_type(rest_type)
+        if element_type.some() && c.is_type_any(element_type) {
+            return c.any_type
+        }
+    }
+    rest_type
+}
+
+pub fn Checker.get_rest_type_at_position(mut c: Checker, source: Signature, pos: i32, readonly: bool) -> Type {
+    let parameter_count = c.get_parameter_count(source)
+    let min_argument_count = c.get_min_argument_count(source)
+    let rest_type = c.get_effective_rest_type(source)
+    if rest_type.some() && pos >= parameter_count - 1 {
+        if pos == parameter_count - 1 {
+            return rest_type
+        } else {
+            return c.create_array_type(c.get_indexed_access_type(rest_type, c.number_type.clone()))
+        }
+    }
+    let length = parameter_count - pos
+    if length <= 0 {
+        return c.create_tuple_type_ex(List { i: 0 }, List { i: 0 }, readonly)
+    }
+    let types: Vec<Type> = []
+    let infos: Vec<TupleElementInfo> = []
+    for i in 0..length {
+        let flags: u32 = ElementFlagsVariadic
+        if rest_type.nil() || i < length - 1 {
+            types.push(c.get_type_at_position(source, i + pos))
+            flags = if i + pos < min_argument_count { ElementFlagsRequired } else { ElementFlagsOptional }
+        } else {
+            types.push(rest_type)
+        }
+        infos.push(TupleElementInfo.new(flags, c.get_nameable_declaration_at_position(source, i + pos)))
+    }
+    c.create_tuple_type_ex(c.list(types), c.list(infos), readonly)
+}
+
+pub fn Checker.get_nameable_declaration_at_position(mut c: Checker, signature: Signature, pos: i32) -> Node {
+    let param_count = c.len(c.signature_parameters(signature)).to_i32() - (if c.signature_has_rest_parameter(signature) { 1 } else { 0 })
+    if pos < param_count {
+        let decl = c.a.sym_value_declaration(c.at(c.signature_parameters(signature), pos.to_u32()))
+        if decl.some() && c.is_valid_declaration_for_tuple_label(decl) {
+            return decl
+        }
+        return NIL
+    }
+    if c.signature_has_rest_parameter(signature) {
+        let rest_parameter = c.at(c.signature_parameters(signature), param_count.to_u32())
+        let rest_type = c.get_type_of_symbol(rest_parameter)
+        if c.is_tuple_type(rest_type) {
+            let element_infos = c.tuple_element_infos(c.object_target(rest_type))
+            let index = pos - param_count
+            if index < c.len(element_infos).to_i32() {
+                return c.at(element_infos, index.to_u32()).labeled_declaration()
+            }
+            return NIL
+        }
+        if c.a.sym_value_declaration(rest_parameter).some() && c.is_valid_declaration_for_tuple_label(c.a.sym_value_declaration(rest_parameter)) {
+            return c.a.sym_value_declaration(rest_parameter)
+        }
+    }
+    NIL
+}
+
+pub fn Checker.is_valid_declaration_for_tuple_label(mut c: Checker, d: Node) -> bool {
+    c.a.is_named_tuple_member(d) || c.a.is_parameter_declaration(d) && c.a.name(d).some() && c.a.is_identifier(c.a.name(d))
+}
+
+pub fn Checker.get_non_array_rest_type(mut c: Checker, signature: Signature) -> Type {
+    let rest_type = c.get_effective_rest_type(signature)
+    if rest_type.some() && !c.is_array_type(rest_type) && !c.is_type_any(rest_type) {
+        return rest_type
+    }
+    NIL_TYPE
+}
+
+pub fn Checker.get_effective_rest_type(mut c: Checker, signature: Signature) -> Type {
+    if c.signature_has_rest_parameter(signature) {
+        let rest_type = c.get_type_of_symbol(c.at(c.signature_parameters(signature), c.len(c.signature_parameters(signature)) - 1))
+        if !c.is_tuple_type(rest_type) {
+            if c.is_type_any(rest_type) {
+                return c.any_array_type
+            }
+            return rest_type
+        }
+        if c.tuple_combined_flags(c.object_target(rest_type)) & ElementFlagsVariable != 0 {
+            return c.slice_tuple_type(rest_type, c.tuple_fixed_length(c.object_target(rest_type)).to_i32(), 0)
+        }
+    }
+    NIL_TYPE
+}
+
+pub fn Checker.slice_tuple_type(mut c: Checker, t: Type, index: i32, end_skip_count: i32) -> Type {
+    let target = c.object_target(t)
+    let end_index = c.get_type_reference_arity(t) - std.num.max(end_skip_count, 0)
+    if index > c.tuple_fixed_length(target).to_i32() {
+        let rest_array_type = c.get_rest_array_type_of_tuple_type(t)
+        if rest_array_type.some() {
+            return rest_array_type
+        }
+        return c.create_tuple_type(List { i: 0 })
+    }
+    if index >= end_index {
+        return c.create_tuple_type(List { i: 0 })
+    }
+    c.create_tuple_type_ex(c.slice(c.get_type_arguments(t), index.to_u32(), end_index.to_u32()), c.slice(c.tuple_element_infos(target), index.to_u32(), end_index.to_u32()), false)
+}
+
+pub fn Checker.get_known_keys_of_tuple_type(mut c: Checker, t: Type) -> Type {
+    let fixed_length = c.tuple_fixed_length(c.object_target(t))
+    let keys: Vec<Type> = []
+    for i in 0..fixed_length {
+        keys.push(c.get_string_literal_type("${i}"))
+    }
+    keys.push(c.get_index_type(if c.tuple_readonly(c.object_target(t)) { c.global_readonly_array_type } else { c.global_array_type }))
+    c.get_union_type(c.list(keys))
+}
+
+pub fn Checker.get_rest_array_type_of_tuple_type(mut c: Checker, t: Type) -> Type {
+    let rest_type = c.get_rest_type_of_tuple_type(t)
+    if rest_type.some() {
+        return c.create_array_type(rest_type)
+    }
+    NIL_TYPE
+}
+
+pub fn Checker.get_this_type_of_signature(mut c: Checker, signature: Signature) -> Type {
+    if c.signature_this_parameter(signature).some() {
+        return c.get_type_of_symbol(c.signature_this_parameter(signature))
+    }
+    NIL_TYPE
+}
+
+pub fn Checker.is_instantiated_generic_parameter(mut c: Checker, signature: Signature, pos: i32) -> bool {
+    if c.signature_target(signature).nil() {
+        return false
+    }
+    let t = c.try_get_type_at_position(c.signature_target(signature), pos)
+    t.some() && c.is_generic_type(t)
+}
+
+pub fn Checker.get_parameter_name_at_position(mut c: Checker, signature: Signature, pos: i32) -> str {
+    let param_count = c.len(c.signature_parameters(signature)).to_i32() - (if c.signature_has_rest_parameter(signature) { 1 } else { 0 })
+    if pos < param_count {
+        return c.str(c.a.sym_name(c.at(c.signature_parameters(signature), pos.to_u32())))
+    }
+    let rest_parameter = c.at(c.signature_parameters(signature), param_count.to_u32())
+    let rest_type = c.get_type_of_symbol(rest_parameter)
+    if c.is_tuple_type(rest_type) {
+        let index = pos - param_count
+        return c.get_tuple_element_label(c.at(c.tuple_element_infos(c.object_target(rest_type)), index.to_u32()), rest_parameter, index)
+    }
+    c.str(c.a.sym_name(rest_parameter))
+}
+
+pub fn Checker.get_tuple_element_label(mut c: Checker, element_info: TupleElementInfo, rest_symbol: Symbol, index: i32) -> str {
+    let labeled = element_info.labeled_declaration()
+    if labeled.some() { return c.str(c.a.text(c.a.name(labeled))) }
+    if rest_symbol.nil() { return "arg_${index}" }
+    let declaration = c.a.sym_value_declaration(rest_symbol)
+    if declaration.some() && c.a.is_parameter_declaration(declaration) {
+        return c.get_tuple_element_label_from_binding_element(declaration, index, element_info.flags())
+    }
+    let root_name = c.str(c.a.sym_name(rest_symbol))
+    "${root_name}_${index}"
+}
+
+pub fn Checker.get_tuple_element_label_from_binding_element(mut c: Checker, node: Node, index: i32, element_flags: u32) -> str {
+    let name = c.a.name(node)
+    if name.some() && c.a.kind(name) is .Identifier {
+        let text = c.str(c.a.text(name))
+        if c.has_dot_dot_dot_token(node) {
+            // given
+            //   (...[x, y, ...z]: [number, number, ...number[]]) => ...
+            // this produces
+            //   (x: number, y: number, ...z: number[]) => ...
+            // which preserves rest elements of 'z'
+
+            // given
+            //   (...[x, y, ...z]: [number, number, ...[...number[], number]]) => ...
+            // this produces
+            //   (x: number, y: number, ...z: number[], z_1: number) => ...
+            // which preserves rest elements of z but gives distinct numbers to fixed elements of 'z'
+            return if element_flags & ElementFlagsVariable != 0 { text } else { "${text}_${index}" }
+        }
+        // given
+        //   (...[x]: [number]) => ...
+        // this produces
+        //   (x: number) => ...
+        // which preserves fixed elements of 'x'
+
+        // given
+        //   (...[x]: ...number[]) => ...
+        // this produces
+        //   (x_0: number) => ...
+        // which which numbers fixed elements of 'x' whose tuple element type is variable
+        return if element_flags & ElementFlagsFixed != 0 { text } else { "${text}_n" }
+    }
+    if name.some() && c.a.kind(name) is .ArrayBindingPattern && c.has_dot_dot_dot_token(node) {
+        let elements = c.a.elements(name)
+        let last_element = if c.a.len(elements) == 0 { NIL } else { c.a.at(elements, c.a.len(elements) - 1) }
+        let last_is_rest = last_element.some() && c.a.is_binding_element(last_element) && c.has_dot_dot_dot_token(last_element)
+        let element_count = c.a.len(elements).to_i32() - if last_is_rest { 1 } else { 0 }
+        if index < element_count {
+            let element = c.a.at(elements, index.to_u32())
+            if c.a.is_binding_element(element) {
+                return c.get_tuple_element_label_from_binding_element(element, index, element_flags)
+            }
+        } else if last_is_rest {
+            return c.get_tuple_element_label_from_binding_element(last_element, index - element_count, element_flags)
+        }
+    }
+    "arg_${index}"
+}
+
+pub fn Checker.get_type_predicate_of_signature(mut c: Checker, sig: Signature) -> TypePredicate {
+    if c.signature_resolved_type_predicate(sig).nil() {
+        if c.signature_target(sig).some() {
+            let target_type_predicate = c.get_type_predicate_of_signature(c.signature_target(sig))
+            if target_type_predicate.some() {
+                c.set_signature_resolved_type_predicate(sig, c.instantiate_type_predicate(target_type_predicate, c.signature_mapper(sig)))
+            }
+        } else if c.len(c.signature_composite_signatures(sig)) != 0 {
+            c.set_signature_resolved_type_predicate(sig, c.get_union_or_intersection_type_predicate(c.signature_composite_signatures(sig), c.signature_composite_is_union(sig)))
+        } else {
+            if c.signature_declaration(sig).some() {
+                let ty = c.a.ty(c.signature_declaration(sig))
+                if ty.some() {
+                    if c.a.is_type_predicate_node(ty) {
+                        c.set_signature_resolved_type_predicate(sig, c.create_type_predicate_from_type_predicate_node(ty, sig))
+                    }
+                } else if c.a.is_function_like_declaration(c.signature_declaration(sig)) && (c.signature_resolved_return_type(sig).nil() || c.type_flags(c.signature_resolved_return_type(sig)) & TypeFlagsBoolean != 0) && c.get_parameter_count(sig) > 0 {
+                    c.set_signature_resolved_type_predicate(sig, c.no_type_predicate.clone())
+                    c.set_signature_resolved_type_predicate(sig, c.get_type_predicate_from_body(c.signature_declaration(sig)))
+                }
+            }
+        }
+        if c.signature_resolved_type_predicate(sig).nil() {
+            c.set_signature_resolved_type_predicate(sig, c.no_type_predicate.clone())
+        }
+    }
+    let predicate = c.signature_resolved_type_predicate(sig)
+    if predicate == c.no_type_predicate {
+        return NIL_PREDICATE
+    }
+    predicate
+}
+
+pub fn Checker.get_union_or_intersection_type_predicate(mut c: Checker, signatures: List<Signature>, is_union: bool) -> TypePredicate {
+    let last: TypePredicate = NIL_PREDICATE
+    let types: Vec<Type> = []
+    for i27 in 0..c.len(signatures) {
+        let sig = c.at(signatures, i27)
+        let pred = c.get_type_predicate_of_signature(sig)
+        if pred.some() {
+            // Constituent type predicates must all have matching kinds. We don't create composite type predicates for assertions.
+            if c.predicate_kind(pred) != TypePredicateKindThis && c.predicate_kind(pred) != TypePredicateKindIdentifier || last.some() && !c.type_predicate_kinds_match(last, pred) {
+                return NIL_PREDICATE
+            }
+            last = pred
+            types.push(c.predicate_ty(pred))
+        } else {
+            // In composite union signatures we permit and ignore signatures with a return type `false`.
+            let return_type: Type = NIL_TYPE
+            if is_union {
+                return_type = c.get_return_type_of_signature(sig)
+            }
+            if return_type != c.false_type && return_type != c.regular_false_type {
+                return NIL_PREDICATE
+            }
+        }
+    }
+    if last.nil() {
+        return NIL_PREDICATE
+    }
+    let composite_type = c.get_union_or_intersection_type(c.list(types), is_union, UnionReductionLiteral)
+    c.new_type_predicate(c.predicate_kind(last), c.predicate_parameter_name(last), c.predicate_parameter_index(last), composite_type)
+}
+
+pub fn Checker.type_predicate_kinds_match(mut c: Checker, a: TypePredicate, b: TypePredicate) -> bool {
+    c.predicate_kind(a) == c.predicate_kind(b) && c.predicate_parameter_index(a) == c.predicate_parameter_index(b)
+}
+
+pub fn Checker.create_type_predicate_from_type_predicate_node(mut c: Checker, node: Node, signature: Signature) -> TypePredicate {
+    let t = NIL_TYPE
+    if c.a.ty(node).some() { t = c.get_type_from_type_node(c.a.ty(node)) }
+    let asserts = c.a.asserts_modifier(node).some()
+    let parameter_name = c.a.parameter_name(node)
+    if c.a.is_this_type_node(parameter_name) {
+        return c.new_type_predicate(if asserts { TypePredicateKindAssertsThis } else { TypePredicateKindThis }, Atom.EMPTY, 0, t)
+    }
+    let name = c.a.text(parameter_name)
+    let index: i32 = -1
+    let parameters = c.signature_parameters(signature)
+    for i in 0..c.len(parameters) {
+        if index < 0 && c.a.sym_name(c.at(parameters, i)) == name { index = i.to_i32() }
+    }
+    c.new_type_predicate(if asserts { TypePredicateKindAssertsIdentifier } else { TypePredicateKindIdentifier }, name, index, t)
+}
+
+pub fn Checker.instantiate_type_predicate(mut c: Checker, predicate: TypePredicate, mapper: TypeMapper) -> TypePredicate {
+    let t = c.instantiate_type(c.predicate_ty(predicate), mapper)
+    if t == c.predicate_ty(predicate) {
+        return predicate
+    }
+    c.new_type_predicate(c.predicate_kind(predicate), c.predicate_parameter_name(predicate), c.predicate_parameter_index(predicate), t)
+}
+
+pub fn Checker.is_resolving_return_type_of_signature(mut c: Checker, signature: Signature) -> bool {
+    let composite = c.signature_composite_signatures(signature)
+    for i in 0..c.len(composite) { if c.is_resolving_return_type_of_signature(c.at(composite, i)) { return true } }
+    c.signature_resolved_return_type(signature).nil() && c.find_resolution_cycle_start_index(.Signature(signature), TypeSystemPropertyNameResolvedReturnType) >= 0
+}
+
+/// The match in each list, or nil when a list has none.
+pub fn Checker.find_matching_signatures(mut c: Checker, signature_lists: [List<Signature>], signature: Signature, list_index: u32) -> List<Signature> {
+    if c.len(c.signature_type_parameters(signature)) != 0 {
+        // We require an exact match for generic signatures, so we only return signatures from the first
+        // signature list and only if they have exact matches in the other signature lists.
+        if list_index > 0 { return List { i: 0 } }
+        for i in 1..signature_lists.len() {
+            if c.find_matching_signature(signature_lists[i], signature, false, false, false).nil() { return List { i: 0 } }
+        }
+        return c.list([signature])
+    }
+    let result: Vec<Signature> = []
+    for i in 0..signature_lists.len() {
+        // Allow matching non-generic signatures to have excess parameters (as a fallback if exact parameter match is not found) and different return types.
+        // Prefer matching this types if possible.
+        let match_ = signature
+        if i != list_index.to_u64() {
+            match_ = c.find_matching_signature(signature_lists[i], signature, false, false, true)
+            if match_.nil() { match_ = c.find_matching_signature(signature_lists[i], signature, true, false, true) }
+        }
+        if match_.nil() { return List { i: 0 } }
+        if !result.contains(match_) { result.push(match_) }
+    }
+    c.list(result)
+}
+
+pub fn Checker.find_matching_signature(mut c: Checker, signature_list: List<Signature>, signature: Signature, partial_match: bool, ignore_this_types: bool, ignore_return_types: bool) -> Signature {
+    let compare: TypeComparer = if partial_match { .Subtype } else { .Identical }
+    for i in 0..c.len(signature_list) {
+        let s = c.at(signature_list, i)
+        if c.compare_signatures_identical(s, signature, partial_match, ignore_this_types, ignore_return_types, compare) != TernaryFalse { return s }
+    }
+    NIL_SIGNATURE
+}
+
+// See signatureRelatedTo, compareSignaturesIdentical
+pub fn Checker.compare_signatures_identical(mut c: Checker, source: Signature, target: Signature, partial_match: bool, ignore_this_types: bool, ignore_return_types: bool, compare: TypeComparer) -> i32 {
+    let source = source
+    if source == target {
+        return TernaryTrue
+    }
+    if !c.is_matching_signature(source, target, partial_match) {
+        return TernaryFalse
+    }
+    // Check that the two signatures have the same number of type parameters.
+    if c.len(c.signature_type_parameters(source)) != c.len(c.signature_type_parameters(target)) {
+        return TernaryFalse
+    }
+    // Check that type parameter constraints and defaults match. If they do, instantiate the source
+    // signature with the type parameters of the target signature and continue the comparison.
+    if c.len(c.signature_type_parameters(target)) != 0 {
+        let mapper = c.new_type_mapper(c.signature_type_parameters(source), c.signature_type_parameters(target))
+        for i in 0..c.len(c.signature_type_parameters(target)).to_i32() {
+            let s = c.at(c.signature_type_parameters(source), i.to_u32())
+            let t = c.at(c.signature_type_parameters(target), i.to_u32())
+            if !(s == t || c.compare_with(compare, c.instantiate_type(c.get_constraint_or_unknown_from_type_parameter(s), mapper), c.get_constraint_or_unknown_from_type_parameter(t), false) != TernaryFalse && c.compare_with(compare, c.instantiate_type(c.get_default_or_unknown_from_type_parameter(s), mapper), c.get_default_or_unknown_from_type_parameter(t), false) != TernaryFalse) {
+                return TernaryFalse
+            }
+        }
+        source = c.instantiate_signature_ex(source, mapper, true)
+    }
+    let result: i32 = TernaryTrue
+    if !ignore_this_types {
+        let source_this_type = c.get_this_type_of_signature(source)
+        if source_this_type.some() {
+            let target_this_type = c.get_this_type_of_signature(target)
+            if target_this_type.some() {
+                let related = c.compare_with(compare, source_this_type, target_this_type, false)
+                if related == TernaryFalse {
+                    return TernaryFalse
+                }
+                result &= related
+            }
+        }
+    }
+    for i in 0..c.get_parameter_count(target) {
+        let s = c.get_type_at_position(source, i)
+        let t = c.get_type_at_position(target, i)
+        let related = c.compare_with(compare, t, s, false)
+        if related == TernaryFalse {
+            return TernaryFalse
+        }
+        result &= related
+    }
+    if !ignore_return_types {
+        let source_type_predicate = c.get_type_predicate_of_signature(source)
+        let target_type_predicate = c.get_type_predicate_of_signature(target)
+        if source_type_predicate.some() || target_type_predicate.some() {
+            result &= c.compare_type_predicates_identical(source_type_predicate, target_type_predicate, compare)
+        } else {
+            result &= c.compare_with(compare, c.get_return_type_of_signature(source), c.get_return_type_of_signature(target), false)
+        }
+    }
+    result
+}
+
+pub fn Checker.is_matching_signature(mut c: Checker, source: Signature, target: Signature, partial_match: bool) -> bool {
+    let source_parameter_count = c.get_parameter_count(source)
+    let target_parameter_count = c.get_parameter_count(target)
+    let source_min_argument_count = c.get_min_argument_count(source)
+    let target_min_argument_count = c.get_min_argument_count(target)
+    let source_has_rest_parameter = c.has_effective_rest_parameter(source)
+    let target_has_rest_parameter = c.has_effective_rest_parameter(target)
+    // A source signature matches a target signature if the two signatures have the same number of required,
+    // optional, and rest parameters.
+    if source_parameter_count == target_parameter_count && source_min_argument_count == target_min_argument_count && source_has_rest_parameter == target_has_rest_parameter {
+        return true
+    }
+    // A source signature partially matches a target signature if the target signature has no fewer required
+    // parameters
+    if partial_match && source_min_argument_count <= target_min_argument_count {
+        return true
+    }
+    false
+}
+
+pub fn Checker.compare_type_parameters_identical(mut c: Checker, source_params: List<Type>, target_params: List<Type>) -> bool {
+    if c.len(source_params) != c.len(target_params) { return false }
+    let mapper = c.new_type_mapper(target_params, source_params)
+    for i in 0..c.len(source_params) {
+        let source = c.at(source_params, i)
+        let target = c.at(target_params, i)
+        if source == target { continue }
+        // We instantiate the target type parameter constraints into the source types so we can recognize `<T, U extends T>` as the same as `<A, B extends A>`
+        let source_constraint = c.get_constraint_from_type_parameter(source)
+        if source_constraint.nil() { source_constraint = c.unknown_type }
+        let target_constraint = c.get_constraint_from_type_parameter(target)
+        if target_constraint.nil() { target_constraint = c.unknown_type }
+        if !c.is_type_identical_to(source_constraint, c.instantiate_type(target_constraint, mapper)) { return false }
+        // We don't compare defaults - we just use the type parameter defaults from the first signature that seems to match.
+        // It might make sense to combine these defaults in the future, but doing so intelligently requires knowing
+        // if the parameter is used covariantly or contravariantly (so we intersect if it's used like a parameter or union if used like a return type)
+        // and, since it's just an inference _default_, just picking one arbitrarily works OK.
+    }
+    true
+}
+
+pub fn Checker.compare_type_predicates_identical(mut c: Checker, source: TypePredicate, target: TypePredicate, compare: TypeComparer) -> i32 {
+    if source.nil() || target.nil() || !c.type_predicate_kinds_match(source, target) { return TernaryFalse }
+    let s = c.predicate_ty(source)
+    let t = c.predicate_ty(target)
+    if s == t { return TernaryTrue }
+    if s.nil() || t.nil() { return TernaryFalse }
+    c.compare_with(compare, s, t, false)
+}
