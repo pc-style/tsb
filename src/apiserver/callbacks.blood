@@ -1,0 +1,240 @@
+// The files and the module names that the client answers for: internal/api/callbackfs.go, and `callbackModuleResolver` in
+// internal/api/module_resolution.go.
+namespace ts.apiserver
+
+/// What `--callbacks` says about the operations on files.
+@derive(Default)
+pub struct FileCallbacks {
+    /// Those that the client answers.
+    asked: Set<str> = Set.new()
+    /// Those that must not happen.
+    forbidden: Set<str> = Set.new()
+    keeps_paths: bool = false
+    fakes_stat: bool = false
+    ignores_writes: bool = false
+    ignores_removals: bool = false
+}
+
+fn is_callback_name(name: str) -> bool {
+    name is "readFile" | "fileExists" | "directoryExists" | "getAccessibleEntries" | "realpath" | "stat" | "writeFile" | "removeFile"
+}
+
+/// `newCallbackFS`
+pub fn FileCallbacks.parse(names: [str]) -> FileCallbacks fails { OptionError } {
+    let c = FileCallbacks {}
+    for name in names {
+        match name {
+            "realpath:identity" => c.keeps_paths = true
+            "stat:fakeStat" => c.fakes_stat = true
+            "writeFile:noop" => c.ignores_writes = true
+            "removeFile:noop" => c.ignores_removals = true
+            _ => {
+                let is_forbidden = name.ends_with(":error")
+                let operation: str = if is_forbidden { name[..name.len() - 6].clone() } else { name.clone() }
+                if !is_callback_name(operation) { fail OptionError { message: "tsb: unknown callback name: $operation" } }
+                if is_forbidden { c.forbidden.insert(operation) } else { c.asked.insert(operation) }
+            }
+        }
+    }
+    c
+}
+
+/// What the client says about a file.
+enum Said {
+    /// The files below know.
+    Below
+    Value(std.bytes.Bytes)
+    /// "missing", "identity", "fakeStat" or "noop", which each fit only some of the operations.
+    Word(str)
+    /// The request fails, or for writing files only this.
+    Failure(str)
+}
+
+/// `text` is what to write.
+fn FileCallbacks.ask(c: FileCallbacks, operation: str, path: str, text: Option<[u8]> = .None) -> Said needs { Client } {
+    if c.forbidden.contains(operation) { return c.fault("filesystem operation configured with serverFS.error: $operation") }
+    if !c.asked.contains(operation) {
+        return match operation {
+            "realpath" if c.keeps_paths => .Word("identity")
+            "stat" if c.fakes_stat => .Word("fakeStat")
+            "writeFile" if c.ignores_writes => .Word("noop")
+            "removeFile" if c.ignores_removals => .Word("noop")
+            _ => .Below
+        }
+    }
+    let params = quoted(path)
+    if text is .Some(data) {
+        let w = ts.lsp.JsonWriter.new()
+        w.open('{')
+        w.string_field("path", path)
+        w.string_field("data", std.text.from_utf8_lossy(data))
+        w.close('}')
+        params = w.out.into_str_lossy()
+    }
+    let json = match Client.ask(operation, params) {
+        .Ok(json) => json
+        .Err(what) => return if operation is "writeFile" | "removeFile" { .Failure(what) } else { c.fault(what) }
+    }
+    let kind = ts.lsp.string_at(json, "kind") ?? ""
+    match kind {
+        "" => c.fault("filesystem callback response is missing a kind")
+        "error" => c.fault("filesystem callback returned serverFS.error: $operation")
+        "useOS" => .Below
+        "value" => .Value(copy_of(ts.lsp.field(json, "value") ?? b"null"))
+        "missing" if operation is "readFile" | "stat" => .Word(kind)
+        "identity" if operation == "realpath" => .Word(kind)
+        "fakeStat" if operation == "stat" => .Word(kind)
+        "noop" if operation is "writeFile" | "removeFile" => .Word(kind)
+        _ => c.fault("invalid $operation callback response kind: $kind")
+    }
+}
+
+/// The reference panics here, and the request fails with that.
+fn FileCallbacks.fault(c: FileCallbacks, what: str) -> Said needs { Client } {
+    Client.note_problem(what)
+    .Failure(what.clone())
+}
+
+fn FileCallbacks.is_there(c: FileCallbacks, operation: str, path: str) -> bool needs { ts.vfs.Fs, Client } {
+    match if ts.vfs.is_bundled(path) { Said.Below } else { c.ask(operation, path) } {
+        .Below => if operation == "fileExists" { ts.vfs.Fs.file_exists(path) } else { ts.vfs.Fs.directory_exists(path) }
+        .Value(json) => json == b"true"
+        _ => false
+    }
+}
+
+/// The files below as the client describes them. The libraries are there in any case.
+pub layer ClientFiles(callbacks: FileCallbacks): ts.vfs.Fs needs { ts.vfs.Fs, Client } {
+    fn file_exists(path: str) -> bool { callbacks.is_there("fileExists", path) }
+    fn directory_exists(path: str) -> bool { callbacks.is_there("directoryExists", path) }
+    fn read_file(path: str) -> Option<str> {
+        if ts.vfs.is_bundled(path) { return ts.vfs.Fs.read_file(path) }
+        match callbacks.ask("readFile", path) {
+            .Below => ts.vfs.Fs.read_file(path)
+            .Value(json) => text_of_json(json)
+            _ => .None
+        }
+    }
+    fn get_accessible_entries(path: str) -> ts.vfs.Entries {
+        if ts.vfs.is_bundled(path) { return ts.vfs.Fs.get_accessible_entries(path) }
+        match callbacks.ask("getAccessibleEntries", path) {
+            .Below => ts.vfs.Fs.get_accessible_entries(path)
+            .Value(json) => ts.vfs.Entries {
+                files: names_in(json, "files"), directories: names_in(json, "directories"), symlinks: names_in(json, "symlinks"),
+            }
+            _ => ts.vfs.Entries {}
+        }
+    }
+    fn stat(path: str) -> Option<ts.vfs.FileInfo> {
+        if ts.vfs.is_bundled(path) { return ts.vfs.Fs.stat(path) }
+        match callbacks.ask("stat", path) {
+            .Below => ts.vfs.Fs.stat(path)
+            .Value(json) => {
+                let mode = ts.lsp.number_at(json, "mode") ?? 0
+                let modified = std.time.parse_rfc3339(ts.lsp.string_at(json, "mtime") ?? "") catch { _ => {
+                    let _ = callbacks.fault("filesystem callback response has an invalid mtime")
+                    return .None
+                } }
+                .Some(ts.vfs.FileInfo { is_dir: mode & 0o170000 == 0o040000, size: (ts.lsp.number_at(json, "size") ?? 0).to_u64(), modified })
+            }
+            .Word("fakeStat") => {
+                let modified = std.time.Timestamp { ns: 0 }
+                if callbacks.is_there("directoryExists", path) { .Some(ts.vfs.FileInfo { is_dir: true, size: 0, modified }) }
+                else if callbacks.is_there("fileExists", path) { .Some(ts.vfs.FileInfo { is_dir: false, size: 0, modified }) }
+                else { .None }
+            }
+            _ => .None
+        }
+    }
+    fn realpath(path: str) -> str {
+        if ts.vfs.is_bundled(path) { return ts.vfs.Fs.realpath(path) }
+        match callbacks.ask("realpath", path) {
+            .Below => ts.vfs.Fs.realpath(path)
+            .Value(json) => ts.to_rooted_path(text_of_json(json) ?? "", ts.get_directory_path(path))
+            _ => path.clone()
+        }
+    }
+    fn write_file(path: str, data: [u8]) fails { ts.vfs.Error } {
+        match callbacks.ask("writeFile", path, .Some(data)) {
+            .Below => ts.vfs.Fs.write_file(path, data)?
+            .Failure(message) => fail ts.vfs.Error { message }
+            _ => {}
+        }
+    }
+    fn remove(path: str) fails { ts.vfs.Error } {
+        match callbacks.ask("removeFile", path) {
+            .Below => ts.vfs.Fs.remove(path)?
+            .Failure(message) => fail ts.vfs.Error { message }
+            _ => {}
+        }
+    }
+    ..
+}
+
+fn names_in(json: [u8], name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in ts.lsp.elements(ts.lsp.field(json, name) ?? b"[]") { out.push(text_of_json(one) ?? "") }
+    out
+}
+
+// ---- Module names
+
+const MODULE_CALLBACK_FAILED: str = "resolveModuleName callback failed"
+const MODULE_CALLBACK_INVALID: str = "invalid resolveModuleName callback result"
+
+/// Whether loading a program failed with what `module_from_client` says.
+fn is_from_module_callback(e: RequestError) -> bool {
+    e.message.starts_with(MODULE_CALLBACK_FAILED) || e.message.starts_with(MODULE_CALLBACK_INVALID)
+}
+
+/// The question where a name leads: `ResolveModuleNameCallbackParams`. `snapshot` or `in_progress` says for which files, or neither.
+fn module_question(name: str, directory: str, mode: ts.ModuleKind, snapshot: u64, in_progress: u64) -> std.bytes.Bytes {
+    let w = ts.lsp.JsonWriter.new()
+    w.open('{')
+    w.string_field("moduleName", name)
+    w.string_field("containingDirectory", directory)
+    w.number_field("resolutionMode", mode.value())
+    if snapshot != 0 { w.number_field("snapshot", snapshot.to_i64()) }
+    if in_progress != 0 { w.number_field("inProgressSnapshot", in_progress.to_i64()) }
+    w.close('}')
+    move w.out
+}
+
+/// The client's answer, or `ResolvedModule {}` when the name leads nowhere.
+fn module_from_client(said: std.Result<std.bytes.Bytes, str>, current_directory: str, case_sensitive: bool) -> ts.module.ResolvedModule
+    fails { RequestError }
+{
+    let json = match said {
+        .Ok(json) => json
+        .Err(what) => fail RequestError { message: "$MODULE_CALLBACK_FAILED: $what" }
+    }
+    if json.is_empty() || json == b"null" { return ts.module.ResolvedModule {} }
+    if json.byte(0) != '{' {
+        let kind = match json.byte(0) {
+            '[' => "array"
+            '"' => "string"
+            't' | 'f' => "boolean"
+            _ => "number"
+        }
+        fail RequestError { message: "$MODULE_CALLBACK_INVALID: json: cannot unmarshal JSON $kind into Go api.StaticModuleResolution" }
+    }
+    if ts.lsp.field(json, "resolvedFileName") is .Some(to) {
+        return static_result_of(json, document_name(to, current_directory)?, current_directory, case_sensitive)?
+    }
+    ts.module.ResolvedModule {}
+}
+
+/// Has the client say where the names of a program lead, unless `callback` is empty. `program` is the number for `inProgressSnapshot`.
+pub layer ClientModules(callback: str, program: u64, current_directory: str, case_sensitive: bool): ts.module.Cache
+    needs { ts.module.Cache, Client }
+{
+    fn given_module(name: str, directory: str, mode: ts.ModuleKind) -> Option<ts.module.ResolvedModule> {
+        if callback.is_empty() { return .None }
+        let said = Client.ask(callback, module_question(name, directory, mode, 0, program))
+        .Some(module_from_client(said, current_directory, case_sensitive) catch { e => {
+            Client.note_problem(e.message)
+            ts.module.ResolvedModule {}
+        } })
+    }
+    ..
+}

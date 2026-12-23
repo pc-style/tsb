@@ -36,8 +36,14 @@ pub struct Session {
     batch_rests: Map<str, Vec<str>> = Map.new()
     last_batch_rest: u64 = 0
     /// The module resolvers that the client holds, by number.
-    resolvers: Map<u64, ts.module.Resolver> = Map.new()
+    resolvers: Map<u64, ClientResolver> = Map.new()
     last_resolver: u64 = 0
+    /// The programs that are being loaded and ask the client where names lead, by the numbers that it hears of them.
+    in_progress: Map<u64, ProgramInProgress> = Map.new()
+    last_in_progress: u64 = 0
+    /// Whether content mappers may run.
+    runs_external_code: bool
+    times: Timing
     /// The row of the helper's process, once there is one, and the numbers of the files that it has for printing.
     helper: Option<u64> = .None
     kept_originals: Set<u64> = Set.new()
@@ -45,6 +51,9 @@ pub struct Session {
     builds: Map<u64, u64> = Map.new()
     last_build: u64 = 0
 }
+
+/// The process that loads a program, and the files that the client supplied for it.
+struct ProgramInProgress { worker: u64, files: Option<ts.vfs.RequestFiles> }
 
 /// The file's store is in parts, because a store with a place for a view can't go into a map.
 struct HeldFile { parts: ts.AstParts, files: Vec<ts.SourceFile>, handles: Handles }
@@ -58,7 +67,7 @@ fn HeldFile.of(move parsed: ts.ParsedFile, options: ts.ExternalModuleIndicatorOp
 
 /// Answers one request in the form that the client's protocol has: a tree as it is, or in JSON as base64.
 pub fn Session.answer(mut s: Session, method: str, params: std.bytes.Bytes) -> std.bytes.Bytes
-    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
 {
     let answer = if method == "batchRequests" { s.answer_batch(params)? } else { s.handle(method, params)? }
     if s.json_only { json_answer(method, move answer) } else { answer }
@@ -66,7 +75,7 @@ pub fn Session.answer(mut s: Session, method: str, params: std.bytes.Bytes) -> s
 
 /// Answers one request with JSON, or with a tree when `answers_with_tree`.
 fn Session.handle(mut s: Session, method: str, params: [u8]) -> std.bytes.Bytes
-    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
 {
     if !is_method(method) && !(method is "echo" | "ping") { fail invalid_request("unknown API method ${quoted(method)}") }
     if method == "formatNodeForInsertion" { return s.format_node(params)? }
@@ -145,7 +154,7 @@ const MAX_PAGE_BYTES: u64 = 300_000_000
 
 /// Answers each request of a batch, or gives the client the next answers of an earlier one.
 fn Session.answer_batch(mut s: Session, params: [u8]) -> std.bytes.Bytes
-    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
 {
     let given = ts.lsp.number_at(params, "maxResponseBytesPerPage") ?? 0
     let max = if given <= 0 { MAX_PAGE_BYTES } else { given.to_u64() }
@@ -253,7 +262,9 @@ fn Session.create_source_file(mut s: Session, params: [u8], move text: str) -> s
 }
 
 /// The tree of a file that the client names with a descriptor. Nothing is parsed for it.
-fn Session.cached_source_file(mut s: Session, params: [u8]) -> std.bytes.Bytes needs { std.os.Libc } fails { RequestError } {
+fn Session.cached_source_file(mut s: Session, params: [u8]) -> std.bytes.Bytes
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
     let id = file_id_of_descriptor(ts.lsp.field(params, "file") ?? b"")?
     let .Some(held) = s.files.remove(id) else { return s.ask_owner("treeOfFile", "$id")? }
     let HeldFile { parts, files, handles } = move held
@@ -265,7 +276,9 @@ fn Session.cached_source_file(mut s: Session, params: [u8]) -> std.bytes.Bytes n
 }
 
 /// Answers for a symbol that belongs to a file, or for one that a checker made.
-fn Session.answer_symbol_method(mut s: Session, method: str, params: [u8]) -> std.bytes.Bytes needs { std.os.Libc } fails { RequestError } {
+fn Session.answer_symbol_method(mut s: Session, method: str, params: [u8]) -> std.bytes.Bytes
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
     if (ts.lsp.number_at(params, "symbol.kind") ?? 0) != 0 { return s.ask_project(method, params)? }
     let descriptor = ts.lsp.field(params, if method == "getSymbolOfDeclaration" { "file" } else { "symbol.file" }) ?? b""
     let id = file_id_of_descriptor(descriptor)?
@@ -278,7 +291,9 @@ fn Session.answer_symbol_method(mut s: Session, method: str, params: [u8]) -> st
 }
 
 /// Keeps a file for the client after the snapshots that have it are gone.
-fn Session.retain_source_file(mut s: Session, params: [u8]) -> std.bytes.Bytes needs { std.os.Libc } fails { RequestError } {
+fn Session.retain_source_file(mut s: Session, params: [u8]) -> std.bytes.Bytes
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
     let descriptor = ts.lsp.field(params, "file") ?? b""
     let id = file_id_of_descriptor(descriptor)?
     if !s.files.contains(id) {

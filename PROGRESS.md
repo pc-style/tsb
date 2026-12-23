@@ -55,7 +55,7 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
   names (bf0e2bf) is done, and so are config, command line and `--watch` on Linux.
 - 17: the speed of `--incremental`.
 - 20: listing the properties of unions and intersections. Reducing intersections is done (88f799a).
-- 21: the `--api` server: the requests under "Missing". Then code that nothing calls in `src/ls`, once the editor threads are done.
+- 21: code that nothing calls in `src/ls`, once the editor threads are done.
 - 22: effect by parts, against tsrs.
 - 23: what the profile of a release build gains in tsb and in tsrs. Expressions, statements, contextual types and calls are done (672bd86).
 - 24: 303 groups of repository sources, 49 of which had too few types at 57d3222, then why checking hono costs 1.58 times tsrs's instructions.
@@ -175,20 +175,22 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   the edit then. `tsc` asks some projects about the new text, so its answer can mix the lines of both. Check: `tests/lsp/timing.mjs`.
   Until then nothing that the editor asks after the edit is answered: 11 s while `tsb` looks for `pipe` of effect in all projects that
   refer to it, and up to 2 s in `tsc`.
-- `--api`: with a file system of kind `full`, `tsc` doesn't find its own libraries, and `tsb` does. When a build is cleaned twice, only
-  `tsc` names files the second time; we think that they are the ones it deleted before. A tree that the client changed can be printed
-  with other line breaks after a comma. `getReferencedSymbolsForNode` answers with the symbols that other requests have, where `tsc` gives
-  those of another checker new ids. `tsb` takes about twice as long to update snapshots and to build, because each project has a
-  process of its own.
+- `--api`: with a file system of kind `full`, `tsc` doesn't find its own libraries, and `tsb` does. `tsc` also asks a client that supplies
+  files (`--callbacks`) for them, and `tsb` doesn't. When a build is cleaned twice, only `tsc` names files the second time; we think that
+  they are the ones it deleted before. A tree that the client changed can be printed with other line breaks after a comma.
+  `getReferencedSymbolsForNode` answers with the symbols that other requests have, where `tsc` gives those of another checker new ids.
+  When a program is loaded again, `tsb` reads all its files from the disk, and `tsc` only those that the client named as changed. After a
+  change of `importModuleSpecifierEnding`, `tsc` offers prepared imports with the old ending. The hash of a file that a content mapper
+  translated is another one. `tsb` takes about twice as long to update snapshots and to build, because each project has a process of its
+  own.
 
 ## Missing
 
 - The language server doesn't download type packages for JavaScript files (`js/ts.tsserver.automaticTypeAcquisition.enabled`, on by
   default). `tsc` runs `npm` for them, so names of an untyped package get types there and stay `any` in `tsb`.
 - `--api`, the server that the npm package `typescript` talks to, refuses three requests by name: `startCPUProfile`,
-  `stopCPUProfile` and `saveHeapProfile`. `tsb --lsp` doesn't open a connection for them with `custom/initializeAPISession`. A module
-  resolver can't ask the client (`resolveModuleNameCallback`, `inProgressSnapshot`). The options `--pipe`, `--callbacks` and
-  `--runExternalCode` are refused too. `ts.api` is a library for Blood programs and doesn't replace the server.
+  `stopCPUProfile` and `saveHeapProfile`. `tsb --lsp` doesn't open a connection for them with `custom/initializeAPISession`. `ts.api` is
+  a library for Blood programs and doesn't replace the server.
 - After a change of settings in the editor, inlay hints and code lenses stay old until the editor asks again. `tsb` doesn't notice a
   package that is installed outside the workspace, where it looked for a name before and didn't find it. `tests/lsp/findings/` has the
   steps for other differences from `tsc --lsp`.

@@ -5,7 +5,9 @@ fn is_resolver_method(method: str) -> bool {
     method is "createModuleResolver" | "releaseModuleResolver" | "resolveModuleName" | "resolveTypeReferenceDirective"
 }
 
-fn Session.answer_resolver_method(mut s: Session, method: str, params: [u8]) -> std.bytes.Bytes needs { ts.vfs.Fs } fails { RequestError } {
+fn Session.answer_resolver_method(mut s: Session, method: str, params: [u8]) -> std.bytes.Bytes
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
     if method == "createModuleResolver" { return s.create_module_resolver(params)? }
     let number = (ts.lsp.number_at(params, "resolver") ?? 0).to_u64()
     if method == "releaseModuleResolver" {
@@ -18,18 +20,53 @@ fn Session.answer_resolver_method(mut s: Session, method: str, params: [u8]) -> 
     if name.is_empty() { fail client_error("$name_field is empty") }
     if !names_module && ts.lsp.field(params, "containingFile").is_none() { fail client_error("containingFile is empty") }
     let mode = resolution_mode_in(params, "invalid resolutionMode")? ?? .None
-    let .Some(resolver) = s.resolvers.get_view(number) else { fail client_error("module resolver $number not found") }
+    let .Some(chosen) = s.resolvers.get_view(number) else { fail client_error("module resolver $number not found") }
     let snapshot = (ts.lsp.number_at(params, "snapshot") ?? 0).to_u64()
-    if ts.lsp.number_at(params, "inProgressSnapshot").is_some() {
-        if snapshot != 0 { fail client_error("snapshot and inProgressSnapshot are mutually exclusive") }
-        fail RequestError { message: "tsb doesn't support inProgressSnapshot in $method yet" }
+    let in_progress = (ts.lsp.number_at(params, "inProgressSnapshot") ?? 0).to_u64()
+    if snapshot != 0 && in_progress != 0 { fail client_error("snapshot and inProgressSnapshot are mutually exclusive") }
+    let files: Option<ts.vfs.RequestFiles> = .None
+    if in_progress != 0 {
+        let .Some(p) = s.in_progress.get_view(in_progress) else { fail client_error("in-progress snapshot $in_progress not found") }
+        files = p.files.clone()
     }
-    if snapshot != 0 && !s.snapshots.contains(snapshot) { fail client_error("snapshot $snapshot not found") }
+    if snapshot != 0 {
+        let .Some(made) = s.snapshots.get_view(snapshot) else { fail client_error("snapshot $snapshot not found") }
+        files = made.files.clone()
+    }
     let from = if ts.lsp.field(params, if names_module { "containingDirectory" } else { "containingFile" }) is .Some(json) {
         document_name(json, s.current_directory)?
     } else {
         s.current_directory.clone()
     }
+    if names_module && !chosen.callback.is_empty() {
+        let listed: Option<ts.module.ResolvedModule> = if chosen.resolver.static_resolutions is .Some(given) { given.lookup(name, from, mode) } else { .None }
+        if listed is .Some(found) { return resolution_answer(found) }
+        let callback = chosen.callback.clone()
+        let said = s.ask_client(callback, module_question(name, from, mode, snapshot, in_progress))
+        return resolution_answer(module_from_client(said, s.current_directory, s.case_sensitive)?)
+    }
+    let resolver: view ts.module.Resolver = chosen.resolver
+    match files {
+        .Some(f) => provide { ts.vfs.Fs.Requested(f.clone()) } { resolve_for_client(resolver, names_module, name, from, mode) }
+        .None => resolve_for_client(resolver, names_module, name, from, mode)
+    }
+}
+
+/// What a client that answers for names itself hears of one.
+fn resolution_answer(found: ts.module.ResolvedModule) -> std.bytes.Bytes {
+    let w = ts.lsp.JsonWriter.new()
+    w.open('{')
+    if !found.resolved_file_name.is_empty() {
+        w.key("resolvedModule")
+        push_resolved_module(mut w, found)
+    }
+    w.close('}')
+    move w.out
+}
+
+fn resolve_for_client(resolver: ts.module.Resolver, names_module: bool, name: str, from: str, mode: ts.ModuleKind) -> std.bytes.Bytes
+    needs { ts.vfs.Fs }
+{
     let w = ts.lsp.JsonWriter.new()
     w.open('{')
     // The files may have changed since the last request, so nothing is kept.
@@ -65,13 +102,11 @@ fn Session.answer_resolver_method(mut s: Session, method: str, params: [u8]) -> 
 }
 
 fn Session.create_module_resolver(mut s: Session, params: [u8]) -> std.bytes.Bytes needs { ts.vfs.Fs } fails { RequestError } {
-    if !(ts.lsp.string_at(params, "resolveModuleNameCallback") ?? "").is_empty() {
-        fail RequestError { message: "tsb doesn't support resolveModuleNameCallback in createModuleResolver yet" }
-    }
     let resolver = ts.module.Resolver.new(options_of(ts.lsp.field(params, "compilerOptions") ?? b"{}"), s.current_directory.clone())
     if ts.lsp.field(params, "moduleResolutions") is .Some(given) { resolver.static_resolutions = .Some(static_resolutions_of(given, s.current_directory, s.case_sensitive)?) }
     s.last_resolver += 1
-    s.resolvers.insert(s.last_resolver, move resolver)
+    let callback = ts.lsp.string_at(params, "resolveModuleNameCallback") ?? ""
+    s.resolvers.insert(s.last_resolver, ClientResolver { id: s.last_resolver, resolver: move resolver, callback })
     bytes_of("${s.last_resolver}")
 }
 

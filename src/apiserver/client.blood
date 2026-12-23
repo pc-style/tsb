@@ -1,0 +1,116 @@
+// Questions from the server to the client: `Call` in internal/ipc.
+namespace ts.apiserver
+
+/// The other end of the connection. A project's process has the one that the client started there, which passes questions on.
+pub shareable service Client {
+    /// The next message, or nothing when the client has gone. With `only_new`, not one that `put_back` keeps.
+    fn read(only_new: bool) -> Option<Message> fails { ConnectionError }
+    fn answer(id: str, result: [u8]) -> bool
+    fn answer_error(id: str, message: str) -> bool
+    /// Sends a question. Returns the id that the answer will have, or what the client said when it gave up on the current request.
+    fn send(method: str, params: [u8]) -> std.Result<str, str>
+    /// What a message says to the question with this id, if it is an answer to it.
+    fn answer_in(m: Message, id: str) -> Option<std.Result<std.bytes.Bytes, str>>
+    /// Sends a question and waits for the answer. Requests that come before it have to wait.
+    fn ask(method: str, params: [u8]) -> std.Result<std.bytes.Bytes, str>
+    /// Keeps a request for later.
+    fn put_back(m: Message)
+    /// Has the current request fail when it's done. Files can't fail where they are read, and the first reason counts.
+    fn note_problem(what: str)
+    fn take_problem() -> Option<str>
+    /// Talks to another process from now on.
+    fn move_to(input: i32, output: i32)
+}
+
+const REMOTE_ERROR: str = "ipc: remote error ["
+
+struct Line {
+    connection: Connection
+    last_question: u64 = 0
+    waiting: Vec<Message> = []
+    problem: Option<str> = .None
+    /// A sync client gives up on a request with the first error that it answers, and reads nothing then.
+    is_sync: bool
+    gave_up: Option<str> = .None
+}
+
+pub layer Client.Connected(json_rpc: bool, input: i32, output: i32): Client needs { std.os.Libc } {
+    let line: Mutex<Line> = line_to_client(json_rpc, input, output);
+    defer hang_up(move line);
+
+    fn read(only_new: bool) -> Option<Message> fails { ConnectionError } { line.with { mut l => l.read(only_new)? } }
+    fn answer(id: str, result: [u8]) -> bool { line.with { mut l => l.connection.answer(id, result) } }
+    fn answer_error(id: str, message: str) -> bool { line.with { mut l => l.connection.answer_error(id, message) } }
+    fn send(method: str, params: [u8]) -> std.Result<str, str> { send_on(line, method, params) }
+    fn answer_in(m: Message, id: str) -> Option<std.Result<std.bytes.Bytes, str>> { line.with { mut l => l.answer_in(m, id) } }
+    fn ask(method: str, params: [u8]) -> std.Result<std.bytes.Bytes, str> { ask_on(line, method, params) }
+    fn put_back(m: Message) { line.with { mut l => l.waiting.push(m.clone()) } }
+    fn note_problem(what: str) { line.with { mut l => if l.problem is .None { l.problem = .Some(what.clone()) } } }
+    fn take_problem() -> Option<str> { line.with { mut l => l.take_problem() } }
+    fn move_to(input: i32, output: i32) { line.with { mut l => l.connection = Connection.new(false, input, output) } }
+}
+
+priv fn line_to_client(json_rpc: bool, input: i32, output: i32) -> Mutex<Line> {
+    Mutex.new(Line { connection: Connection.new(json_rpc, input, output), is_sync: !json_rpc })
+}
+
+priv fn hang_up(move line: Mutex<Line>) { let _ = Mutex.into_inner(move line) }
+
+// A layer's own functions can't have these closures.
+priv fn send_on(line: Mutex<Line>, method: str, params: [u8]) -> std.Result<str, str> needs { std.os.Libc } {
+    line.with { mut l => l.put_question(method, params) }
+}
+
+priv fn ask_on(line: Mutex<Line>, method: str, params: [u8]) -> std.Result<std.bytes.Bytes, str> needs { std.os.Libc } {
+    line.with { mut l => l.ask(method, params) }
+}
+
+fn Line.read(mut l: Line, only_new: bool) -> Option<Message> needs { std.os.Libc } fails { ConnectionError } {
+    if !only_new && !l.waiting.is_empty() { return .Some(l.waiting.remove(0) ?? return .None) }
+    l.connection.read()?
+}
+
+fn Line.put_question(mut l: Line, method: str, params: [u8]) -> std.Result<str, str> needs { std.os.Libc } {
+    if l.gave_up is .Some(what) { return .Err(what.clone()) }
+    l.last_question += 1
+    .Ok(l.connection.ask(l.last_question, method, params))
+}
+
+fn Line.answer_in(mut l: Line, m: Message, id: str) -> Option<std.Result<std.bytes.Bytes, str>> {
+    if m.id != id { return .None }
+    match m.kind {
+        .Response => .Some(.Ok(copy_of(m.payload)))
+        .ErrorResponse => {
+            let what = std.text.from_utf8_lossy(m.payload)
+            // An error that the parent process passes on has this already.
+            if !what.starts_with(REMOTE_ERROR) { what = "$REMOTE_ERROR${m.code}]: $what" }
+            if l.is_sync { l.gave_up = .Some(what.clone()) }
+            .Some(.Err(what))
+        }
+        _ => .None
+    }
+}
+
+/// Called when a request is done, and the client answers questions again.
+fn Line.take_problem(mut l: Line) -> Option<str> {
+    l.gave_up = .None
+    std.mem.take(mut l.problem)
+}
+
+fn Line.ask(mut l: Line, method: str, params: [u8]) -> std.Result<std.bytes.Bytes, str> needs { std.os.Libc } {
+    let id = match l.put_question(method, params) {
+        .Ok(id) => id
+        .Err(what) => return .Err(what)
+    }
+    loop {
+        let read = l.connection.read() ?? .None
+        let .Some(m) = read else { return .Err("EOF") }
+        if l.answer_in(m, id) is .Some(answer) { return answer }
+        if m.kind != .Request { continue }
+        if l.connection.json_rpc {
+            l.waiting.push(m)
+        } else {
+            let _ = l.connection.answer_error(m.id, "tsb can't answer ${m.method} while it reads files from the client")
+        }
+    }
+}

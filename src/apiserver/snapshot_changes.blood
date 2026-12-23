@@ -121,7 +121,7 @@ fn Session.resolver_for(s: Session, p: [u8]) -> Option<ClientResolver> fails { R
     let id = (ts.lsp.number_at(p, "options.moduleResolver") ?? 0).to_u64()
     if id == 0 { return .None }
     let .Some(resolver) = s.resolvers.get_view(id) else { fail client_error("module resolver $id not found") }
-    .Some(ClientResolver { id, resolver: resolver.to_owned() })
+    .Some(resolver.to_owned())
 }
 
 // ---- Which files have changed
@@ -260,13 +260,13 @@ fn Session.note_request(s: Session, request: ts.vfs.FilesRequest, base: Option<t
 // ---- Snapshots
 
 fn Session.create_snapshot(mut s: Session, params: [u8]) -> std.bytes.Bytes
-    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
 {
     s.make_snapshot(.None, params)?
 }
 
 fn Session.update_snapshot(mut s: Session, params: [u8]) -> std.bytes.Bytes
-    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
 {
     let number = (ts.lsp.number_at(params, "snapshot") ?? 0).to_u64()
     if !s.snapshots.contains(number) { fail client_error("snapshot $number not found") }
@@ -274,7 +274,7 @@ fn Session.update_snapshot(mut s: Session, params: [u8]) -> std.bytes.Bytes
 }
 
 fn Session.make_snapshot(mut s: Session, base: Option<u64>, changes: [u8]) -> std.bytes.Bytes
-    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
 {
     let verb = if base.is_some() { "update" } else { "create" }
     // Files may have changed on the disk since the last request.
@@ -300,10 +300,7 @@ fn Session.make_snapshot(mut s: Session, base: Option<u64>, changes: [u8]) -> st
     s.last_snapshot += 1
     let number = s.last_snapshot
     let projects = earlier.clone()
-    match next.files {
-        .Some(f) => provide { ts.vfs.Fs.Requested(f.clone()) } { s.mark_dirty(mut projects, changed, next.files) }
-        .None => s.mark_dirty(mut projects, changed, .None)
-    }
+    s.mark_dirty(mut projects, changed, next.files)
 
     for i in 0..projects.len() { projects[i].is_prepared = false }
 
@@ -315,7 +312,7 @@ fn Session.make_snapshot(mut s: Session, base: Option<u64>, changes: [u8]) -> st
     }
     projects.retain({ p => !request.removes.contains(p.id) })
 
-    let g = Gathering { projects: move projects, files: std.mem.take(mut next.files) }
+    let g = Gathering { projects: move projects, files: std.mem.take(mut next.files), verb: verb.clone() }
     let gathered = try s.gather(mut g, mut next, move request, verb)
     for worker in g.started { if gathered is .Err(_) || !g.projects.any({ p => p.worker == worker }) { s.stop_worker(worker) } }
     let done = gathered?
@@ -335,7 +332,7 @@ struct Operation { created: Option<Vec<str>>, opened: Option<Vec<str>> }
 
 /// Brings the projects of a new snapshot together, and loads those that the client wants: `HandleAPIRequest`.
 fn Session.gather(mut s: Session, mut g: Gathering, mut next: Snapshot, move request: SnapshotRequest, verb: str) -> Operation
-    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
 {
     let closing: Set<str> = Set.new()
     for id in request.closes.clone().items() { if next.open_projects.remove(id) { closing.insert(id.clone()) } }
@@ -400,12 +397,37 @@ fn Session.gather(mut s: Session, mut g: Gathering, mut next: Snapshot, move req
 
 /// Marks the projects that a change of files concerns.
 fn Session.mark_dirty(mut s: Session, mut projects: Vec<SnapshotProject>, changes: FileChanges, files: Option<ts.vfs.RequestFiles>)
-    needs { std.os.Libc, ts.vfs.Fs }
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
     if changes.is_empty() || projects.is_empty() { return }
     if changes.changes_all || changes.changed.len() + changes.created.len() + changes.deleted.len() > EXCESSIVE_CHANGES {
-        for i in 0..projects.len() { projects[i].is_dirty = true }
+        for i in 0..projects.len() {
+            projects[i].is_dirty = true
+            projects[i].is_config_dirty = true
+        }
         return
+    }
+    // `hear` can lead to any request, so it can't be under a file system that a request provides: each would be compiled for the next.
+    let question = match files {
+        .Some(f) => provide { ts.vfs.Fs.Requested(f.clone()) } { s.note_changes(mut projects, changes, files) }
+        .None => s.note_changes(mut projects, changes, files)
+    }
+    for i in 0..projects.len() {
+        let worker = projects[i].worker
+        if projects[i].is_dirty || !s.workers[worker].alive || !s.workers[worker].connection.write_request("concerns", question) { continue }
+        let heard = try s.hear(worker)
+        projects[i].is_dirty = heard is .Ok(answer) && answer.len() == 4
+    }
+}
+
+/// Marks the projects whose config files a change concerns, and returns the question for the processes of the others.
+fn Session.note_changes(s: Session, mut projects: Vec<SnapshotProject>, changes: FileChanges, files: Option<ts.vfs.RequestFiles>) -> std.bytes.Bytes
+    needs { ts.vfs.Fs }
+{
+    for i in 0..projects.len() {
+        if projects[i].is_config_dirty || !s.config_concerns(projects[i].worker, changes) { continue }
+        projects[i].is_dirty = true
+        projects[i].is_config_dirty = true
     }
     let w = ts.lsp.JsonWriter.new()
     w.open('{')
@@ -413,14 +435,7 @@ fn Session.mark_dirty(mut s: Session, mut projects: Vec<SnapshotProject>, change
     s.push_changed_paths(mut w, "created", changes.created, files)
     s.push_changed_paths(mut w, "deleted", changes.deleted, files)
     w.close('}')
-    for i in 0..projects.len() {
-        if projects[i].is_dirty { continue }
-        let worker = projects[i].worker
-        projects[i].is_dirty = s.config_concerns(worker, changes)
-        if projects[i].is_dirty || !s.workers[worker].alive || !s.workers[worker].connection.write_request("concerns", w.out) { continue }
-        let heard = try s.hear(worker)
-        projects[i].is_dirty = heard is .Ok(answer) && answer.len() == 4
-    }
+    move w.out
 }
 
 /// Each path key with the hash of the text that is there now.
@@ -435,18 +450,31 @@ fn Session.push_changed_paths(s: Session, mut w: ts.lsp.JsonWriter, name: str, p
     w.close('}')
 }
 
+/// Whether the file is among those that changed.
+fn FileChanges.concern(c: FileChanges, name: str, case_sensitive: bool) -> bool {
+    let key = ts.path_key(name, case_sensitive)
+    c.changed.any({ p => ts.path_key(p, case_sensitive) == key }) || c.created.any({ p => ts.path_key(p, case_sensitive) == key })
+        || c.deleted.any({ p => ts.path_key(p, case_sensitive) == key })
+}
+
 /// Whether the config file of a project must be read again, or its files listed again.
 fn Session.config_concerns(s: Session, worker: u64, changes: FileChanges) -> bool needs { ts.vfs.Fs } {
     let .Some(origin) = s.workers[worker].project else { return false }
     if origin.config_name.is_empty() { return false }
     for f in origin.config_files.files {
-        let key = ts.path_key(f.name, s.case_sensitive)
-        let is_named = changes.changed.any({ p => ts.path_key(p, s.case_sensitive) == key })
-            || changes.created.any({ p => ts.path_key(p, s.case_sensitive) == key })
-            || changes.deleted.any({ p => ts.path_key(p, s.case_sensitive) == key })
-        if !is_named { continue }
+        if !changes.concern(f.name, s.case_sensitive) { continue }
         let .Some(text) = ts.vfs.Fs.read_file(f.name) else { return true }
         if text != f.text { return true }
+    }
+    if origin.config.content_mappers.any({ m => !m.package_directory.is_empty() && changes.concern("${m.package_directory}/package.json", s.case_sensitive) }) {
+        let read = ts.DiagFileList {}
+        let .Some(now) = read_config(origin.config_name, mut read) else { return true }
+        if now.content_mappers != origin.config.content_mappers { return true }
+    }
+    // A file that "files" names stays in the list without being there.
+    for path in changes.deleted {
+        let key = ts.path_key(path, s.case_sensitive)
+        if origin.config.file_names.any({ n => ts.path_key(n, s.case_sensitive) == key }) && origin.config.get_matched_file_spec(path).is_empty() { return true }
     }
     for path in changes.created {
         let key = ts.path_key(path, s.case_sensitive)
@@ -472,7 +500,7 @@ fn Session.has_config(s: Session, worker: u64, config: ts.ParsedCommandLine, res
 
 /// Reads a config file and starts the process of its project. Nothing when the file can't be read.
 fn Session.open_config(mut s: Session, handle: u64, config_name: str, files: Option<ts.vfs.RequestFiles>) -> Option<u64>
-    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
     let config_files = ts.DiagFileList {}
     let config = match files {
@@ -490,22 +518,30 @@ fn read_config(name: str, mut files: ts.DiagFileList) -> Option<ts.ParsedCommand
 
 /// Starts another process for a project whose files have changed. Nothing when its config file is gone.
 fn Session.load_again(mut s: Session, p: SnapshotProject, files: Option<ts.vfs.RequestFiles>) -> Option<u64>
-    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
     let .Some(origin) = s.workers[p.worker].project else { return .None }
     let name = origin.config_name.clone()
-    if !name.is_empty() { return s.open_config(p.handle, name, files) }
+    if p.is_config_dirty && !name.is_empty() { return s.open_config(p.handle, name, files) }
     let config = if p.config is .Some(c) { c.clone() } else { origin.config.clone() }
-    .Some(s.start_project(p.handle, move config, ts.DiagFileList {}, files, origin.resolver.clone()))
+    let config_files = if name.is_empty() { ts.DiagFileList {} } else { origin.config_files.clone() }
+    .Some(s.start_project(p.handle, move config, move config_files, files, origin.resolver.clone()))
 }
 
 fn Session.start_project(
     mut s: Session, handle: u64, move config: ts.ParsedCommandLine, move config_files: ts.DiagFileList, files: Option<ts.vfs.RequestFiles>,
     move resolver: Option<ClientResolver> = .None,
-) -> u64 needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } {
+) -> u64 needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } {
     if s.libs is .None { s.libs = .Some(ts.parse_libs(true)) }
+    if s.runs_external_code { config.allows_external_code = true }
+    let in_progress: u64 = 0
+    if resolver is .Some(r) && !r.callback.is_empty() {
+        s.last_in_progress += 1
+        in_progress = s.last_in_progress
+        s.in_progress.insert(in_progress, ProgramInProgress { worker: s.workers.len(), files: files.clone() })
+    }
     let setup = ProjectSetup {
-        handle, process: s.workers.len() + 1, config: move config, config_files: move config_files, resolver: move resolver, current_directory: s.current_directory.clone(),
+        handle, process: s.workers.len() + 1, config: move config, config_files: move config_files, resolver: move resolver, in_progress, current_directory: s.current_directory.clone(),
         case_sensitive: s.case_sensitive,
     }
     s.start_worker(.Project(move setup, files.clone()))
@@ -516,7 +552,7 @@ fn Session.start_project(
 /// A `CreateSnapshotResponse`. An update has only the projects that differ from the `earlier` ones, and says which files do.
 fn Session.snapshot_answer(
     mut s: Session, number: u64, made: Snapshot, earlier: [SnapshotProject], is_update: bool, done: Operation,
-) -> std.bytes.Bytes needs { std.os.Libc } {
+) -> std.bytes.Bytes needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } {
     let w = ts.lsp.JsonWriter.new()
     w.open('{')
     w.number_field("snapshot", number.to_i64())
@@ -595,7 +631,9 @@ fn Session.push_project(s: Session, mut w: ts.lsp.JsonWriter, p: SnapshotProject
 }
 
 /// A `ProjectFileChanges` between the programs of two processes, or nothing if there are none.
-fn Session.changed_files(mut s: Session, before: u64, after: u64) -> str needs { std.os.Libc } {
+fn Session.changed_files(mut s: Session, before: u64, after: u64) -> str
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
     let old = s.file_ids(before)
     let new = s.file_ids(after)
     let ids: Map<str, str> = Map.new()
@@ -617,7 +655,9 @@ fn Session.changed_files(mut s: Session, before: u64, after: u64) -> str needs {
 }
 
 /// The number of each file of a program, by path key, in JSON.
-fn Session.file_ids(mut s: Session, worker: u64) -> std.bytes.Bytes needs { std.os.Libc } {
+fn Session.file_ids(mut s: Session, worker: u64) -> std.bytes.Bytes
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
     if !s.workers[worker].alive || !s.workers[worker].connection.write_request("fileIds", "{}") { return bytes_of("{}") }
     let answer = try s.hear(worker)
     if answer is .Ok(ids) { copy_of(ids) } else { bytes_of("{}") }

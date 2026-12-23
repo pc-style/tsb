@@ -27,6 +27,8 @@ struct SnapshotProject {
     worker: u64
     /// Whether files have changed since the process loaded the program.
     is_dirty: bool = false
+    /// Whether the config file must be read again too, or the files listed again that it includes.
+    is_config_dirty: bool = false
     /// Whether the client had this snapshot made with the names that a file of the project can import. Later snapshots don't have them.
     is_prepared: bool = false
     /// The new roots of the project of files without a config file, until its process has them.
@@ -44,6 +46,8 @@ struct Worker {
     alive: bool = true
     /// How many snapshots have the project. None have the helper.
     snapshots: u32
+    /// Whether it's at work on a request, and maybe waits for the client to answer a question of its own.
+    is_busy: bool = false
     /// The `Snapshot.preferences` that it knows.
     preferences: str = ""
     /// What the project was made from. The helper has nothing.
@@ -61,14 +65,19 @@ struct ProjectOrigin {
 }
 
 /// A resolver that the client made, and its number. A project keeps it after the client has released it.
-struct ClientResolver { id: u64, resolver: ts.module.Resolver }
+struct ClientResolver {
+    id: u64
+    resolver: ts.module.Resolver
+    /// The question that has the client resolve module names itself, or "".
+    callback: str
+}
 
 /// What a new process does.
 enum WorkerTask { Project(ProjectSetup, Option<ts.vfs.RequestFiles>), Build(BuildSetup), Help }
 
 /// Forks a process, and returns its row.
 fn Session.start_worker(mut s: Session, move task: WorkerTask) -> u64
-    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
     let down = std.sys.PipePair { read: -1, write: -1 }
     let up = std.sys.PipePair { read: -1, write: -1 }
@@ -88,6 +97,7 @@ fn Session.start_worker(mut s: Session, move task: WorkerTask) -> u64
         ts.lsp.close_fd(down.write)
         ts.lsp.close_fd(up.read)
         let connection = Connection.new(false, down.read, up.write)
+        Client.move_to(down.read, up.write)
         match move task {
             .Project(setup, files) => {
                 if s.libs is .Some(libs) {
@@ -110,19 +120,67 @@ fn Session.start_worker(mut s: Session, move task: WorkerTask) -> u64
 
 const STOPPED: str = "tsb: the process that answers this stopped"
 
-/// Waits for a process's answer.
-fn Session.hear(mut s: Session, i: u64) -> std.bytes.Bytes needs { std.os.Libc } fails { RequestError } {
-    let read = s.workers[i].connection.read_from_worker() ?? .None
-    let .Some(m) = read else {
-        s.workers[i].alive = false
-        fail RequestError { message: STOPPED }
+/// Waits for a process's answer, and has the client answer its questions until then.
+fn Session.hear(mut s: Session, i: u64) -> std.bytes.Bytes
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
+    s.workers[i].is_busy = true
+    loop {
+        let read = s.workers[i].connection.read_from_worker() ?? .None
+        let .Some(m) = read else {
+            s.workers[i].is_busy = false
+            s.workers[i].alive = false
+            fail RequestError { message: STOPPED }
+        }
+        if m.kind == .Request {
+            let said = s.ask_client(m.method, m.payload)
+            let _ = s.workers[i].connection.answer_question(m.id, said)
+            continue
+        }
+        s.workers[i].is_busy = false
+        if m.kind == .ErrorResponse { fail RequestError { message: m.payload.into_str_lossy() } }
+        return m.payload
     }
-    if m.kind == .ErrorResponse { fail RequestError { message: m.payload.into_str_lossy() } }
-    m.payload
+}
+
+/// Asks the client something. Until it answers, it can send requests, such as one for what it would find itself.
+fn Session.ask_client(mut s: Session, method: str, params: [u8]) -> std.Result<std.bytes.Bytes, str>
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    let id = match Client.send(method, params) {
+        .Ok(id) => id
+        .Err(what) => return .Err(what)
+    }
+    loop {
+        let read = Client.read(true) ?? .None
+        let .Some(m) = read else { return .Err("EOF") }
+        if Client.answer_in(m, id) is .Some(answer) { return answer }
+        if m.kind != .Request { continue }
+        if !s.has_to_wait(m.method, m.payload) {
+            let _ = s.answer_message(m)
+        } else if s.json_only {
+            Client.put_back(m)
+        } else {
+            let _ = Client.answer_error(m.id, "tsb can't answer ${m.method} before the callback $method returns")
+        }
+    }
+}
+
+/// Whether a request may need a process that is at work.
+fn Session.has_to_wait(s: Session, method: str, params: [u8]) -> bool {
+    if ts.lsp.number_at(params, "project").is_some() {
+        let p = try s.project_of(params)
+        return if p is .Ok(p) { s.workers[p.worker].is_busy } else { false }
+    }
+    // A program that is being loaded is in no snapshot yet.
+    if !s.workers.any({ w => w.is_busy && (w.snapshots > 0 || w.project.is_none()) }) { return false }
+    !(method is "echo" | "ping" | "initialize" | "createSourceFile" | "createSourceFileFromFile" | "releaseSourceFile" || is_resolver_method(method))
 }
 
 /// Has the project that `params` names answer a request.
-fn Session.ask_project(mut s: Session, method: str, params: [u8]) -> std.bytes.Bytes needs { std.os.Libc } fails { RequestError } {
+fn Session.ask_project(mut s: Session, method: str, params: [u8]) -> std.bytes.Bytes
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
     let p = s.project_of(params)?
     if !s.workers[p.worker].alive { fail RequestError { message: STOPPED } }
     if method == "getCompletionsAtPosition" || is_service_method(method) { s.tell_preferences(p.worker, s.preferences_of(params))? }
@@ -137,7 +195,9 @@ fn Session.preferences_of(s: Session, params: [u8]) -> str {
 }
 
 /// One process can answer for several snapshots, and each has preferences of its own.
-fn Session.tell_preferences(mut s: Session, worker: u64, move preferences: str) needs { std.os.Libc } fails { RequestError } {
+fn Session.tell_preferences(mut s: Session, worker: u64, move preferences: str)
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
     if s.workers[worker].preferences == preferences { return }
     let _ = s.workers[worker].connection.write_request("setPreferences", if preferences == "" { "{}" } else { preferences.clone() })
     let _ = s.hear(worker)?
@@ -145,7 +205,9 @@ fn Session.tell_preferences(mut s: Session, worker: u64, move preferences: str) 
 }
 
 /// Has the first project that has a file answer a question about it.
-fn Session.ask_owner(mut s: Session, question: str, params: [u8]) -> std.bytes.Bytes needs { std.os.Libc } fails { RequestError } {
+fn Session.ask_owner(mut s: Session, question: str, params: [u8]) -> std.bytes.Bytes
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
     for i in 0..s.workers.len() {
         if !s.workers[i].alive || s.workers[i].snapshots == 0 || !s.workers[i].connection.write_request(question, params) { continue }
         let answer = try s.hear(i)
@@ -155,11 +217,11 @@ fn Session.ask_owner(mut s: Session, question: str, params: [u8]) -> std.bytes.B
 }
 
 fn Session.answer_default_project(mut s: Session, params: [u8]) -> std.bytes.Bytes
-    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
 {
     let number = (ts.lsp.number_at(params, "snapshot") ?? 0).to_u64()
     let .Some(snapshot) = s.snapshots.get_view(number) else { fail client_error("snapshot $number not found") }
-    let g = Gathering { projects: snapshot.projects.clone(), files: snapshot.files.clone() }
+    let g = Gathering { projects: snapshot.projects.clone(), files: snapshot.files.clone(), verb: "update" }
     let name = document_name(ts.lsp.field(params, "file") ?? b"", s.current_directory)?
     let is_open = snapshot.open_files.contains(ts.path_key(name, s.case_sensitive))
     let w = ts.lsp.JsonWriter.new()
