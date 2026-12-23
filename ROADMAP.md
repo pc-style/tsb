@@ -42,7 +42,7 @@ thread and without a profile:
 | Four checkers: waiting, repeated work, memory | 31 | | |
 | `-b` | 01 | | |
 | `--incremental` | 17 | | |
-| Writing files | 24 | | |
+| Writing files: what building adds to a check, at 57d3222 | 24 | 1611, 2266 | |
 
 - [ ] A check on one thread needs fewer instructions than tsrs, both without a profile. Check: `tools/profile/count.sh` on zod, trpc and effect.
 - [ ] A check with four checkers takes less time than tsrs, on 4 CPUs and on 16. Check: `benchmarks/`.
