@@ -134,6 +134,7 @@ Bounds, address and which store are the price of handles, and 41% of the gap. Re
   functions that usually return without calling anything (tsrs: 272). There a rare long path was inlined into a short one, and
   `@inline(never)` on the long path removes most of it. `Links.at`, `U64Map.get`, `Ast.table_find` and `structured_row_mut` are helpers
   where one change helps every caller.
+  `tools/profile/frames.py` lists such functions. On zod it finds 342 that spend 1,058 of 11,848 million instructions this way.
 - **Bounds:** 513 million checks. `types` has 90 million of them, node kinds 51, symbols 33, the list pool 25, `objects` 15. About a
   quarter check a list that the same call has checked before, because a call or a join of two branches came in between.
 - **Which store:** 91 million tests, 50 for nodes and lists and 41 for symbols and their tables. All of them are in the accessors of
