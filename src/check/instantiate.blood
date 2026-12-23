@@ -1,0 +1,1395 @@
+// Apparent and reduced types, type parameter defaults, and instantiation of types with mappers (checker.go).
+namespace ts
+
+// For a type parameter, return the base constraint of the type parameter. For the string, number,
+// boolean, and symbol primitive types, return the corresponding object types. Otherwise return the
+// type itself.
+pub fn Checker.get_apparent_type(mut c: Checker, t: Type) -> Type {
+    // Object types other than mapped types are their own apparent types. Checking this here
+    // keeps the common case cheap enough to inline.
+    if c.type_flags(t) & TypeFlagsObject != 0 && c.type_object_flags(t) & ObjectFlagsMapped == 0 {
+        return t
+    }
+    c.get_apparent_type_worker(t)
+}
+
+pub fn Checker.get_apparent_type_worker(mut c: Checker, t: Type) -> Type {
+    let t = t
+    let original_type = t
+    if c.type_flags(t) & TypeFlagsInstantiable != 0 {
+        t = c.get_base_constraint_of_type(t)
+        if t.nil() {
+            t = c.unknown_type
+        }
+    }
+    if c.type_object_flags(t) & ObjectFlagsMapped != 0 {
+        return c.get_apparent_type_of_mapped_type(t)
+    } else if c.type_object_flags(t) & ObjectFlagsReference != 0 && t != original_type {
+        return c.get_type_with_this_argument(t, original_type, false)
+    } else if c.type_flags(t) & TypeFlagsIntersection != 0 {
+        return c.get_apparent_type_of_intersection_type(t, original_type)
+    } else if c.type_flags(t) & TypeFlagsStringLike != 0 {
+        return c.global_string_type
+    } else if c.type_flags(t) & TypeFlagsNumberLike != 0 {
+        return c.global_number_type
+    } else if c.type_flags(t) & TypeFlagsBigIntLike != 0 {
+        return c.get_global_big_int_type()
+    } else if c.type_flags(t) & TypeFlagsBooleanLike != 0 {
+        return c.global_boolean_type
+    } else if c.type_flags(t) & TypeFlagsESSymbolLike != 0 {
+        return c.get_global_es_symbol_type()
+    } else if c.type_flags(t) & TypeFlagsNonPrimitive != 0 {
+        return c.empty_object_type
+    } else if c.type_flags(t) & TypeFlagsIndex != 0 {
+        return c.string_number_symbol_type
+    } else if c.type_flags(t) & TypeFlagsUnknown != 0 && !c.strict_null_checks {
+        return c.empty_object_type
+    }
+    t
+}
+
+pub fn Checker.get_apparent_type_of_mapped_type(mut c: Checker, t: Type) -> Type {
+    let m = t
+    if c.mapped_resolved_apparent_type(m).nil() {
+        c.set_mapped_resolved_apparent_type(m, c.get_resolved_apparent_type_of_mapped_type(t))
+    }
+    c.mapped_resolved_apparent_type(m)
+}
+
+pub fn Checker.get_resolved_apparent_type_of_mapped_type(mut c: Checker, t: Type) -> Type {
+    let target = or_else(c.object_target(t), t)
+    let type_variable = c.get_homomorphic_type_variable(target)
+    if type_variable.some() && c.a.name_type(c.mapped_declaration(target)).nil() {
+        // We have a homomorphic mapped type or an instantiation of a homomorphic mapped type, i.e. a type
+        // of the form { [P in keyof T]: X }. Obtain the modifiers type (the T of the keyof T), and if it is
+        // another generic mapped type, recursively obtain its apparent type. Otherwise, obtain its base
+        // constraint. Then, if every constituent of the base constraint is an array or tuple type, apply
+        // this mapped type to the base constraint. It is safe to recurse when the modifiers type is a
+        // mapped type because we protect again circular constraints in getTypeFromMappedTypeNode.
+        let modifiers_type = c.get_modifiers_type_from_mapped_type(t)
+        let base_constraint: Type = NIL_TYPE
+        if c.is_generic_mapped_type(modifiers_type) {
+            base_constraint = c.get_apparent_type_of_mapped_type(modifiers_type)
+        } else {
+            base_constraint = c.get_base_constraint_of_type(modifiers_type)
+        }
+        if base_constraint.some() && c.every_type(base_constraint, { mut c, t => c.is_array_or_tuple_type(t) || c.is_array_or_tuple_or_intersection(t) }) {
+            return c.instantiate_type(target, c.prepend_type_mapping(type_variable, base_constraint, c.object_mapper(t)))
+        }
+    }
+    t
+}
+
+pub fn Checker.get_apparent_type_of_intersection_type(mut c: Checker, t: Type, this_argument: Type) -> Type {
+    if t == this_argument {
+        let d = t
+        if c.union_resolved_apparent_type(d).nil() {
+            c.set_union_resolved_apparent_type(d, c.get_type_with_this_argument(t, this_argument, true))
+        }
+        return c.union_resolved_apparent_type(d)
+    }
+    let key = pair(CachedTypeKindApparentType + 1, this_argument.i)
+    let result = Type { i: c.cached_types.get(key) }
+    if result.nil() {
+        result = c.get_type_with_this_argument(t, this_argument, true)
+        c.cached_types.set(key, result.i)
+    }
+    result
+}
+
+// Return the reduced form of the given type. For a union type, it is a union of the normalized constituent types.
+// For an intersection of types containing one or more mututally exclusive discriminant properties, it is 'never'.
+// For all other types, it is simply the type itself. Discriminant properties are considered mutually exclusive when
+// no constituent property has type 'never', but the intersection of the constituent property types is 'never'.
+pub fn Checker.get_reduced_type(mut c: Checker, t: Type) -> Type {
+    // Only unions and intersections can reduce. Checking this here keeps the common case
+    // cheap enough to inline.
+    if c.type_flags(t) & (TypeFlagsUnion | TypeFlagsIntersection) == 0 {
+        return t
+    }
+    c.get_reduced_type_worker(t)
+}
+
+pub fn Checker.get_reduced_type_worker(mut c: Checker, t: Type) -> Type {
+    if c.type_flags(t) & TypeFlagsUnion != 0 {
+        if c.type_object_flags(t) & ObjectFlagsContainsIntersections != 0 {
+            let reduced_type = c.union_resolved_reduced_type(t)
+            if reduced_type.some() {
+                return reduced_type
+            }
+            let reduced_type = c.get_reduced_union_type(t)
+            c.set_union_resolved_reduced_type(t, reduced_type)
+            return reduced_type
+        }
+    } else if c.type_flags(t) & TypeFlagsIntersection != 0 {
+        if c.type_object_flags(t) & ObjectFlagsIsNeverIntersectionComputed == 0 {
+            c.add_object_flags(t, ObjectFlagsIsNeverIntersectionComputed)
+            if !c.is_mapping_of_same_object_type(c.type_types(t)) && c.some_property_reduces_to_never(t) {
+                c.add_object_flags(t, ObjectFlagsIsNeverIntersection)
+            }
+        }
+        if c.type_object_flags(t) & ObjectFlagsIsNeverIntersection != 0 {
+            return c.never_type
+        }
+    }
+    t
+}
+
+pub fn Checker.is_mapping_of_same_object_type(mut c: Checker, types: List<Type>) -> bool {
+    if c.len(types) != 0 && c.type_object_flags(c.at(types, 0)) & ObjectFlagsMapped != 0 {
+        let first_type = c.get_modifiers_type_from_mapped_type(c.at(types, 0))
+        if c.type_flags(first_type) & TypeFlagsObject != 0 {
+            let items = c.slice(types, 1, c.len(types))
+            for i195 in 0..c.len(items) {
+                let t = c.at(items, i195)
+                if c.type_object_flags(t) & ObjectFlagsMapped == 0 || c.get_modifiers_type_from_mapped_type(t) != first_type {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+pub fn Checker.some_property_reduces_to_never(mut c: Checker, t: Type) -> bool {
+    // Collect declaration counts for each property across all constituent types of the intersection.
+    let counts: Map<Atom, u32> = Map.new()
+    let names: Vec<Atom> = []
+    let types = c.type_types(t)
+    for i in 0..c.len(types) {
+        let props = c.get_layout_properties_of_type(c.at(types, i))
+        for j in 0..c.len(props) {
+            let name = c.a.sym_name(c.at(props, j))
+            let count = counts.get(name) ?? 0
+            if count == 0 { names.push(name) }
+            counts.insert(name, count + 1)
+        }
+    }
+    // Check if any property appears in more than one constituent type and reduces to 'never'.
+    // Go in the order the properties were found so the combined properties are created in the same order every time.
+    for i in 0..names.len() {
+        let name = names[i]
+        if (counts.get(name) ?? 0) > 1 {
+            let prop = c.get_property_of_union_or_intersection_type(t, name, true)
+            if prop.some() && c.is_never_reduced_property(prop) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn Checker.get_reduced_union_type(mut c: Checker, union_type: Type) -> Type {
+    let types = c.type_types(union_type)
+    let reduced_types: Vec<Type> = []
+    let changed = false
+    for i in 0..c.len(types) {
+        let r = c.get_reduced_type(c.at(types, i))
+        if r != c.at(types, i) { changed = true }
+        reduced_types.push(r)
+    }
+    if !changed {
+        return union_type
+    }
+    let reduced = c.get_union_type(c.list(reduced_types))
+    if c.type_flags(reduced) & TypeFlagsUnion != 0 {
+        c.set_union_resolved_reduced_type(reduced, reduced)
+    }
+    reduced
+}
+
+pub fn Checker.is_never_reduced_property(mut c: Checker, prop: Symbol) -> bool {
+    c.is_discriminant_with_never_type(prop) || c.is_conflicting_private_property(prop)
+}
+
+pub fn Checker.get_reduced_apparent_type(mut c: Checker, t: Type) -> Type {
+    // Since getApparentType may return a non-reduced union or intersection type, we need to perform
+    // type reduction both before and after obtaining the apparent type. For example, given a type parameter
+    // 'T extends A | B', the type 'T & X' becomes 'A & X | B & X' after obtaining the apparent type, and
+    // that type may need further reduction to remove empty intersections.
+    if c.type_flags(t) & TypeFlagsObject != 0 && c.type_object_flags(t) & ObjectFlagsMapped == 0 {
+        // Neither reduces nor has a different apparent type.
+        return t
+    }
+    c.get_reduced_type(c.get_apparent_type(c.get_reduced_type(t)))
+}
+
+pub fn Checker.elaborate_never_intersection(mut c: Checker, chain: Diag, node: Node, t: Type) -> Diag {
+    if c.type_flags(t) & TypeFlagsIntersection != 0 && c.type_object_flags(t) & ObjectFlagsIsNeverIntersection != 0 {
+        let props = c.get_properties_of_union_or_intersection_type(t)
+        for i in 0..c.len(props) {
+            let prop = c.at(props, i)
+            if c.is_discriminant_with_never_type(prop) {
+                let a = c.type_to_string_ex(t, NIL, TypeFormatFlagsNoTypeReduction)
+                let b = c.symbol_to_string(prop)
+                return c.new_diagnostic_chain_for_node(chain, node, .The_intersection_0_was_reduced_to_never_because_property_1_has_conflicting_types_in_some_constituents, [a, b])
+            }
+        }
+        for i in 0..c.len(props) {
+            let prop = c.at(props, i)
+            if c.is_conflicting_private_property(prop) {
+                let a = c.type_to_string_ex(t, NIL, TypeFormatFlagsNoTypeReduction)
+                let b = c.symbol_to_string(prop)
+                return c.new_diagnostic_chain_for_node(chain, node, .The_intersection_0_was_reduced_to_never_because_property_1_exists_in_multiple_constituents_and_is_private_in_some, [a, b])
+            }
+        }
+    }
+    chain
+}
+
+pub fn Checker.is_discriminant_with_never_type(mut c: Checker, prop: Symbol) -> bool {
+    // Return true for a synthetic non-optional property with non-uniform types, where at least one is
+    // a literal type and none is never, that reduces to never.
+    c.a.sym_flags(prop) & SymbolFlagsOptional == 0 && c.a.sym_check_flags(prop) & (CheckFlagsNonUniformAndLiteral | CheckFlagsHasNeverType) == CheckFlagsNonUniformAndLiteral && { let x = c.get_type_of_symbol(prop); c.type_flags(x) } & TypeFlagsNever != 0
+}
+
+pub fn Checker.is_conflicting_private_property(c: Checker, prop: Symbol) -> bool {
+    // Return true for a synthetic property with multiple declarations, at least one of which is private.
+    c.a.sym_value_declaration(prop).nil() && c.a.sym_check_flags(prop) & CheckFlagsContainsPrivate != 0
+}
+
+pub fn Checker.get_type_arguments(mut c: Checker, t: Type) -> List<Type> {
+    if c.object_resolved_type_arguments(t).nil() {
+        let n = c.object_target(t)
+        if !c.push_type_resolution(.Type(t), TypeSystemPropertyNameResolvedTypeArguments) {
+            let type_parameters = c.interface_type_parameters(n)
+            return c.error_type_list(c.len(type_parameters))
+        }
+        let type_arguments: List<Type> = List { i: 0 }
+        let node = c.object_node(t)
+        if node.some() {
+            match c.a.kind(node) {
+                .TypeReference => {
+                    let local = c.get_effective_type_arguments(node, c.interface_local_type_parameters(n))
+                    type_arguments = c.concat(c.interface_outer_type_parameters(n), local)
+                }
+                .ArrayType => {
+                    let element_type = c.get_type_from_type_node(c.a.element_type(node))
+                    type_arguments = c.list([element_type])
+                }
+                .TupleType => {
+                    type_arguments = c.types_from_nodes(c.a.elements(node))
+                }
+                _ => unreachable<()>("Unhandled case in getTypeArguments"),
+            }
+        }
+        if c.pop_type_resolution() {
+            if c.object_resolved_type_arguments(t).nil() {
+                let instantiated = c.instantiate_types(type_arguments, c.object_mapper(t))
+                c.set_object_resolved_type_arguments(t, instantiated)
+            }
+        } else {
+            if c.object_resolved_type_arguments(t).nil() {
+                let type_parameters = c.interface_type_parameters(n)
+                let errors = c.error_type_list(c.len(type_parameters))
+                c.set_object_resolved_type_arguments(t, errors)
+            }
+            let error_node = if node.some() { node } else { c.current_node }
+            if c.type_symbol(c.object_target(t)).some() {
+                let name = c.symbol_to_string(c.type_symbol(c.object_target(t)))
+                c.error(error_node, .Type_arguments_for_0_circularly_reference_themselves, [name])
+            } else {
+                c.error(error_node, .Tuple_type_arguments_circularly_reference_themselves, [])
+            }
+        }
+    }
+    c.object_resolved_type_arguments(t)
+}
+
+pub fn Checker.get_effective_type_arguments(mut c: Checker, node: Node, type_parameters: List<Type>) -> List<Type> {
+    let type_arguments = c.types_from_nodes(c.a.type_arguments(node))
+    let min = c.get_min_type_argument_count(type_parameters)
+    c.fill_missing_type_arguments(type_arguments, type_parameters, min, c.a.is_in_js_file(node))
+}
+
+/// Gets the minimum number of type arguments needed to satisfy all non-optional type parameters.
+pub fn Checker.get_min_type_argument_count(mut c: Checker, type_parameters: List<Type>) -> i32 {
+    let min_type_argument_count: i32 = 0
+    for i in 0..c.len(type_parameters) {
+        let type_parameter = c.at(type_parameters, i)
+        if !c.has_type_parameter_default(type_parameter) {
+            min_type_argument_count = (i + 1).to_i32()
+        }
+    }
+    min_type_argument_count
+}
+
+pub fn Checker.fill_missing_type_arguments(mut c: Checker, type_arguments: List<Type>, type_parameters: List<Type>, min_type_argument_count: i32, is_java_script_implicit_any: bool) -> List<Type> {
+    let num_type_parameters = c.len(type_parameters)
+    if num_type_parameters == 0 {
+        return List { i: 0 }
+    }
+    let num_type_arguments = c.len(type_arguments)
+    if is_java_script_implicit_any || num_type_arguments < num_type_parameters {
+        let result: Vec<Type> = []
+        // Map invalid forward references in default types to the error type
+        for i in 0..num_type_parameters { result.push(if i < num_type_arguments { c.at(type_arguments, i) } else { c.error_type }) }
+        let base_default_type = c.get_default_type_argument_type(is_java_script_implicit_any)
+        for i in num_type_arguments..num_type_parameters {
+            let default_type = c.get_default_from_type_parameter(c.at(type_parameters, i))
+            if is_java_script_implicit_any && default_type.some() && (c.is_type_identical_to(default_type, c.unknown_type.clone()) || c.is_type_identical_to(default_type, c.empty_object_type.clone())) {
+                default_type = c.any_type
+            }
+            if default_type.some() {
+                let mapper = c.new_type_mapper(type_parameters, c.list(result))
+                result[i] = c.instantiate_type(default_type, mapper)
+            } else {
+                result[i] = base_default_type
+            }
+        }
+        return c.list(result)
+    }
+    type_arguments
+}
+
+pub fn Checker.get_default_type_argument_type(mut c: Checker, is_in_java_script_file: bool) -> Type {
+    if is_in_java_script_file {
+        return c.any_type
+    }
+    c.unknown_type
+}
+
+/// Gets the default type for a type parameter. If the type parameter is the result of an instantiation,
+/// this gets the instantiated default type of its target. If the type parameter has no default type or
+/// the default is circular, `undefined` is returned.
+pub fn Checker.get_default_from_type_parameter(mut c: Checker, t: Type) -> Type {
+    if c.type_flags(t) & TypeFlagsTypeParameter == 0 {
+        return NIL_TYPE
+    }
+    let default_type = c.get_resolved_type_parameter_default(t)
+    if default_type != c.no_constraint_type && default_type != c.circular_constraint_type {
+        return default_type
+    }
+    NIL_TYPE
+}
+
+pub fn Checker.get_resolved_type_parameter_default(mut c: Checker, t: Type) -> Type {
+    let resolved = c.type_parameter_resolved_default_type(t)
+    if resolved.nil() {
+        if c.type_parameter_target(t).some() {
+            let target_default = c.get_resolved_type_parameter_default(c.type_parameter_target(t))
+            let own = if target_default.some() {
+                c.instantiate_type(target_default, c.type_parameter_mapper(t))
+            } else {
+                c.no_constraint_type
+            }
+            c.set_type_parameter_resolved_default_type(t, own)
+        } else {
+            // To block recursion, set the initial value to the resolvingDefaultType.
+            c.set_type_parameter_resolved_default_type(t, c.resolving_default_type.clone())
+            let default_type = c.no_constraint_type
+            if c.type_symbol(t).some() {
+                let declarations = c.a.sym_declarations(c.type_symbol(t))
+                for i in 0..c.a.len(declarations) {
+                    let decl = c.a.at(declarations, i)
+                    if c.a.is_type_parameter_declaration(decl) && c.a.default_type(decl).some() {
+                        default_type = c.get_type_from_type_node(c.a.default_type(decl))
+                        break
+                    }
+                }
+            }
+            if c.type_parameter_resolved_default_type(t) == c.resolving_default_type {
+                // If we have not been called recursively, set the correct default type.
+                c.set_type_parameter_resolved_default_type(t, default_type)
+            }
+        }
+    } else if resolved == c.resolving_default_type {
+        // If we are called recursively for this type parameter, mark the default as circular.
+        c.set_type_parameter_resolved_default_type(t, c.circular_constraint_type.clone())
+    }
+    c.type_parameter_resolved_default_type(t)
+}
+
+pub fn Checker.get_default_or_unknown_from_type_parameter(mut c: Checker, t: Type) -> Type {
+    let result = c.get_default_from_type_parameter(t)
+    if result.some() { result } else { c.unknown_type }
+}
+
+pub fn Checker.get_named_members(mut c: Checker, members: SymbolTable) -> List<Symbol> {
+    if c.a.table_len(members) == 0 {
+        return List { i: 0 }
+    }
+    let result: Vec<Symbol> = []
+    for i in 0..c.a.table_len(members) {
+        let symbol = c.a.table_symbol_at(members, i)
+        if c.is_named_member(symbol, c.a.table_name_at(members, i)) {
+            result.push(symbol)
+        }
+    }
+    c.sort_symbols(mut result)
+    c.list(result)
+}
+
+pub fn Checker.is_named_member(mut c: Checker, symbol: Symbol, id: Atom) -> bool {
+    !c.is_reserved_member_name(id) && c.symbol_is_value(symbol)
+}
+
+pub fn Checker.symbol_is_value(mut c: Checker, symbol: Symbol) -> bool {
+    c.symbol_is_value_ex(symbol, false)
+}
+
+pub fn Checker.symbol_is_value_ex(mut c: Checker, symbol: Symbol, include_type_only_members: bool) -> bool {
+    c.a.sym_flags(symbol) & SymbolFlagsValue != 0 || c.a.sym_flags(symbol) & SymbolFlagsAlias != 0 && c.get_symbol_flags_ex(symbol, !include_type_only_members, false) & SymbolFlagsValue != 0
+}
+
+pub fn Checker.instantiate_type(mut c: Checker, t: Type, m: TypeMapper) -> Type {
+    c.instantiate_type_with_alias(t, m, NIL_ALIAS)
+}
+
+pub fn Checker.instantiate_type_with_alias(mut c: Checker, t: Type, m: TypeMapper, alias: TypeAlias) -> Type {
+    // Check for type variables in the alias, so things like `type Brand<T> = number & {}` can potentially be copied with new alias type args, despite them being unreferenced.
+    // This is the behavior most people using aliases expect, and prevents the cache from leaking type parameters outside their scope of validity.
+    // tests/cases/compiler/declarationEmitArrowFunctionNoRenaming.ts contains an example of this, which previously only worked in strada via some input node reuse logic instead.
+    if t.nil() || m.nil() || !(c.could_contain_type_variables(t) || c.type_alias(t).some() && c.some_could_contain_type_variables(c.alias_type_arguments(c.type_alias(t)))) {
+        return t
+    }
+    if c.instantiation_stack.len() == 100 || c.instantiation_count >= 5_000_000 {
+        // We have reached 100 recursive type instantiations, or 5M type instantiations caused by the same statement
+        // or expression. There is a very high likelihood we're dealing with a combination of infinite generic types
+        // that perpetually generate new type identities, so we stop the recursion here by yielding the error type.
+        return c.report_instantiation_limit()
+    }
+    let index = c.find_active_mapper(m)
+    let key: u64 = 0
+    if index == -1 {
+        // A newly pushed mapper has an empty cache, and the result is not cached below.
+        c.push_active_mapper(m)
+    } else {
+        key = c.get_active_mapper_cache_key(t, alias)
+        let cached_type = c.active_type_mappers_caches[index.to_u64()].get(key)
+        if cached_type != 0 {
+            return Type { i: cached_type }
+        }
+    }
+    c.total_instantiation_count += 1
+    c.instantiation_count += 1
+    c.instantiation_stack.push(t)
+    let result = c.instantiate_type_worker(t, m, alias)
+    if index == -1 {
+        c.pop_active_mapper()
+    } else {
+        c.active_type_mappers_caches[index.to_u64()].set(key, result.i)
+    }
+    c.instantiation_stack.truncate(c.instantiation_stack.len() - 1)
+    result
+}
+
+/// A type without an alias is its own key; the key of an alias fills the high half otherwise.
+priv fn Checker.get_active_mapper_cache_key(mut c: Checker, t: Type, alias: TypeAlias) -> u64 {
+    if alias.nil() { return t.i.to_u64() }
+    pair(c.key([c.alias_symbol(alias).i, c.alias_type_arguments(alias).key()]), t.i)
+}
+
+pub fn Checker.get_circular_type_names(mut c: Checker) -> Vec<str> {
+    let circular_type_names: Vec<str> = []
+    for i in 0..c.instantiation_stack.len() {
+        let t = c.instantiation_stack[i]
+        let count = 0u32
+        for j in 0..=i { if c.instantiation_stack[j] == t { count += 1 } }
+        if count == 3 {
+            let symbol = c.type_symbol(t)
+            if c.type_alias(t).some() {
+                symbol = c.alias_symbol(c.type_alias(t))
+            }
+            if symbol.some() {
+                let internal = c.a.str(c.a.sym_name(symbol))
+                if internal.len() != 0 && internal.byte(0) != 0xfe {
+                    let name = c.symbol_to_string(symbol)
+                    if !circular_type_names.contains(name) {
+                        circular_type_names.push(name)
+                    }
+                }
+            }
+        }
+    }
+    circular_type_names
+}
+
+/// Caches of mappers that are no longer active stay in the list, empty, for reuse.
+pub fn Checker.push_active_mapper(mut c: Checker, mapper: TypeMapper) {
+    c.active_mappers.push(mapper)
+    if c.active_type_mappers_caches.len() < c.active_mappers.len() { c.active_type_mappers_caches.push(U64Map {}) }
+}
+
+pub fn Checker.pop_active_mapper(mut c: Checker) {
+    let last_index = c.active_mappers.len() - 1
+    c.active_mappers.truncate(last_index)
+    c.active_type_mappers_caches[last_index].clear()
+}
+
+pub fn Checker.find_active_mapper(c: Checker, mapper: TypeMapper) -> i32 {
+    let i = c.active_mappers.len()
+    while i > 0 {
+        i -= 1
+        if c.active_mappers[i] == mapper { return i.to_i32() }
+    }
+    -1
+}
+
+pub fn Checker.clear_active_mapper_caches(mut c: Checker) {
+    for i in 0..c.active_mappers.len() { c.active_type_mappers_caches[i].clear() }
+}
+
+/// Return true if the given type could possibly reference a type parameter for which
+/// we perform type inference (i.e. a type parameter of a generic function). We cache
+/// results for union and intersection types for performance reasons.
+pub fn Checker.could_contain_type_variables_worker(mut c: Checker, t: Type) -> bool {
+    let flags = c.type_flags(t)
+    if flags & TypeFlagsStructuredOrInstantiable == 0 {
+        return false
+    }
+    let object_flags = c.type_object_flags(t)
+    if object_flags & ObjectFlagsCouldContainTypeVariablesComputed != 0 {
+        return object_flags & ObjectFlagsCouldContainTypeVariables != 0
+    }
+    let result = if flags & TypeFlagsInstantiable != 0 {
+        true
+    } else if flags & TypeFlagsObject != 0 {
+        !c.is_non_generic_top_level_type(t) && (object_flags & ObjectFlagsReference != 0 && (c.object_node(t).some() || c.some_could_contain_type_variables(c.get_type_arguments(t)))
+            || object_flags & ObjectFlagsAnonymous != 0 && c.type_symbol(t).some() && c.a.sym_flags(c.type_symbol(t)) & (SymbolFlagsFunction | SymbolFlagsMethod | SymbolFlagsClass | SymbolFlagsTypeLiteral | SymbolFlagsObjectLiteral) != 0 && c.a.len(c.a.sym_declarations(c.type_symbol(t))) != 0 && !c.is_module_wrapper_symbol(c.type_symbol(t))
+            || object_flags & (ObjectFlagsMapped | ObjectFlagsReverseMapped | ObjectFlagsObjectRestType | ObjectFlagsInstantiationExpressionType) != 0)
+    } else {
+        flags & TypeFlagsUnionOrIntersection != 0 && flags & TypeFlagsEnumLiteral == 0 && !c.is_non_generic_top_level_type(t) && c.some_could_contain_type_variables(c.type_types(t))
+    }
+    c.add_object_flags(t, ObjectFlagsCouldContainTypeVariablesComputed | (if result { ObjectFlagsCouldContainTypeVariables } else { 0 }))
+    result
+}
+
+pub fn Checker.is_non_generic_top_level_type(c: Checker, t: Type) -> bool {
+    let alias = c.type_alias(t)
+    if alias.some() && c.len(c.alias_type_arguments(alias)) == 0 {
+        let declaration = c.a.get_declaration_of_kind(c.alias_symbol(alias), .TypeAliasDeclaration)
+        if declaration.nil() {
+            declaration = c.a.get_declaration_of_kind(c.alias_symbol(alias), .JSTypeAliasDeclaration)
+        }
+        // The reference looks for a source file through ancestors, but gives up at the first one of any other kind.
+        return declaration.some() && c.a.parent(declaration).some() && c.a.kind(c.a.parent(declaration)) is .SourceFile
+    }
+    false
+}
+
+pub fn Checker.instantiate_type_worker(mut c: Checker, t: Type, m: TypeMapper, alias: TypeAlias) -> Type {
+    let alias = alias
+    let flags = c.type_flags(t)
+    if flags & TypeFlagsTypeParameter != 0 {
+        return c.get_mapped_type(t, m)
+    } else if flags & TypeFlagsObject != 0 {
+        let object_flags = c.type_object_flags(t)
+        if object_flags & (ObjectFlagsReference | ObjectFlagsAnonymous | ObjectFlagsMapped) != 0 {
+            if object_flags & ObjectFlagsReference != 0 && c.object_node(t).nil() {
+                let resolved_type_arguments = c.object_resolved_type_arguments(t)
+                let new_type_arguments = c.instantiate_types(resolved_type_arguments, m)
+                if new_type_arguments == resolved_type_arguments {
+                    return t
+                }
+                return c.create_normalized_type_reference(c.type_target(t), new_type_arguments)
+            }
+            if object_flags & ObjectFlagsReverseMapped != 0 {
+                return c.instantiate_reverse_mapped_type(t, m)
+            }
+            return c.get_object_type_instantiation(t, m, alias)
+        }
+        return t
+    } else if flags & TypeFlagsUnionOrIntersection != 0 {
+        let source = t
+        if c.type_flags(t) & TypeFlagsUnion != 0 {
+            let origin = c.union_origin(t)
+            if origin.some() && c.type_flags(origin) & TypeFlagsUnionOrIntersection != 0 {
+                source = origin
+            }
+        }
+        let types = c.type_types(source)
+        let new_types = c.instantiate_types(types, m)
+        if new_types == types && c.alias_symbol(alias) == c.alias_symbol(c.type_alias(t)) {
+            return t
+        }
+        if alias.nil() {
+            alias = c.instantiate_type_alias(c.type_alias(t), m)
+        }
+        if c.type_flags(source) & TypeFlagsIntersection != 0 {
+            return c.get_intersection_type_ex(new_types, IntersectionFlagsNone, alias)
+        }
+        return c.get_union_type_ex(new_types, UnionReductionLiteral, alias, NIL_TYPE)
+    } else if flags & TypeFlagsIndex != 0 {
+        return c.get_index_type(c.instantiate_type(c.type_target(t), m))
+    } else if flags & TypeFlagsIndexedAccess != 0 {
+        if alias.nil() {
+            alias = c.instantiate_type_alias(c.type_alias(t), m)
+        }
+        let d = t
+        return c.get_indexed_access_type_ex(c.instantiate_type(c.indexed_access_object_type(d), m), c.instantiate_type(c.indexed_access_index_type(d), m), c.indexed_access_access_flags(d), NIL, alias)
+    } else if flags & TypeFlagsTemplateLiteral != 0 {
+        return c.get_template_literal_type(c.template_literal_texts(t), c.instantiate_types(c.template_literal_types(t), m))
+    } else if flags & TypeFlagsStringMapping != 0 {
+        return c.get_string_mapping_type(c.type_symbol(t), c.instantiate_type(c.string_mapping_target(t), m))
+    } else if flags & TypeFlagsConditional != 0 {
+        return c.get_conditional_type_instantiation(t, c.combine_type_mappers(c.conditional_mapper(t), m), false, alias)
+    } else if flags & TypeFlagsSubstitution != 0 {
+        let new_base_type = c.instantiate_type(c.substitution_base_type(t), m)
+        if c.is_no_infer_type(t) {
+            return c.get_no_infer_type(new_base_type)
+        }
+        let new_constraint = c.instantiate_type(c.substitution_constraint(t), m)
+        // A substitution type originates in the true branch of a conditional type and can be resolved
+        // to just the base type in the same cases as the conditional type resolves to its true branch
+        // (because the base type is then known to satisfy the constraint).
+        if c.type_flags(new_base_type) & TypeFlagsTypeVariable != 0 && c.is_generic_type(new_constraint) {
+            return c.get_substitution_type(new_base_type, new_constraint)
+        }
+        if c.type_flags(new_constraint) & TypeFlagsAnyOrUnknown != 0 || c.is_type_assignable_to(c.get_restrictive_instantiation(new_base_type), c.get_restrictive_instantiation(new_constraint)) {
+            return new_base_type
+        }
+        if c.type_flags(new_base_type) & TypeFlagsTypeVariable != 0 {
+            return c.get_substitution_type(new_base_type, new_constraint)
+        }
+        return c.get_intersection_type(c.list([new_constraint, new_base_type]))
+    }
+    t
+}
+
+/// Handles instantiation of the following object types:
+/// AnonymousType (ObjectFlagsAnonymous|ObjectFlagsSingleSignatureType)
+/// TypeReference with node != nil (ObjectFlagsReference)
+/// InstantiationExpressionType (ObjectFlagsInstantiationExpressionType)
+/// MappedType (ObjectFlagsMapped)
+pub fn Checker.get_object_type_instantiation(mut c: Checker, t: Type, m: TypeMapper, alias: TypeAlias) -> Type {
+    let t_object_flags = c.type_object_flags(t)
+    let declaration = if t_object_flags & (ObjectFlagsReference | ObjectFlagsInstantiationExpressionType) != 0 {
+        c.object_node(t)
+    } else {
+        c.a.at(c.a.sym_declarations(c.type_symbol(t)), 0)
+    }
+    let links = c.type_node_links.at(declaration.i)
+    let target = if t_object_flags & ObjectFlagsReference != 0 {
+        // Deferred type reference
+        c.type_node_links.rows[links].resolved_type
+    } else if t_object_flags & ObjectFlagsInstantiated != 0 {
+        c.type_target(t)
+    } else {
+        t
+    }
+    let type_parameters = c.type_node_links.rows[links].outer_type_parameters
+    if type_parameters.nil() {
+        type_parameters = c.referenced_outer_type_parameters(t, target, declaration)
+        c.type_node_links.rows[links].outer_type_parameters = type_parameters
+    }
+    if c.len(type_parameters) == 0 {
+        return t
+    }
+    // We are instantiating an anonymous type that has one or more type parameters in scope. Apply the
+    // mapper to the type parameters to produce the effective list of type arguments, and compute the
+    // instantiation cache key from the type IDs of the type arguments.
+    let arguments: Vec<Type> = []
+    let own_mapper = c.type_mapper(t)
+    for i in 0..c.len(type_parameters) {
+        arguments.push(c.map_type_with_composite_mapper(c.at(type_parameters, i), own_mapper, m))
+    }
+    let type_arguments = c.list(arguments)
+    let new_alias = alias
+    if new_alias.nil() {
+        new_alias = c.instantiate_type_alias(c.type_alias(t), m)
+    }
+    let key = c.get_type_instantiation_key(type_arguments, new_alias, t_object_flags & ObjectFlagsSingleSignatureType != 0)
+    // Keys are never 0, so 0 marks that the target has instantiations.
+    if c.instantiations.get(pair(target.i, 0)) == 0 {
+        c.instantiations.set(pair(target.i, 0), 1)
+        // The identity instantiation isn't the declared type itself when the type is declared in a
+        // distributive context, as instantiation maps distributed type parameters back to their
+        // non-distributed form.
+        if !c.is_in_distributive_context(declaration, NIL_SYMBOL) {
+            let identity = c.get_type_instantiation_key(type_parameters, c.type_alias(target), false)
+            c.instantiations.set(pair(target.i, identity), target.i)
+        }
+    }
+    let result = Type { i: c.instantiations.get(pair(target.i, key)) }
+    if result.nil() {
+        let new_mapper = c.new_type_mapper(type_parameters, type_arguments)
+        let target_object_flags = c.type_object_flags(target)
+        if target_object_flags & ObjectFlagsSingleSignatureType != 0 && m.some() {
+            new_mapper = c.combine_type_mappers(new_mapper, m)
+        }
+        if target_object_flags & ObjectFlagsReference != 0 {
+            result = c.create_deferred_type_reference(c.type_target(t), c.object_node(t), new_mapper, new_alias)
+        } else if target_object_flags & ObjectFlagsMapped != 0 {
+            result = c.instantiate_mapped_type(target, type_parameters, new_mapper, new_alias)
+        } else {
+            result = c.instantiate_anonymous_type(target, new_mapper, new_alias)
+        }
+        c.instantiations.set(pair(target.i, key), result.i)
+        if c.type_flags(result) & TypeFlagsObjectFlagsType != 0 && c.type_object_flags(result) & ObjectFlagsCouldContainTypeVariablesComputed == 0 {
+            // if `result` is one of the object types we tried to make (it may not be, due to how `instantiateMappedType` works), we can carry forward the type variable containment check from the input type arguments
+            let result_could_contain_object_flags = c.some_could_contain_type_variables(type_arguments)
+            if c.type_object_flags(result) & ObjectFlagsCouldContainTypeVariablesComputed == 0 {
+                if c.type_object_flags(result) & (ObjectFlagsMapped | ObjectFlagsAnonymous | ObjectFlagsReference) != 0 {
+                    c.add_object_flags(result, ObjectFlagsCouldContainTypeVariablesComputed | (if result_could_contain_object_flags { ObjectFlagsCouldContainTypeVariables } else { 0 }))
+                } else if !result_could_contain_object_flags {
+                    // If none of the type arguments for the outer type parameters contain type variables, it follows
+                    // that the instantiated type doesn't reference type variables.
+                    // Intrinsics have `CouldContainTypeVariablesComputed` pre-set, so this should only cover unions and intersections resulting from `instantiateMappedType`
+                    c.add_object_flags(result, ObjectFlagsCouldContainTypeVariablesComputed)
+                }
+            }
+        }
+    }
+    result
+}
+
+pub fn Checker.is_type_parameter_possibly_referenced(mut c: Checker, tp: Type, node: Node) -> bool {
+    // If the type parameter doesn't have exactly one declaration, if there are intervening statement blocks
+    // between the node and the type parameter declaration, if the node contains actual references to the
+    // type parameter, or if the node contains type queries that we can't prove couldn't contain references to the type parameter,
+    // we consider the type parameter possibly referenced.
+    if c.type_symbol(tp).some() && c.a.len(c.a.sym_declarations(c.type_symbol(tp))) == 1 {
+        let container = c.a.parent(c.a.at(c.a.sym_declarations(c.type_symbol(tp)), 0))
+        let n = node
+        while n != container {
+            if n.nil() || c.a.is_block(n) || c.a.is_conditional_type_node(n) && c.contains_type_parameter_reference(tp, c.a.extends_type(n)) {
+                return true
+            }
+            n = c.a.parent(n)
+        }
+        return c.contains_type_parameter_reference(tp, node)
+    }
+    true
+}
+
+pub fn Checker.instantiate_anonymous_type(mut c: Checker, t: Type, m: TypeMapper, alias: TypeAlias) -> Type {
+    let m = m
+    let alias = alias
+    let result = c.new_object_type(c.type_object_flags(t) & ~(ObjectFlagsCouldContainTypeVariablesComputed | ObjectFlagsCouldContainTypeVariables) | ObjectFlagsInstantiated, c.type_symbol(t))
+    if c.type_object_flags(t) & ObjectFlagsMapped != 0 {
+        c.set_mapped_declaration(result, c.mapped_declaration(t))
+        // C.f. instantiateSignature
+        let orig_type_parameter = c.get_type_parameter_from_mapped_type(t)
+        let fresh_type_parameter = c.clone_type_parameter(orig_type_parameter)
+        c.set_mapped_type_parameter(result, fresh_type_parameter)
+        m = c.combine_type_mappers(c.new_simple_type_mapper(orig_type_parameter, fresh_type_parameter), m)
+        c.set_type_parameter_mapper(fresh_type_parameter, m)
+    } else if c.type_object_flags(t) & ObjectFlagsInstantiationExpressionType != 0 {
+        c.set_object_node(result, c.object_node(t))
+    }
+    if alias.nil() {
+        alias = c.instantiate_type_alias(c.type_alias(t), m)
+    }
+    c.set_type_alias(result, alias)
+    if alias.some() && c.len(c.alias_type_arguments(alias)) != 0 {
+        c.add_object_flags(result, c.get_propagating_flags_of_types(c.alias_type_arguments(alias), TypeFlagsNone))
+    }
+    c.set_object_target(result, t)
+    c.set_object_mapper(result, m)
+    result
+}
+
+pub fn Checker.get_conditional_type_instantiation(mut c: Checker, t: Type, mapper: TypeMapper, for_constraint: bool, alias: TypeAlias) -> Type {
+    let root = c.conditional_root(t)
+    let outer = c.root_outer_type_parameters(root)
+    if c.len(outer) == 0 { return t }
+    // We are instantiating a conditional type that has one or more type parameters in scope. Apply the
+    // mapper to the type parameters to produce the effective list of type arguments, and compute the
+    // instantiation cache key from the type IDs of the type arguments.
+    let arguments: Vec<Type> = []
+    for i in 0..c.len(outer) { arguments.push(c.map_type_with(mapper, c.at(outer, i))) }
+    let type_arguments = c.list(arguments)
+    let key = pair(root.i, c.get_conditional_type_key(type_arguments, alias, for_constraint))
+    let result = Type { i: c.conditional_instantiations.get(key) }
+    if result.nil() {
+        let new_mapper = c.new_type_mapper(outer, type_arguments)
+        let check_type = c.root_check_type(root)
+        let distribution_type: Type = NIL_TYPE
+        if c.root_is_distributive(root) {
+            distribution_type = c.get_reduced_type(c.get_mapped_type(check_type, new_mapper))
+        }
+        // Distributive conditional types are distributed over union types. For example, when the
+        // distributive conditional type T extends U ? X : Y is instantiated with A | B for T, the
+        // result is (A extends U ? X : Y) | (B extends U ? X : Y).
+        if distribution_type.some() && check_type != distribution_type && c.type_flags(distribution_type) & (TypeFlagsUnion | TypeFlagsNever) != 0 {
+            result = c.map_type_with_context(distribution_type, root.i, new_mapper.i, if for_constraint { 1 } else { 0 }, 0, Checker.get_conditional_type_of_constituent, alias)
+        } else {
+            result = c.get_conditional_type(root, new_mapper, for_constraint, alias)
+        }
+        c.conditional_instantiations.set(key, result.i)
+    }
+    result
+}
+
+pub fn Checker.clone_type_parameter(mut c: Checker, tp: Type) -> Type {
+    let result = c.new_type_parameter(c.type_symbol(tp))
+    c.set_type_parameter_target(result, tp)
+    result
+}
+
+pub fn Checker.get_homomorphic_type_variable(mut c: Checker, t: Type) -> Type {
+    let constraint_type = c.get_actual_type_variable(c.get_constraint_type_from_mapped_type(t))
+    if c.type_flags(constraint_type) & TypeFlagsIndex != 0 {
+        let type_variable = c.get_actual_type_variable(c.index_target(constraint_type))
+        if c.type_flags(type_variable) & TypeFlagsTypeParameter != 0 {
+            return type_variable
+        }
+    }
+    NIL_TYPE
+}
+
+pub fn Checker.instantiate_mapped_type(mut c: Checker, t: Type, type_parameters: List<Type>, m: TypeMapper, alias: TypeAlias) -> Type {
+    // For a homomorphic mapped type { [P in keyof T]: X }, where T is some type variable, the mapping
+    // operation depends on T as follows:
+    // * If T is a primitive type no mapping is performed and the result is simply T.
+    // * If T is a union type we distribute the mapped type over the union.
+    // * If T is an array we map to an array where the element type has been transformed.
+    // * If T is a tuple we map to a tuple where the element types have been transformed.
+    // * If T is an intersection of array or tuple types we map to an intersection of transformed array or tuple types.
+    // * Otherwise we map to an object type where the type of each property has been transformed.
+    // For example, when T is instantiated to a union type A | B, we produce { [P in keyof A]: X } |
+    // { [P in keyof B]: X }, and when when T is instantiated to a union type A | undefined, we produce
+    // { [P in keyof A]: X } | undefined.
+    let type_variable = c.get_homomorphic_type_variable(t)
+    if type_variable.some() {
+        let mapped_type_variable = c.instantiate_type(type_variable, m)
+        if type_variable != mapped_type_variable {
+            let reduced = c.get_reduced_type(mapped_type_variable)
+            return c.map_type_with_context(reduced, t.i, type_parameters.i, type_variable.i, m.i, Checker.instantiate_mapped_type_constituent, alias)
+        }
+    }
+    // If the constraint type of the instantiation is the wildcard type, return the wildcard type.
+    if c.instantiate_type(c.get_constraint_type_from_mapped_type(t), m) == c.wildcard_type {
+        return c.wildcard_type
+    }
+    c.instantiate_anonymous_type(t, m, alias)
+}
+
+/// Returns the instantiation of the homomorphic mapped type t for a single constituent of its type variable.
+/// The result is cached under the key getObjectTypeInstantiation computes when the result is itself instantiated,
+/// such that instantiating it again yields the same type instead of a structurally identical duplicate. The key
+/// is independent of any alias of the enclosing instantiation, since that alias doesn't propagate to constituents.
+pub fn Checker.get_mapped_type_constituent_instantiation(mut c: Checker, t: Type, type_parameters: List<Type>, type_variable: Type, s: Type, m: TypeMapper) -> Type {
+    let mapper = c.prepend_type_mapping(type_variable, s, m)
+    if c.map_type_with(mapper, type_variable) != s {
+        // When s is itself a type parameter mapped by m, the merged mapper maps the type variable to the mapping
+        // of s. The result then differs from the instantiation for its key, so it isn't cached.
+        return c.instantiate_anonymous_type(t, mapper, NIL_ALIAS)
+    }
+    let alias = c.instantiate_type_alias(c.type_alias(t), mapper)
+    let arguments: Vec<Type> = []
+    for i in 0..c.len(type_parameters) { arguments.push(c.map_type_with(mapper, c.at(type_parameters, i))) }
+    let type_arguments = c.list(arguments)
+    let key = pair(t.i, c.get_type_instantiation_key(type_arguments, alias, false))
+    let result = Type { i: c.instantiations.get(key) }
+    if result.nil() {
+        result = c.instantiate_anonymous_type(t, mapper, alias)
+        c.instantiations.set(key, result.i)
+    }
+    result
+}
+
+pub fn Checker.has_array_or_type_type_constraint(mut c: Checker, type_variable: Type) -> bool {
+    let constraint = c.get_constraint_of_type_parameter(type_variable)
+    constraint.some() && c.every_type(constraint, Checker.is_array_or_tuple_type)
+}
+
+pub fn Checker.instantiate_mapped_array_type(mut c: Checker, array_type: Type, mapped_type: Type, m: TypeMapper) -> Type {
+    let element_type = c.instantiate_mapped_type_template(mapped_type, c.number_type.clone(), true, m)
+    if c.is_error_type(element_type) {
+        return c.error_type
+    }
+    c.create_array_type_ex(element_type, { let x = c.is_readonly_array_type(array_type); c.get_modified_readonly_state(x, c.get_mapped_type_modifiers(mapped_type)) })
+}
+
+pub fn Checker.instantiate_mapped_tuple_type(mut c: Checker, tuple_type: Type, mapped_type: Type, type_variable: Type, m: TypeMapper) -> Type {
+    // We apply the mapped type's template type to each of the fixed part elements. For variadic elements, we
+    // apply the mapped type itself to the variadic element type. For other elements in the variable part of the
+    // tuple, we surround the element type with an array type and apply the mapped type to that. This ensures
+    // that we get sequential property key types for the fixed part of the tuple, and property key type number
+    // for the remaining elements. For example
+    //
+    //   type Keys<T> = { [K in keyof T]: K };
+    //   type Foo<T extends any[]> = Keys<[string, string, ...T, string]>; // ["0", "1", ...Keys<T>, number]
+    //
+    let element_infos = c.tuple_element_infos(c.object_target(tuple_type))
+    let fixed_length = c.tuple_fixed_length(c.object_target(tuple_type))
+    let fixed_mapper = m
+    if fixed_length != 0 {
+        fixed_mapper = c.prepend_type_mapping(type_variable, tuple_type, m)
+    }
+    let modifiers = c.get_mapped_type_modifiers(mapped_type)
+    let element_types = c.get_element_types(tuple_type)
+    let new_element_types: Vec<Type> = []
+    let new_element_infos: Vec<TupleElementInfo> = []
+    for i in 0..c.len(element_types) {
+        let e = c.at(element_types, i)
+        let info = c.at(element_infos, i)
+        let flags = info.flags()
+        let mapped: Type = NIL_TYPE
+        if i < fixed_length {
+            mapped = c.instantiate_mapped_type_template(mapped_type, c.get_string_literal_type("${i}"), flags & ElementFlagsOptional != 0, fixed_mapper)
+        } else if flags & ElementFlagsVariadic != 0 {
+            mapped = c.instantiate_type(mapped_type, c.prepend_type_mapping(type_variable, e, m))
+        } else {
+            let mapper = c.prepend_type_mapping(type_variable, c.create_array_type(e), m)
+            mapped = c.get_element_type_of_array_type(c.instantiate_type(mapped_type, mapper))
+            if mapped.nil() {
+                mapped = c.unknown_type
+            }
+        }
+        if modifiers & MappedTypeModifiersIncludeOptional != 0 {
+            if flags & ElementFlagsRequired != 0 {
+                info = TupleElementInfo.new(ElementFlagsOptional, info.labeled_declaration())
+            }
+        } else if modifiers & MappedTypeModifiersExcludeOptional != 0 {
+            if flags & ElementFlagsOptional != 0 {
+                info = TupleElementInfo.new(ElementFlagsRequired, info.labeled_declaration())
+            }
+        }
+        new_element_types.push(mapped)
+        new_element_infos.push(info)
+    }
+    let new_readonly = c.get_modified_readonly_state(c.tuple_readonly(c.object_target(tuple_type)), modifiers)
+    if new_element_types.contains(c.error_type) {
+        return c.error_type
+    }
+    c.create_tuple_type_ex(c.list(new_element_types), c.list(new_element_infos), new_readonly)
+}
+
+pub fn Checker.instantiate_mapped_type_template(mut c: Checker, t: Type, key: Type, is_optional: bool, m: TypeMapper) -> Type {
+    let template_mapper = c.append_type_mapping(m, c.get_type_parameter_from_mapped_type(t), key)
+    let prop_type = c.instantiate_type(c.get_template_type_from_mapped_type(or_else(c.object_target(t), t)), template_mapper)
+    let modifiers = c.get_mapped_type_modifiers(t)
+    if c.strict_null_checks && modifiers & MappedTypeModifiersIncludeOptional != 0 && !c.maybe_type_of_kind(prop_type, TypeFlagsUndefined | TypeFlagsVoid) {
+        c.get_optional_type(prop_type, true)
+    } else if c.strict_null_checks && modifiers & MappedTypeModifiersExcludeOptional != 0 && is_optional {
+        c.remove_missing_or_undefined_type(prop_type)
+    } else {
+        prop_type
+    }
+}
+
+pub fn Checker.get_modified_readonly_state(c: Checker, state: bool, modifiers: u32) -> bool {
+    if modifiers & MappedTypeModifiersIncludeReadonly != 0 {
+        return true
+    } else if modifiers & MappedTypeModifiersExcludeReadonly != 0 {
+        return false
+    }
+    state
+}
+
+pub fn Checker.get_type_parameter_from_mapped_type(mut c: Checker, t: Type) -> Type {
+    let m = t
+    if c.mapped_type_parameter(m).nil() {
+        c.set_mapped_type_parameter(m, c.get_declared_type_of_type_parameter(c.get_symbol_of_declaration(c.a.type_parameter(c.mapped_declaration(m)))))
+    }
+    c.mapped_type_parameter(m)
+}
+
+pub fn Checker.get_constraint_type_from_mapped_type(mut c: Checker, t: Type) -> Type {
+    let m = t
+    if c.mapped_constraint_type(m).nil() {
+        c.set_mapped_constraint_type(m, or_else(c.get_constraint_of_type_parameter(c.get_type_parameter_from_mapped_type(t)), c.error_type))
+    }
+    c.mapped_constraint_type(m)
+}
+
+pub fn Checker.get_name_type_from_mapped_type(mut c: Checker, t: Type) -> Type {
+    let m = t
+    if c.a.name_type(c.mapped_declaration(m)).nil() {
+        return NIL_TYPE
+    }
+    if c.mapped_name_type(m).nil() {
+        c.set_mapped_name_type(m, c.instantiate_type(c.get_type_from_type_node(c.a.name_type(c.mapped_declaration(m))), c.object_mapper(m)))
+    }
+    c.mapped_name_type(m)
+}
+
+pub fn Checker.get_template_type_from_mapped_type(mut c: Checker, t: Type) -> Type {
+    let m = t
+    if c.mapped_template_type(m).nil() {
+        if c.a.ty(c.mapped_declaration(m)).some() {
+            c.set_mapped_template_type(m, c.instantiate_type(c.add_optionality_ex(c.get_type_from_type_node(c.a.ty(c.mapped_declaration(m))), true, c.get_mapped_type_modifiers(t) & MappedTypeModifiersIncludeOptional != 0), c.object_mapper(m)))
+        } else {
+            c.set_mapped_template_type(m, c.error_type.clone())
+        }
+    }
+    c.mapped_template_type(m)
+}
+
+pub fn Checker.is_mapped_type_with_keyof_constraint_declaration(c: Checker, t: Type) -> bool {
+    let constraint_declaration = c.get_constraint_declaration_for_mapped_type(t)
+    c.a.is_type_operator_node(constraint_declaration) && c.a.operator(constraint_declaration) is .KeyOfKeyword
+}
+
+pub fn Checker.get_constraint_declaration_for_mapped_type(c: Checker, t: Type) -> Node {
+    c.a.constraint(c.a.type_parameter(c.mapped_declaration(t)))
+}
+
+pub fn Checker.get_apparent_mapped_type_keys(mut c: Checker, name_type: Type, target_type: Type) -> Type {
+    let modifiers_type = c.get_apparent_type(c.get_modifiers_type_from_mapped_type(target_type))
+    let mapped_keys: Vec<Type> = []
+    let it = c.mapped_type_keys(modifiers_type, TypeFlagsStringOrNumberLiteralOrUnique, false)
+    loop {
+        let key = c.next_mapped_type_key(mut it)
+        if key.nil() { break }
+        let mapper = c.append_type_mapping(c.type_mapper(target_type), c.get_type_parameter_from_mapped_type(target_type), key)
+        mapped_keys.push(c.instantiate_type(name_type, mapper))
+    }
+    c.get_union_type(c.list(mapped_keys))
+}
+
+pub fn Checker.for_each_mapped_type_property_key_type_and_index_signature_key_type(mut c: Checker, t: Type, include: u32, strings_only: bool, cb: (mut Checker, Type) -> ()) {
+    let it = c.mapped_type_keys(t, include, strings_only)
+    loop {
+        let key = c.next_mapped_type_key(mut it)
+        if key.nil() { return }
+        cb(mut c, key)
+    }
+}
+
+pub fn Checker.instantiate_reverse_mapped_type(mut c: Checker, t: Type, m: TypeMapper) -> Type {
+    let r = t
+    let inner_mapped_type = c.instantiate_type(c.reverse_mapped_mapped_type(r), m)
+    if c.type_object_flags(inner_mapped_type) & ObjectFlagsMapped == 0 {
+        return t
+    }
+    let inner_index_type = c.instantiate_type(c.reverse_mapped_constraint_type(r), m)
+    if c.type_flags(inner_index_type) & TypeFlagsIndex == 0 {
+        return t
+    }
+    let instantiated = c.infer_type_for_homomorphic_mapped_type(c.instantiate_type(c.reverse_mapped_source(r), m), inner_mapped_type, inner_index_type)
+    if instantiated.some() {
+        return instantiated
+    }
+    t
+}
+
+pub fn Checker.instantiate_type_alias(mut c: Checker, alias: TypeAlias, m: TypeMapper) -> TypeAlias {
+    if alias.nil() {
+        return NIL_ALIAS
+    }
+    let type_arguments = c.instantiate_types(c.alias_type_arguments(alias), m)
+    if type_arguments == c.alias_type_arguments(alias) { return alias }
+    c.new_type_alias(c.alias_symbol(alias), type_arguments)
+}
+
+/// `instantiateList(types, m, c.instantiateType)`: the same list when nothing changes.
+pub fn Checker.instantiate_types(mut c: Checker, types: List<Type>, m: TypeMapper) -> List<Type> {
+    let n = c.len(types)
+    for i in 0..n {
+        let first = c.instantiate_type(c.at(types, i), m)
+        if first != c.at(types, i) {
+            let v: Vec<Type> = Vec.with_capacity(n.to_u64())
+            for j in 0..i { v.push(c.at(types, j)) }
+            v.push(first)
+            for j in i + 1..n { v.push(c.instantiate_type(c.at(types, j), m)) }
+            return c.list(v)
+        }
+    }
+    types
+}
+
+pub fn Checker.instantiate_symbols(mut c: Checker, symbols: List<Symbol>, m: TypeMapper) -> List<Symbol> {
+    if c.len(symbols) == 0 { return symbols }
+    let v = c.vec(symbols)
+    for i in 0..v.len() { v[i] = c.instantiate_symbol(v[i], m) }
+    c.list(v)
+}
+
+pub fn Checker.instantiate_signatures(mut c: Checker, signatures: List<Signature>, m: TypeMapper) -> List<Signature> {
+    if c.len(signatures) == 0 { return signatures }
+    let v = c.vec(signatures)
+    for i in 0..v.len() { v[i] = c.instantiate_signature(v[i], m) }
+    c.list(v)
+}
+
+pub fn Checker.instantiate_index_infos(mut c: Checker, index_infos: List<IndexInfo>, m: TypeMapper) -> List<IndexInfo> {
+    if c.len(index_infos) == 0 { return index_infos }
+    let v = c.vec(index_infos)
+    for i in 0..v.len() { v[i] = c.instantiate_index_info(v[i], m) }
+    c.list(v)
+}
+
+pub fn Checker.get_permissive_instantiation(mut c: Checker, t: Type) -> Type {
+    if c.type_flags(t) & (TypeFlagsPrimitive | TypeFlagsAnyOrUnknown | TypeFlagsNever) != 0 {
+        return t
+    }
+    let key = pair(CachedTypeKindPermissiveInstantiation + 1, t.i)
+    let cached = Type { i: c.cached_types.get(key) }
+    if cached.some() {
+        return cached
+    }
+    let mapper = c.permissive_mapper
+    let result = c.instantiate_type(t, mapper)
+    c.cached_types.set(key, result.i)
+    result
+}
+
+pub fn Checker.get_restrictive_instantiation(mut c: Checker, t: Type) -> Type {
+    if c.type_flags(t) & (TypeFlagsPrimitive | TypeFlagsAnyOrUnknown | TypeFlagsNever) != 0 {
+        return t
+    }
+    let key = pair(CachedTypeKindRestrictiveInstantiation + 1, t.i)
+    let cached = Type { i: c.cached_types.get(key) }
+    if cached.some() {
+        return cached
+    }
+    let mapper = c.restrictive_mapper
+    let result = c.instantiate_type(t, mapper)
+    c.cached_types.set(key, result.i)
+    // We set the following so we don't attempt to set the restrictive instance of a restrictive instance
+    // which is redundant - we'll produce new type identities, but all type params have already been mapped.
+    // This also gives us a way to detect restrictive instances upon comparisons and _disable_ the "distributeive constraint"
+    // assignability check for them, which is distinctly unsafe, as once you have a restrctive instance, all the type parameters
+    // are constrained to `unknown` and produce tons of false positives/negatives!
+    c.cached_types.set(pair(CachedTypeKindRestrictiveInstantiation + 1, result.i), result.i)
+    result
+}
+
+pub fn Checker.get_restrictive_type_parameter(mut c: Checker, t: Type) -> Type {
+    if c.type_parameter_constraint(t).nil() && c.get_constraint_declaration(t).nil() || c.type_parameter_constraint(t) == c.no_constraint_type {
+        return t
+    }
+    let key = pair(CachedTypeKindRestrictiveTypeParameter + 1, t.i)
+    let cached = Type { i: c.cached_types.get(key) }
+    if cached.some() {
+        return cached
+    }
+    let result = c.new_type_parameter(c.type_symbol(t))
+    c.set_type_parameter_constraint(result, c.no_constraint_type.clone())
+    c.cached_types.set(key, result.i)
+    result
+}
+
+pub fn Checker.restrictive_mapper_worker(mut c: Checker, t: Type) -> Type {
+    if c.type_flags(t) & TypeFlagsTypeParameter != 0 {
+        return c.get_restrictive_type_parameter(t)
+    }
+    t
+}
+
+pub fn Checker.permissive_mapper_worker(mut c: Checker, t: Type) -> Type {
+    if c.type_flags(t) & TypeFlagsTypeParameter != 0 {
+        return c.wildcard_type
+    }
+    t
+}
+
+/// `slices.Repeat([]*Type{c.errorType}, n)`
+priv fn Checker.error_type_list(mut c: Checker, n: u32) -> List<Type> {
+    let v: Vec<Type> = Vec.filled(n.to_u64(), c.error_type)
+    c.list(v)
+}
+
+/// `core.Map(nodes, c.getTypeFromTypeNode)`
+pub fn Checker.types_from_nodes(mut c: Checker, nodes: NodeList) -> List<Type> {
+    if nodes.nil() { return List { i: 0 } }
+    let v: Vec<Type> = []
+    for i in 0..c.a.len(nodes) { v.push(c.get_type_from_type_node(c.a.at(nodes, i))) }
+    c.list(v)
+}
+
+/// `core.Some(types, c.couldContainTypeVariables)`
+pub fn Checker.some_could_contain_type_variables(mut c: Checker, types: List<Type>) -> bool {
+    for i in 0..c.len(types) { if c.could_contain_type_variables(c.at(types, i)) { return true } }
+    false
+}
+
+@inline
+pub fn Checker.could_contain_type_variables(mut c: Checker, t: Type) -> bool {
+    if c.type_flags(t) & TypeFlagsStructuredOrInstantiable == 0 { return false }
+    c.could_contain_type_variables_worker(t)
+}
+
+/// `c.mapTypeWithAlias(t, f, alias)` for a function that needs a context: up to four handles, as raw numbers.
+pub fn Checker.map_type_with_context(
+    mut c: Checker, t: Type, x: u32, y: u32, z: u32, w: u32, f: (mut Checker, u32, u32, u32, u32, Type) -> Type, alias: TypeAlias,
+) -> Type {
+    if c.type_flags(t) & TypeFlagsUnion != 0 && alias.some() {
+        let types = c.type_types(t)
+        let v: Vec<Type> = []
+        for i in 0..c.len(types) { v.push(f(mut c, x, y, z, w, c.at(types, i))) }
+        return c.get_union_type_ex(c.list(v), UnionReductionLiteral, alias, NIL_TYPE)
+    }
+    if c.type_flags(t) & TypeFlagsNever != 0 { return t }
+    if c.type_flags(t) & TypeFlagsUnion == 0 { return f(mut c, x, y, z, w, t) }
+    let types = c.union_types(t)
+    let origin = c.union_origin(t)
+    if origin.some() && c.type_flags(origin) & TypeFlagsUnion != 0 { types = c.type_types(origin) }
+    let mapped_types: Vec<Type> = []
+    let changed = false
+    for i in 0..c.len(types) {
+        let s = c.at(types, i)
+        let mapped = if c.type_flags(s) & TypeFlagsUnion != 0 {
+            c.map_type_with_context(s, x, y, z, w, f, NIL_ALIAS)
+        } else {
+            f(mut c, x, y, z, w, s)
+        }
+        if mapped != s { changed = true }
+        if mapped.some() { mapped_types.push(mapped) }
+    }
+    if !changed { return t }
+    if mapped_types.len() == 0 { return NIL_TYPE }
+    c.get_union_type_ex(c.list(mapped_types), UnionReductionLiteral, NIL_ALIAS, NIL_TYPE)
+}
+
+/// Out of line, so that its text doesn't enlarge the frames of the recursion.
+@cold
+priv fn Checker.report_instantiation_limit(mut c: Checker) -> Type {
+    let circular_type_names = c.get_circular_type_names()
+    if circular_type_names.len() == 1 {
+        c.error(c.current_node.clone(), .Instantiations_of_type_0_appear_infinitely_circular, circular_type_names)
+    } else if circular_type_names.len() > 1 {
+        c.error(c.current_node.clone(), .Instantiations_of_the_following_types_appear_infinitely_circular_Colon_0, [c.quoted_and_comma_separated(circular_type_names)])
+    } else {
+        c.error(c.current_node.clone(), .Type_instantiation_is_excessively_deep_and_possibly_infinite, [])
+    }
+    c.error_type
+}
+
+/// The reference's `containsReference`, a closure in `isTypeParameterPossiblyReferenced`.
+priv fn Checker.contains_type_parameter_reference(mut c: Checker, tp: Type, node: Node) -> bool {
+    match c.a.kind(node) {
+        .ThisType => {
+            return c.type_parameter_is_this_type(tp)
+        }
+        .TypeReference => {
+            // use worker because we're looking for === equality
+            if !c.type_parameter_is_this_type(tp) && c.a.len(c.a.type_arguments(node)) == 0 && c.get_symbol_from_type_reference(node) == c.type_symbol(tp) {
+                return true
+            }
+        }
+        .TypeQuery => {
+            let first_identifier = c.a.get_first_identifier(c.a.expr_name(node))
+            if !c.a.is_this_identifier(first_identifier) {
+                let first_identifier_symbol = c.get_resolved_symbol(first_identifier)
+                // There is exactly one declaration, otherwise this function is not called.
+                let tp_declaration = c.a.at(c.a.sym_declarations(c.type_symbol(tp)), 0)
+                let tp_scope: Node = NIL
+                if c.a.is_type_parameter_declaration(tp_declaration) {
+                    // Type parameter is a regular type parameter, e.g. foo<T>
+                    tp_scope = c.a.parent(tp_declaration)
+                } else if c.type_parameter_is_this_type(tp) {
+                    // Type parameter is the this type, and its declaration is the class declaration.
+                    tp_scope = tp_declaration
+                }
+                if tp_scope.some() {
+                    let declarations = c.a.sym_declarations(first_identifier_symbol)
+                    for i in 0..c.a.len(declarations) {
+                        if c.a.is_node_descendant_of(c.a.at(declarations, i), tp_scope) { return true }
+                    }
+                    return c.some_contains_type_parameter_reference(tp, c.a.type_arguments(node))
+                }
+            }
+            return true
+        }
+        .MethodDeclaration | .MethodSignature => {
+            let return_type = c.a.ty(node)
+            return return_type.nil() && c.a.body(node).some()
+                || c.some_contains_type_parameter_reference(tp, c.a.type_parameters(node))
+                || c.some_contains_type_parameter_reference(tp, c.a.parameters(node))
+                || return_type.some() && c.contains_type_parameter_reference(tp, return_type)
+        }
+        _ => {}
+    }
+    let it = c.a.child_cursor(node)
+    loop {
+        let child = c.a.next_child(mut it)
+        if child.nil() { return false }
+        if c.contains_type_parameter_reference(tp, child) { return true }
+    }
+}
+
+priv fn Checker.some_contains_type_parameter_reference(mut c: Checker, tp: Type, nodes: NodeList) -> bool {
+    for i in 0..c.a.len(nodes) { if c.contains_type_parameter_reference(tp, c.a.at(nodes, i)) { return true } }
+    false
+}
+
+/// The first time an anonymous type is instantiated we compute and store a list of the type
+/// parameters that are in scope (and therefore potentially referenced). For type literals that
+/// aren't the right hand side of a generic type alias declaration we optimize by reducing the
+/// set of type parameters to those that are possibly referenced in the literal.
+@cold
+priv fn Checker.referenced_outer_type_parameters(mut c: Checker, t: Type, target: Type, declaration: Node) -> List<Type> {
+    let outer = c.get_outer_type_parameters(declaration, true)
+    if c.len(c.alias_type_arguments(c.type_alias(target))) != 0 { return c.list(c.vec(outer)) }
+    let by_node = c.type_object_flags(t) & (ObjectFlagsReference | ObjectFlagsInstantiationExpressionType) != 0
+    if !by_node && c.a.sym_flags(c.type_symbol(target)) & (SymbolFlagsMethod | SymbolFlagsTypeLiteral) == 0 { return c.list(c.vec(outer)) }
+    let kept: Vec<Type> = []
+    for i in 0..c.len(outer) {
+        let tp = c.at(outer, i)
+        if by_node {
+            if c.is_type_parameter_possibly_referenced(tp, declaration) { kept.push(tp) }
+            continue
+        }
+        let declarations = c.a.sym_declarations(c.type_symbol(t))
+        for j in 0..c.a.len(declarations) {
+            if c.is_type_parameter_possibly_referenced(tp, c.a.at(declarations, j)) {
+                kept.push(tp)
+                break
+            }
+        }
+    }
+    c.list(kept)
+}
+
+priv fn Checker.get_conditional_type_of_constituent(mut c: Checker, root: u32, mapper: u32, for_constraint: u32, none: u32, t: Type) -> Type {
+    let r = ConditionalRoot { i: root }
+    let m = c.prepend_type_mapping(c.root_check_type(r), t, TypeMapper { i: mapper })
+    c.get_conditional_type(r, m, for_constraint != 0, NIL_ALIAS)
+}
+
+/// The reference's `instantiateConstituent`, a closure in `instantiateMappedType`.
+priv fn Checker.instantiate_mapped_type_constituent(mut c: Checker, mapped: u32, parameters: u32, variable: u32, mapper: u32, s: Type) -> Type {
+    if c.type_flags(s) & (TypeFlagsAnyOrUnknown | TypeFlagsInstantiableNonPrimitive | TypeFlagsObject | TypeFlagsIntersection) == 0 || s == c.wildcard_type || c.is_error_type(s) {
+        return s
+    }
+    let t = Type { i: mapped }
+    let type_variable = Type { i: variable }
+    let m = TypeMapper { i: mapper }
+    if c.a.name_type(c.mapped_declaration(t)).nil() {
+        if c.is_array_type(s) || c.type_flags(s) & TypeFlagsAny != 0 && c.find_resolution_cycle_start_index(.Type(type_variable), TypeSystemPropertyNameResolvedBaseConstraint) < 0 && c.has_array_or_type_type_constraint(type_variable) {
+            return c.instantiate_mapped_array_type(s, t, c.prepend_type_mapping(type_variable, s, m))
+        }
+        if c.is_tuple_type(s) {
+            return c.instantiate_mapped_tuple_type(s, t, type_variable, m)
+        }
+        if c.is_array_or_tuple_or_intersection(s) {
+            let types = c.type_types(s)
+            let v: Vec<Type> = []
+            for i in 0..c.len(types) { v.push(c.instantiate_mapped_type_constituent(mapped, parameters, variable, mapper, c.at(types, i))) }
+            return c.get_intersection_type(c.list(v))
+        }
+    }
+    c.get_mapped_type_constituent_instantiation(t, List { i: parameters }, type_variable, s, m)
+}
+
+/// Goes over what the reference's `forEachMappedTypePropertyKeyTypeAndIndexSignatureKeyType` passes to its callback, in the same order:
+/// `let it = c.mapped_type_keys(t, include, strings_only)`, then `c.next_mapped_type_key(mut it)` until it's nil.
+@derive(Copy)
+pub struct MappedTypeKeys {
+    pub ty: Type
+    pub include: u32
+    pub strings_only: bool
+    pub properties: List<Symbol>
+    pub index_infos: List<IndexInfo> = List { i: 0 }
+    pub at: u32 = 0
+    pub in_infos: bool = false
+}
+
+pub fn Checker.mapped_type_keys(mut c: Checker, t: Type, include: u32, strings_only: bool) -> MappedTypeKeys {
+    MappedTypeKeys { ty: t, include, strings_only, properties: c.get_properties_of_type(t) }
+}
+
+pub fn Checker.next_mapped_type_key(mut c: Checker, mut it: MappedTypeKeys) -> Type {
+    if !it.in_infos {
+        if it.at < c.len(it.properties) {
+            it.at += 1
+            return c.get_literal_type_from_property(c.at(it.properties, it.at - 1), it.include, false)
+        }
+        it.in_infos = true
+        it.at = 0
+        if c.type_flags(it.ty) & TypeFlagsAny != 0 { return c.string_type }
+        it.index_infos = c.get_index_infos_of_type(it.ty)
+    }
+    while it.at < c.len(it.index_infos) {
+        it.at += 1
+        let key_type = c.index_info_key_type(c.at(it.index_infos, it.at - 1))
+        if !it.strings_only || c.type_flags(key_type) & (TypeFlagsString | TypeFlagsTemplateLiteral) != 0 { return key_type }
+    }
+    NIL_TYPE
+}

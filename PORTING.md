@@ -43,6 +43,9 @@ The reference is `~/ref/ts/tsc/internal`. Keep its function names, order and str
   reference passes callbacks around, give the function a context parameter instead of a capture:
   `c.some_type(t, want, { mut c, want, u => c.is_type_identical_to(u, want) })`. Closures without `mut c` may capture freely.
 - A `view str` from the store can't be held across a `mut c` call: compare atoms, or `.clone()` the text.
+- Two shapes pass while the callee ends in stubs and are refused once it has a body: a read of `c` around a call that takes `mut c`
+  (`c.type_flags(c.get_apparent_type(t))`), and a field of `c` passed beside `mut c` (`c.instantiate_type(t, c.any_mapper)`). Write
+  `{ let x = c.get_apparent_type(t); c.type_flags(x) }`, or a local, and `c.any_mapper.clone()`. `tools/port/nested.py --fix FILE` does it.
 - `v[i]` borrows; `v.get(i)` clones. Iterate handles by index when the body changes the store.
 - Integer arithmetic traps on overflow: use `@overflow(wrap)` for hashes, and check before subtracting from a `u32`.
 - `const` arrays are read in place; put tables there, not in functions.
@@ -76,7 +79,7 @@ drafts in exactly these shapes, so start from them.
 | a context passed beside `c` | a concrete struct that holds no view: `f(mut c: Checker, mut x: MyContext)`; a generic `x: X` is refused |
 | `*Relater`, `*InferenceState`, `*FlowState` | a struct passed as `mut r: Relater, mut c: Checker`, not kept in the checker |
 
-- `c.f(c.g(x), c.h(y))` is fine. `r.go(mut c, c.g(x))` is refused: put `c.g(x)` in a local first.
+- `c.f(c.g(x), c.h(y))` is fine when `f` takes `mut c`. `r.go(mut c, c.g(x))` is refused: put `c.g(x)` in a local first.
 - `tools/port/stubs.sh` writes a `todo` stub for each function nobody has ported, from the reference's signature, so call anything you need.
   Run it after you add functions or pull. Keep the stub's signature when you port a function; if it's wrong for Blood, change it and fix the callers.
 - A `todo` that runs stops the compiler with the function's name. Never replace one with a plausible value.
