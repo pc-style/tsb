@@ -29,9 +29,11 @@ function memory(pid) {
     return Math.round(total / 1024);
 }
 
-/** An answer without the completions that import a name, which tsb doesn't plan to give. */
-function planned({ kind, answer }) {
-    if (kind === "completion" && answer.result?.items) answer.result.items = answer.result.items.filter(i => !i.data?.autoImport);
+/** The names that only the reference completes, by importing them. tsb doesn't plan to, and has a keyword of that name instead. */
+const imported = answer => new Set((answer.result?.items ?? []).filter(i => i.data?.autoImport).map(i => i.label));
+
+function without(answer, names) {
+    if (names.size > 0 && answer.result?.items) answer.result.items = answer.result.items.filter(i => !names.has(i.label));
     return canonical(answer);
 }
 
@@ -89,7 +91,8 @@ ours.answers.forEach((ours, i) => {
     const { kind, label } = ours;
     const count = same.get(kind) ?? { same: 0, different: 0 };
     same.set(kind, count);
-    const got = planned(ours), expected = planned(theirs.answers[i]);
+    const other = theirs.answers[i].answer, names = imported(other);
+    const got = without(ours.answer, names), expected = without(other, names);
     if (got === expected) { count.same++; return; }
     count.different++;
     if ((shown.get(kind) ?? 0) >= 3) return;
@@ -99,10 +102,16 @@ ours.answers.forEach((ours, i) => {
     from = Math.max(0, from - 80);
     console.log(`${kind} ${label}\n  tsb: ${got.slice(from, from + 300)}\n  ref: ${expected.slice(from, from + 300)}`);
 });
+for (const { kind, label, answer } of theirs.answers) {
+    if (kind === "rename" || kind === "references") console.log(`${kind} ${label}: ${canonical(answer).split(kind === "rename" ? '"newText"' : '"uri"').length - 1} places`);
+}
 const figures = (times, kind) => {
     const ms = times.filter(t => t.kind === kind).map(t => t.ms).sort((a, b) => a - b);
     return `${ms[ms.length >> 1].toFixed(0)}/${ms.at(-1).toFixed(0)} ms, ${ms.filter(t => t > 100).length} over 100 ms`;
 };
 for (const [kind, c] of same) console.log(`${kind}: ${c.same} same, ${c.different} different; median/worst tsb ${figures(ours.times, kind)}; ref ${figures(theirs.times, kind)}`);
+// The first answer after a crash waits for a new process, so it says nothing about its own request.
+const slow = ours.times.filter((t, i) => t.ms > 100 && !/diagnostic/.test(t.kind) && !ours.answers[i - 1]?.answer.error);
+for (const t of slow.slice(0, 5)) console.log(`slow: ${t.kind} ${t.label} ${t.ms.toFixed(0)} ms`);
 console.log(`memory after each round: tsb ${ours.sizes.join(" ")} MB; ref ${theirs.sizes.join(" ")} MB`);
 if (ours.stderr) console.log(`tsb wrote: ${ours.stderr.slice(0, 600)}`);
