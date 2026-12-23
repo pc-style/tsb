@@ -37,7 +37,7 @@ millions of instructions, on one thread and without a profile:
 | Unions and intersections | 28 | 382, 170 | 259, 109 | 1899, 721 |
 | Expressions, statements, contextual types, calls | 23 | 584, 585 | 329, 297 | 2200, 1950 |
 | Control flow; binding | 15b; 10 | 395, 431 | 506, 590 | 1642, 1859 |
-| Parsing and scanning | 08 | 517, 405 | 1190, 912 | 1685, 1433 |
+| Parsing and scanning: done, counted before the last merge of a1dd6e2 | 08 | 381, 405 | 845, 912 | 1320, 1433 |
 | Inference, conditional types | 25 | 315, 314 | 168, 162 | 1750, 1448 |
 | Indexed and property access | 26 | 161, 178 | 97, 96 | 614, 619 |
 | Start, loading files, output | 07 | 131, 51 | 508, 257 | 362, 145 |
