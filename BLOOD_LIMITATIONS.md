@@ -279,6 +279,17 @@ Appending the same items to one `Vec` per worker takes 128 and 103 ms. A worker 
 Keep lists as ranges in one pool (`ListPool`, `Ast.lists`), and reuse a scratch `Vec` with `clear()`, which is 5 times faster than a
 new one even on one thread.
 
+## Threads that allocate wait for each other in the kernel
+
+Blood takes its larger blocks from glibc's `malloc`. That gives each thread an arena which grows a few pages at a time with
+`mprotect`, and each call locks the memory map of the whole process. Loading `zod` (576 files) took 0.20 s on 2 cores and 0.32 s on
+16, with 13,900 context switches. `perf record -e sched:sched_switch -g` shows threads in state `D` below plain `Vec` growth.
+
+`src/cli/memory.blood` calls `mallopt` first thing in `main`, so that an arena takes its 64 MiB of addresses at once: 0.11 s and 780
+switches. Any threaded Blood program on Linux can do the same with `ffi` and an `extern service`. The environment variable
+`GLIBC_TUNABLES=glibc.malloc.top_pad=62000000` tries it without a build. Adding `glibc.malloc.hugetlb=1` saves another 5 to 10% of
+the time for 3 to 30% more memory, but a program can't set that for itself.
+
 ## `to_vec` on a byte slice copies one byte at a time
 
 ```blood
