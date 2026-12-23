@@ -48,6 +48,8 @@ The reference is `~/ref/ts/tsc/internal`. Keep its function names, order and str
 - Two shapes pass while the callee ends in stubs and are refused once it has a body: a read of `c` around a call that takes `mut c`
   (`c.type_flags(c.get_apparent_type(t))`), and a field of `c` passed beside `mut c` (`c.instantiate_type(t, c.any_mapper)`). Write
   `{ let x = c.get_apparent_type(t); c.type_flags(x) }`, or a local, and `c.any_mapper.clone()`. `tools/port/nested.py --fix FILE` does it.
+- `Ast.str` returns printable text: a lone surrogate becomes U+FFFD, and the 0xFE that marks internal names becomes `__`. Compare
+  atoms, or read `atoms.bytes(a)`, whenever the exact text matters. Never intern what `c.str(...)` returned.
 - `v[i]` borrows; `v.get(i)` clones. Iterate handles by index when the body changes the store.
 - Integer arithmetic traps on overflow: use `@overflow(wrap)` for hashes, and check before subtracting from a `u32`.
 - `const` arrays are read in place; put tables there, not in functions.
