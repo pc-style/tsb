@@ -1,0 +1,228 @@
+// The reference's editor tests: tsc/internal/fourslash/tests. They are Go code, and most of what they expect is in that code and not in a
+// baseline. So the reference's own test program runs them, and asks tsb instead of its own server; tests/conformance/editor/build.sh
+// builds it. A case is one test, or one of its subtests. tests/conformance/fourslash.txt lists them all.
+namespace ts.testrunner
+
+/// What a test did besides printing: `Record` in tests/conformance/editor/external.go.
+@derive(std.Json)
+struct EditorEvent { r#test: str, kind: str, text: str }
+
+/// What the test program says about one test.
+@derive(Default)
+struct EditorOutcome {
+    /// `PASS`, `FAIL`, `SKIP`, or empty for a test that the program didn't finish.
+    word: str = ""
+    /// What the test printed, without the place in the Go code.
+    messages: Vec<str> = []
+    events: Vec<EditorEvent> = []
+}
+
+const TEST_NAME: str = "test"
+
+/// A line of the list is `area/name<TAB>name of the Go test`, and `<TAB>reason` when the reference doesn't run it either.
+fn read_editor_cases(home: str) -> Vec<TestCase> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<TestCase> = []
+    for line in std.text.from_utf8_lossy(std.sys.Fs.read("$home/fourslash.txt")?).lines() {
+        if line.starts_with("#") || line.is_empty() { continue }
+        let parts = line.split("\t")
+        let c = folder_case("fourslash/${parts[0]}")
+        c.settings.push(Setting { name: TEST_NAME, value: parts[1].clone() })
+        if parts.len() > 2 { c.skip = parts[2].clone() }
+        out.push(move c)
+    }
+    out
+}
+
+/// The function that a test or subtest is in.
+fn go_function(name: str) -> str { name[0..name.find("/") ?? name.len()].clone() }
+
+/// Runs the test program on some functions, or on all. A test that panics ends the program, so the ones after it have no outcome.
+/// `server` is empty for the reference's own.
+fn run_editor_tests(functions: Vec<str>, server: str, scratch: str, o: RunOptions) -> Map<str, EditorOutcome>
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError }
+{
+    let _ = try std.sys.Fs.remove("$scratch/events.jsonl")
+    let command = std.sys.command("${o.reference}/editor-tests")
+    command.args = ["-test.v", "-test.parallel", if server.is_empty() { "4" } else { "1" }, "-test.timeout", "0"]
+    if !functions.is_empty() { command.args.append_move(["-test.run", "^(${std.text.join(functions, "|")})$"]) }
+    command.cwd = "${o.reference}/ts/tsc/internal/fourslash/tests"
+    command.env = .Some([
+        "EDITOR_TEST_SERVER=$server", "EDITOR_TEST_OUT=$scratch", "EDITOR_TEST_DATA=${o.corpus.root}", "EDITOR_TEST_LIMIT=${o.timeout_ms}ms",
+    ])
+    command.timeout_ns = (o.timeout_ms * std.num.max(functions.len(), 100) + 60_000) * 1_000_000
+    let done = std.sys.Process.run_status(command)?
+    let outcomes = read_editor_output(done.stdout, done.stderr)
+    for line in (std.sys.Fs.read_text("$scratch/events.jsonl") ?? "").lines() {
+        let e = std.json.decode<EditorEvent>(line) ?? continue
+        let known = outcomes.remove(e.r#test) ?? EditorOutcome {}
+        let name = e.r#test.clone()
+        known.events.push(move e)
+        outcomes.insert(name, known)
+    }
+    outcomes
+}
+
+/// Reads what `go test -v` prints. Everything a test prints is indented, and `=== NAME` says whose lines follow.
+fn read_editor_output(printed: str, errors: str) -> Map<str, EditorOutcome> {
+    let out: Map<str, EditorOutcome> = Map.new()
+    let current = ""
+    let o = EditorOutcome {}
+    for line in printed.lines() {
+        if line.starts_with("=== RUN ") || line.starts_with("=== NAME ") || line.starts_with("=== CONT ") {
+            if !current.is_empty() { out.insert(current.clone(), std.mem.take(mut o)) }
+            current = line[8..line.len()].trim()
+            o = out.remove(current) ?? EditorOutcome {}
+            continue
+        }
+        let trimmed = line.trim()
+        if trimmed.starts_with("--- ") && trimmed.ends_with("s)") && !line.starts_with("     ") {
+            let words = trimmed.split(" ")
+            if words.len() == 4 && words[1] is "PASS:" | "FAIL:" | "SKIP:" {
+                if !current.is_empty() { out.insert(current.clone(), std.mem.take(mut o)) }
+                current = words[2].clone()
+                o = out.remove(current) ?? EditorOutcome {}
+                o.word = words[1][0..4].clone()
+                continue
+            }
+        }
+        if line.starts_with("    ") { o.messages.push(without_go_place(line[4..line.len()].clone())) }
+    }
+    if !current.is_empty() {
+        // The Go code itself failed, for example because an answer lacks something that it takes for granted.
+        for line in errors.lines() {
+            if !line.starts_with("panic: ") && !line.starts_with("fatal error: ") { continue }
+            o.messages.push("the test panicked: ${line[0..line.find(" [recovered") ?? line.len()]}")
+            break
+        }
+        out.insert(current, o)
+    }
+    out
+}
+
+/// Drops `fourslash.go:123: `.
+fn without_go_place(line: str) -> str from {} {
+    let at = line.find(".go:") ?? return line.clone()
+    let d: [u8] = line
+    for i in 0..at { if !is_word(d[i]) { return line.clone() } }
+    let end = at + 4
+    while end < d.len() && d[end] >= '0' && d[end] <= '9' { end += 1 }
+    if line[end..].starts_with(": ") { line[end + 2..line.len()].clone() } else { line.clone() }
+}
+
+/// Runs the cases of a batch, and what is left of it again after each panic.
+fn run_editor_batch(cases: Vec<TestCase>, scratch: str, o: RunOptions) -> Vec<CaseResult> needs { std.sys.Fs, std.sys.Process } {
+    let outcomes: Map<str, EditorOutcome> = Map.new()
+    let left: Vec<str> = []
+    for c in cases {
+        let f = go_function(setting_or_empty(c.settings, TEST_NAME))
+        if !left.contains(f) { left.push(f) }
+    }
+    let server = if o.engine is .Oracle { "${o.reference}/editor-reference" } else { std.sys.Process.self_path() ?? "tsb-test" }
+    let failure = ""
+    while !left.is_empty() {
+        try {
+            let found = run_editor_tests(left, server, scratch, o)?
+            // The program stopped inside the last test it says anything about.
+            let before = left.len()
+            left.retain { f => if found.get_view(f) is .Some(known) { known.word.is_empty() && known.messages.is_empty() } else { true } }
+            for name in found.keys() {
+                let .Some(one) = found.remove(name) else { continue }
+                outcomes.insert(name.clone(), move one)
+            }
+            if left.len() == before { failure = "the test program ended early"; break }
+        } catch { std.sys.IoError { path, .. } => { failure = "cannot run $path"; break } }
+    }
+    let results: Vec<CaseResult> = []
+    for c in cases {
+        let name = setting_or_empty(c.settings, TEST_NAME)
+        let r = CaseResult { id: c.id(), results: [] }
+        // A test that fails before it reaches a subtest says why itself.
+        let own = outcomes.get_view(name)
+        let whole = outcomes.get_view(go_function(name))
+        if own is .Some(outcome) && !outcome.word.is_empty() { r.score_editor(outcome, scratch, o) }
+        else if whole is .Some(outcome) { r.score_editor(outcome, scratch, o) }
+        else { r.add_rest([Kind.Fourslash], .Crash, failure) }
+        results.push(move r)
+    }
+    results
+}
+
+fn EditorOutcome.first(e: EditorOutcome, kind: str) -> Option<str> {
+    for known in e.events { if known.kind == kind { return .Some(known.text.clone()) } }
+    .None
+}
+
+fn CaseResult.score_editor(mut r: CaseResult, e: EditorOutcome, scratch: str, o: RunOptions) needs { std.sys.Fs } {
+    let of_kind: Vec<Kind> = [Kind.Fourslash]
+    if e.word == "PASS" { return r.add_rest(of_kind, .Pass, "") }
+    if e.first("unsupported") is .Some(reason) { return r.add_rest(of_kind, .Unsupported, reason) }
+    if e.word == "SKIP" { return r.add_rest(of_kind, .Skipped, e.messages.get(0) ?? "") }
+    if e.first("refused") is .Some(method) { return r.add_rest(of_kind, .Unsupported, "tsb --lsp doesn't answer $method") }
+    if e.first("timeout").is_some() { return r.add_rest(of_kind, .Timeout, "no answer within ${o.timeout_ms} ms") }
+    if e.first("stderr") is .Some(errors) {
+        let (status, note) = why_stopped(-1, errors, o)
+        return r.add_rest(of_kind, status, note)
+    }
+    if e.first("died").is_some() { return r.add_rest(of_kind, .Crash, "the server ended") }
+    r.add_rest(of_kind, .Fail, "")
+    let diff = "${std.text.join(e.messages, "\n")}\n"
+    let changed = ""
+    for known in e.events {
+        if known.kind != "baseline" { continue }
+        let actual = std.sys.Fs.read_text("$scratch/local/${known.text}") ?? continue
+        let expected = read_baseline("${o.corpus.root}/baselines/reference/${known.text}")
+        if changed.is_empty() { r.differs.push(first_difference_of(.Fourslash, expected, actual)) }
+        changed = known.text.clone()
+        diff.push("${known.text}\n${unified_diff(expected, actual)}")
+    }
+    if changed.is_empty() {
+        r.differs.push(LineDifference { kind: .Fourslash, expected: "", actual: shape_of(.Fourslash, e.messages.get(0) ?? "") })
+    }
+    if !o.keep { return }
+    let path = diff_path(o.scratch, r.id, .Fourslash)
+    std.sys.Fs.make_dir_all(folder_of(path)) ?? ()
+    std.sys.Fs.write(path, std.bytes.of_str(diff)) ?? ()
+}
+
+/// Lists the tests by running all of them on the reference's own server: which there are, which it skips, and what each is about.
+fn write_editor_cases(o: RunOptions) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, OracleFailure } {
+    let outcomes = run_editor_tests([], "", o.scratch, o)?
+    let names = outcomes.keys()
+    let with_subtests: Set<str> = Set.new()
+    // The name of a subtest may have slashes of its own.
+    for name in names {
+        let parent = folder_of(name)
+        while !parent.is_empty() {
+            with_subtests.insert(parent.clone())
+            parent = folder_of(parent)
+        }
+    }
+    let lines: Vec<str> = []
+    for name in names {
+        if with_subtests.contains(name) { continue }
+        let e = outcomes.get_view(name) ?? continue
+        if e.word == "FAIL" || e.word.is_empty() { fail OracleFailure { reason: "the reference fails its own test $name" } }
+        let short = name[4..name.len()].clone()
+        let id = "${editor_area(e)}/${lower_text(short[0..1])}${short[1..short.len()]}\t$name"
+        if e.word == "SKIP" { id = "$id\t${e.messages.get(0) ?? "skipped by the reference"}" }
+        lines.push(id)
+    }
+    lines.sort()
+    let out = "# TypeScript's editor tests. Written by `tsb-test write-answers --kind fourslash` from a run of the reference on itself.\n# area/name, the Go test, and why the reference doesn't run it.\n"
+    for line in lines { out.push("$line\n") }
+    std.sys.Fs.write(answers_path(o, .Fourslash), std.bytes.of_str(out))?
+}
+
+/// The first thing that a test asks the server for. Errors and formatting while typing come with tests of anything.
+fn editor_area(e: EditorOutcome) -> str {
+    if e.word == "SKIP" { return "skipped" }
+    let fallback = "edits"
+    for event in e.events {
+        if event.kind != "request" || event.text == "initialize" { continue }
+        let words = event.text.split("/")
+        let word = words[if words[0] == "custom" { 2 } else { 1 }].clone()
+        if !(word is "diagnostic" | "onTypeFormatting") { return word }
+        if fallback == "edits" { fallback = word }
+    }
+    fallback
+}

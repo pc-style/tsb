@@ -8,7 +8,7 @@ ROADMAP.md has the order of the remaining work, and COMPATIBILITY.md has the mea
   source maps, and runs `-b`, `--incremental`, `--watch`, `--generateTrace` and content mappers. `--lsp` serves editors, and
   `ts.api` is a library for linters and codemods. "Missing" below has what isn't there.
 - COMPATIBILITY.md has the results of TypeScript's own tests for the compiler and the command line: no case fails. 53 have no answer
-  for one kind of output, because `tsc`'s binary can't tell us the right one. The tests for editors aren't run; see "Missing". BENCHMARKS.md has the times: faster than `tsc` on every project, slower than tsrs on most.
+  for one kind of output, because `tsc`'s binary can't tell us the right one. Of TypeScript's 4,726 editor tests, 2,899 pass; `tests/conformance/editor/failing.txt` lists the others. BENCHMARKS.md has the times: faster than `tsc` on every project, slower than tsrs on most.
 - The binaries that were timed are from 69256bc. Later commits add `--generateTrace` and fix two rare differences in output.
 - What else we compared with `tsc` 7.1.2, all on December 23:
 
@@ -131,7 +131,8 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 - The editor: completions that import a name, complete the cases of a `switch` or insert a snippet; colored hover text and icons for
   Visual Studio; the user's `locale`; stopping a request that is under way; content mappers. A referenced project is seen through its
   declaration files, and a new import loads the whole program again.
-- TypeScript's own tests for editors and tools: the `fourslash`, `lsp`, `api`, `astnav` and `project` baselines aren't run.
+- TypeScript's own tests for editors and tools: the `lsp`, `api`, `astnav` and `project` baselines, 14 files, aren't run. The editor tests
+  (`fourslash`) are: see `tests/conformance/editor/README.md`.
   `tests/lsp/` compares answers with `tsc --lsp` on chosen files instead.
 - `--watch` works on Linux only. Nothing has run on macOS or Windows.
 - `-b` builds projects one after another, each with several checkers. `tsc` builds four projects at once.
