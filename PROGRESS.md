@@ -8,7 +8,7 @@ ROADMAP.md has the order of the remaining work, and COMPATIBILITY.md has the mea
   source maps, and runs `-b`, `--incremental`, `--watch`, `--generateTrace` and content mappers. `--lsp` serves editors, and
   `ts.api` is a library for linters and codemods. "Missing" below has what isn't there.
 - COMPATIBILITY.md has the results of TypeScript's own tests for the compiler and the command line: no case fails. 53 have no answer
-  for one kind of output, because `tsc`'s binary can't tell us the right one. Of TypeScript's 4,726 editor tests, 4,249 pass and the reference skips 408. The other 69 are unsupported, and `tests/conformance/editor/failing.txt` lists them. BENCHMARKS.md has the times: faster than `tsc` on every project, slower than tsrs on most.
+  for one kind of output, because `tsc`'s binary can't tell us the right one. Of TypeScript's 4,726 editor tests, 4,254 pass and the reference skips 408. The other 64 are unsupported, and `tests/conformance/editor/failing.txt` lists them. BENCHMARKS.md has the times: faster than `tsc` on every project, slower than tsrs on most.
 - The binaries that were timed are from 69256bc. Later commits add `--generateTrace` and fix two rare differences in output.
 - What else we compared with `tsc` 7.1.2, all on December 23:
 
@@ -50,7 +50,8 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 27: the speed of unions, then of relations.
 - 01: the pages of `PagedMap`, then the CPU time of `-b`. Parsed declaration files are shared (d310d8e), which saves 7% CPU time.
 - 07: what loading keeps in memory, and loading speed.
-- 08: the speed of parsing and scanning.
+- 08: no open work. Parsing and scanning (a1dd6e2), formatting and organizing imports are done;
+  `src/ls/format*.blood` and `src/ls/organize_imports.blood` stay with 08.
 - 10: a comparison of main with tsc on repositories, packages and random edits, after the speed work. Binding is done (1a9f9b4).
 - 15b: nothing at the moment. The speed of control flow (79ba6a9) and of symbols and names is done, and so are config, command line and `--watch` on Linux.
 - 17: the speed of `--incremental`.
@@ -64,8 +65,6 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 21: the `--api` server: the requests under "Missing". Then code that nothing calls in `src/ls`, once the editor threads are done.
 - 25: the speed of inference and conditional types. Content mappers in the language server are done (db62362).
 - The groups of failing editor tests:
-  - 08: formatting in content-mapped files (5 tests), after its speed work. Formatting and organizing imports are done;
-    `src/ls/format*.blood` and `src/ls/organize_imports.blood` stay with 08.
   - 27: the change tracker, and code actions other than import fixes and organizing imports.
   - 29: implementing an interface or an abstract class, the preferences for new import paths, and titles of code actions in the user's language.
 
@@ -183,7 +182,6 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 
 ## Missing
 
-- Content-mapped files can't be formatted in the editor.
 - The language server doesn't download type packages for JavaScript files (`js/ts.tsserver.automaticTypeAcquisition.enabled`, on by
   default). `tsc` runs `npm` for them, so names of an untyped package get types there and stay `any` in `tsb`.
 - `--api`, the server that the npm package `typescript` talks to, refuses three requests by name: `startCPUProfile`,

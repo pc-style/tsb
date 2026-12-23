@@ -37,7 +37,7 @@ cases divided by discovered ones.
 | Watching (`tsc -w`) | 42 | 42 | 42 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | Watching builds (`tsc -b -w`) | 65 | 65 | 65 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | Transpiling one file | 41 | 41 | 41 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
-| Editor tests (`fourslash`) | 4726 | 4249 | 4249 | 89.9% | 0 | 69 | 0 | 0 | 408 | 0 |
+| Editor tests (`fourslash`) | 4726 | 4254 | 4254 | 90.0% | 0 | 64 | 0 | 0 | 408 | 0 |
 | Tokens at a position (`astnav`) | 7 | 7 | 7 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | Projects of the server (`project`) | 2 | 2 | 2 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | Syntax trees in binary (`api`) | 2 | 2 | 2 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -580,7 +580,7 @@ cases divided by discovered ones.
 | `fourslash/documentSymbol` | 86 | 86 | 86 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fourslash/edits` | 17 | 17 | 17 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fourslash/foldingRange` | 41 | 41 | 41 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
-| `fourslash/formatting` | 169 | 165 | 165 | 97.6% | 0 | 4 | 0 | 0 | 0 | 0 |
+| `fourslash/formatting` | 169 | 169 | 169 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fourslash/hover` | 530 | 466 | 466 | 87.9% | 0 | 64 | 0 | 0 | 0 | 0 |
 | `fourslash/implementation` | 68 | 68 | 68 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fourslash/inlayHint` | 71 | 71 | 71 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -589,7 +589,7 @@ cases divided by discovered ones.
 | `fourslash/onTypeFormatting` | 97 | 97 | 97 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fourslash/prepareCallHierarchy` | 43 | 43 | 43 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fourslash/prepareRename` | 26 | 26 | 26 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
-| `fourslash/rangeFormatting` | 26 | 25 | 25 | 96.1% | 0 | 1 | 0 | 0 | 0 | 0 |
+| `fourslash/rangeFormatting` | 26 | 26 | 26 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fourslash/references` | 361 | 361 | 361 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fourslash/rename` | 163 | 163 | 163 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fourslash/selectionRange` | 37 | 37 | 37 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -629,9 +629,7 @@ No case has been attempted. "What stops the cases without an answer" says why.
 |--:|---|---|
 | 64 | the baseline lists the reference server's own projects, which no request asks for | `fourslash/hover/callHierarchyAcrossProject` |
 | 53 | content mappers, which the binary's API doesn't take | `compiler/contentMapperAliasDiagnostic.ts` |
-| 4 | tsb --lsp doesn't answer textDocument/formatting | `fourslash/formatting/contentMapperFormatsEachSupplementalVerbatimRange` |
 | 3 | removes file paths from stack traces of the Go runtime, and tsb has no such traces | `lsp/stackSanitizer/completionsDebugStackTrace.md` |
-| 1 | tsb --lsp doesn't answer textDocument/rangeFormatting | `fourslash/rangeFormatting/contentMapperFormatsSupplementalOriginalSelection` |
 
 ## Baselines outside of these tables
 
