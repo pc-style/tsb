@@ -1,0 +1,127 @@
+namespace ts
+
+/// The uses of `super` in the body of an async function (estransforms/utilities.go). The body moves into a generator function,
+/// where `super` can't stand, so it goes through objects made outside: `_super.x` and `_superIndex(x)`.
+///
+/// As a visitor, it puts these in the place of `super.x` and `super[x]`.
+@derive(Default)
+pub struct SuperAccess {
+    /// Whether the transform is in a function whose uses of `super` count.
+    is_tracking: bool = false
+    /// The names in `super.x`, in the order they were seen.
+    names: Vec<Atom> = []
+    /// Whether there is `super[x]`.
+    has_element_access: bool = false
+    has_assignment: bool = false
+    binding: Node = NIL
+    index_binding: Node = NIL
+}
+
+pub fn EmitContext.new_super_access(mut c: EmitContext) -> SuperAccess {
+    let options = AutoGenerateOptions { flags: GeneratedIdentifierFlagsOptimistic | GeneratedIdentifierFlagsFileLevel }
+    let binding = c.new_unique_name_ex("_super", options)
+    let index_binding = c.new_unique_name_ex("_superIndex", options)
+    SuperAccess { is_tracking: true, binding, index_binding }
+}
+
+pub fn SuperAccess.is_used(s: SuperAccess) -> bool { !s.names.is_empty() || s.has_element_access }
+
+/// Notes what `n` itself does with `super`.
+pub fn SuperAccess.track(mut s: SuperAccess, c: EmitContext, n: Node) {
+    if !s.is_tracking { return }
+    match c.a.kind(n) {
+        .PropertyAccessExpression => {
+            let name = c.a.text(c.a.name(n))
+            if c.a.kind(c.a.expression(n)) is .SuperKeyword && !s.names.contains(name) { s.names.push(name) }
+        }
+        .ElementAccessExpression => { if c.a.kind(c.a.expression(n)) is .SuperKeyword { s.has_element_access = true } }
+        .BinaryExpression => {
+            if is_assignment_operator(c.a.kind(c.a.operator_token(n))) && c.a.assignment_target_contains_super_property(c.a.left(n)) {
+                s.has_assignment = true
+            }
+        }
+        .PrefixUnaryExpression | .PostfixUnaryExpression => {
+            if c.a.operator(n) is .PlusPlusToken | .MinusMinusToken && c.a.assignment_target_contains_super_property(c.a.operand(n)) {
+                s.has_assignment = true
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Looks down from the target, as the nodes made by earlier transforms have no parents.
+priv fn Ast.assignment_target_contains_super_property(a: Ast, n: Node) -> bool {
+    match a.kind(n) {
+        .PropertyAccessExpression | .ElementAccessExpression => a.kind(a.expression(n)) is .SuperKeyword,
+        .ParenthesizedExpression | .SpreadElement | .SpreadAssignment => a.assignment_target_contains_super_property(a.expression(n)),
+        .PropertyAssignment => a.assignment_target_contains_super_property(a.initializer(n)),
+        .ArrayLiteralExpression => {
+            for e in a.nodes(a.elements(n)) { if a.assignment_target_contains_super_property(e) { return true } }
+            false
+        }
+        .ObjectLiteralExpression => {
+            for p in a.nodes(a.properties(n)) { if a.assignment_target_contains_super_property(p) { return true } }
+            false
+        }
+        _ => false,
+    }
+}
+
+impl Visitor for SuperAccess {
+    fn visit_as(mut s: Self, mut c: EmitContext, how: VisitorKind, n: Node) -> Node {
+        match c.a.kind(n) {
+            .CallExpression if c.a.is_super_property(c.a.expression(n)) => {
+                // `super.x(a)` becomes `_super.x.call(this, a)`.
+                let target = s.new_access(mut c, c.a.expression(n))
+                let arguments: Vec<Node> = [c.new_this_expression()]
+                push_nodes(mut arguments, visit_slice(mut s, mut c, .Visit, c.a.nodes(c.a.arguments(n))))
+                let call = c.new_call(c.new_property_access(target, c.new_identifier("call")), arguments)
+                c.set_loc(call, c.loc(n))
+                call
+            }
+            .PropertyAccessExpression | .ElementAccessExpression if c.a.kind(c.a.expression(n)) is .SuperKeyword => s.new_access(mut c, n),
+            // These have a `super` of their own, or none.
+            .FunctionExpression | .FunctionDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor | .Constructor
+                | .ClassDeclaration | .ClassExpression => n,
+            _ => visit_each_child(mut s, mut c, .Visit, n),
+        }
+    }
+}
+
+/// `_super.x` for `super.x`; for `super[x]`, `_superIndex(x)`, or `_superIndex(x).value` when something is assigned.
+priv fn SuperAccess.new_access(s: SuperAccess, mut c: EmitContext, n: Node) -> Node {
+    if c.a.is_property_access_expression(n) { return c.new_property_access(s.binding, c.a.name(n)) }
+    let call = c.new_call(s.index_binding, [c.a.argument_expression(n)])
+    if s.has_assignment { c.new_property_access(call, c.new_identifier("value")) } else { call }
+}
+
+/// Puts `_super` at the start of the function whose variable environment is open.
+pub fn SuperAccess.add_variable_statement(s: SuperAccess, mut c: EmitContext) {
+    if s.names.is_empty() { return }
+    //  const _super = Object.create(null, {
+    //      x: { get: () => super.x, set: v => super.x = v }
+    //  });
+    let accessors: Vec<Node> = []
+    for name in s.names {
+        let getter = c.new_arrow([], c.new_property_access(c.a.new_keyword_expression(.SuperKeyword), c.a.new_identifier(name)))
+        let properties: Vec<Node> = [c.new_property("get", getter)]
+        if s.has_assignment {
+            let v = c.a.new_parameter_declaration(NIL_LIST, NIL, c.new_identifier("v"), NIL, NIL, NIL)
+            let target = c.new_property_access(c.a.new_keyword_expression(.SuperKeyword), c.a.new_identifier(name))
+            let setter = c.new_arrow([v], c.new_assignment_expression(target, c.new_identifier("v")))
+            properties.push(c.new_property("set", setter))
+        }
+        let descriptor = c.a.new_object_literal_expression(c.new_node_list(properties), false)
+        accessors.push(c.a.new_property_assignment(NIL_LIST, c.a.new_identifier(name), NIL, NIL, descriptor))
+    }
+    let descriptors = c.a.new_object_literal_expression(c.new_node_list(accessors), true)
+    let object = c.new_global_method_call("Object", "create", [c.a.new_keyword_expression(.NullKeyword), descriptors])
+    let statement = c.new_variables([c.a.new_variable_declaration(s.binding, NIL, NIL, object)], NodeFlagsConst)
+    c.add_initialization_statement(statement)
+}
+
+/// Gives the block the helper that declares `_superIndex`.
+pub fn SuperAccess.add_index_helper(s: SuperAccess, mut c: EmitContext, block: Node) {
+    if !s.has_element_access { return }
+    c.e.add_emit_helper(block, [if s.has_assignment { EmitHelper.AdvancedAsyncSuper } else { EmitHelper.AsyncSuper }])
+}

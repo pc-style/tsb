@@ -1,0 +1,293 @@
+namespace ts
+
+/// Writes object rest elements and object spread with `__rest` and `Object.assign`, for targets before ES2018
+/// (estransforms/objectrestspread.go).
+pub struct ObjectRestSpreadTransformer {
+    in_exported_variable_statement: bool = false
+    expression_result_is_unused: bool = false
+    /// The parameters after one with a rest element, once there is such a one. They are evaluated in the function's body, to
+    /// keep the order.
+    parameters_with_preceding_object_rest_or_spread: Option<Vec<Node>> = .None
+}
+
+impl Visitor for ObjectRestSpreadTransformer {
+    fn visit_as(mut tx: Self, mut c: EmitContext, how: VisitorKind, n: Node) -> Node {
+        if c.subtree_facts(n) & SubtreeContainsESObjectRestOrSpread == 0
+            && tx.parameters_with_preceding_object_rest_or_spread.is_none() { return n }
+        // The parent said whether the value of this node is used. Its children's are, unless the cases below say otherwise.
+        let is_unused = tx.expression_result_is_unused
+        tx.expression_result_is_unused = false
+        let out = tx.visit(mut c, n, is_unused)
+        tx.expression_result_is_unused = is_unused
+        out
+    }
+}
+
+priv fn ObjectRestSpreadTransformer.visit(mut tx: ObjectRestSpreadTransformer, mut c: EmitContext, n: Node, is_unused: bool) -> Node {
+    match c.a.kind(n) {
+        .SourceFile => {
+            let result = visit_each_child(mut tx, mut c, .Visit, n)
+            let helpers = c.read_emit_helpers()
+            c.e.add_emit_helper(result, helpers)
+            result
+        }
+        .ObjectLiteralExpression => {
+            if c.subtree_facts(n) & SubtreeContainsObjectRestOrSpread == 0 { return visit_each_child(mut tx, mut c, .Visit, n) }
+            tx.visit_object_literal_expression(mut c, n)
+        }
+        .BinaryExpression => {
+            if c.a.is_destructuring_assignment(n) && c.contains_object_rest_or_spread(c.a.left(n)) {
+                return flatten_destructuring_assignment(mut tx, mut c, n, !is_unused, FlattenOptions { level: .ObjectRest })
+            }
+            if !(c.a.kind(c.a.operator_token(n)) is .CommaToken) { return visit_each_child(mut tx, mut c, .Visit, n) }
+            tx.expression_result_is_unused = true
+            let left = visit_node(mut tx, mut c, .Visit, c.a.left(n))
+            tx.expression_result_is_unused = is_unused
+            let right = visit_node(mut tx, mut c, .Visit, c.a.right(n))
+            c.update(n, c.a.new_binary_expression(NIL_LIST, left, NIL, c.a.operator_token(n), right))
+        }
+        .ExpressionStatement | .ParenthesizedExpression => {
+            tx.expression_result_is_unused = is_unused || c.a.is_expression_statement(n)
+            visit_each_child(mut tx, mut c, .Visit, n)
+        }
+        .ForOfStatement => tx.visit_for_of_statement(mut c, n),
+        .VariableStatement if c.a.has_syntactic_modifier(n, ModifierFlagsExport) => {
+            let was_in_exported = tx.in_exported_variable_statement
+            tx.in_exported_variable_statement = true
+            let result = visit_each_child(mut tx, mut c, .Visit, n)
+            tx.in_exported_variable_statement = was_in_exported
+            result
+        }
+        .VariableDeclaration => {
+            let in_exported = tx.in_exported_variable_statement
+            tx.in_exported_variable_statement = false
+            let result = if c.a.is_binding_pattern(c.a.name(n)) && c.subtree_facts(n) & SubtreeContainsObjectRestOrSpread != 0 {
+                let options = FlattenOptions { level: .ObjectRest, hoist_temp_variables: in_exported }
+                flatten_destructuring_binding(mut tx, mut c, n, NIL, options)
+            } else { visit_each_child(mut tx, mut c, .Visit, n) }
+            tx.in_exported_variable_statement = in_exported
+            result
+        }
+        .CatchClause => tx.visit_catch_clause(mut c, n),
+        .Parameter => tx.visit_parameter(mut c, n),
+        .Constructor | .GetAccessor | .SetAccessor | .MethodDeclaration | .FunctionDeclaration | .ArrowFunction | .FunctionExpression => {
+            let parameters_before = std.mem.take(mut tx.parameters_with_preceding_object_rest_or_spread)
+            tx.parameters_with_preceding_object_rest_or_spread = c.collect_parameters_with_preceding_object_rest_or_spread(n)
+            let name = visit_node(mut tx, mut c, .Visit, c.a.name(n))
+            let parameters = visit_nodes(mut tx, mut c, .Visit, c.a.parameters(n))
+            let body = tx.transform_function_body(mut c, n)
+            tx.parameters_with_preceding_object_rest_or_spread = move parameters_before
+            c.update_function(n, FunctionParts { name, parameters, body, ..c.function_parts(n) })
+        }
+        _ => visit_each_child(mut tx, mut c, .Visit, n),
+    }
+}
+
+// ---- Parameters
+
+priv fn EmitContext.collect_parameters_with_preceding_object_rest_or_spread(mut c: EmitContext, n: Node) -> Option<Vec<Node>> {
+    let after: Vec<Node> = []
+    let is_after = false
+    for p in c.a.nodes(c.a.parameters(n)) {
+        if is_after { after.push(p) } else if c.subtree_facts(p) & SubtreeContainsObjectRestOrSpread != 0 { is_after = true }
+    }
+    if is_after { .Some(after) } else { .None }
+}
+
+priv fn ObjectRestSpreadTransformer.visit_parameter(mut tx: ObjectRestSpreadTransformer, mut c: EmitContext, n: Node) -> Node {
+    let dots = c.a.dot_dot_dot_token(n)
+    if tx.parameters_with_preceding_object_rest_or_spread is .Some(after) && after.contains(n) {
+        let name = c.a.name(n)
+        if c.a.is_binding_pattern(name) { name = c.new_generated_name_for_node(n) }
+        return c.update(n, c.a.new_parameter_declaration(NIL_LIST, dots, name, NIL, NIL, NIL))
+    }
+    if c.subtree_facts(n) & SubtreeContainsObjectRestOrSpread != 0 {
+        // The pattern is taken apart in the body.
+        let name = c.new_generated_name_for_node(n)
+        let initializer = visit_node(mut tx, mut c, .Visit, c.a.initializer(n))
+        return c.update(n, c.a.new_parameter_declaration(NIL_LIST, dots, name, NIL, NIL, initializer))
+    }
+    visit_each_child(mut tx, mut c, .Visit, n)
+}
+
+/// Like `visit_function_body`, with what the parameters leave to do between the prologue and the statements.
+priv fn ObjectRestSpreadTransformer.transform_function_body(mut tx: ObjectRestSpreadTransformer, mut c: EmitContext, n: Node) -> Node {
+    c.start_variable_environment()
+    let body = visit_node(mut tx, mut c, .Visit, c.a.body(n))
+    let extras = c.end_variable_environment()
+    c.start_variable_environment()
+    let assignments = tx.collect_object_rest_assignments(mut c, n)
+    extras = c.end_and_merge_variable_environment(extras)
+    if assignments.is_empty() && extras.is_empty() { return body }
+
+    if body.nil() { body = c.a.new_block(c.new_node_list([]), true) }
+    let statements: Vec<Node> = []
+    let rest: Vec<Node> = []
+    if c.a.is_block(body) {
+        let has_custom = false
+        for s in c.a.nodes(c.a.statements(body)) {
+            let is_directive = c.a.is_prologue_directive(s)
+            if rest.is_empty() && (is_directive && !has_custom || c.is_custom_prologue(s)) {
+                if !is_directive { has_custom = true }
+                statements.push(s)
+            } else { rest.push(s) }
+        }
+    } else {
+        let return_statement = c.a.new_return_statement(body)
+        c.set_loc(return_statement, c.loc(body))
+        rest.push(return_statement)
+        let list = c.new_node_list([])
+        c.set_list_loc(list, c.loc(body))
+        body = c.a.new_block(list, true)
+    }
+    push_nodes(mut statements, extras)
+    push_nodes(mut statements, assignments)
+    push_nodes(mut statements, rest)
+    let list = c.new_node_list_like(statements, c.a.statements(body))
+    c.update(body, c.a.new_block(list, c.a.multi_line(body)))
+}
+
+priv fn ObjectRestSpreadTransformer.collect_object_rest_assignments(mut tx: ObjectRestSpreadTransformer, mut c: EmitContext, n: Node) -> Vec<Node> {
+    let is_after = false
+    let out: Vec<Node> = []
+    for p in c.a.nodes(c.a.parameters(n)) {
+        if !is_after {
+            if c.subtree_facts(p) & SubtreeContainsObjectRestOrSpread == 0 { continue }
+            is_after = true
+            let value = c.new_generated_name_for_node(p)
+            let options = FlattenOptions { level: .ObjectRest, skip_initializer: true }
+            let declarations = flatten_destructuring_binding(mut tx, mut c, p, value, options)
+            c.push_prologue_variables(mut out, declarations)
+        } else if c.a.is_binding_pattern(c.a.name(p)) {
+            let value = c.new_generated_name_for_node(p)
+            if c.a.len(c.a.elements(c.a.name(p))) > 0 {
+                let declarations = flatten_destructuring_binding(mut tx, mut c, p, value, FlattenOptions {})
+                c.push_prologue_variables(mut out, declarations)
+            } else if c.a.initializer(p).some() {
+                // `{} = f()` still calls `f`.
+                let initializer = visit_node(mut tx, mut c, .Visit, c.a.initializer(p))
+                let statement = c.a.new_expression_statement(c.new_assignment_expression(value, initializer))
+                c.add_emit_flags(statement, EFCustomPrologue)
+                out.push(statement)
+            }
+        } else if c.a.initializer(p).some() {
+            // `x = 1` becomes `if (x === void 0) { x = 1; }` in the body.
+            let name = c.clone_node(c.a.name(p))
+            c.set_loc(name, c.loc(c.a.name(p)))
+            c.add_emit_flags(name, EFNoSourceMap)
+            let initializer = visit_node(mut tx, mut c, .Visit, c.a.initializer(p))
+            c.add_emit_flags(initializer, EFNoSourceMap | EFNoComments)
+            let assignment = c.new_assignment_expression(name, initializer)
+            c.set_loc(assignment, c.loc(p))
+            c.add_emit_flags(assignment, EFNoComments)
+            let block = c.a.new_block(c.new_node_list([c.a.new_expression_statement(assignment)]), false)
+            c.set_loc(block, c.loc(p))
+            c.add_emit_flags(block, EFSingleLine | EFNoTrailingSourceMap | EFNoTokenSourceMaps | EFNoComments)
+            let condition = c.new_type_check(c.clone_node(name), "undefined")
+            let statement = c.a.new_if_statement(condition, block, NIL)
+            c.set_loc(statement, c.loc(p))
+            c.add_emit_flags(statement, EFNoTokenSourceMaps | EFNoTrailingSourceMap | EFCustomPrologue | EFNoComments | EFStartOnNewLine)
+            out.push(statement)
+        }
+    }
+    out
+}
+
+/// The nodes in what a visitor answered.
+priv fn Ast.visited_nodes(a: Ast, n: Node) -> Vec<Node> {
+    if n.nil() { [] } else if a.is_syntax_list(n) { a.nodes(a.children(n)) } else { [n] }
+}
+
+priv fn EmitContext.push_prologue_variables(mut c: EmitContext, mut out: Vec<Node>, declarations: Node) {
+    if declarations.nil() { return }
+    let statement = c.new_variables(c.a.visited_nodes(declarations), NodeFlagsNone)
+    c.add_emit_flags(statement, EFCustomPrologue)
+    out.push(statement)
+}
+
+// ---- Statements
+
+priv fn ObjectRestSpreadTransformer.visit_catch_clause(mut tx: ObjectRestSpreadTransformer, mut c: EmitContext, n: Node) -> Node {
+    let variable = c.a.variable_declaration(n)
+    let pattern = c.a.name(variable)
+    if !c.a.is_binding_pattern(pattern) || c.subtree_facts(pattern) & SubtreeContainsObjectRestOrSpread == 0 {
+        return visit_each_child(mut tx, mut c, .Visit, n)
+    }
+    // `catch ({ a, ...b }) {` becomes `catch (_a) { var { a } = _a, b = __rest(_a, ["a"]);`.
+    let name = c.new_generated_name_for_node(pattern)
+    let declaration = c.update(variable, c.a.new_variable_declaration(pattern, NIL, NIL, name))
+    let declarations = flatten_destructuring_binding(mut tx, mut c, declaration, NIL, FlattenOptions { level: .ObjectRest })
+    let block = visit_node(mut tx, mut c, .Visit, c.a.block(n))
+    if declarations.some() {
+        let statements: Vec<Node> = [c.new_variables(c.a.visited_nodes(declarations), NodeFlagsNone)]
+        push_nodes(mut statements, c.a.nodes(c.a.statements(block)))
+        let list = c.new_node_list_like(statements, c.a.statements(block))
+        block = c.update(block, c.a.new_block(list, c.a.multi_line(block)))
+    }
+    let parameter = c.update(variable, c.a.new_variable_declaration(name, NIL, NIL, NIL))
+    c.update(n, c.a.new_catch_clause(parameter, block))
+}
+
+priv fn ObjectRestSpreadTransformer.visit_for_of_statement(mut tx: ObjectRestSpreadTransformer, mut c: EmitContext, n: Node) -> Node {
+    let initializer = c.a.initializer(n)
+    let has_rest = c.subtree_facts(initializer) & SubtreeContainsObjectRestOrSpread != 0
+        || c.a.is_assignment_pattern(initializer) && c.contains_object_rest_or_spread(initializer)
+    let pattern = c.a.skip_parentheses(initializer)
+    if !has_rest || !(c.a.is_variable_declaration_list(pattern) || c.a.is_assignment_pattern(pattern)) {
+        return visit_each_child(mut tx, mut c, .Visit, n)
+    }
+    // `for (const { a, ...b } of c)` becomes `for (let _a of c) { const { a } = _a, b = __rest(_a, ["a"]);`.
+    let temp = c.new_temp_variable()
+    let binding = c.create_for_of_binding_statement(pattern, temp)
+    binding = visit_node(mut tx, mut c, .Visit, binding)
+    let statements: Vec<Node> = []
+    if binding.some() { statements.push(binding) }
+    let body = c.a.statement(n)
+    let list_location = c.loc(body)
+    if c.a.is_block(body) {
+        for s in c.a.nodes(c.a.statements(body)) { statements.push(visit_each_child(mut tx, mut c, .Visit, s)) }
+        list_location = c.list_loc(c.a.statements(body))
+    } else {
+        statements.push(visit_each_child(mut tx, mut c, .Visit, body))
+    }
+    let declarations = c.a.new_variable_declaration_list(c.new_node_list([c.a.new_variable_declaration(temp, NIL, NIL, NIL)]), NodeFlagsLet)
+    c.set_loc(declarations, c.loc(initializer))
+    let expression = visit_each_child(mut tx, mut c, .Visit, c.a.expression(n))
+    let list = c.new_node_list(statements)
+    c.set_list_loc(list, list_location)
+    let block = c.a.new_block(list, true)
+    c.set_loc(block, c.loc(body))
+    c.update(n, c.a.new_for_in_or_of_statement(.ForOfStatement, c.a.await_modifier(n), declarations, expression, block))
+}
+
+// ---- Object spread
+
+/// `{ a, ...b, c }` as `Object.assign(Object.assign({ a }, b), { c })`.
+priv fn ObjectRestSpreadTransformer.visit_object_literal_expression(mut tx: ObjectRestSpreadTransformer, mut c: EmitContext, n: Node) -> Node {
+    let objects: Vec<Node> = []
+    let properties: Vec<Node> = []
+    for p in c.a.nodes(c.a.properties(n)) {
+        if c.a.is_spread_assignment(p) {
+            if !properties.is_empty() {
+                objects.push(c.a.new_object_literal_expression(c.new_node_list(properties), false))
+                properties = []
+            }
+            let object = visit_node(mut tx, mut c, .Visit, c.a.expression(p))
+            // The first argument of `Object.assign` is changed, so it has to be a new object.
+            if objects.is_empty() && !c.a.is_object_literal_expression(object) {
+                objects.push(c.a.new_object_literal_expression(c.new_node_list([]), false))
+            }
+            objects.push(object)
+        } else if c.a.is_property_assignment(p) {
+            let value = visit_node(mut tx, mut c, .Visit, c.a.initializer(p))
+            properties.push(c.a.new_property_assignment(NIL_LIST, c.a.name(p), NIL, NIL, value))
+        } else {
+            properties.push(visit_node(mut tx, mut c, .Visit, p))
+        }
+    }
+    if !properties.is_empty() { objects.push(c.a.new_object_literal_expression(c.new_node_list(properties), false)) }
+    if objects.len() == 1 { return c.new_assign_helper(objects) }
+    let expression = objects[0]
+    for object in objects[1..] { expression = c.new_assign_helper([expression, object]) }
+    expression
+}

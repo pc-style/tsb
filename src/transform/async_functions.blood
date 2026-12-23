@@ -1,0 +1,356 @@
+namespace ts
+
+/// Writes async functions as generator functions run by `__awaiter`, for targets before ES2017 (estransforms/async.go).
+pub struct AsyncTransformer {
+    is_top_level: bool = true
+    has_lexical_this: bool = false
+    super_access: SuperAccess = SuperAccess {}
+    /// The parameter names of the innermost async function. A `var` with one of these names sets the parameter, which the body
+    /// can only do by assigning: there it's a variable of an outer function.
+    parameter_names: Vec<Atom> = []
+    lexical_arguments: LexicalArguments = LexicalArguments {}
+}
+
+/// The variable that stands for `arguments` inside the generator function, and whether anything uses it.
+@derive(Copy)
+priv struct LexicalArguments {
+    binding: Node = NIL
+    used: bool = false
+}
+
+impl Visitor for AsyncTransformer {
+    fn visit_as(mut tx: Self, mut c: EmitContext, how: VisitorKind, n: Node) -> Node {
+        match how {
+            .AsyncBody => tx.visit_async_body_node(mut c, n),
+            .Fallback => tx.visit_fallback(mut c, n),
+            _ => {
+                if c.emit_flags(n) & EFNoLexicalThis == 0 || !tx.has_lexical_this { return tx.visit(mut c, n) }
+                tx.has_lexical_this = false
+                let out = tx.visit(mut c, n)
+                tx.has_lexical_this = true
+                out
+            }
+        }
+    }
+}
+
+/// Visits what has no `await` in it, for its uses of `super` and `arguments`.
+priv fn AsyncTransformer.visit_fallback(mut tx: AsyncTransformer, mut c: EmitContext, n: Node) -> Node {
+    if !tx.super_access.is_tracking && tx.lexical_arguments.binding.nil() { return n }
+    tx.super_access.track(c, n)
+    match c.a.kind(n) {
+        .FunctionExpression | .FunctionDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor | .Constructor => n,
+        .Identifier if tx.lexical_arguments.binding.some() && c.a.text(n) == Atom.ARGUMENTS && !c.a.is_identifier_name(n)
+            && !c.a.is_label_name(n) => {
+            tx.lexical_arguments.used = true
+            tx.lexical_arguments.binding
+        }
+        _ => visit_each_child(mut tx, mut c, .Fallback, n),
+    }
+}
+
+priv fn AsyncTransformer.visit(mut tx: AsyncTransformer, mut c: EmitContext, n: Node) -> Node {
+    if c.subtree_facts(n) & (SubtreeContainsAnyAwait | SubtreeContainsAwait) == 0 { return tx.visit_fallback(mut c, n) }
+    tx.super_access.track(c, n)
+    match c.a.kind(n) {
+        .AsyncKeyword => NIL,
+        .SourceFile => {
+            if c.source().is_declaration_file { return n }
+            let result = visit_each_child(mut tx, mut c, .Visit, n)
+            let helpers = c.read_emit_helpers()
+            c.e.add_emit_helper(result, helpers)
+            result
+        }
+        // At the top level, `await` is module syntax.
+        .AwaitExpression if !tx.is_top_level => {
+            let expression = visit_node(mut tx, mut c, .Visit, c.a.expression(n))
+            let yield_expression = c.a.new_yield_expression(NIL, expression)
+            c.set_loc(yield_expression, c.loc(n))
+            c.set_original(yield_expression, n)
+            yield_expression
+        }
+        .MethodDeclaration | .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .GetAccessor | .SetAccessor | .Constructor
+            | .ClassDeclaration | .ClassExpression => {
+            let was_top_level = tx.is_top_level
+            let had_lexical_this = tx.has_lexical_this
+            tx.is_top_level = false
+            if !c.a.is_arrow_function(n) { tx.has_lexical_this = true }
+            let out = if c.a.is_class_like(n) { visit_each_child(mut tx, mut c, .Visit, n) } else { tx.visit_function(mut c, n) }
+            tx.is_top_level = was_top_level
+            tx.has_lexical_this = had_lexical_this
+            out
+        }
+        _ => visit_each_child(mut tx, mut c, .Visit, n),
+    }
+}
+
+priv fn AsyncTransformer.visit_function(mut tx: AsyncTransformer, mut c: EmitContext, n: Node) -> Node {
+    let saved_arguments = tx.lexical_arguments
+    // `arguments` in a class static block is an error. It is left as written, as TypeScript before 7 did.
+    let has_own_arguments = !c.a.is_arrow_function(n) || c.emit_flags(n) & EFNoLexicalArguments != 0
+    if has_own_arguments { tx.lexical_arguments = LexicalArguments {} }
+    let f = c.function_parts(n)
+    if c.a.get_function_flags(n) & FunctionFlagsAsync != 0 {
+        f.parameters = if c.a.is_simple_parameter_list(f.parameters) { visit_parameters(mut tx, mut c, .Visit, f.parameters) }
+            else { c.new_forwarding_parameters(n) }
+        f.body = tx.transform_async_function_body(mut c, n, f.parameters)
+    } else {
+        f.parameters = visit_parameters(mut tx, mut c, .Visit, f.parameters)
+        f.body = if c.a.kind(n) is .MethodDeclaration | .GetAccessor | .SetAccessor | .Constructor { tx.transform_method_body(mut c, n) }
+            else { visit_function_body(mut tx, mut c, .Visit, f.body) }
+    }
+    f.modifiers = visit_modifiers(mut tx, mut c, .Visit, f.modifiers)
+    if c.a.kind(n) is .FunctionDeclaration | .FunctionExpression { f.name = visit_node(mut tx, mut c, .Visit, f.name) }
+    if has_own_arguments { tx.lexical_arguments = saved_arguments }
+    c.update_function(n, f)
+}
+
+/// Whether every parameter is just a name.
+pub fn Ast.is_simple_parameter_list(a: Ast, parameters: NodeList) -> bool {
+    for p in a.nodes(parameters) { if a.initializer(p).some() || !a.is_identifier(a.name(p)) { return false } }
+    true
+}
+
+/// Parameters for a function that passes them on to one with the parameters of `n`. There are as many as count for `length`.
+/// An arrow function has no `arguments`, so it takes the others as a rest parameter.
+pub fn EmitContext.new_forwarding_parameters(mut c: EmitContext, n: Node) -> NodeList {
+    let options = AutoGenerateOptions { flags: GeneratedIdentifierFlagsReservedInNestedScopes }
+    let out: Vec<Node> = []
+    for p in c.a.nodes(c.a.parameters(n)) {
+        if c.a.initializer(p).some() || c.a.dot_dot_dot_token(p).some() {
+            if c.a.is_arrow_function(n) {
+                let dots = c.a.new_token(.DotDotDotToken)
+                out.push(c.a.new_parameter_declaration(NIL_LIST, dots, c.new_unique_name_ex("args", options), NIL, NIL, NIL))
+            }
+            break
+        }
+        let name = c.new_generated_name_for_node_ex(c.a.name(p), options)
+        out.push(c.a.new_parameter_declaration(NIL_LIST, NIL, name, NIL, NIL, NIL))
+    }
+    c.new_node_list_like(out, c.a.parameters(n))
+}
+
+/// The body of a method that isn't async. Async arrow functions in it may use its `super`.
+priv fn AsyncTransformer.transform_method_body(mut tx: AsyncTransformer, mut c: EmitContext, n: Node) -> Node {
+    let saved_super = std.mem.take(mut tx.super_access)
+    tx.super_access = c.new_super_access()
+    c.start_variable_environment()
+    let body = visit_function_body(mut tx, mut c, .Visit, c.a.body(n))
+    let original = c.most_original(n)
+    let function = if c.a.is_function_like_declaration(original) { original } else { n }
+    let emits_super = tx.super_access.is_used() && c.a.get_function_flags(function) & FunctionFlagsAsyncGenerator != FunctionFlagsAsyncGenerator
+    if emits_super { tx.super_access.add_variable_statement(mut c) }
+    let statements = c.end_and_merge_variable_environment_list(c.a.statements(body))
+    if body.some() {
+        if emits_super && tx.super_access.has_element_access && !c.a.multi_line(body) {
+            let block = c.a.new_block(statements, true)
+            c.set_loc(block, c.loc(body))
+            body = block
+        } else {
+            body = c.update(body, c.a.new_block(statements, c.a.multi_line(body)))
+        }
+        if emits_super { tx.super_access.add_index_helper(mut c, body) }
+    }
+    tx.super_access = move saved_super
+    body
+}
+
+/// `{ return __awaiter(this, arguments, void 0, function* () { ... }); }`. The generator function runs in a callback, so it is
+/// passed `this` and `arguments`.
+priv fn AsyncTransformer.transform_async_function_body(mut tx: AsyncTransformer, mut c: EmitContext, n: Node, outer_parameters: NodeList) -> Node {
+    let is_arrow = c.a.is_arrow_function(n)
+    let saved_super: Option<SuperAccess> = .None
+    if !is_arrow {
+        saved_super = .Some(std.mem.take(mut tx.super_access))
+        tx.super_access = c.new_super_access()
+    }
+    let parameters = c.a.parameters(n)
+    let is_simple = c.a.is_simple_parameter_list(parameters)
+    let inner_parameters = if is_simple { NIL_LIST } else { visit_parameters(mut tx, mut c, .Visit, parameters) }
+    let saved_arguments = tx.lexical_arguments
+    let captures_arguments = tx.lexical_arguments.binding.nil()
+    if captures_arguments { tx.lexical_arguments = LexicalArguments { binding: c.new_unique_name("arguments") } }
+
+    let arguments = if is_simple { NIL } else if is_arrow { c.new_forwarded_arguments(parameters, outer_parameters) }
+        else { c.new_identifier("arguments") }
+
+    let saved_parameter_names = std.mem.take(mut tx.parameter_names)
+    for p in c.a.nodes(parameters) { c.a.record_declaration_name(p, mut tx.parameter_names) }
+    let has_lexical_this = tx.has_lexical_this
+    let body = tx.transform_async_function_body_worker(mut c, c.a.body(n))
+    let merged = c.end_and_merge_variable_environment_list(c.a.statements(body))
+    body = c.update(body, c.a.new_block(merged, c.a.multi_line(body)))
+
+    let emits_super = tx.super_access.is_used()
+    if emits_super {
+        inner_parameters = visit_nodes(mut tx.super_access, mut c, .Visit, inner_parameters)
+        body = visit_node(mut tx.super_access, mut c, .Visit, body)
+    }
+
+    let result = c.new_awaiter_helper(has_lexical_this, arguments, inner_parameters, body)
+    if !is_arrow {
+        c.start_variable_environment()
+        if emits_super { tx.super_access.add_variable_statement(mut c) }
+        if captures_arguments && tx.lexical_arguments.used {
+            let capture = tx.create_capture_arguments_statement(mut c)
+            c.add_initialization_statement(capture)
+        }
+        let list = c.new_node_list([c.a.new_return_statement(result)])
+        let block = c.a.new_block(c.end_and_merge_variable_environment_list(list), true)
+        c.set_loc(block, c.loc(c.a.body(n)))
+        if emits_super { tx.super_access.add_index_helper(mut c, block) }
+        result = block
+    } else if captures_arguments && tx.lexical_arguments.used {
+        let block = c.convert_to_function_block(result, true)
+        c.set_original(c.a.at(c.a.statements(block), 0), result)
+        let capture = tx.create_capture_arguments_statement(mut c)
+        let statements = c.merge_environment_list(c.a.statements(block), [capture])
+        result = c.update(block, c.a.new_block(statements, c.a.multi_line(block)))
+    }
+
+    tx.parameter_names = move saved_parameter_names
+    if saved_super is .Some(saved) {
+        tx.super_access = saved.clone()
+        tx.lexical_arguments = saved_arguments
+    } else if captures_arguments {
+        // The variable, once declared, belongs to the enclosing function: arrow functions that follow can use it too.
+        if tx.lexical_arguments.used { tx.lexical_arguments.used = false } else { tx.lexical_arguments = saved_arguments }
+    }
+    result
+}
+
+/// `[a, b, ...args]`: what an arrow function got, for the parameters of the generator function.
+priv fn EmitContext.new_forwarded_arguments(mut c: EmitContext, parameters: NodeList, outer_parameters: NodeList) -> Node {
+    let bindings: Vec<Node> = []
+    for i in 0..c.a.len(outer_parameters) {
+        let p = c.a.at(parameters, i)
+        let name = c.a.name(c.a.at(outer_parameters, i))
+        let takes_rest = c.a.initializer(p).some() || c.a.dot_dot_dot_token(p).some()
+        bindings.push(if takes_rest { c.a.new_spread_element(name) } else { name })
+        if takes_rest { break }
+    }
+    c.a.new_array_literal_expression(c.new_node_list(bindings), false)
+}
+
+/// `var arguments_1 = arguments;`
+priv fn AsyncTransformer.create_capture_arguments_statement(tx: AsyncTransformer, mut c: EmitContext) -> Node {
+    let variable = c.a.new_variable_declaration(tx.lexical_arguments.binding, NIL, NIL, c.new_identifier("arguments"))
+    let statement = c.new_variables([variable], NodeFlagsNone)
+    c.add_emit_flags(statement, EFStartOnNewLine | EFCustomPrologue)
+    statement
+}
+
+priv fn AsyncTransformer.transform_async_function_body_worker(mut tx: AsyncTransformer, mut c: EmitContext, body: Node) -> Node {
+    if c.a.is_block(body) {
+        let statements = visit_nodes(mut tx, mut c, .AsyncBody, c.a.statements(body))
+        return c.update(body, c.a.new_block(statements, c.a.multi_line(body)))
+    }
+    let return_statement = c.a.new_return_statement(visit_node(mut tx, mut c, .AsyncBody, body))
+    c.set_loc(return_statement, c.loc(body))
+    let list = c.new_node_list([return_statement])
+    c.set_list_loc(list, c.loc(body))
+    let block = c.a.new_block(list, false)
+    c.set_loc(block, c.loc(body))
+    block
+}
+
+/// `__awaiter(this, arguments, void 0, function* (parameters) body)`
+priv fn EmitContext.new_awaiter_helper(mut c: EmitContext, has_lexical_this: bool, arguments: Node, parameters: NodeList, body: Node) -> Node {
+    let list = if parameters.some() { parameters } else { c.new_node_list([]) }
+    let generator = c.a.new_function_expression(NIL_LIST, c.a.new_token(.AsteriskToken), NIL, NIL_LIST, list, NIL, NIL, body)
+    c.add_emit_flags(generator, EFAsyncFunctionBody | EFReuseTempVariableScope)
+    let this_arg = if has_lexical_this { c.new_this_expression() } else { c.new_void_zero_expression() }
+    let arguments_arg = if arguments.some() { arguments } else { c.new_void_zero_expression() }
+    c.new_helper_call(.Awaiter, [this_arg, arguments_arg, c.new_void_zero_expression(), generator])
+}
+
+// ---- Variables with the name of a parameter
+
+/// Statements of an async function, down to nested functions: those that may declare such a variable.
+priv fn AsyncTransformer.visit_async_body_node(mut tx: AsyncTransformer, mut c: EmitContext, n: Node) -> Node {
+    match c.a.kind(n) {
+        .VariableStatement => {
+            let list = c.a.declaration_list(n)
+            if !tx.has_colliding_name(c, list) { return visit_each_child(mut tx, mut c, .Visit, n) }
+            let expression = tx.visit_colliding_variables(mut c, list, false)
+            if expression.some() { c.a.new_expression_statement(expression) } else { NIL }
+        }
+        .ForStatement => {
+            let initializer = tx.visit_initializer_in_async_body(mut c, n, false)
+            let condition = visit_node(mut tx, mut c, .Visit, c.a.condition(n))
+            let incrementor = visit_node(mut tx, mut c, .Visit, c.a.incrementor(n))
+            let statement = visit_embedded_statement(mut tx, mut c, .AsyncBody, c.a.statement(n))
+            c.update(n, c.a.new_for_statement(initializer, condition, incrementor, statement))
+        }
+        .ForInStatement | .ForOfStatement => {
+            let initializer = tx.visit_initializer_in_async_body(mut c, n, true)
+            let await_modifier = visit_node(mut tx, mut c, .Visit, c.a.await_modifier(n))
+            let expression = visit_node(mut tx, mut c, .Visit, c.a.expression(n))
+            let statement = visit_embedded_statement(mut tx, mut c, .AsyncBody, c.a.statement(n))
+            c.update(n, c.a.new_for_in_or_of_statement(c.a.kind(n), await_modifier, initializer, expression, statement))
+        }
+        .CatchClause => {
+            // The names that the clause declares are its own.
+            let own: Vec<Atom> = []
+            if c.a.variable_declaration(n).some() { c.a.record_declaration_name(c.a.variable_declaration(n), mut own) }
+            let saved = tx.parameter_names.clone()
+            tx.parameter_names.retain { x => !own.contains(x) }
+            let out = visit_each_child(mut tx, mut c, .AsyncBody, n)
+            tx.parameter_names = move saved
+            out
+        }
+        .Block | .SwitchStatement | .CaseBlock | .CaseClause | .DefaultClause | .TryStatement | .DoStatement | .WhileStatement
+            | .IfStatement | .WithStatement | .LabeledStatement => visit_each_child(mut tx, mut c, .AsyncBody, n),
+        _ => tx.visit(mut c, n),
+    }
+}
+
+priv fn AsyncTransformer.visit_initializer_in_async_body(mut tx: AsyncTransformer, mut c: EmitContext, loop_: Node, has_receiver: bool) -> Node {
+    let initializer = c.a.initializer(loop_)
+    if tx.has_colliding_name(c, initializer) { tx.visit_colliding_variables(mut c, initializer, has_receiver) }
+        else { visit_node(mut tx, mut c, .Visit, initializer) }
+}
+
+/// The names that a declaration, or the pattern in it, declares.
+priv fn Ast.record_declaration_name(a: Ast, declaration: Node, mut names: Vec<Atom>) {
+    let name = a.name(declaration)
+    if a.is_identifier(name) { names.push(a.text(name)) }
+    if a.is_binding_pattern(name) { for e in a.nodes(a.elements(name)) { a.record_declaration_name(e, mut names) } }
+}
+
+priv fn AsyncTransformer.has_colliding_name(tx: AsyncTransformer, c: EmitContext, list: Node) -> bool {
+    if !c.a.is_variable_declaration_list(list) || c.a.node_flags(list) & NodeFlagsBlockScoped != 0 { return false }
+    let names: Vec<Atom> = []
+    for d in c.a.nodes(c.a.declarations(list)) { c.a.record_declaration_name(d, mut names) }
+    for name in names { if tx.parameter_names.contains(name) { return true } }
+    false
+}
+
+/// The declarations as assignments, with the variables declared at the start of the function. `has_receiver` says that a loop
+/// assigns to the result.
+priv fn AsyncTransformer.visit_colliding_variables(mut tx: AsyncTransformer, mut c: EmitContext, list: Node, has_receiver: bool) -> Node {
+    let declarations = c.a.nodes(c.a.declarations(list))
+    for d in declarations { c.hoist_variable(d) }
+    let expressions: Vec<Node> = []
+    for d in declarations {
+        if c.a.initializer(d).nil() { continue }
+        let assignment = c.new_assignment_expression(c.assignment_target_of(d), c.a.initializer(d))
+        c.set_source_map_range(assignment, c.loc(d))
+        expressions.push(visit_node(mut tx, mut c, .Visit, assignment))
+    }
+    if !expressions.is_empty() { return c.inline_expressions(expressions) }
+    if !has_receiver { return NIL }
+    let target = c.assignment_target_of(declarations[0])
+    visit_node(mut tx, mut c, .Visit, target)
+}
+
+priv fn EmitContext.assignment_target_of(mut c: EmitContext, declaration: Node) -> Node {
+    let name = c.a.name(declaration)
+    if c.a.is_binding_pattern(name) { c.convert_binding_pattern_to_assignment_pattern(name) } else { name }
+}
+
+priv fn EmitContext.hoist_variable(mut c: EmitContext, declaration: Node) {
+    let name = c.a.name(declaration)
+    if c.a.is_identifier(name) { c.add_variable_declaration(name) }
+    if c.a.is_binding_pattern(name) { for e in c.a.nodes(c.a.elements(name)) { c.hoist_variable(e) } }
+}

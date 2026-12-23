@@ -1,0 +1,269 @@
+namespace ts
+
+/// Writes `for await` and async generator functions with helpers, for targets before ES2018 (estransforms/forawait.go).
+pub struct ForAwaitTransformer {
+    super_access: SuperAccess = SuperAccess {}
+    /// The kind of the innermost function.
+    function_flags: u32 = 0
+    has_lexical_this: bool = false
+    is_in_loop: bool = false
+}
+
+impl Visitor for ForAwaitTransformer {
+    fn visit_as(mut tx: Self, mut c: EmitContext, how: VisitorKind, n: Node) -> Node {
+        if how == .Fallback || c.subtree_facts(n) & SubtreeContainsForAwaitOrAsyncGenerator == 0 { return tx.visit_fallback(mut c, n) }
+        tx.super_access.track(c, n)
+        let had_lexical_this = tx.has_lexical_this
+        let was_in_loop = tx.is_in_loop
+        match c.a.kind(n) {
+            .DoStatement | .WhileStatement | .ForInStatement | .ForStatement | .ForOfStatement => tx.is_in_loop = true,
+            .ArrowFunction => tx.is_in_loop = false,
+            .Constructor | .MethodDeclaration | .GetAccessor | .SetAccessor | .FunctionDeclaration | .FunctionExpression
+                | .ClassDeclaration | .ClassExpression => {
+                tx.has_lexical_this = true
+                tx.is_in_loop = false
+            }
+            _ => {}
+        }
+        let out = tx.visit(mut c, n, was_in_loop)
+        tx.has_lexical_this = had_lexical_this
+        tx.is_in_loop = was_in_loop
+        out
+    }
+}
+
+/// Visits what has nothing to rewrite, for its uses of `super`.
+priv fn ForAwaitTransformer.visit_fallback(mut tx: ForAwaitTransformer, mut c: EmitContext, n: Node) -> Node {
+    if !tx.super_access.is_tracking { return n }
+    match c.a.kind(n) {
+        .FunctionExpression | .FunctionDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor | .Constructor => return n,
+        _ => {}
+    }
+    tx.super_access.track(c, n)
+    visit_each_child(mut tx, mut c, .Fallback, n)
+}
+
+priv fn ForAwaitTransformer.is_in_async_generator(tx: ForAwaitTransformer) -> bool {
+    tx.function_flags & FunctionFlagsAsyncGenerator == FunctionFlagsAsyncGenerator
+}
+
+/// `was_in_loop` tells whether a loop contains `n`.
+priv fn ForAwaitTransformer.visit(mut tx: ForAwaitTransformer, mut c: EmitContext, n: Node, was_in_loop: bool) -> Node {
+    match c.a.kind(n) {
+        .SourceFile => {
+            let result = visit_each_child(mut tx, mut c, .Visit, n)
+            let helpers = c.read_emit_helpers()
+            c.e.add_emit_helper(result, helpers)
+            result
+        }
+        .AwaitExpression if tx.is_in_async_generator() => {
+            let expression = visit_node(mut tx, mut c, .Visit, c.a.expression(n))
+            c.new_yield_in_place_of(n, c.new_await_helper(expression))
+        }
+        .YieldExpression if tx.is_in_async_generator() => tx.visit_yield_expression(mut c, n),
+        .ReturnStatement if tx.is_in_async_generator() => {
+            let expression = tx.visit_or_void_zero(mut c, c.a.expression(n))
+            c.update(n, c.a.new_return_statement(tx.create_downlevel_await(mut c, expression)))
+        }
+        .LabeledStatement if tx.function_flags & FunctionFlagsAsync != 0 => {
+            let statement = c.a.statement(n)
+            while c.a.is_labeled_statement(statement) { statement = c.a.statement(statement) }
+            if c.a.is_for_of_statement(statement) && c.a.await_modifier(statement).some() {
+                tx.is_in_loop = true
+                return tx.transform_for_await_of_statement(mut c, statement, n, was_in_loop)
+            }
+            let visited = visit_node(mut tx, mut c, .Visit, statement)
+            c.restore_enclosing_label(visited, n)
+        }
+        .ForOfStatement if c.a.await_modifier(n).some() => tx.transform_for_await_of_statement(mut c, n, NIL, was_in_loop),
+        .Constructor | .MethodDeclaration | .GetAccessor | .SetAccessor | .FunctionDeclaration | .FunctionExpression | .ArrowFunction =>
+            tx.visit_function(mut c, n),
+        _ => visit_each_child(mut tx, mut c, .Visit, n),
+    }
+}
+
+priv fn EmitContext.new_yield_in_place_of(mut c: EmitContext, n: Node, expression: Node) -> Node {
+    let out = c.a.new_yield_expression(NIL, expression)
+    c.set_loc(out, c.loc(n))
+    c.set_original(out, n)
+    out
+}
+
+priv fn EmitContext.new_await_helper(mut c: EmitContext, expression: Node) -> Node { c.new_helper_call(.Await, [expression]) }
+
+priv fn ForAwaitTransformer.visit_or_void_zero(mut tx: ForAwaitTransformer, mut c: EmitContext, n: Node) -> Node {
+    if n.some() { visit_node(mut tx, mut c, .Visit, n) } else { c.new_void_zero_expression() }
+}
+
+priv fn ForAwaitTransformer.create_downlevel_await(tx: ForAwaitTransformer, mut c: EmitContext, expression: Node) -> Node {
+    if tx.function_flags & FunctionFlagsGenerator != 0 { return c.a.new_yield_expression(NIL, c.new_await_helper(expression)) }
+    c.a.new_await_expression(expression)
+}
+
+priv fn ForAwaitTransformer.visit_yield_expression(mut tx: ForAwaitTransformer, mut c: EmitContext, n: Node) -> Node {
+    if c.a.asterisk_token(n).nil() {
+        let value = tx.visit_or_void_zero(mut c, c.a.expression(n))
+        return c.new_yield_in_place_of(n, tx.create_downlevel_await(mut c, value))
+    }
+    // `yield* a` becomes `yield __await(yield* __asyncDelegator(__asyncValues(a)))`.
+    let expression = visit_node(mut tx, mut c, .Visit, c.a.expression(n))
+    let values = c.new_helper_call(.AsyncValues, [expression])
+    c.set_loc(values, c.loc(expression))
+    c.request_emit_helper(.Await)
+    let delegator = c.new_helper_call(.AsyncDelegator, [values])
+    c.set_loc(delegator, c.loc(expression))
+    let inner = c.update(n, c.a.new_yield_expression(c.a.asterisk_token(n), delegator))
+    c.new_yield_in_place_of(n, c.new_await_helper(inner))
+}
+
+// ---- for await
+
+/// The loop, in a `try` whose `finally` closes the iterator. `label` is the outermost label of the loop, or nil.
+priv fn ForAwaitTransformer.transform_for_await_of_statement(
+    mut tx: ForAwaitTransformer, mut c: EmitContext, n: Node, label: Node, was_in_loop: bool,
+) -> Node {
+    let location = c.loc(c.a.expression(n))
+    let expression = visit_node(mut tx, mut c, .Visit, c.a.expression(n))
+    let is_named = c.a.is_identifier(expression)
+    let iterator = if is_named { c.new_generated_name_for_node(expression) } else { c.new_temp_variable() }
+    let result = if is_named { c.new_generated_name_for_node(iterator) } else { c.new_temp_variable() }
+    let non_user_code = c.new_temp_variable()
+    let done = c.new_temp_variable()
+    c.add_variable_declaration(done)
+    let error_record = c.new_unique_name("e")
+    let catch_variable = c.new_generated_name_for_node(error_record)
+    let return_method = c.new_temp_variable()
+    let values = c.new_helper_call(.AsyncValues, [expression])
+    c.set_loc(values, location)
+    let call_next = c.new_method_call(iterator, c.new_identifier("next"), [])
+    let get_done = c.new_property_access(result, c.new_identifier("done"))
+    let get_value = c.new_property_access(result, c.new_identifier("value"))
+    let call_return = c.new_function_call_call(return_method, iterator, [])
+    c.add_variable_declaration(error_record)
+    c.add_variable_declaration(return_method)
+
+    // An outer loop comes here more than once, so the error is reset.
+    let initializer = if was_in_loop {
+        c.inline_expressions([c.new_assignment_expression(error_record, c.new_void_zero_expression()), values])
+    } else { values }
+    let iterator_declaration = c.a.new_variable_declaration(iterator, NIL, NIL, initializer)
+    c.set_loc(iterator_declaration, location)
+    let flag_declaration = c.a.new_variable_declaration(non_user_code, NIL, NIL, c.new_true_expression())
+    let result_declaration = c.a.new_variable_declaration(result, NIL, NIL, NIL)
+    let list = c.new_node_list([flag_declaration, iterator_declaration, result_declaration])
+    let variables = c.a.new_variable_declaration_list(list, NodeFlagsNone)
+    c.set_loc(variables, location)
+    let next = c.new_assignment_expression(result, tx.create_downlevel_await(mut c, call_next))
+    let is_done = c.new_assignment_expression(done, get_done)
+    let condition = c.inline_expressions([next, is_done, c.new_not(done)])
+    let incrementor = c.new_assignment_expression(non_user_code, c.new_true_expression())
+    let body = tx.convert_for_of_statement_head(mut c, n, get_value, non_user_code)
+    let loop_ = c.a.new_for_statement(variables, condition, incrementor, body)
+    c.set_loc(loop_, c.loc(n))
+    c.add_emit_flags(loop_, EFNoTokenTrailingSourceMaps)
+    c.set_original(loop_, n)
+
+    let try_block = c.a.new_block(c.new_node_list([c.restore_enclosing_label(loop_, label)]), true)
+    // `catch (e_1_1) { e_1 = { error: e_1_1 }; }`
+    let error = c.a.new_object_literal_expression(c.new_node_list([c.new_property("error", catch_variable)]), false)
+    let catch_block = c.new_statement_block(c.a.new_expression_statement(c.new_assignment_expression(error_record, error)))
+    c.add_emit_flags(catch_block, EFSingleLine)
+    let catch_clause = c.a.new_catch_clause(c.a.new_variable_declaration(catch_variable, NIL, NIL, NIL), catch_block)
+
+    // `try { if (!_d && !_a && (_b = c_1.return)) yield _b.call(c_1); } finally { if (e_1) throw e_1.error; }`
+    let is_open = c.new_logical_and_expression(c.new_not(non_user_code), c.new_not(done))
+    let get_return = c.new_property_access(iterator, c.new_identifier("return"))
+    let can_close = c.new_logical_and_expression(is_open, c.new_assignment_expression(return_method, get_return))
+    let close = c.a.new_if_statement(can_close, c.a.new_expression_statement(tx.create_downlevel_await(mut c, call_return)), NIL)
+    c.add_emit_flags(close, EFSingleLine)
+    let rethrow = c.a.new_throw_statement(c.new_property_access(error_record, c.new_identifier("error")))
+    let rethrow_if_any = c.a.new_if_statement(error_record, rethrow, NIL)
+    c.add_emit_flags(rethrow_if_any, EFSingleLine)
+    let rethrow_block = c.new_statement_block(rethrow_if_any)
+    c.add_emit_flags(rethrow_block, EFSingleLine)
+    let closing = c.a.new_try_statement(c.new_statement_block(close), NIL, rethrow_block)
+    let finally_block = c.a.new_block(c.new_node_list([closing]), true)
+    c.a.new_try_statement(try_block, catch_clause, finally_block)
+}
+
+priv fn EmitContext.new_not(mut c: EmitContext, n: Node) -> Node { c.a.new_prefix_unary_expression(.ExclamationToken, n) }
+
+priv fn EmitContext.new_statement_block(mut c: EmitContext, statement: Node) -> Node { c.a.new_block(c.new_node_list([statement]), false) }
+
+/// The body of the loop, after statements that take the value and tell that the loop's own code is over.
+priv fn ForAwaitTransformer.convert_for_of_statement_head(
+    mut tx: ForAwaitTransformer, mut c: EmitContext, n: Node, bound_value: Node, non_user_code: Node,
+) -> Node {
+    let location = c.loc(c.a.expression(n))
+    let value = c.new_temp_variable()
+    c.add_variable_declaration(value)
+    let take_value = c.a.new_expression_statement(c.new_assignment_expression(value, bound_value))
+    c.set_source_map_range(take_value, location)
+    let enter_user_code = c.a.new_expression_statement(c.new_assignment_expression(non_user_code, c.new_false_expression()))
+    c.set_source_map_range(enter_user_code, location)
+    let binding = c.create_for_of_binding_statement(c.a.initializer(n), value)
+    let statements: Vec<Node> = [take_value, enter_user_code, visit_node(mut tx, mut c, .Visit, binding)]
+    let statement = visit_embedded_statement(mut tx, mut c, .Visit, c.a.statement(n))
+    let is_block = c.a.is_block(statement)
+    if is_block { push_nodes(mut statements, c.a.nodes(c.a.statements(statement))) } else { statements.push(statement) }
+    let list = c.new_node_list(statements)
+    let block = c.a.new_block(list, true)
+    if is_block {
+        c.set_list_loc(list, c.list_loc(c.a.statements(statement)))
+        c.set_loc(block, c.loc(statement))
+    }
+    block
+}
+
+// ---- Functions
+
+priv fn ForAwaitTransformer.visit_function(mut tx: ForAwaitTransformer, mut c: EmitContext, n: Node) -> Node {
+    let saved_flags = tx.function_flags
+    tx.function_flags = c.a.get_function_flags(n)
+    let f = c.function_parts(n)
+    if c.a.kind(n) is .MethodDeclaration | .FunctionDeclaration | .FunctionExpression {
+        if tx.function_flags & FunctionFlagsGenerator != 0 { f.modifiers = c.extract_modifiers(f.modifiers, ~ModifierFlagsAsync) }
+        if tx.function_flags & FunctionFlagsAsync != 0 { f.asterisk_token = NIL }
+    }
+    if tx.is_in_async_generator() && !c.a.is_arrow_function(n) {
+        let is_simple = c.a.is_simple_parameter_list(f.parameters)
+        f.parameters = if is_simple { visit_parameters(mut tx, mut c, .Visit, f.parameters) } else { c.new_forwarding_parameters(n) }
+        f.body = tx.transform_async_generator_function_body(mut c, n, is_simple)
+    } else {
+        f.parameters = visit_parameters(mut tx, mut c, .Visit, f.parameters)
+        f.body = visit_function_body(mut tx, mut c, .Visit, f.body)
+    }
+    if c.a.kind(n) is .MethodDeclaration | .GetAccessor | .SetAccessor { f.name = visit_node(mut tx, mut c, .Visit, f.name) }
+    tx.function_flags = saved_flags
+    c.update_function(n, f)
+}
+
+/// `{ return __asyncGenerator(this, arguments, function* f_1() { ... }); }`
+priv fn ForAwaitTransformer.transform_async_generator_function_body(
+    mut tx: ForAwaitTransformer, mut c: EmitContext, n: Node, is_simple: bool,
+) -> Node {
+    let old_body = c.a.body(n)
+    let parameters = if is_simple { c.new_node_list([]) } else { visit_parameters(mut tx, mut c, .Visit, c.a.parameters(n)) }
+    let saved_super = std.mem.take(mut tx.super_access)
+    tx.super_access = c.new_super_access()
+    let statements = visit_nodes(mut tx, mut c, .Visit, c.a.statements(old_body))
+    let body = c.update(old_body, c.a.new_block(statements, c.a.multi_line(old_body)))
+    let merged = c.end_and_merge_variable_environment_list(c.a.statements(body))
+    body = c.update(body, c.a.new_block(merged, c.a.multi_line(body)))
+    let emits_super = tx.super_access.is_used()
+    if emits_super { body = visit_node(mut tx.super_access, mut c, .Visit, body) }
+
+    let name = if c.a.name(n).some() { c.new_generated_name_for_node(c.a.name(n)) } else { NIL }
+    let generator = c.a.new_function_expression(NIL_LIST, c.a.new_token(.AsteriskToken), name, NIL_LIST, parameters, NIL, NIL, body)
+    c.add_emit_flags(generator, EFAsyncFunctionBody | EFReuseTempVariableScope)
+    let this_arg = if tx.has_lexical_this { c.new_this_expression() } else { c.new_void_zero_expression() }
+    c.request_emit_helper(.Await)
+    let call = c.new_helper_call(.AsyncGenerator, [this_arg, c.new_identifier("arguments"), generator])
+    c.start_variable_environment()
+    if emits_super { tx.super_access.add_variable_statement(mut c) }
+    let list = c.end_and_merge_variable_environment_list(c.new_node_list([c.a.new_return_statement(call)]))
+    let block = c.update(old_body, c.a.new_block(list, c.a.multi_line(old_body)))
+    if emits_super { tx.super_access.add_index_helper(mut c, block) }
+    tx.super_access = move saved_super
+    block
+}
