@@ -273,6 +273,36 @@ Bounds, address and which store are the price of handles, and 41% of the gap. Re
 
 These are instructions, not time. A check that never fails is predicted well, so it costs less time than its share here.
 
+## Small programs: huge pages buy time with memory
+
+Pages of 2 MiB make loading faster, but in a small program each thread and each table leaves most of its last page unused. **tsb uses them
+from 0.5 MiB of text on, lib files included. Waiting for 8 MiB would bring all small projects below the memory of `tsc`, but costs 11 to 23%
+of their time, where tsrs is ahead already.**
+
+Measured on 23 December 2026 on 4 logical CPUs. Each value is the median of 40 interleaved runs. The change in time is the median of the
+paired differences.
+
+| | from the start | after 8 MiB | time | peak of `tsc` |
+|---|---:|---:|---:|---:|
+| modules | 106 ms, 75 MiB | 113 ms, 53 MiB | +11% | 65 MiB |
+| types-node | 68 ms, 75 MiB | 80 ms, 54 MiB | +23% | 83 MiB |
+| types-react | 112 ms, 94 MiB | 132 ms, 71 MiB | +15% | 104 MiB |
+| openapi-types | 173 ms, 118 MiB | 211 ms, 92 MiB | +22% | 109 MiB |
+
+Peaks grow with the number of threads. With a preloaded library that reports 16 CPUs, the four took 103, 111, 127 and 159 MiB from the
+start, and 57, 65, 79 and 104 MiB after 8 MiB. No times were taken that way.
+
+The variant is the branch `wip/small-programs`, measured on an older `main` and without the settings for malloc that it makes after loading.
+It counts only the program's own files, and gives huge pages from the start to programs whose config names 32 files or more, so that zod and
+larger ones lose nothing. Its shared store also starts small, which saves 1 to 4 MiB.
+
+What tsb does now, against huge pages from the start, in 40 runs of one binary: "hello" 17.6 to 14.4 ms and 45 to 21 MiB, "errors" 18.7 to
+17.1 ms and 50 to 24 MiB. types-node takes 4% longer and 74 to 67 MiB, because it reads its lib files before it gets such pages. The other
+small projects save 5 to 9 MiB, and their time changes by less than 2%.
+
+Asking the system for 4 to 256 small pages at once saves only about a quarter of what a first touch costs. A page of 2 MiB saves about 60%.
+So only touching less memory would help both: types-node takes 10,500 page faults with small pages, and tsrs 4,700.
+
 ## BOLT doesn't pay for tsb
 
 tsrs runs its Linux binaries through BOLT, which moves the code that runs often together after linking. By its notes that saves 1 to 4%

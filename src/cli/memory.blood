@@ -3,10 +3,11 @@
 // program three times slower than it had to be.
 namespace ts.cli
 
-extern service Malloc {
+shareable extern service Malloc {
     fn mallopt(parameter: i32, value: i32) -> i32 = "mallopt"
     fn unsetenv(name: std.ffi.CStr) -> i32 = "unsetenv"
     fn exit_now(status: i32) = "_exit"
+    fn prctl(option: i32, a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl"
 }
 
 /// Hears when the one program of this process is loaded, and when it isn't needed any more.
@@ -33,6 +34,51 @@ pub layer Memory.Untouched: Memory {
     fn loading_is_over() {}
     fn work_is_over(p: ts.LoadedProgram, c: Compiled, out: std.bytes.Bytes) {}
 }
+
+/// The files, with huge pages from the time on when the program turns out not to be tiny. They save time where much memory is used. In a
+/// tiny program each thread and each table touches a page of 2 MiB and uses little of it: "hello" takes 45 MiB and 18 ms with them, and
+/// 21 MiB and 14 ms without. Without `is_wanted` nothing changes.
+layer HugePagesUnlessTiny(is_wanted: bool): ts.vfs.Fs needs { ts.vfs.Fs, Malloc } {
+    let read: std.sync.Atomic<u64> = hold_back_huge_pages(is_wanted);
+
+    fn read_file(path: str) -> Option<str> {
+        let text = ts.vfs.Fs.read_file(path)
+        if text is .Some(t) { note_text(read, t.len()) }
+        text
+    }
+    ..
+}
+
+/// The tools of content mappers, which would run without huge pages for good if they started before we allow them: a new process takes
+/// over that setting.
+layer HugePagesForMappers(is_wanted: bool): ts.contentmapper.Tools needs { ts.contentmapper.Tools, Malloc } {
+    fn request(mapper: ts.contentmapper.Mapper, method: str, params: str) -> std.Result<str, ts.contentmapper.ToolFailure> {
+        if is_wanted { allow_huge_pages() }
+        ts.contentmapper.Tools.request(mapper, method, params)
+    }
+    ..
+}
+
+/// How much text a tiny program has at most, lib files included. Without the DOM those have up to 460 KiB, and they are read first, so
+/// nearly every program gets huge pages early. Waiting for 8 MiB saves 20 MiB more, but makes programs like @types/node 15 to 23% slower
+/// (research/tsrs-gap.md).
+priv const TINY_TEXT: u64 = 0x8_0000
+
+priv const PR_SET_THP_DISABLE: i32 = 41
+priv const PR_GET_THP_DISABLE: i32 = 42
+
+/// Answers a count of the text that was read. When it reaches `TINY_TEXT`, `note_text` allows huge pages again.
+priv fn hold_back_huge_pages(is_wanted: bool) -> std.sync.Atomic<u64> needs { Malloc } {
+    if is_wanted { let _ = Malloc.prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) }
+    std.sync.Atomic.new(if is_wanted { 0 } else { TINY_TEXT })
+}
+
+priv fn note_text(read: std.sync.Atomic<u64>, bytes: u64) needs { Malloc } {
+    let before = read.fetch_add(bytes, .Relaxed)
+    if before < TINY_TEXT && before + bytes >= TINY_TEXT { allow_huge_pages() }
+}
+
+priv fn allow_huge_pages() needs { Malloc } { let _ = Malloc.prctl(PR_SET_THP_DISABLE, 0, 0, 0, 0) }
 
 priv const M_TRIM_THRESHOLD: i32 = -1
 priv const M_TOP_PAD: i32 = -2
@@ -75,12 +121,13 @@ priv const TUNABLES: str = "GLIBC_TUNABLES"
 priv const HUGE_PAGES: str = "glibc.malloc.hugetlb=1"
 
 /// Starts this program again with malloc asking for pages of 2 MiB, which glibc does only when the environment says so from the start.
-/// Returns when there is nothing to gain: another system, a kernel that gives such pages to every program or to none, or a user who
-/// set tunables. Answers whether malloc asks for huge pages in this process, which is so only after the restart.
+/// Returns when there is nothing to gain: another system, a kernel that gives such pages to every program or to none, a parent that
+/// switched them off for us, or a user who set tunables. Answers whether malloc asks for huge pages in this process, which is so only
+/// after the restart.
 fn restart_with_huge_pages() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.os.Libc, Malloc } {
     let mode = std.sys.Fs.read_text("/sys/kernel/mm/transparent_hugepage/enabled") catch { _ => "" }
     // glibc looks at the same word, and ignores the tunable without it.
-    let waits_to_be_asked = mode.contains("[madvise]")
+    let waits_to_be_asked = mode.contains("[madvise]") && Malloc.prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) == 0
     if std.sys.Env.var(TUNABLES) == .Some(HUGE_PAGES) {
         // By now glibc has read it. Content mappers are other programs and shouldn't inherit it.
         let _ = Malloc.unsetenv(c"GLIBC_TUNABLES")
