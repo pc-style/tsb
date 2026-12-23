@@ -38,6 +38,8 @@ The reference is `~/ref/ts/tsc/internal`. Keep its function names, order and str
 
 - Copy handles into locals before calling anything that takes `mut c`; never hold a borrow of a `Vec` element across it.
 - Write through the index each time: `c.value_links[l].resolved_type = t`.
+- A function can't call itself from a closure that changes a captured variable. `blood check` and `lower.sh` accept it, but
+  the build refuses it as `bad_callback`. Walk children with a cursor instead.
 - A checker holds a view of the program, so Blood refuses a closure that captures a local when it's passed beside `mut c`
   (`view_escapes`, `live_view`). Prefer an index loop: `for i in 0..c.type_count(l) { let t = c.type_at(l, i) ... }`. Where the
   reference passes callbacks around, give the function a context parameter instead of a capture:
