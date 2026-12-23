@@ -1,0 +1,486 @@
+// The node builder's state and entry points: types, signatures and symbols back into syntax. From checker/nodebuilder.go,
+// nodebuilderscopes.go and symboltracker.go.
+//
+// `NodeBuilder` holds the stack of contexts and `NodeBuilderImpl` the current one, as in the reference. Both hold no view,
+// so they're passed beside the checker: `b.type_to_type_node(mut c, t)`. The nodes go to the checker's overlay `c.a`, and
+// the notes about them to `c.e`.
+//
+// Left out: hover verbosity (`maxExpansionDepth`, `typeStack`) and `idToSymbol`, which only the language service reads.
+namespace ts
+
+/// Who hears about the symbols a build names and the types it can't express: nobody, or the declaration emitter.
+@derive(Copy, Eq, Default)
+pub enum SymbolTracker {
+    @std.Default(default) None
+    Declarations
+}
+
+/// What a build reports to its tracker: one variant per `Report*` method of the reference's `SymbolTracker`.
+@derive(Copy)
+pub enum TrackerReport {
+    InaccessibleThis
+    InaccessibleUniqueSymbol
+    CyclicStructure
+    Truncation
+    PrivateInBaseOfClassExpression(Atom)
+    NonSerializableProperty(Atom)
+    LikelyUnsafeImportRequired { specifier: Atom, symbol_name: Atom }
+    NonlocalAugmentation { containing_file: Node, parent_symbol: Symbol, augmenting_symbol: Symbol }
+    InferenceFallback(Node)
+}
+
+fn SymbolTracker.track_symbol(t: SymbolTracker, mut c: Checker, x: TrackedSymbolArgs) -> bool {
+    match t {
+        .None => false,
+        .Declarations => c.declarations_track_symbol(x),
+    }
+}
+fn SymbolTracker.report(t: SymbolTracker, mut c: Checker, r: TrackerReport) {
+    if t == .Declarations { c.declarations_report(r) }
+}
+// The declaration transform's tracker (transformers/declarations/tracker.go).
+fn Checker.declarations_track_symbol(mut c: Checker, x: TrackedSymbolArgs) -> bool { todo("declarations.SymbolTrackerImpl.TrackSymbol") }
+fn Checker.declarations_report(mut c: Checker, r: TrackerReport) { todo("declarations.SymbolTrackerImpl.Report") }
+
+@derive(Copy, Eq)
+pub struct CompositeSymbolIdentity { pub is_constructor_node: bool, pub symbol: Symbol, pub node: Node }
+
+@derive(Copy)
+pub struct TrackedSymbolArgs { pub symbol: Symbol, pub enclosing_declaration: Node, pub meaning: u32 }
+
+pub struct SerializedTypeEntry {
+    pub node: Node
+    pub truncating: bool
+    pub added_length: u32
+    pub tracked_symbols: Vec<TrackedSymbolArgs>
+}
+
+@derive(Copy)
+pub struct ModuleSpecifierResult { pub specifier: Atom, pub import_attributes_type: Type }
+
+/// While existing syntax is copied, symbols and errors are held back until the copy is known to be good (nodecopy.go).
+pub struct RecoveryBoundary {
+    pub had_error: bool = false
+    pub deferred_reports: Vec<TrackerReport> = []
+    pub tracked_symbols: Vec<TrackedSymbolArgs> = []
+    old_tracked_symbols: Vec<TrackedSymbolArgs>
+    old_encountered_error: bool
+    old_approximate_length: u32
+}
+
+pub struct NodeBuilderContext {
+    pub tracker: SymbolTracker = .None
+    /// The innermost one hears what the tracker would.
+    pub boundaries: Vec<RecoveryBoundary> = []
+    pub approximate_length: u32 = 0
+    pub encountered_error: bool = false
+    pub truncating: bool = false
+    pub reported_diagnostic: bool = false
+    pub suppress_report_inference_fallback: bool = false
+    pub flags: u32 = 0
+    pub internal_flags: u32 = 0
+    pub enclosing_declaration: Node = NIL
+    pub enclosing_file: Node = NIL
+    pub infer_type_parameters: List<Type> = List { i: 0 }
+    pub visited_types: Vec<Type> = []
+    pub symbol_depth: Vec<(CompositeSymbolIdentity, u32)> = []
+    pub tracked_symbols: Vec<TrackedSymbolArgs> = []
+    pub mapper: TypeMapper = NIL_MAPPER
+    pub reverse_mapped_stack: Vec<Symbol> = []
+    pub enclosing_symbol_types: Vec<(Symbol, Type)> = []
+
+    // Per signature scope. A scope remembers the lengths and cuts back to them; the last entry of a name counts.
+    pub type_parameter_names: Vec<(Type, Node)> = []
+    pub type_parameter_names_by_text: Vec<Atom> = []
+    pub type_parameter_names_by_text_next_name_count: Vec<(Atom, u32)> = []
+    pub type_parameter_symbol_list: Vec<Symbol> = []
+}
+
+pub struct NodeBuilderImpl {
+    pub ctx: NodeBuilderContext = NodeBuilderContext {}
+    /// Types serialized at a location. Key: enclosing declaration, type, flags, internal flags, infer type parameters.
+    serialized_types: PagedMap = PagedMap {}
+    serialized_entries: Vec<SerializedTypeEntry> = []
+    /// Blocks that stand in for a scope with injected names; the value is a `FAKE_SCOPE_*`.
+    fake_scopes: PagedMap = PagedMap {}
+    /// Key: symbol, file, resolution mode.
+    specifier_cache: PagedMap = PagedMap {}
+    specifier_results: Vec<ModuleSpecifierResult> = []
+}
+
+const FAKE_SCOPE_PARAMS: u32 = 1
+const FAKE_SCOPE_TYPE_PARAMS: u32 = 2
+
+pub struct NodeBuilder {
+    pub impl_: NodeBuilderImpl = NodeBuilderImpl {}
+    ctx_stack: Vec<NodeBuilderContext> = []
+}
+
+pub const DEFAULT_MAXIMUM_TRUNCATION_LENGTH: u32 = 160
+pub const NO_TRUNCATION_MAXIMUM_TRUNCATION_LENGTH: u32 = 1_000_000
+
+// ---- Entry points
+
+/// The builder that `type_to_string` and its relatives use; `release_node_builder` gives it back. A display that starts
+/// while another one runs gets a builder of its own.
+pub fn Checker.get_node_builder(mut c: Checker) -> NodeBuilder {
+    c.node_builders_in_use += 1
+    c.node_builders.pop() ?? NodeBuilder {}
+}
+pub fn Checker.release_node_builder(mut c: Checker, move nb: NodeBuilder) {
+    c.node_builders_in_use -= 1
+    // Nested displays end during the outermost one, so only the outermost one clears.
+    if c.node_builders_in_use == 0 { c.e.clear_display_type_arguments() }
+    c.node_builders.push(move nb)
+}
+
+fn NodeBuilder.enter_context(
+    mut nb: NodeBuilder, mut c: Checker, enclosing_declaration: Node, flags: u32, internal_flags: u32, tracker: SymbolTracker,
+) {
+    let enclosing_file = c.a.get_source_file_of_node(enclosing_declaration)
+    let ctx = NodeBuilderContext { tracker, flags, internal_flags, enclosing_declaration, enclosing_file }
+    nb.ctx_stack.push(std.mem.replace(mut nb.impl_.ctx, move ctx))
+}
+
+/// Leaves the context and says whether what it built can be used.
+fn NodeBuilder.leave_context(mut nb: NodeBuilder, mut c: Checker) -> bool {
+    if nb.impl_.ctx.truncating && nb.impl_.ctx.flags & NodeBuilderFlagsNoTruncation != 0 { nb.impl_.report(mut c, .Truncation) }
+    let ok = !nb.impl_.ctx.encountered_error
+    nb.impl_.ctx = nb.ctx_stack.pop() ?? NodeBuilderContext {}
+    ok
+}
+fn NodeBuilder.exit_context(mut nb: NodeBuilder, mut c: Checker, result: Node) -> Node {
+    if nb.leave_context(mut c) { result } else { NIL }
+}
+fn NodeBuilder.exit_context_slice(mut nb: NodeBuilder, mut c: Checker, result: List<Node>) -> List<Node> {
+    if nb.leave_context(mut c) { result } else { c.list([]) }
+}
+
+pub fn NodeBuilder.index_info_to_index_signature_declaration(
+    mut nb: NodeBuilder, mut c: Checker, info: IndexInfo, enclosing_declaration: Node, flags: u32, internal_flags: u32, tracker: SymbolTracker,
+) -> Node {
+    nb.enter_context(mut c, enclosing_declaration, flags, internal_flags, tracker)
+    let r = nb.impl_.index_info_to_index_signature_declaration_helper(mut c, info, NIL)
+    nb.exit_context(mut c, r)
+}
+
+pub fn NodeBuilder.serialize_return_type_for_signature(
+    mut nb: NodeBuilder, mut c: Checker, signature_declaration: Node, enclosing_declaration: Node, flags: u32, internal_flags: u32,
+    tracker: SymbolTracker,
+) -> Node {
+    nb.enter_context(mut c, enclosing_declaration, flags, internal_flags, tracker)
+    let signature = c.get_signature_from_declaration(signature_declaration)
+    let (_, scope) = nb.impl_.enter_signature_scope(mut c, signature)
+    let r = nb.impl_.serialize_return_type_for_signature(mut c, signature, true)
+    nb.impl_.leave_scope(mut c, move scope)
+    nb.exit_context(mut c, r)
+}
+
+pub fn NodeBuilder.serialize_type_parameters_for_signature(
+    mut nb: NodeBuilder, mut c: Checker, signature_declaration: Node, enclosing_declaration: Node, flags: u32, internal_flags: u32,
+    tracker: SymbolTracker,
+) -> List<Node> {
+    nb.enter_context(mut c, enclosing_declaration, flags, internal_flags, tracker)
+    let symbol = c.get_symbol_of_declaration(signature_declaration)
+    let r = nb.symbol_to_type_parameter_declarations(mut c, symbol, enclosing_declaration, flags, internal_flags, tracker)
+    nb.exit_context_slice(mut c, r)
+}
+
+pub fn NodeBuilder.serialize_type_for_declaration(
+    mut nb: NodeBuilder, mut c: Checker, declaration: Node, symbol: Symbol, enclosing_declaration: Node, flags: u32, internal_flags: u32,
+    tracker: SymbolTracker,
+) -> Node {
+    nb.enter_context(mut c, enclosing_declaration, flags, internal_flags, tracker)
+    let r = nb.impl_.serialize_type_for_declaration(mut c, declaration, NIL_TYPE, symbol, true)
+    nb.exit_context(mut c, r)
+}
+
+pub fn NodeBuilder.serialize_type_for_expression(
+    mut nb: NodeBuilder, mut c: Checker, expr: Node, enclosing_declaration: Node, flags: u32, internal_flags: u32, tracker: SymbolTracker,
+) -> Node {
+    nb.enter_context(mut c, enclosing_declaration, flags, internal_flags, tracker)
+    let r = nb.impl_.serialize_type_for_expression(mut c, expr)
+    nb.exit_context(mut c, r)
+}
+
+pub fn NodeBuilder.signature_to_signature_declaration(
+    mut nb: NodeBuilder, mut c: Checker, signature: Signature, kind: Kind, enclosing_declaration: Node, flags: u32, internal_flags: u32,
+    tracker: SymbolTracker,
+) -> Node {
+    nb.enter_context(mut c, enclosing_declaration, flags, internal_flags, tracker)
+    let r = nb.impl_.signature_to_signature_declaration_helper(mut c, signature, kind, SignatureToSignatureDeclarationOptions {})
+    nb.exit_context(mut c, r)
+}
+
+pub fn NodeBuilder.symbol_to_entity_name(
+    mut nb: NodeBuilder, mut c: Checker, symbol: Symbol, meaning: u32, enclosing_declaration: Node, flags: u32, internal_flags: u32,
+    tracker: SymbolTracker,
+) -> Node {
+    nb.enter_context(mut c, enclosing_declaration, flags, internal_flags, tracker)
+    let r = nb.impl_.symbol_to_name(mut c, symbol, meaning, false)
+    nb.exit_context(mut c, r)
+}
+
+pub fn NodeBuilder.symbol_to_expression(
+    mut nb: NodeBuilder, mut c: Checker, symbol: Symbol, meaning: u32, enclosing_declaration: Node, flags: u32, internal_flags: u32,
+    tracker: SymbolTracker,
+) -> Node {
+    nb.enter_context(mut c, enclosing_declaration, flags, internal_flags, tracker)
+    let r = nb.impl_.symbol_to_expression(mut c, symbol, meaning)
+    nb.exit_context(mut c, r)
+}
+
+pub fn NodeBuilder.symbol_to_node(
+    mut nb: NodeBuilder, mut c: Checker, symbol: Symbol, meaning: u32, enclosing_declaration: Node, flags: u32, internal_flags: u32,
+    tracker: SymbolTracker,
+) -> Node {
+    nb.enter_context(mut c, enclosing_declaration, flags, internal_flags, tracker)
+    let r = nb.impl_.symbol_to_node(mut c, symbol, meaning)
+    nb.exit_context(mut c, r)
+}
+
+pub fn NodeBuilder.symbol_to_parameter_declaration(
+    mut nb: NodeBuilder, mut c: Checker, symbol: Symbol, enclosing_declaration: Node, flags: u32, internal_flags: u32, tracker: SymbolTracker,
+) -> Node {
+    nb.enter_context(mut c, enclosing_declaration, flags, internal_flags, tracker)
+    let r = nb.impl_.symbol_to_parameter_declaration(mut c, symbol, false)
+    nb.exit_context(mut c, r)
+}
+
+pub fn NodeBuilder.symbol_to_type_parameter_declarations(
+    mut nb: NodeBuilder, mut c: Checker, symbol: Symbol, enclosing_declaration: Node, flags: u32, internal_flags: u32, tracker: SymbolTracker,
+) -> List<Node> {
+    nb.enter_context(mut c, enclosing_declaration, flags, internal_flags, tracker)
+    let r = nb.impl_.type_parameters_to_type_parameter_declarations(mut c, symbol)
+    nb.exit_context_slice(mut c, r)
+}
+
+pub fn NodeBuilder.type_parameter_to_declaration(
+    mut nb: NodeBuilder, mut c: Checker, parameter: Type, enclosing_declaration: Node, flags: u32, internal_flags: u32, tracker: SymbolTracker,
+) -> Node {
+    nb.enter_context(mut c, enclosing_declaration, flags, internal_flags, tracker)
+    let r = nb.impl_.type_parameter_to_declaration(mut c, parameter)
+    nb.exit_context(mut c, r)
+}
+
+pub fn NodeBuilder.type_predicate_to_type_predicate_node(
+    mut nb: NodeBuilder, mut c: Checker, predicate: TypePredicate, enclosing_declaration: Node, flags: u32, internal_flags: u32,
+    tracker: SymbolTracker,
+) -> Node {
+    nb.enter_context(mut c, enclosing_declaration, flags, internal_flags, tracker)
+    let r = nb.impl_.type_predicate_to_type_predicate_node(mut c, predicate)
+    nb.exit_context(mut c, r)
+}
+
+pub fn NodeBuilder.type_to_type_node(
+    mut nb: NodeBuilder, mut c: Checker, t: Type, enclosing_declaration: Node, flags: u32, internal_flags: u32, tracker: SymbolTracker,
+) -> Node {
+    nb.enter_context(mut c, enclosing_declaration, flags, internal_flags, tracker)
+    let r = nb.impl_.type_to_type_node(mut c, t)
+    nb.exit_context(mut c, r)
+}
+
+pub fn NodeBuilder.try_js_type_node_to_type_node(
+    mut nb: NodeBuilder, mut c: Checker, node: Node, enclosing_declaration: Node, flags: u32, internal_flags: u32, tracker: SymbolTracker,
+) -> Node {
+    nb.enter_context(mut c, enclosing_declaration, flags, internal_flags, tracker)
+    let r = nb.impl_.reuse_node(mut c, node)
+    nb.exit_context(mut c, r)
+}
+
+// ---- Tracking (symboltracker.go)
+
+pub fn NodeBuilderImpl.track_symbol(mut b: NodeBuilderImpl, mut c: Checker, symbol: Symbol, enclosing_declaration: Node, meaning: u32) -> bool {
+    let x = TrackedSymbolArgs { symbol, enclosing_declaration, meaning }
+    let n = b.ctx.boundaries.len()
+    if n > 0 {
+        b.ctx.boundaries[n - 1].tracked_symbols.push(x)
+    } else if b.ctx.tracker.track_symbol(mut c, x) {
+        b.ctx.reported_diagnostic = true
+        return true
+    }
+    // Skip recording type parameters as they dont contribute to late painted statements
+    if c.a.sym_flags(symbol) & SymbolFlagsTypeParameter == 0 { b.ctx.tracked_symbols.push(x) }
+    false
+}
+
+pub fn NodeBuilderImpl.report(mut b: NodeBuilderImpl, mut c: Checker, r: TrackerReport) {
+    if !(r is .InferenceFallback(_)) { b.ctx.reported_diagnostic = true }
+    let n = b.ctx.boundaries.len()
+    // These three pass through every boundary.
+    if n > 0 && !(r is .InferenceFallback(_) | .Truncation) && !(r is .NonlocalAugmentation { .. }) {
+        b.ctx.boundaries[n - 1].had_error = true
+        b.ctx.boundaries[n - 1].deferred_reports.push(r)
+        return
+    }
+    b.ctx.tracker.report(mut c, r)
+}
+
+// ---- Scopes (nodebuilderscopes.go)
+
+/// What `enter_new_scope` changed, for `leave_scope` to undo.
+pub struct NodeBuilderScope {
+    names: u64
+    names_by_text: u64
+    next_name_counts: u64
+    symbol_list: u64
+    enclosing_declaration: Node
+    mapper: TypeMapper
+    params: FakeScopeUndo = FakeScopeUndo {}
+    type_params: FakeScopeUndo = FakeScopeUndo {}
+}
+
+/// The names added to a fake scope that was there before.
+struct FakeScopeUndo {
+    locals: SymbolTable = NIL_TABLE
+    new_locals: Vec<Atom> = []
+    old_locals: Vec<(Atom, Symbol)> = []
+}
+
+/// `t` as the type of `symbol` until `leave_symbol_type`.
+pub fn NodeBuilderImpl.add_symbol_type_to_context(mut b: NodeBuilderImpl, symbol: Symbol, t: Type) { b.ctx.enclosing_symbol_types.push((symbol, t)) }
+pub fn NodeBuilderImpl.leave_symbol_type(mut b: NodeBuilderImpl) {
+    b.ctx.enclosing_symbol_types.truncate(b.ctx.enclosing_symbol_types.len() - 1)
+}
+pub fn NodeBuilderImpl.enclosing_symbol_type(b: NodeBuilderImpl, symbol: Symbol) -> Type {
+    let i = b.ctx.enclosing_symbol_types.len()
+    while i > 0 {
+        i -= 1
+        if b.ctx.enclosing_symbol_types[i].0 == symbol { return b.ctx.enclosing_symbol_types[i].1 }
+    }
+    NIL_TYPE
+}
+
+pub fn NodeBuilderImpl.enter_signature_scope(mut b: NodeBuilderImpl, mut c: Checker, signature: Signature) -> (List<Symbol>, NodeBuilderScope) {
+    let expanded_params = c.get_expanded_parameters(signature, true)[0]
+    let declaration = c.signature_declaration(signature)
+    let type_parameters = c.signature_type_parameters(signature)
+    let parameters = c.signature_parameters(signature)
+    let mapper = c.signature_mapper(signature)
+    let scope = b.enter_new_scope(mut c, declaration, expanded_params, type_parameters, parameters, mapper)
+    (expanded_params, move scope)
+}
+
+/// Makes type parameters created within the scope not consume the name outside it, and makes the parameters visible to
+/// name lookups: `typeof globalThis.paramName` must not become `typeof paramName`. The declaration itself can't serve as
+/// the enclosing one, because it may be in another file, so a fake scope with the names goes into the chain.
+pub fn NodeBuilderImpl.enter_new_scope(
+    mut b: NodeBuilderImpl, mut c: Checker, declaration: Node, expanded_params: List<Symbol>, type_parameters: List<Type>,
+    original_parameters: List<Symbol>, mapper: TypeMapper,
+) -> NodeBuilderScope {
+    let scope = NodeBuilderScope {
+        names: b.ctx.type_parameter_names.len(),
+        names_by_text: b.ctx.type_parameter_names_by_text.len(),
+        next_name_counts: b.ctx.type_parameter_names_by_text_next_name_count.len(),
+        symbol_list: b.ctx.type_parameter_symbol_list.len(),
+        enclosing_declaration: b.ctx.enclosing_declaration,
+        mapper: b.ctx.mapper,
+    }
+    if mapper.some() { b.ctx.mapper = mapper }
+    if b.ctx.enclosing_declaration.nil() || declaration.nil() { return move scope }
+    if c.len(expanded_params) != 0 {
+        let names: Vec<(Atom, Symbol)> = []
+        let has_originals = c.len(original_parameters) != 0
+        for i in 0..c.len(expanded_params) {
+            let param = c.at(expanded_params, i)
+            let original_param = if i < c.len(original_parameters) { c.at(original_parameters, i) } else { NIL_SYMBOL }
+            if has_originals && original_param != param {
+                // Can't reference the expanded parameter name, just the original, unless we've expanded the param list for some reason
+                if original_param.some() { names.push((c.a.sym_name(original_param), original_param)) }
+                continue
+            }
+            let declarations = c.a.sym_declarations(param)
+            let bound = false
+            for j in 0..c.a.len(declarations) {
+                let d = c.a.at(declarations, j)
+                if c.a.kind(d) is .Parameter && c.a.name(d).some() && c.a.is_binding_pattern(c.a.name(d)) {
+                    let pattern = c.a.name(d)
+                    c.add_binding_pattern_names(pattern, mut names)
+                    bound = true
+                    break
+                }
+            }
+            if !bound { names.push((c.a.sym_name(param), param)) }
+        }
+        scope.params = b.push_fake_scope(mut c, FAKE_SCOPE_PARAMS, names)
+    }
+    if b.ctx.flags & NodeBuilderFlagsGenerateNamesForShadowedTypeParams != 0 && c.len(type_parameters) != 0 {
+        let names: Vec<(Atom, Symbol)> = []
+        for i in 0..c.len(type_parameters) {
+            let p = c.at(type_parameters, i)
+            if p.nil() { continue }
+            let name = b.type_parameter_to_name(mut c, p)
+            names.push((c.a.text(name), c.type_symbol(p)))
+        }
+        if names.len() != 0 { scope.type_params = b.push_fake_scope(mut c, FAKE_SCOPE_TYPE_PARAMS, names) }
+    }
+    move scope
+}
+
+fn Checker.add_binding_pattern_names(mut c: Checker, pattern: Node, mut names: Vec<(Atom, Symbol)>) {
+    let elements = c.a.elements(pattern)
+    for i in 0..c.a.len(elements) {
+        let e = c.a.at(elements, i)
+        if c.a.kind(e) is .OmittedExpression { continue }
+        assert c.a.kind(e) is .BindingElement
+        let name = c.a.name(e)
+        if name.some() && c.a.is_binding_pattern(name) {
+            c.add_binding_pattern_names(name, mut names)
+            continue
+        }
+        // omitted expressions are now parsed as nameless binding patterns and also have no symbol
+        let symbol = c.get_symbol_of_declaration(e)
+        if symbol.some() { names.push((c.a.sym_name(symbol), symbol)) }
+    }
+}
+
+/// Reuses the fake scope of this kind if one is among the two nearest declarations: on an excessively deep type, a chain
+/// of scopes would make every name lookup slow.
+fn NodeBuilderImpl.push_fake_scope(mut b: NodeBuilderImpl, mut c: Checker, kind: u32, names: [(Atom, Symbol)]) -> FakeScopeUndo {
+    let enclosing = b.ctx.enclosing_declaration
+    let existing = NIL
+    if b.fake_scopes.get(enclosing.i) == kind {
+        existing = enclosing
+    } else if c.a.parent(enclosing).some() && b.fake_scopes.get(c.a.parent(enclosing).i) == kind {
+        existing = c.a.parent(enclosing)
+    }
+    let locals = if existing.some() { c.a.locals(existing) } else { NIL_TABLE }
+    if locals.nil() { locals = c.a.new_table() }
+    let undo = FakeScopeUndo { locals }
+    for x in names {
+        let (name, symbol) = x
+        if existing.some() {
+            let old = c.a.get(locals, name)
+            if old.nil() { undo.new_locals.push(name) } else { undo.old_locals.push((name, old)) }
+        }
+        c.a.set(locals, name, symbol)
+    }
+    if existing.nil() {
+        // Use a Block for this; the type of the node doesn't matter so long as it has locals
+        let no_statements = c.new_nodes([])
+        let fake_scope = c.a.new_block(no_statements, false)
+        b.fake_scopes.set(fake_scope.i, kind)
+        c.a.set_locals(fake_scope, locals)
+        c.a.set_parent(fake_scope, enclosing)
+        b.ctx.enclosing_declaration = fake_scope
+    }
+    move undo
+}
+
+pub fn NodeBuilderImpl.leave_scope(mut b: NodeBuilderImpl, mut c: Checker, move scope: NodeBuilderScope) {
+    c.undo_fake_scope(scope.params)
+    c.undo_fake_scope(scope.type_params)
+    b.ctx.type_parameter_names.truncate(scope.names)
+    b.ctx.type_parameter_names_by_text.truncate(scope.names_by_text)
+    b.ctx.type_parameter_names_by_text_next_name_count.truncate(scope.next_name_counts)
+    b.ctx.type_parameter_symbol_list.truncate(scope.symbol_list)
+    b.ctx.enclosing_declaration = scope.enclosing_declaration
+    b.ctx.mapper = scope.mapper
+}
+fn Checker.undo_fake_scope(mut c: Checker, undo: FakeScopeUndo) {
+    for name in undo.new_locals { c.a.table_remove(undo.locals, name) }
+    for x in undo.old_locals { c.a.set(undo.locals, x.0, x.1) }
+}
+
+/// A list of synthesized nodes.
+pub fn Checker.new_nodes(mut c: Checker, nodes: [Node]) -> NodeList { c.a.new_list(nodes, NO_POS, NO_POS) }

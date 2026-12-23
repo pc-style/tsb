@@ -1,0 +1,741 @@
+// Symbols as names, type nodes and expressions, and the type parameters that go with them. From checker/nodebuilderimpl.go.
+namespace ts
+
+pub fn NodeBuilderImpl.symbol_to_node(mut b: NodeBuilderImpl, mut c: Checker, symbol: Symbol, meaning: u32) -> Node {
+    if b.ctx.internal_flags & NodeBuilderInternalFlagsWriteComputedProps != 0 {
+        let declaration = c.a.sym_value_declaration(symbol)
+        if declaration.some() {
+            let name = c.a.get_name_of_declaration(declaration)
+            if name.some() && c.a.is_computed_property_name(name) { return name }
+        }
+        let name_type = c.name_type_of(symbol)
+        if name_type.some() && c.type_flags(name_type) & (TypeFlagsEnumLiteral | TypeFlagsUniqueESSymbol) != 0 {
+            let name_symbol = c.type_symbol(name_type)
+            let old_enclosing = b.ctx.enclosing_declaration
+            b.ctx.enclosing_declaration = c.a.sym_value_declaration(name_symbol)
+            let expression = b.symbol_to_expression_worker(mut c, name_symbol, meaning)
+            b.ctx.enclosing_declaration = old_enclosing
+            return c.a.new_computed_property_name(expression)
+        }
+    }
+    b.symbol_to_expression(mut c, symbol, meaning)
+}
+
+/// `valueSymbolLinks.Get(symbol).getNameType()`; nil without links.
+fn Checker.name_type_of(c: Checker, symbol: Symbol) -> Type { c.value_symbol_links.rows[c.value_symbol_links.peek(symbol.i)].name_type }
+
+pub fn NodeBuilderImpl.symbol_to_name(mut b: NodeBuilderImpl, mut c: Checker, symbol: Symbol, meaning: u32, expects_identifier: bool) -> Node {
+    let chain = b.lookup_symbol_chain(mut c, symbol, meaning, false)
+    if expects_identifier && c.len(chain) != 1 && b.ctx.flags & NodeBuilderFlagsAllowQualifiedNameInPlaceOfIdentifier != 0 { b.ctx.encountered_error = true }
+    b.create_entity_name_from_symbol_chain(mut c, chain, c.len(chain) - 1)
+}
+
+fn NodeBuilderImpl.create_entity_name_from_symbol_chain(mut b: NodeBuilderImpl, mut c: Checker, chain: List<Symbol>, index: u32) -> Node {
+    let symbol_name = b.get_chain_name(mut c, chain, index)
+    let identifier = c.new_name(symbol_name)
+    if index == 0 { return identifier }
+    let left = b.create_entity_name_from_symbol_chain(mut c, chain, index - 1)
+    c.a.new_qualified_name(left, identifier)
+}
+
+/// The name as written, where the first one of a chain counts as the initial entity name.
+fn NodeBuilderImpl.get_chain_name(mut b: NodeBuilderImpl, mut c: Checker, chain: List<Symbol>, index: u32) -> Atom {
+    let flags = b.ctx.flags
+    if index == 0 { b.ctx.flags |= NodeBuilderFlagsInInitialEntityName }
+    let name = b.get_name_of_symbol_as_written(mut c, c.at(chain, index))
+    if index == 0 { b.ctx.flags = flags & ~NodeBuilderFlagsInInitialEntityName }
+    name
+}
+
+/// An identifier that keeps its characters when printed.
+fn Checker.new_name(mut c: Checker, text: Atom) -> Node {
+    let identifier = c.a.new_identifier(text)
+    c.e.add_emit_flags(identifier, EFNoAsciiEscaping)
+    identifier
+}
+
+fn Checker.symbol_to_entity_name_node(mut c: Checker, symbol: Symbol) -> Node {
+    let identifier = c.a.new_identifier(c.a.sym_name(symbol))
+    let parent = c.a.sym_parent(symbol)
+    if parent.nil() { return identifier }
+    let left = c.symbol_to_entity_name_node(parent)
+    c.a.new_qualified_name(left, identifier)
+}
+
+fn Checker.is_external_module_with_name(c: Checker, symbol: Symbol) -> bool {
+    let declarations = c.a.sym_declarations(symbol)
+    for i in 0..c.a.len(declarations) { if c.has_non_global_augmentation_external_module_symbol(c.a.at(declarations, i)) { return true } }
+    false
+}
+
+pub fn NodeBuilderImpl.symbol_to_type_node(mut b: NodeBuilderImpl, mut c: Checker, symbol: Symbol, mask: u32, type_arguments: NodeList) -> Node {
+    // If we're using aliases outside the current scope, dont bother with the module
+    let chain = b.lookup_symbol_chain(mut c, symbol, mask, b.ctx.flags & NodeBuilderFlagsUseAliasDefinedOutsideCurrentScope == 0)
+    if c.len(chain) == 0 { return NIL }
+    let is_type_of = mask == SymbolFlagsValue
+    if c.is_external_module_with_name(c.at(chain, 0)) { return b.symbol_chain_to_import_type(mut c, symbol, chain, is_type_of, type_arguments) }
+    let entity_name = b.create_access_from_symbol_chain(mut c, chain, c.len(chain) - 1, 0, type_arguments)
+    if c.a.kind(entity_name) is .IndexedAccessType { return entity_name } // Indexed accesses can never be `typeof`
+    assert c.a.is_entity_name(entity_name)
+    if is_type_of { c.a.new_type_query_node(entity_name, type_arguments) } else { c.a.new_type_reference_node(entity_name, type_arguments) }
+}
+
+/// `import("./file").Name`
+fn NodeBuilderImpl.symbol_chain_to_import_type(
+    mut b: NodeBuilderImpl, mut c: Checker, symbol: Symbol, chain: List<Symbol>, is_type_of: bool, type_arguments: NodeList,
+) -> Node {
+    let non_root_parts = if c.len(chain) > 1 { b.create_access_from_symbol_chain(mut c, chain, c.len(chain) - 1, 1, type_arguments) } else { NIL }
+    let type_parameter_nodes = if type_arguments.some() { type_arguments } else { b.lookup_type_parameter_nodes(mut c, chain, 0) }
+    let context_file = c.a.get_source_file_of_node(c.e.most_original(b.ctx.enclosing_declaration))
+    let target_file = c.a.get_source_file_of_module(c.at(chain, 0))
+    let is_node = c.module_resolution_kind is .Node16 | .NodeNext
+    let import_mode_override = ModuleKind.None
+    let specifier = ModuleSpecifierResult { specifier: Atom.EMPTY, import_attributes_type: NIL_TYPE }
+    // An ESM import type needs an attribute when the context resolves as CommonJS.
+    if is_node && target_file.some() && context_file.some() && c.emit_module_format_of(target_file) is .ESNext && !(c.emit_module_format_of(context_file) is .ESNext) {
+        specifier = b.get_specifier_for_module_symbol(mut c, c.at(chain, 0), .ESNext)
+        import_mode_override = .ESNext
+    }
+    if specifier.specifier == Atom.EMPTY { specifier = b.get_specifier_for_module_symbol(mut c, c.at(chain, 0), .None) }
+    if b.ctx.flags & NodeBuilderFlagsAllowNodeModulesRelativePaths == 0 && c.a.str(specifier.specifier).contains("/node_modules/") {
+        let old = specifier
+        if is_node {
+            // We might be able to write a portable import type using a mode override; try specifier generation again, but with a different mode set
+            let swapped_mode: ModuleKind = if c.emit_module_format_of(context_file) is .ESNext { .CommonJS } else { .ESNext }
+            specifier = b.get_specifier_for_module_symbol(mut c, c.at(chain, 0), swapped_mode)
+            // Still unreachable :(
+            if c.a.str(specifier.specifier).contains("/node_modules/") { specifier = old } else { import_mode_override = swapped_mode }
+        }
+        if import_mode_override is .None {
+            // If ultimately we can only name the symbol with a reference that dives into a `node_modules` folder, we should error
+            // since declaration files with these kinds of references are liable to fail when published :(
+            b.ctx.encountered_error = true
+            b.report(mut c, .LikelyUnsafeImportRequired { specifier: old.specifier, symbol_name: c.a.sym_name(symbol) })
+        }
+    }
+    let attributes = b.create_import_attributes_for_module_specifier(mut c, specifier, import_mode_override)
+    let argument = b.new_string_literal_type(mut c, specifier.specifier)
+    b.ctx.approximate_length += c.atom_len(specifier.specifier) + 10 // specifier + import("")
+    if non_root_parts.nil() || c.a.is_entity_name(non_root_parts) {
+        return c.a.new_import_type_node(is_type_of, argument, attributes, non_root_parts, type_parameter_nodes)
+    }
+    c.rebuild_indexed_import(non_root_parts, is_type_of, argument, attributes, type_parameter_nodes)
+}
+
+/// Puts the import at the root of a chain of indexed accesses.
+fn Checker.rebuild_indexed_import(mut c: Checker, node: Node, is_type_of: bool, argument: Node, attributes: Node, type_arguments: NodeList) -> Node {
+    let root = c.a.object_type(node)
+    let object_type = if c.a.kind(root) is .IndexedAccessType {
+        c.rebuild_indexed_import(root, is_type_of, argument, attributes, type_arguments)
+    } else if c.a.kind(root) is .ParenthesizedType {
+        let qualifier = c.a.expr_name(c.a.ty(root))
+        c.a.new_import_type_node(true, argument, attributes, qualifier, type_arguments)
+    } else {
+        let qualifier = c.a.type_name(root)
+        c.a.new_import_type_node(is_type_of, argument, attributes, qualifier, type_arguments)
+    }
+    let index_type = c.a.index_type(node)
+    c.a.new_indexed_access_type_node(object_type, index_type)
+}
+
+fn NodeBuilderImpl.create_access_from_symbol_chain(
+    mut b: NodeBuilderImpl, mut c: Checker, chain: List<Symbol>, index: u32, stopper: u32, override_type_arguments: NodeList,
+) -> Node {
+    let type_parameter_nodes = if index == c.len(chain) - 1 { override_type_arguments } else { b.lookup_type_parameter_nodes(mut c, chain, index) }
+    let symbol = c.at(chain, index)
+    let parent = if index > 0 { c.at(chain, index - 1) } else { NIL_SYMBOL }
+    let symbol_name = Atom.EMPTY
+    if index == 0 {
+        symbol_name = b.get_chain_name(mut c, chain, 0)
+        b.ctx.approximate_length += c.atom_len(symbol_name) + 1
+    } else {
+        symbol_name = c.get_export_name_of_symbol(parent, symbol)
+    }
+    let export_name = symbol_name
+    if symbol_name == Atom.EMPTY {
+        let name = c.first_declaration_name(symbol)
+        if name.some() && c.a.is_computed_property_name(name) && c.a.is_entity_name(c.a.expression(name)) {
+            let lhs = b.create_access_from_symbol_chain(mut c, chain, index - 1, stopper, override_type_arguments)
+            if !c.a.is_entity_name(lhs) { return lhs }
+            let query = c.a.new_type_query_node(lhs, NIL_LIST)
+            let object_type = c.a.new_parenthesized_type_node(query)
+            let index_type = c.a.new_type_query_node(c.a.expression(name), NIL_LIST)
+            return c.a.new_indexed_access_type_node(object_type, index_type)
+        }
+        symbol_name = b.get_name_of_symbol_as_written(mut c, symbol)
+        export_name = c.a.sym_name(symbol)
+    }
+    b.ctx.approximate_length += c.atom_len(symbol_name) + 1
+    if b.ctx.flags & NodeBuilderFlagsForbidIndexedAccessSymbolReferences == 0 && parent.some() && c.is_member_of_symbol(parent, symbol) {
+        // Should use an indexed access
+        let lhs = b.create_access_from_symbol_chain(mut c, chain, index - 1, stopper, override_type_arguments)
+        let object_type = lhs
+        if !(c.a.kind(lhs) is .IndexedAccessType) {
+            let type_arguments = c.reference_type_arguments(lhs, type_parameter_nodes)
+            object_type = c.a.new_type_reference_node(lhs, type_arguments)
+        }
+        let index_type = b.new_string_literal_type(mut c, symbol_name)
+        return c.a.new_indexed_access_type_node(object_type, index_type)
+    }
+    if index > stopper && !is_identifier_text(c.a.atoms.bytes(export_name), false) {
+        let lhs = b.create_access_from_symbol_chain(mut c, chain, index - 1, stopper, override_type_arguments)
+        if !(c.a.kind(lhs) is .IndexedAccessType) {
+            let query = c.a.new_type_query_node(lhs, NIL_LIST)
+            lhs = c.a.new_parenthesized_type_node(query)
+        }
+        let index_type = b.new_string_literal_type(mut c, export_name)
+        return c.a.new_indexed_access_type_node(lhs, index_type)
+    }
+    let identifier = c.new_name(symbol_name)
+    if index <= stopper { return identifier }
+    let lhs = b.create_access_from_symbol_chain(mut c, chain, index - 1, stopper, override_type_arguments)
+    if c.a.kind(lhs) is .IndexedAccessType {
+        let index_type = b.new_string_literal_type(mut c, export_name)
+        return c.a.new_indexed_access_type_node(lhs, index_type)
+    }
+    if b.ctx.flags & NodeBuilderFlagsUseInstantiationExpressions != 0 && index < c.len(chain) - 1 { c.set_display_type_arguments_if_any(identifier, type_parameter_nodes) }
+    c.a.new_qualified_name(lhs, identifier)
+}
+
+/// The name under which `parent` exports the symbol, or the empty name.
+fn Checker.get_export_name_of_symbol(mut c: Checker, parent: Symbol, symbol: Symbol) -> Atom {
+    let exports = c.get_exports_of_symbol(parent)
+    if exports.nil() { return Atom.EMPTY }
+    // avoid exhaustive iteration in the common case
+    let name = c.a.sym_name(symbol)
+    let res = c.a.get(exports, name)
+    if name != Atom.EXPORT_EQUALS && !c.is_late_bound_name(name) && res.some() && c.get_symbol_if_same_reference(res, symbol).some() { return name }
+    let results: Vec<(Symbol, Atom)> = []
+    for i in 0..c.a.table_len(exports) {
+        let ex = c.a.table_symbol_at(exports, i)
+        let ex_name = c.a.table_name_at(exports, i)
+        if c.get_symbol_if_same_reference(ex, symbol).some() && !c.is_late_bound_name(ex_name) && ex_name != Atom.EXPORT_EQUALS { results.push((ex, ex_name)) }
+    }
+    if results.len() == 0 { return Atom.EMPTY }
+    // The first symbol in the checker's order; when it is exported twice, its last name.
+    let best = results[0]
+    for i in 1..results.len() {
+        if results[i].0 == best.0 || c.compare_symbols(results[i].0, best.0) < 0 { best = results[i] }
+    }
+    best.1
+}
+
+fn Checker.first_declaration_name(c: Checker, symbol: Symbol) -> Node {
+    let declarations = c.a.sym_declarations(symbol)
+    for i in 0..c.a.len(declarations) {
+        let name = c.a.get_name_of_declaration(c.a.at(declarations, i))
+        if name.some() { return name }
+    }
+    NIL
+}
+
+fn Checker.is_member_of_symbol(mut c: Checker, parent: Symbol, symbol: Symbol) -> bool {
+    let members = c.get_members_of_symbol(parent)
+    if members.nil() { return false }
+    let member = c.a.get(members, c.a.sym_name(symbol))
+    member.some() && c.get_symbol_if_same_reference(member, symbol).some()
+}
+
+pub fn NodeBuilderImpl.symbol_to_expression(mut b: NodeBuilderImpl, mut c: Checker, symbol: Symbol, mask: u32) -> Node {
+    let _ = b.track_symbol(mut c, symbol, b.ctx.enclosing_declaration, mask)
+    b.symbol_to_expression_worker(mut c, symbol, mask)
+}
+
+fn NodeBuilderImpl.symbol_to_expression_worker(mut b: NodeBuilderImpl, mut c: Checker, symbol: Symbol, mask: u32) -> Node {
+    let chain = b.lookup_symbol_chain_worker(mut c, symbol, mask, false)
+    b.create_expression_from_symbol_chain(mut c, chain, c.len(chain) - 1)
+}
+
+fn NodeBuilderImpl.create_expression_from_symbol_chain(mut b: NodeBuilderImpl, mut c: Checker, chain: List<Symbol>, index: u32) -> Node {
+    let type_parameter_nodes = b.lookup_expression_chain_type_argument_nodes(mut c, chain, index)
+    let symbol = c.at(chain, index)
+    let symbol_name = b.get_chain_name(mut c, chain, index)
+    let first = c.first_byte(symbol_name)
+    if (first == '\'' || first == '"') && c.is_external_module_with_name(symbol) {
+        let result = b.get_specifier_for_module_symbol(mut c, symbol, .None)
+        b.ctx.approximate_length += 2 + c.atom_len(result.specifier)
+        return b.new_string_literal(mut c, result.specifier)
+    }
+    if index == 0 || c.can_use_property_access(symbol_name) {
+        let identifier = c.new_name(symbol_name)
+        b.ctx.approximate_length += 1 + c.atom_len(symbol_name)
+        c.set_display_type_arguments_if_any(identifier, type_parameter_nodes)
+        if index == 0 { return identifier }
+        let left = b.create_expression_from_symbol_chain(mut c, chain, index - 1)
+        let result = c.a.new_property_access_expression(left, NIL, identifier, NodeFlagsNone)
+        c.e.add_emit_flags(result, EFNoIndentation)
+        return result
+    }
+    let text = c.a.atoms.bytes(symbol_name).to_vec()
+    if text.len() > 1 && text[0] == '[' { text = text[1..text.len() - 1].to_vec() }
+    let expression = NIL
+    if text.len() > 0 && (text[0] == '\'' || text[0] == '"') && c.a.sym_flags(symbol) & SymbolFlagsEnumMember == 0 {
+        let literal = c.a.atoms.intern(unquote_string(text))
+        b.ctx.approximate_length += c.atom_len(literal) + 2
+        expression = b.new_string_literal_ex(mut c, literal, text[0] == '\'')
+    } else if is_numeric_literal_name(text) {
+        b.ctx.approximate_length += text.len().to_u32()
+        let digits = c.a.atoms.intern(text)
+        expression = c.a.new_numeric_literal(digits, TokenFlagsNone)
+    } else {
+        b.ctx.approximate_length += text.len().to_u32()
+        let name = c.a.atoms.intern(text)
+        expression = c.new_name(name)
+        c.set_display_type_arguments_if_any(expression, type_parameter_nodes)
+    }
+    b.ctx.approximate_length += 2 // []
+    let left = b.create_expression_from_symbol_chain(mut c, chain, index - 1)
+    c.a.new_element_access_expression(left, NIL, expression, NodeFlagsNone)
+}
+
+fn Checker.first_byte(c: Checker, name: Atom) -> u8 {
+    let text = c.a.atoms.bytes(name)
+    if text.len() == 0 { 0 } else { text[0] }
+}
+
+fn Checker.can_use_property_access(c: Checker, name: Atom) -> bool {
+    let text = c.a.atoms.bytes(name)
+    if text.len() == 0 { return false }
+    if text[0] == '#' { return text.len() > 1 && is_identifier_text(text[1..text.len()], false) }
+    is_identifier_text(text, false)
+}
+
+/// The name a symbol gets from the type of its computed name, in the form it is written; the empty name if it has none.
+fn NodeBuilderImpl.get_name_of_symbol_from_name_type(mut b: NodeBuilderImpl, mut c: Checker, symbol: Symbol) -> Atom {
+    let name_type = c.name_type_of(symbol)
+    if name_type.nil() { return Atom.EMPTY }
+    if c.type_flags(name_type) & TypeFlagsStringOrNumberLiteral != 0 {
+        let name = c.literal_name(name_type)
+        let is_numeric = is_numeric_literal_name(c.a.atoms.bytes(name))
+        if !is_numeric && !is_identifier_text(c.a.atoms.bytes(name), false) {
+            let text = c.value_to_string(c.literal_value(name_type))
+            return c.a.intern(text)
+        }
+        if is_numeric && c.first_byte(name) == '-' { return c.bracketed(name) }
+        return name
+    }
+    if c.type_flags(name_type) & TypeFlagsUniqueESSymbol != 0 {
+        let name = b.get_name_of_symbol_as_written(mut c, c.type_symbol(name_type))
+        return c.bracketed(name)
+    }
+    Atom.EMPTY
+}
+fn Checker.bracketed(mut c: Checker, name: Atom) -> Atom {
+    let text = "[${c.a.str(name)}]"
+    c.a.intern(text)
+}
+/// The property name that a string or number literal type stands for.
+fn Checker.literal_name(mut c: Checker, t: Type) -> Atom {
+    match c.literal_value(t) {
+        .Str(x) => x,
+        .Num(bits) => {
+            let text = number_to_string(std.f64.from_bits(bits))
+            c.a.intern(text)
+        }
+        _ => Atom.EMPTY,
+    }
+}
+
+fn Ast.default_binding_context(a: Ast, node: Node) -> Node {
+    let n = node
+    while n.some() && !(a.kind(n) is .SourceFile) && !a.is_ambient_module(n) { n = a.parent(n) }
+    n
+}
+
+/// Gets a human-readable name for a symbol. Should *not* be used for the right-hand side of a `.` -- use the symbol's name for
+/// that instead. Unlike that name, this one includes quotes if the name is from a string literal, and it shows a number as
+/// written instead of in decimal form, e.g. `0o11` instead of `9`.
+pub fn NodeBuilderImpl.get_name_of_symbol_as_written(mut b: NodeBuilderImpl, mut c: Checker, symbol: Symbol) -> Atom {
+    let declarations = c.a.sym_declarations(symbol)
+    let count = c.a.len(declarations)
+    if c.a.sym_name(symbol) == Atom.KW_DEFAULT && b.ctx.flags & NodeBuilderFlagsUseAliasDefinedOutsideCurrentScope == 0 {
+        // If it's not the first part of an entity name, it must print as `default`; the same if the symbol is synthesized,
+        // or if it isn't directly in the scope of the enclosing declaration.
+        let enclosing = b.ctx.enclosing_declaration
+        if b.ctx.flags & NodeBuilderFlagsInInitialEntityName == 0 || count == 0
+            || enclosing.some() && c.a.default_binding_context(c.a.at(declarations, 0)) != c.a.default_binding_context(enclosing) {
+            return Atom.KW_DEFAULT
+        }
+    }
+    if count > 0 {
+        let name = c.first_declaration_name(symbol) // Try using a declaration with a name, first
+        if name.some() {
+            if c.a.is_computed_property_name(name) && c.a.sym_check_flags(symbol) & CheckFlagsLate == 0 {
+                let name_type = c.name_type_of(symbol)
+                if name_type.some() && c.type_flags(name_type) & TypeFlagsStringOrNumberLiteral != 0 {
+                    // Computed property name isn't late bound, but has a well-known name type - use name type to generate a symbol name
+                    let result = b.get_name_of_symbol_from_name_type(mut c, symbol)
+                    if result != Atom.EMPTY { return result }
+                }
+            }
+            return c.declaration_name(name)
+        }
+        let declaration = c.a.at(declarations, 0) // Declaration may be nameless, but we'll try anyway
+        let parent = c.a.parent(declaration)
+        if parent.some() && c.a.kind(parent) is .VariableDeclaration { return c.declaration_name(c.a.name(parent)) }
+        let is_class = c.a.kind(declaration) is .ClassExpression
+        if is_class || c.a.kind(declaration) is .FunctionExpression | .ArrowFunction {
+            if b.ctx.flags & NodeBuilderFlagsAllowAnonymousIdentifier == 0 { b.ctx.encountered_error = true }
+            return c.a.intern(if is_class { "(Anonymous class)" } else { "(Anonymous function)" })
+        }
+    }
+    let name = b.get_name_of_symbol_from_name_type(mut c, symbol)
+    if name != Atom.EMPTY { return name }
+    c.escaped_name(c.a.sym_name(symbol))
+}
+
+/// `scanner.DeclarationNameToString`
+fn Checker.declaration_name(mut c: Checker, name: Node) -> Atom {
+    // A name of the overlay has no source text.
+    if c.a.owns(name) { return c.a.text(name) }
+    let text = c.a.declaration_name_to_string(c.file(name), name)
+    c.a.intern(text)
+}
+
+/// `ast.EscapeInternalSymbolName`: the text that messages show for the binder's own names, such as `__type`.
+fn Checker.escaped_name(mut c: Checker, name: Atom) -> Atom {
+    if c.first_byte(name) != 0xfe { return name }
+    let text = c.a.str(name).to_owned()
+    c.a.intern(text)
+}
+
+// ---- Symbol chains
+
+/// `symbol` with the names that lead to it from the enclosing declaration. Tracks the use.
+fn NodeBuilderImpl.lookup_symbol_chain(mut b: NodeBuilderImpl, mut c: Checker, symbol: Symbol, meaning: u32, yield_module_symbol: bool) -> List<Symbol> {
+    let _ = b.track_symbol(mut c, symbol, b.ctx.enclosing_declaration, meaning)
+    b.lookup_symbol_chain_worker(mut c, symbol, meaning, yield_module_symbol)
+}
+
+fn NodeBuilderImpl.lookup_symbol_chain_worker(mut b: NodeBuilderImpl, mut c: Checker, symbol: Symbol, meaning: u32, yield_module_symbol: bool) -> List<Symbol> {
+    // Try to get qualified name if the symbol is not a type parameter and there is an enclosing declaration.
+    let is_type_parameter = c.a.sym_flags(symbol) & SymbolFlagsTypeParameter != 0
+    if !is_type_parameter && (b.ctx.enclosing_declaration.some() || b.ctx.flags & NodeBuilderFlagsUseFullyQualifiedType != 0)
+        && b.ctx.internal_flags & NodeBuilderInternalFlagsDoNotIncludeSymbolChain == 0 {
+        let chain = b.get_symbol_chain(mut c, symbol, meaning, true, yield_module_symbol)
+        assert c.len(chain) > 0
+        return chain
+    }
+    c.list([symbol])
+}
+
+/// `end_of_chain` is false for recursive calls; non-recursive calls should always output something.
+fn NodeBuilderImpl.get_symbol_chain(
+    mut b: NodeBuilderImpl, mut c: Checker, symbol: Symbol, meaning: u32, end_of_chain: bool, yield_module_symbol: bool,
+) -> List<Symbol> {
+    let enclosing = b.ctx.enclosing_declaration
+    let accessible = c.get_accessible_symbol_chain(symbol, enclosing, meaning, b.ctx.flags & NodeBuilderFlagsUseOnlyExternalAliasing != 0)
+    let qualifier_meaning = if c.len(accessible) > 1 { c.get_qualified_left_meaning(meaning) } else { meaning }
+    if c.len(accessible) == 0 || c.needs_qualification(c.at(accessible, 0), enclosing, qualifier_meaning) {
+        // Go up and add our parent.
+        let root = if c.len(accessible) > 0 { c.at(accessible, 0) } else { symbol }
+        let parents = b.sort_containers(mut c, c.get_containers_of_symbol(root, enclosing, meaning))
+        for parent in parents {
+            let left_meaning = c.get_qualified_left_meaning(meaning)
+            let parent_chain = b.get_symbol_chain(mut c, parent, left_meaning, false, yield_module_symbol)
+            if c.len(parent_chain) == 0 { continue }
+            let exported = c.a.get(c.a.sym_exports(parent), Atom.EXPORT_EQUALS)
+            if exported.some() && c.get_symbol_if_same_reference(exported, symbol).some() {
+                // parentChain root _is_ symbol - symbol is a module export=, so it kinda looks like it's own parent
+                // No need to lookup an alias for the symbol in itself
+                accessible = parent_chain
+                break
+            }
+            let next_syms = accessible
+            if c.len(next_syms) == 0 {
+                let fallback = c.get_alias_for_symbol_in_container(parent, symbol)
+                next_syms = c.list([if fallback.nil() { symbol } else { fallback }])
+            }
+            accessible = c.concat(parent_chain, next_syms)
+            break
+        }
+    }
+    if c.len(accessible) > 0 { return accessible }
+    // If this is the last part of outputting the symbol, always output. The cases apply only to parent symbols.
+    // If a parent symbol is an anonymous type, don't write it.
+    if end_of_chain || c.a.sym_flags(symbol) & (SymbolFlagsTypeLiteral | SymbolFlagsObjectLiteral) == 0 {
+        // If a parent symbol is an external module, don't write it. (We prefer just `x` vs `"foo/bar".x`.)
+        if !end_of_chain && !yield_module_symbol && c.is_external_module_with_name(symbol) { return c.list([]) }
+        return c.list([symbol])
+    }
+    c.list([])
+}
+
+/// The containers, those with the best specifier first. The sort is stable.
+fn NodeBuilderImpl.sort_containers(mut b: NodeBuilderImpl, mut c: Checker, parents: List<Symbol>) -> Vec<Symbol> {
+    let pairs: Vec<(Symbol, Atom)> = []
+    for i in 0..c.len(parents) {
+        let parent = c.at(parents, i)
+        let specifier = if c.is_external_module_with_name(parent) { b.get_specifier_for_module_symbol(mut c, parent, .None).specifier } else { Atom.EMPTY }
+        let at = pairs.len()
+        pairs.push((parent, specifier))
+        while at > 0 && c.compare_by_best_name(pairs[at], pairs[at - 1]) < 0 {
+            pairs.swap(at, at - 1)
+            at -= 1
+        }
+    }
+    let out: Vec<Symbol> = []
+    for x in pairs { out.push(x.0) }
+    move out
+}
+
+fn Checker.compare_by_best_name(mut c: Checker, x: (Symbol, Atom), y: (Symbol, Atom)) -> i32 {
+    if x.1 != Atom.EMPTY && y.1 != Atom.EMPTY {
+        let is_y_relative = path_is_relative(c.a.str(y.1))
+        if path_is_relative(c.a.str(x.1)) == is_y_relative {
+            // Both relative or both non-relative, sort by number of parts
+            return count_path_components(c.a.str(x.1)).to_i32() - count_path_components(c.a.str(y.1)).to_i32()
+        }
+        return if is_y_relative { -1 } else { 1 } // Prefer a non-relative specifier
+    }
+    c.compare_symbols(x.0, y.0) // must sort symbols for stable ordering
+}
+
+/// `modulespecifiers.CountPathComponents`: the separators after a leading `./`.
+fn count_path_components(path: [u8]) -> u32 {
+    let count: u32 = 0
+    for ch in path { if ch == '/' { count += 1 } }
+    if path.len() > 1 && path[0] == '.' && path[1] == '/' { count - 1 } else { count }
+}
+
+// ---- Module specifiers
+
+/// `Program.GetEmitModuleFormatOfFile`
+fn Checker.emit_module_format_of(c: Checker, file: Node) -> ModuleKind { todo("Program.GetEmitModuleFormatOfFile") }
+
+fn NodeBuilderImpl.get_specifier_for_module_symbol(mut b: NodeBuilderImpl, mut c: Checker, symbol: Symbol, override_import_mode: ModuleKind) -> ModuleSpecifierResult {
+    let file = c.a.get_declaration_of_kind(symbol, .SourceFile)
+    if file.nil() {
+        let declarations = c.a.sym_declarations(symbol)
+        for i in 0..c.a.len(declarations) {
+            let equivalent_symbol = c.get_file_symbol_if_file_symbol_export_equals_container(c.a.at(declarations, i), symbol)
+            if equivalent_symbol.some() {
+                file = c.a.get_declaration_of_kind(equivalent_symbol, .SourceFile)
+                break
+            }
+        }
+    }
+    if b.ctx.enclosing_file.some() { return todo("getSpecifierForModuleSymbol") }
+    if file.nil() {
+        let declarations = c.a.sym_declarations(symbol)
+        for i in 0..c.a.len(declarations) {
+            let d = c.a.at(declarations, i)
+            if c.a.is_module_with_string_literal_name(d) {
+                let import_attributes_type = c.get_type_of_module_import_attributes(symbol)
+                return ModuleSpecifierResult { specifier: c.a.text(c.a.name(d)), import_attributes_type }
+            }
+        }
+    }
+    // If there's no context declaration, we can't lookup a non-ambient specifier, so we just use the symbol name
+    if c.a.try_get_ambient_module_name_from_symbol_name(c.a.sym_name(symbol)) is .Some(name) {
+        return ModuleSpecifierResult { specifier: c.a.intern(name), import_attributes_type: NIL_TYPE }
+    }
+    let file_name = c.file(c.a.get_source_file_of_module(symbol)).file_name.clone()
+    ModuleSpecifierResult { specifier: c.a.intern(file_name), import_attributes_type: NIL_TYPE }
+}
+
+fn NodeBuilderImpl.create_import_attributes_for_module_specifier(
+    mut b: NodeBuilderImpl, mut c: Checker, result: ModuleSpecifierResult, import_mode_override: ModuleKind,
+) -> Node {
+    let has_attributes_type = result.import_attributes_type.some() && !c.is_empty_object_type(result.import_attributes_type)
+    if !has_attributes_type && import_mode_override is .None { return NIL }
+    let attributes: Vec<Node> = []
+    if !(import_mode_override is .None) {
+        let mode = if import_mode_override is .ESNext { "import" } else { "require" }
+        let name = c.a.intern("resolution-mode")
+        let value = c.a.intern(mode)
+        let name_node = b.new_string_literal(mut c, name)
+        let value_node = b.new_string_literal(mut c, value)
+        attributes.push(c.a.new_import_attribute(name_node, value_node))
+        b.ctx.approximate_length += 15 + mode.len().to_u32() + 6 // `"resolution-mode": "value"`
+    }
+    if has_attributes_type {
+        let properties = c.vec(c.get_properties_of_type(result.import_attributes_type))
+        for i in 1..properties.len() {
+            // By name; insertion keeps the sort simple for a handful of attributes.
+            let j = i
+            while j > 0 && c.a.atoms.bytes(c.a.sym_name(properties[j])).cmp(c.a.atoms.bytes(c.a.sym_name(properties[j - 1]))) is .Less {
+                properties.swap(j, j - 1)
+                j -= 1
+            }
+        }
+        for property in properties {
+            let property_type = c.get_type_of_symbol(property)
+            if c.type_flags(property_type) & TypeFlagsStringLiteral == 0 { continue }
+            let name = c.a.sym_name(property)
+            let value = c.literal_name(property_type)
+            let name_node = NIL
+            if is_identifier_text(c.a.atoms.bytes(name), false) {
+                name_node = c.a.new_identifier(name)
+            } else {
+                name_node = b.new_string_literal(mut c, name)
+                b.ctx.approximate_length += 2
+            }
+            let value_node = b.new_string_literal(mut c, value)
+            attributes.push(c.a.new_import_attribute(name_node, value_node))
+            b.ctx.approximate_length += c.atom_len(name) + c.atom_len(value) + 4 // `name: "value"`
+        }
+    }
+    if attributes.len() == 0 { return NIL }
+    b.ctx.approximate_length += 16 + 2 * (attributes.len().to_u32() - 1) // `, { with: { , ... , } }`
+    let list = c.new_nodes(attributes)
+    c.a.new_import_attributes(.WithKeyword, list, false)
+}
+
+// ---- Type parameters
+
+fn NodeBuilderImpl.type_parameter_to_declaration_with_constraint(mut b: NodeBuilderImpl, mut c: Checker, type_parameter: Type, constraint_node: Node) -> Node {
+    let saved = b.save_flags()
+    b.ctx.flags &= ~NodeBuilderFlagsWriteTypeParametersInQualifiedName // Avoids potential infinite loop when building for a claimspace with a generic
+    let modifiers = c.a.create_modifiers_from_modifier_flags(c.get_type_parameter_modifiers(type_parameter))
+    let name = b.type_parameter_to_name(mut c, type_parameter)
+    let default_parameter = c.get_default_from_type_parameter(type_parameter)
+    let default_node = if default_parameter.some() { b.type_to_type_node(mut c, default_parameter) } else { NIL }
+    b.restore_flags(saved)
+    c.a.new_type_parameter_declaration(modifiers, name, constraint_node, NIL, default_node)
+}
+
+/// Unlike the utilities `setTextRange`, this checks if the `location` we're trying to set on `range` is within the same file as
+/// the active context. If not, the range is not applied. This prevents us from copying ranges across files, which will confuse
+/// the node printer (as it assumes all node ranges are within the current file). Additionally, if `range` _isn't synthetic_, or
+/// isn't in the current file, it will _copy_ it to _remove_ its position information.
+///
+/// It also sets the original node, since you basically *always* want these in the node builder.
+pub fn NodeBuilderImpl.set_text_range(b: NodeBuilderImpl, mut c: Checker, range: Node, location: Node) -> Node {
+    if range.nil() { return NIL }
+    let file = b.ctx.enclosing_file
+    let out = range
+    if !c.a.owns(range) || !c.a.node_is_synthesized(range) || file.nil() || c.a.get_source_file_of_node(c.e.most_original(range)) != file {
+        out = c.clone_node(range)
+        c.a.set_range(out, NO_POS, NO_POS)
+    }
+    if out == location || location.nil() { return out }
+    // Don't overwrite the original node if `range` has an `original` node that points either directly or indirectly to `location`
+    let original = c.e.original(out)
+    while original.some() && original != location { original = c.e.original(original) }
+    if original.nil() { c.e.set_original_ex(out, location, true) }
+    // only set positions if range comes from the same file since copying text across files isn't supported by the emitter
+    let (pos, end) = if file.some() && c.a.get_source_file_of_node(c.e.most_original(location)) == file { (c.a.pos(location), c.a.end(location)) } else { (NO_POS, NO_POS) }
+    c.a.set_range(out, pos, end)
+    out
+}
+
+fn NodeBuilderImpl.type_parameter_shadows_other_type_parameter_in_scope(b: NodeBuilderImpl, mut c: Checker, name: Atom, type_parameter: Type) -> bool {
+    let result = c.resolve_name(b.ctx.enclosing_declaration, name, SymbolFlagsType, .None, false, false)
+    result.some() && c.a.sym_flags(result) & SymbolFlagsTypeParameter != 0 && result != c.type_symbol(type_parameter)
+}
+
+/// The identifier for a type parameter, with a number when another one of that name is in scope.
+pub fn NodeBuilderImpl.type_parameter_to_name(mut b: NodeBuilderImpl, mut c: Checker, type_parameter: Type) -> Node {
+    let generate = b.ctx.flags & NodeBuilderFlagsGenerateNamesForShadowedTypeParams != 0
+    if generate { for x in b.ctx.type_parameter_names { if x.0 == type_parameter { return x.1 } } }
+    let symbol = c.type_symbol(type_parameter)
+    let result = b.symbol_to_name(mut c, symbol, SymbolFlagsType, true)
+    if !(c.a.kind(result) is .Identifier) {
+        let missing = c.a.intern("(Missing type parameter)")
+        return c.a.new_identifier(missing)
+    }
+    let declaration = c.a.first(c.a.sym_declarations(symbol))
+    if declaration.some() && c.a.kind(declaration) is .TypeParameter { result = b.set_text_range(mut c, result, c.a.name(declaration)) }
+    if generate {
+        let raw_text = c.a.text(result)
+        let i: u32 = 0
+        for x in b.ctx.type_parameter_names_by_text_next_name_count { if x.0 == raw_text { i = x.1 } }
+        let text = raw_text
+        while b.has_type_parameter_name(text) || b.type_parameter_shadows_other_type_parameter_in_scope(mut c, text, type_parameter) {
+            i += 1
+            let numbered = "${c.a.str(raw_text)}_${i}"
+            text = c.a.intern(numbered)
+        }
+        if text != raw_text { result = c.a.new_identifier(text) }
+        // avoiding iterations of the above loop turns out to be worth it when `i` starts to get large, so we cache the max
+        // `i` we've used thus far, to save work later
+        b.ctx.type_parameter_names_by_text_next_name_count.push((raw_text, i))
+        b.ctx.type_parameter_names.push((type_parameter, result))
+        b.ctx.type_parameter_names_by_text.push(text)
+    }
+    result
+}
+fn NodeBuilderImpl.has_type_parameter_name(b: NodeBuilderImpl, text: Atom) -> bool {
+    for x in b.ctx.type_parameter_names_by_text { if x == text { return true } }
+    false
+}
+
+pub fn NodeBuilderImpl.type_parameter_to_declaration(mut b: NodeBuilderImpl, mut c: Checker, parameter: Type) -> Node {
+    let constraint = c.get_constraint_of_type_parameter(parameter)
+    let constraint_node = NIL
+    if constraint.some() {
+        let declaration = c.get_constraint_declaration(parameter)
+        if declaration.some() && b.get_type_from_type_node(mut c, declaration, false) == constraint { constraint_node = b.try_reuse_existing_node_helper(mut c, declaration) }
+        if constraint_node.nil() { constraint_node = b.type_to_type_node(mut c, constraint) }
+    }
+    b.type_parameter_to_declaration_with_constraint(mut c, parameter, constraint_node)
+}
+
+fn NodeBuilderImpl.type_parameters_to_type_parameter_declarations(mut b: NodeBuilderImpl, mut c: Checker, symbol: Symbol) -> List<Node> {
+    let flags = c.a.sym_flags(c.get_target_symbol(symbol))
+    let params: List<Type> = List { i: 0 }
+    if flags & (SymbolFlagsClass | SymbolFlagsInterface | SymbolFlagsTypeAlias) != 0 {
+        params = c.get_local_type_parameters_of_class_or_interface_or_type_alias(symbol)
+    } else if flags & SymbolFlagsFunction != 0 {
+        params = c.get_type_parameters_from_declaration(c.a.sym_value_declaration(symbol))
+    }
+    let results: Vec<Node> = []
+    for i in 0..c.len(params) { results.push(b.type_parameter_to_declaration(mut c, c.at(params, i))) }
+    c.list(results)
+}
+
+/// The type arguments or type parameters to show after one name of a chain, once per symbol.
+fn NodeBuilderImpl.lookup_type_parameter_nodes(mut b: NodeBuilderImpl, mut c: Checker, chain: List<Symbol>, index: u32) -> NodeList {
+    let symbol = c.at(chain, index)
+    for x in b.ctx.type_parameter_symbol_list { if x == symbol { return NIL_LIST } }
+    b.ctx.type_parameter_symbol_list.push(symbol)
+    if !b.should_write_type_parameters_in_qualified_name(c, chain, index) { return NIL_LIST }
+    let type_arguments = b.lookup_instantiated_type_argument_nodes(mut c, chain, index)
+    if type_arguments.some() { return type_arguments }
+    let declarations = b.type_parameters_to_type_parameter_declarations(mut c, symbol)
+    if c.len(declarations) == 0 { NIL_LIST } else { c.new_nodes(c.vec(declarations)) }
+}
+
+fn NodeBuilderImpl.lookup_expression_chain_type_argument_nodes(mut b: NodeBuilderImpl, mut c: Checker, chain: List<Symbol>, index: u32) -> NodeList {
+    if b.should_write_type_parameters_in_qualified_name(c, chain, index) { b.lookup_type_parameter_nodes(mut c, chain, index) } else { NIL_LIST }
+}
+
+fn NodeBuilderImpl.should_write_type_parameters_in_qualified_name(b: NodeBuilderImpl, c: Checker, chain: List<Symbol>, index: u32) -> bool {
+    b.ctx.flags & NodeBuilderFlagsWriteTypeParametersInQualifiedName != 0 && index + 1 < c.len(chain)
+}
+
+fn NodeBuilderImpl.lookup_instantiated_type_argument_nodes(mut b: NodeBuilderImpl, mut c: Checker, chain: List<Symbol>, index: u32) -> NodeList {
+    let symbol = c.at(chain, index)
+    let next_symbol = c.at(chain, index + 1)
+    if c.a.sym_check_flags(next_symbol) & CheckFlagsInstantiated == 0 { return NIL_LIST }
+    let target_symbol = symbol
+    if c.a.sym_flags(symbol) & SymbolFlagsAlias != 0 && !c.can_get_type_parameters_of_class_or_interface(symbol) { target_symbol = c.resolve_alias(symbol) }
+    if !c.can_get_type_parameters_of_class_or_interface(target_symbol) { return NIL_LIST }
+    let outer = c.get_outer_type_parameters_of_class_or_interface(target_symbol)
+    let local = c.get_local_type_parameters_of_class_or_interface_or_type_alias(target_symbol)
+    let params = c.concat(outer, local)
+    let mapper = c.value_symbol_links.rows[c.value_symbol_links.peek(next_symbol.i)].mapper
+    if mapper.some() {
+        let mapped = c.vec(params)
+        for i in 0..mapped.len() { mapped[i] = c.map_type_with(mapper, mapped[i]) }
+        params = c.list(mapped)
+    }
+    b.map_to_type_nodes(mut c, params, false)
+}
+
+fn Checker.set_display_type_arguments_if_any(mut c: Checker, node: Node, type_arguments: NodeList) {
+    if c.a.len(type_arguments) != 0 { c.e.set_display_type_arguments(node, type_arguments) }
+}
+
+/// Type parameter declarations can't be type arguments of a reference, so they go to its last name, for display.
+fn Checker.reference_type_arguments(mut c: Checker, name: Node, type_arguments: NodeList) -> NodeList {
+    for i in 0..c.a.len(type_arguments) {
+        if c.a.kind(c.a.at(type_arguments, i)) is .TypeParameter {
+            let last = c.get_last_identifier(name)
+            c.e.set_display_type_arguments(last, type_arguments)
+            return NIL_LIST
+        }
+    }
+    type_arguments
+}
