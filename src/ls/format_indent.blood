@@ -1,0 +1,422 @@
+// How far to indent a line: internal/format/indent.go and util.go. Indentations are columns, and -1 stands for none.
+namespace ts.ls
+
+fn range_is_on_one_line(file: ts.SourceFile, pos: u32, end: u32) -> bool { line_of(file, pos) == line_of(file, end) }
+
+pub fn get_line_start_position_for_position(file: ts.SourceFile, position: u32) -> u32 { file.line_starts[line_of(file, position).to_u64()] }
+
+/// The column of the first character that isn't white space in `start..end`, with tabs expanded, or that of `end`.
+pub fn find_first_non_whitespace_column(file: ts.SourceFile, start: u32, end: u32, settings: FormatCodeSettings) -> i32 {
+    find_first_non_whitespace_character_and_column(file, start, end, settings).1
+}
+
+/// Its offset from `start`, and its column:
+/// ```
+/// "0\t2$"
+/// ```
+/// `$` has the offset 3 and, with a tab size of 4, the column 6.
+fn find_first_non_whitespace_character_and_column(file: ts.SourceFile, start: u32, end: u32, settings: FormatCodeSettings) -> (u32, i32) {
+    let column = 0
+    let pos = start
+    while pos < end {
+        let r = ts.decode_rune(file.text, pos.to_u64())
+        if !ts.is_white_space_single_line(r.ch) { break }
+        if r.ch == '\t' {
+            if settings.tab_size > 0 { column += settings.tab_size - column % settings.tab_size }
+        } else {
+            column += 1
+        }
+        pos += r.size
+    }
+    (pos - start, column)
+}
+
+/// The indentation for a new line at `position`. `new_line_before_close_brace` says that code is about to go before a `}` there.
+pub fn get_indentation(
+    mut a: ts.Ast, file: ts.SourceFile, position: u32, settings: FormatCodeSettings, new_line_before_close_brace: bool,
+) -> i32 {
+    if position.to_u64() > file.text.len() { return settings.base_indent_size } // past EOF
+    if settings.indent_style is .None { return 0 }
+    let preceding_token = find_preceding_token_ex(mut a, file, position, ts.NIL, true)
+    if get_range_of_comment_around(mut a, file, position, preceding_token) is .Some(comment) {
+        if comment.kind == .MultiLineCommentTrivia { return get_comment_indent(file, position, settings, comment.pos) }
+    }
+    if preceding_token.nil() { return settings.base_indent_size }
+    // no indentation in string/regex/template literals
+    if is_string_or_regular_expression_or_template_literal(a.kind(preceding_token))
+        && a.get_token_pos_of_node(file, preceding_token, false) <= position && position < a.end(preceding_token) {
+        return 0
+    }
+    let current_token = get_token_at_position(mut a, file, position)
+    let current_parent = a.kind(a.parent(current_token))
+    // For object literals, we want indentation to work just like with blocks.
+    // If the `{` starts in any position (even in the middle of a line), then
+    // the following indentation should treat `{` as the start of that line (including leading whitespace).
+    if settings.indent_style is .Block || a.kind(current_token) is .OpenBraceToken && current_parent is .ObjectLiteralExpression {
+        return get_block_indent(file, position, settings)
+    }
+    // After a comma the reference looks for the item before it in the list's nodes. They don't have the comma, so it finds none.
+    let container_list = get_list_by_range(mut a, file, position, position, a.parent(preceding_token))
+    // use list position if the preceding token is before any list items
+    if container_list.some()
+        && !(a.pos(preceding_token) >= a.list_pos(container_list) && a.end(preceding_token) <= a.list_end(container_list)) {
+        let use_the_same_base_indentation = current_parent is .FunctionExpression | .ArrowFunction
+        let indent_size = if use_the_same_base_indentation { 0 } else { settings.indent_size }
+        return find_line_indentation(file, a.list_pos(container_list), settings) + indent_size
+    }
+    get_smart_indent(mut a, file, position, preceding_token, new_line_before_close_brace, settings)
+}
+
+/// The indentation of the line that `pos` is on, up to `pos`.
+fn find_line_indentation(file: ts.SourceFile, pos: u32, settings: FormatCodeSettings) -> i32 {
+    find_first_non_whitespace_column(file, get_line_start_position_for_position(file, pos), pos, settings)
+}
+
+/// The formatter's `getRangeOfEnclosingComment`.
+fn get_range_of_comment_around(mut a: ts.Ast, file: ts.SourceFile, position: u32, preceding_token: ts.Node) -> Option<ts.CommentRange> {
+    let token = get_token_at_position(mut a, file, position)
+    let n = token
+    while n.some() && !(a.kind(n) is .JSDoc) { n = a.parent(n) }
+    if n.some() { token = a.parent(n) }
+    if get_start_of_node(a, file, token, false) <= position && position < a.end(token) { return .None }
+    // Between two consecutive tokens, all comments are either trailing on the former
+    // or leading on the latter (and none are in both lists).
+    let comments: Vec<ts.CommentRange> = []
+    if preceding_token.some() { comments = ts.get_trailing_comment_ranges(file.text, a.end(preceding_token)) }
+    for r in get_leading_comment_ranges_of_node(a, file, token) { comments.push(r) }
+    comment_with(file, comments, position)
+}
+
+fn get_comment_indent(file: ts.SourceFile, position: u32, settings: FormatCodeSettings, comment_start: u32) -> i32 {
+    let line = line_of(file, position)
+    let comment_start_line = line_of(file, comment_start)
+    if line <= comment_start_line + 1 {
+        return find_first_non_whitespace_column(file, file.line_starts[comment_start_line.to_u64()], position, settings)
+    }
+    let line_start = file.line_starts[line.to_u64() - 1]
+    let (character, column) = find_first_non_whitespace_character_and_column(file, line_start, position, settings)
+    if column != 0 && file.text.byte((line_start + character).to_u64()) == '*' { column - 1 } else { column }
+}
+
+fn get_block_indent(file: ts.SourceFile, position: u32, settings: FormatCodeSettings) -> i32 {
+    // move backwards until we find a line with a non-whitespace character,
+    // then find the first non-whitespace character for that line.
+    let current = position
+    while current > 0 {
+        let r = ts.decode_rune(file.text, current.to_u64())
+        if r.size == 0 || !ts.is_white_space_like(r.ch) { break }
+        current -= std.num.min(r.size, current)
+    }
+    find_line_indentation(file, current, settings)
+}
+
+fn get_smart_indent(
+    mut a: ts.Ast, file: ts.SourceFile, position: u32, preceding_token: ts.Node, new_line_before_close_brace: bool, settings: FormatCodeSettings,
+) -> i32 {
+    // try to find node that can contribute to indentation and includes 'position' starting from 'precedingToken'
+    // if such node is found - compute initial indentation for 'position' inside this node
+    let line_at_position = line_of(file, position)
+    let previous = ts.NIL
+    let current = preceding_token
+    while current.some() {
+        if position_belongs_to_node(mut a, file, current, position) && should_indent_child_node_after(a, file, settings, current, previous) {
+            let next_token = find_next_token(mut a, file, preceding_token, current)
+            let next_kind = a.kind(next_token)
+            let delta = if next_kind is .OpenBraceToken {
+                // open braces are always indented at the parent level
+                0
+            } else if next_kind is .CloseBraceToken && start_line_of(a, file, next_token) == line_at_position {
+                // close braces are indented at the parent level if they are located on the same line with cursor
+                if new_line_before_close_brace { settings.indent_size } else { 0 }
+            } else if line_at_position != start_line_of(a, file, current) {
+                settings.indent_size
+            } else {
+                0
+            }
+            return get_indentation_for_node(mut a, file, current, delta, settings)
+        }
+        // check if current node is a list item - if yes, take indentation from it
+        // do not consider parent-child line sharing yet:
+        // function foo(a
+        //    | preceding node 'a' does share line with its parent but indentation is expected
+        let actual = get_actual_indentation_for_list_item(mut a, file, current, settings, true)
+        if actual != -1 { return actual }
+        previous = current
+        current = a.parent(current)
+    }
+    // no parent was found - return the base indentation of the SourceFile
+    settings.base_indent_size
+}
+
+fn start_line_of(a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> u32 { line_of(file, a.get_token_pos_of_node(file, node, false)) }
+
+/// `getIndentationForNodeWorker` for the position after a child of `node`.
+fn get_indentation_for_node(mut a: ts.Ast, file: ts.SourceFile, node: ts.Node, delta: i32, settings: FormatCodeSettings) -> i32 {
+    let indentation_delta = delta
+    let current = node
+    let current_start = a.get_token_pos_of_node(file, node, false)
+    // Walk up the tree and collect indentation for parent-child node pairs. Indentation is not added if
+    // * parent and child nodes start on the same line, or
+    // * parent is an IfStatement and child starts on the same line as an 'else clause'.
+    loop {
+        let parent = a.parent(current)
+        if parent.nil() { return indentation_delta + settings.base_indent_size }
+        let current_line = line_of(file, current_start)
+        let container_list = get_containing_list(mut a, file, current)
+        let container_start = if container_list.some() { a.list_pos(container_list) } else { a.get_token_pos_of_node(file, parent, false) }
+        let container_line = line_of(file, container_start)
+        let share_line = container_line == current_line
+            || child_starts_on_the_same_line_with_else_in_if_statement(mut a, file, parent, current, current_line)
+        // A list indents its children if the children begin on a later line than the list itself:
+        //
+        // f1(               L0 - List start
+        //   {               L1 - First child start: indented, along with all other children
+        //     prop: 0
+        //   },
+        //   {
+        //     prop: 1
+        //   }
+        // )
+        //
+        // f2({             L0 - List start and first child start: children are not indented.
+        //   prop: 0             Object properties are indented only one level, because the list
+        // }, {                  itself contributes nothing.
+        //   prop: 1        L3 - The indentation of the second object literal is best understood by
+        // })                    looking at the relationship between the list and *first* list item.
+        let first_child = a.first(container_list)
+        let list_indents_child = first_child.some() && start_line_of(a, file, first_child) > container_line
+        let actual = get_actual_indentation_for_list_item(mut a, file, current, settings, list_indents_child)
+        if actual != -1 { return actual + indentation_delta }
+        // The indentation in the text counts for statements and declarations, if the parent is the file, whose children the user
+        // may have indented, or on another line.
+        if (a.is_declaration(current) || a.is_statement_but_not_declaration(current)) && (a.is_source_file(parent) || !share_line) {
+            return find_line_indentation(file, current_start, settings) + indentation_delta
+        }
+        if should_indent_child_node_after(a, file, settings, parent, current) && !share_line { indentation_delta += settings.indent_size }
+        // In our AST, a call argument's `parent` is the call-expression, not the argument list.
+        // We would like to increase indentation based on the relationship between an argument and its argument-list,
+        // so we spoof the starting position of the (parent) call-expression to match the (non-parent) argument-list.
+        // But, the spoofed start-value could then cause a problem when comparing the start position of the call-expression
+        // to *its* parent (in the case of an iife, an expression statement), adding an extra level of indentation.
+        //
+        // Instead, when at an argument, we unspoof the starting position of the enclosing call expression
+        // *after* applying indentation for the argument.
+        let use_true_start = a.is_call_expression(parent) && a.index_of(a.arguments(parent), current) >= 0
+            && line_of(file, a.end(a.expression(parent))) == current_line
+        current = parent
+        current_start = if use_true_start { a.get_token_pos_of_node(file, current, false) } else { container_start }
+    }
+}
+
+fn get_actual_indentation_for_list_item(
+    mut a: ts.Ast, file: ts.SourceFile, node: ts.Node, settings: FormatCodeSettings, list_indents_child: bool,
+) -> i32 {
+    // VariableDeclarationList has no wrapping tokens
+    if a.is_variable_declaration_list(a.parent(node)) { return -1 }
+    let list = get_containing_list(mut a, file, node)
+    if list.nil() { return -1 }
+    let index = a.index_of(list, node)
+    if index >= 0 {
+        let result = derive_actual_indentation_from_list(a, file, list, index.to_u32(), settings)
+        if result != -1 { return result }
+    }
+    find_line_indentation(file, a.list_pos(list), settings) + if list_indents_child { settings.indent_size } else { 0 }
+}
+
+fn derive_actual_indentation_from_list(a: ts.Ast, file: ts.SourceFile, list: ts.NodeList, index: u32, settings: FormatCodeSettings) -> i32 {
+    // walk toward the start of the list starting from current node and check if the line is the same for all items.
+    // if end line for item [i - 1] differs from the start line for item [i] - find column of the first non-whitespace character on the line of item [i]
+    let start = a.get_token_pos_of_node(file, a.at(list, index), false)
+    for back in 0..index + 1 {
+        let item = a.at(list, index - back)
+        // skip list items that ends on the same line with the current list element
+        if line_of(file, a.end(item)) != line_of(file, start) { return find_line_indentation(file, start, settings) }
+        start = a.get_token_pos_of_node(file, item, false)
+    }
+    -1
+}
+
+fn child_starts_on_the_same_line_with_else_in_if_statement(
+    mut a: ts.Ast, file: ts.SourceFile, parent: ts.Node, child: ts.Node, child_start_line: u32,
+) -> bool {
+    if !a.is_if_statement(parent) || a.else_statement(parent) != child { return false }
+    let else_keyword = find_preceding_token_ex(mut a, file, a.pos(child), parent, false)
+    start_line_of(a, file, else_keyword) == child_start_line
+}
+
+/// The list in the parent of `node` that `node` is in, or nil.
+pub fn get_containing_list(mut a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> ts.NodeList {
+    if a.parent(node).nil() { return ts.NIL_LIST }
+    let start = a.get_token_pos_of_node(file, node, false)
+    get_list_by_range(mut a, file, start, a.end(node), a.parent(node))
+}
+
+fn get_list_by_range(mut a: ts.Ast, file: ts.SourceFile, start: u32, end: u32, node: ts.Node) -> ts.NodeList {
+    let (first, second) = match a.kind(node) {
+        .TypeReference => (a.type_arguments(node), ts.NIL_LIST),
+        .ObjectLiteralExpression => (a.properties(node), ts.NIL_LIST),
+        .ArrayLiteralExpression | .ObjectBindingPattern | .ArrayBindingPattern | .NamedImports | .NamedExports => (a.elements(node), ts.NIL_LIST),
+        .TypeLiteral => (a.members(node), ts.NIL_LIST),
+        .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration | .MethodSignature | .CallSignature
+            | .Constructor | .ConstructorType | .ConstructSignature => (a.type_parameters(node), a.parameters(node)),
+        .GetAccessor => (a.parameters(node), ts.NIL_LIST),
+        .ClassDeclaration | .ClassExpression | .InterfaceDeclaration | .TypeAliasDeclaration | .JSDocTemplateTag => {
+            (a.type_parameters(node), ts.NIL_LIST)
+        }
+        .NewExpression | .CallExpression => (a.type_arguments(node), a.arguments(node)),
+        .VariableDeclarationList => (a.declarations(node), ts.NIL_LIST),
+        _ => (ts.NIL_LIST, ts.NIL_LIST),
+    }
+    for list in [first, second] { if list.some() && is_in_visual_list_range(mut a, file, list, start, end) { return list } }
+    ts.NIL_LIST
+}
+
+/// Whether the range is in the list with the trivia on both sides of it.
+fn is_in_visual_list_range(mut a: ts.Ast, file: ts.SourceFile, list: ts.NodeList, start: u32, end: u32) -> bool {
+    let prior = find_preceding_token(mut a, file, a.list_pos(list))
+    let from = if prior.nil() { a.list_pos(list) } else { a.end(prior) }
+    let next = ts.skip_trivia(file.text, a.list_end(list))
+    let to = if next.to_u64() == file.text.len() { a.list_end(list) } else { next }
+    from <= start && end <= to
+}
+
+/// True when the parent node should indent the given child by an explicit rule. `child` can be nil.
+pub fn should_indent_child_node(a: ts.Ast, file: ts.SourceFile, settings: FormatCodeSettings, parent: ts.Node, child: ts.Node) -> bool {
+    node_will_indent_child(a, file, settings, parent, child, false)
+}
+
+/// The same for a hypothetical child *after* this one.
+fn should_indent_child_node_after(a: ts.Ast, file: ts.SourceFile, settings: FormatCodeSettings, parent: ts.Node, child: ts.Node) -> bool {
+    let ends_control_flow = a.kind(child) is .ReturnStatement | .ThrowStatement | .ContinueStatement | .BreakStatement
+    node_will_indent_child(a, file, settings, parent, child, false) && (!ends_control_flow || a.is_block(parent))
+}
+
+fn node_will_indent_child(
+    a: ts.Ast, file: ts.SourceFile, settings: FormatCodeSettings, parent: ts.Node, child: ts.Node, indent_by_default: bool,
+) -> bool {
+    let child_kind = a.kind(child)
+    let parent_kind = a.kind(parent)
+    match parent_kind {
+        .ExpressionStatement | .ClassDeclaration | .ClassExpression | .InterfaceDeclaration | .EnumDeclaration
+            | .TypeAliasDeclaration | .ArrayLiteralExpression | .Block | .ModuleBlock | .ObjectLiteralExpression | .TypeLiteral
+            | .MappedType | .TupleType | .ParenthesizedExpression | .PropertyAccessExpression | .CallExpression | .NewExpression
+            | .VariableStatement | .ExportAssignment | .ReturnStatement | .ConditionalExpression | .ArrayBindingPattern
+            | .ObjectBindingPattern | .JsxOpeningElement | .JsxOpeningFragment | .JsxSelfClosingElement | .JsxExpression
+            | .MethodSignature | .CallSignature | .ConstructSignature | .Parameter | .FunctionType | .ConstructorType
+            | .ParenthesizedType | .TaggedTemplateExpression | .AwaitExpression | .NamedExports | .NamedImports | .ExportSpecifier
+            | .ImportSpecifier | .PropertyDeclaration | .CaseClause | .DefaultClause => true,
+        .CaseBlock => settings.indent_switch_case.is_true_or_unknown(),
+        .VariableDeclaration | .PropertyAssignment | .BinaryExpression => {
+            if child_kind is .ObjectLiteralExpression && settings.indent_multi_line_object_literal_beginning_on_blank_line.is_false_or_unknown() {
+                return range_is_on_one_line(file, a.pos(child), a.end(child))
+            }
+            if !(parent_kind is .BinaryExpression) { return true }
+            if child_kind is .JsxElement {
+                return line_of(file, ts.skip_trivia(file.text, a.pos(parent))) != line_of(file, ts.skip_trivia(file.text, a.pos(child)))
+            }
+            indent_by_default
+        }
+        .DoStatement | .WhileStatement | .ForInStatement | .ForOfStatement | .ForStatement | .IfStatement | .FunctionDeclaration
+            | .FunctionExpression | .MethodDeclaration | .Constructor | .GetAccessor | .SetAccessor => !(child_kind is .Block),
+        .ArrowFunction => {
+            if child_kind is .ParenthesizedExpression { range_is_on_one_line(file, a.pos(child), a.end(child)) } else { !(child_kind is .Block) }
+        }
+        .ExportDeclaration => !(child_kind is .NamedExports),
+        .ImportDeclaration => {
+            !(child_kind is .ImportClause) || a.named_bindings(child).some() && !(a.kind(a.named_bindings(child)) is .NamedImports)
+        }
+        .JsxElement => !(child_kind is .JsxClosingElement),
+        .JsxFragment => !(child_kind is .JsxClosingFragment),
+        .IntersectionType | .UnionType | .SatisfiesExpression => {
+            !(child_kind is .TypeLiteral | .TupleType | .MappedType) && indent_by_default
+        }
+        .TryStatement => !(child_kind is .Block) && indent_by_default,
+        // No explicit rule for given nodes so the result will follow the default value argument
+        _ => indent_by_default,
+    }
+}
+
+// A multiline conditional typically increases the indentation of its whenTrue and whenFalse children:
+//
+// condition
+//
+//	? whenTrue
+//	: whenFalse;
+//
+// However, that indentation does not apply if the subexpressions themselves span multiple lines,
+// applying their own indentation:
+//
+//	(() => {
+//	  return complexCalculationForCondition();
+//	})() ? {
+//
+//	  whenTrue: 'multiline object literal'
+//	} : (
+//
+//	whenFalse('multiline parenthesized expression')
+//
+// );
+//
+// In these cases, we must discard the indentation increase that would otherwise be applied to the
+// whenTrue and whenFalse children to avoid double-indenting their contents. To identify this scenario,
+// we check for the whenTrue branch beginning on the line that the condition ends, and the whenFalse
+// branch beginning on the line that the whenTrue branch ends.
+fn child_is_unindented_branch_of_conditional_expression(
+    a: ts.Ast, file: ts.SourceFile, parent: ts.Node, child: ts.Node, child_start_line: u32,
+) -> bool {
+    if !a.is_conditional_expression(parent) { return false }
+    let condition_end_line = line_of(file, a.end(a.condition(parent)))
+    let when_true = a.when_true(parent)
+    if child == when_true { return child_start_line == condition_end_line }
+    // On the whenFalse side, we have to look at the whenTrue side, because if that one was
+    // indented, whenFalse must also be indented:
+    //
+    // const y = true
+    //   ? 1 : (          L1: whenTrue indented because it's on a new line
+    //     0              L2: indented two stops, one because whenTrue was indented
+    //   );                   and one because of the parentheses spanning multiple lines
+    child == a.when_false(parent) && condition_end_line == start_line_of(a, file, when_true)
+        && line_of(file, a.end(when_true)) == child_start_line
+}
+
+fn argument_starts_on_same_line_as_previous_argument(
+    a: ts.Ast, file: ts.SourceFile, parent: ts.Node, child: ts.Node, child_start_line: u32,
+) -> bool {
+    if !(a.kind(parent) is .CallExpression | .NewExpression) { return false }
+    let index = a.index_of(a.arguments(parent), child)
+    index > 0 && line_of(file, a.end(a.at(a.arguments(parent), index.to_u32() - 1))) == child_start_line
+}
+
+fn is_string_or_regular_expression_or_template_literal(kind: ts.Kind) -> bool {
+    kind is .StringLiteral | .RegularExpressionLiteral | .NoSubstitutionTemplateLiteral | .TemplateHead | .TemplateMiddle | .TemplateTail
+}
+
+/// The token that opens a list of `node`, or `.Unknown`.
+fn get_open_token_for_list(a: ts.Ast, node: ts.Node, list: ts.NodeList) -> ts.Kind {
+    match a.kind(node) {
+        .Constructor | .FunctionDeclaration | .FunctionExpression | .MethodDeclaration | .MethodSignature | .ArrowFunction
+            | .CallSignature | .ConstructSignature | .FunctionType | .ConstructorType | .GetAccessor | .SetAccessor => {
+            if a.type_parameters(node) == list { .LessThanToken } else if a.parameters(node) == list { .OpenParenToken } else { .Unknown }
+        }
+        .CallExpression | .NewExpression => {
+            if a.type_arguments(node) == list { .LessThanToken } else if a.arguments(node) == list { .OpenParenToken } else { .Unknown }
+        }
+        .ClassDeclaration | .ClassExpression | .InterfaceDeclaration | .TypeAliasDeclaration => {
+            if a.type_parameters(node) == list { .LessThanToken } else { .Unknown }
+        }
+        .TypeReference | .TaggedTemplateExpression | .TypeQuery | .ExpressionWithTypeArguments | .ImportType => {
+            if a.type_arguments(node) == list { .LessThanToken } else { .Unknown }
+        }
+        .TypeLiteral => .OpenBraceToken,
+        _ => .Unknown,
+    }
+}
+
+fn get_close_token_for_open_token(kind: ts.Kind) -> ts.Kind {
+    match kind {
+        .OpenParenToken => .CloseParenToken,
+        .LessThanToken => .GreaterThanToken,
+        .OpenBraceToken => .CloseBraceToken,
+        _ => .Unknown,
+    }
+}

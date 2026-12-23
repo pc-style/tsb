@@ -1,0 +1,175 @@
+// Reads a text token by token for the formatter, with the comments and white space around each: internal/format/scanner.go.
+namespace ts.ls
+
+/// How a token is read when the node it belongs to asks for more than the shortest token.
+@derive(Copy, Eq)
+enum ScanAction {
+    Scan, RescanGreaterThanToken, RescanSlashToken, RescanTemplateToken, RescanJsxIdentifier, RescanJsxText,
+    RescanJsxAttributeValue, RescanLessThanSlashToken,
+}
+
+struct FormattingScanner {
+    s: ts.Scanner
+    end_pos: u32
+    saved_pos: u32 = 0
+    /// The token that was read last, unless the scanner went on since. The trivia below are around it.
+    last: Option<FormatToken> = .None
+    last_action: ScanAction = .Scan
+    leading_trivia: Vec<FormatToken> = []
+    trailing_trivia: Vec<FormatToken> = []
+    was_new_line: bool = true
+}
+
+fn FormattingScanner.new(file: ts.SourceFile) -> FormattingScanner {
+    let s = ts.Scanner.new(file.text.clone())
+    s.skip_trivia = false
+    s.language_variant = file.language_variant
+    s.reset_token_state(0)
+    FormattingScanner { s, end_pos: file.text.len().to_u32() }
+}
+
+/// Goes on to the next token, and reads the trivia before it.
+fn FormattingScanner.advance(mut f: FormattingScanner) {
+    f.last = .None
+    if f.s.token_full_start() != 0 {
+        let n = f.trailing_trivia.len()
+        f.was_new_line = n != 0 && f.trailing_trivia[n - 1].kind == .NewLineTrivia
+    } else {
+        f.s.scan()
+    }
+    f.leading_trivia.clear()
+    f.trailing_trivia.clear()
+    let pos = f.s.token_full_start()
+    while pos < f.end_pos {
+        let kind = f.s.token()
+        if !ts.is_trivia(kind) { break }
+        f.s.scan()
+        let end = f.s.token_full_start()
+        f.leading_trivia.push(FormatToken { pos, end, kind })
+        pos = end
+    }
+    f.saved_pos = f.s.token_full_start()
+}
+
+fn is_leftmost_jsx_tag_name(a: ts.Ast, node: ts.Node) -> bool {
+    let n = node
+    loop {
+        if a.parent(n).nil() { return false }
+        if a.is_jsx_tag_name(n) { return true }
+        if !a.is_property_access_expression(a.parent(n)) || a.expression(a.parent(n)) != n { return false }
+        n = a.parent(n)
+    }
+}
+
+fn is_jsx_name(a: ts.Ast, node: ts.Node) -> bool {
+    if !(a.kind(node) is .Identifier) && !ts.is_keyword(a.kind(node)) { return false }
+    match a.kind(a.parent(node)) {
+        // May parse an identifier like `module-layout`; that will be scanned as a keyword at first, but we should parse the whole
+        // thing to get an identifier.
+        .JsxAttribute | .JsxOpeningElement | .JsxClosingElement | .JsxSelfClosingElement | .JsxNamespacedName => true,
+        // The leftmost name of a dotted JSX tag name (e.g. `a-b` in `<a-b.c>`) may contain hyphens.
+        .PropertyAccessExpression => is_leftmost_jsx_tag_name(a, node),
+        _ => false,
+    }
+}
+
+fn FormattingScanner.expected_action(f: FormattingScanner, a: ts.Ast, node: ts.Node) -> ScanAction {
+    let kind = a.kind(node)
+    match kind {
+        .GreaterThanEqualsToken | .GreaterThanGreaterThanEqualsToken | .GreaterThanGreaterThanGreaterThanEqualsToken
+            | .GreaterThanGreaterThanGreaterThanToken | .GreaterThanGreaterThanToken => return .RescanGreaterThanToken,
+        .RegularExpressionLiteral => return .RescanSlashToken,
+        .TemplateMiddle | .TemplateTail => return .RescanTemplateToken,
+        _ => {}
+    }
+    if is_jsx_name(a, node) { return .RescanJsxIdentifier }
+    if kind is .JsxText { return .RescanJsxText }
+    if kind is .JsxElement && f.last is .Some(last) && last.kind == .JsxText { return .RescanJsxText }
+    let parent = a.parent(node)
+    if a.is_jsx_attribute(parent) && a.initializer(parent) == node { return .RescanJsxAttributeValue }
+    if kind is .JsxClosingElement | .JsxClosingFragment { return .RescanLessThanSlashToken }
+    .Scan
+}
+
+/// The token at hand, as a part of `node`. Normally the scanner returns the smallest token; the kind of `node` can make it read more.
+fn FormattingScanner.read(mut f: FormattingScanner, a: ts.Ast, node: ts.Node) -> FormatToken {
+    let action = f.expected_action(a, node)
+    if f.last is .Some(last) {
+        if action == f.last_action {
+            // Read before in the same way. Only the kind can differ, which has no part in what text is read.
+            let token = fix_token_kind(a, last, node)
+            f.last = .Some(token)
+            return token
+        }
+    }
+    if f.s.token_full_start() != f.saved_pos {
+        // Read before in another way.
+        f.s.reset_token_state(f.saved_pos)
+        f.s.scan()
+    }
+    let kind = f.next_token(action)
+    let token = FormatToken { pos: f.s.token_full_start(), end: f.s.token_end(), kind }
+    f.trailing_trivia.clear()
+    while f.s.token_full_start() < f.end_pos {
+        let trivia = f.s.scan()
+        if !ts.is_trivia(trivia) { break }
+        f.trailing_trivia.push(FormatToken { pos: f.s.token_full_start(), end: f.s.token_end(), kind: trivia })
+        if trivia == .NewLineTrivia {
+            // move past new line
+            f.s.scan()
+            break
+        }
+    }
+    token = fix_token_kind(a, token, node)
+    f.last = .Some(token)
+    token
+}
+
+fn fix_token_kind(a: ts.Ast, token: FormatToken, container: ts.Node) -> FormatToken {
+    if !ts.is_token_kind(a.kind(container)) { return token }
+    FormatToken { pos: token.pos, end: token.end, kind: a.kind(container) }
+}
+
+fn FormattingScanner.next_token(mut f: FormattingScanner, expected: ScanAction) -> ts.Kind {
+    let token = f.s.token()
+    let applies = match expected {
+        .Scan => false,
+        .RescanGreaterThanToken => token == .GreaterThanToken,
+        .RescanSlashToken => token is .SlashToken | .SlashEqualsToken,
+        .RescanTemplateToken => token == .CloseBraceToken,
+        // The parser scans `</` of a closing tag as one token, so a `/*` right after `<` isn't a comment
+        .RescanLessThanSlashToken => token == .LessThanToken,
+        .RescanJsxIdentifier | .RescanJsxText | .RescanJsxAttributeValue => true,
+    }
+    f.last_action = if applies { expected } else { .Scan }
+    match f.last_action {
+        .Scan => token,
+        .RescanGreaterThanToken => f.s.re_scan_greater_than_token(),
+        .RescanSlashToken => f.s.re_scan_slash_token(false),
+        .RescanTemplateToken => f.s.re_scan_template_token(false),
+        .RescanJsxIdentifier => f.s.scan_jsx_identifier(),
+        .RescanJsxText | .RescanLessThanSlashToken => f.s.re_scan_jsx_token(false),
+        .RescanJsxAttributeValue => f.s.re_scan_jsx_attribute_value(),
+    }
+}
+
+fn FormattingScanner.current_kind(f: FormattingScanner) -> ts.Kind { if f.last is .Some(last) { last.kind } else { f.s.token() } }
+
+fn FormattingScanner.is_on_end(f: FormattingScanner) -> bool { f.current_kind() == .EndOfFile }
+
+/// Whether there is a token left.
+fn FormattingScanner.is_on_token(f: FormattingScanner) -> bool {
+    let start = if f.last is .Some(last) { last.pos } else { f.s.token_full_start() }
+    !f.is_on_end() && !ts.is_trivia(f.current_kind()) && start < f.end_pos
+}
+
+/// Drops the token at hand and starts again at `pos`.
+fn FormattingScanner.skip_to(mut f: FormattingScanner, pos: u32) {
+    f.s.reset_token_state(pos)
+    f.saved_pos = pos
+    f.last_action = .Scan
+    f.last = .None
+    f.was_new_line = false
+    f.leading_trivia.clear()
+    f.trailing_trivia.clear()
+}

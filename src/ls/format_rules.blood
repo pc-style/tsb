@@ -1,0 +1,937 @@
+// The rules that say where the formatter wants a space or a line break: rule.go, rules.go, rulesmap.go and rulecontext.go of
+// internal/format.
+namespace ts.ls
+
+/// A token or comment with its place in the text.
+@derive(Copy, Eq)
+struct FormatToken { pos: u32 = 0, end: u32 = 0, kind: ts.Kind = .Unknown }
+
+/// Whether this stands for no token.
+fn FormatToken.nil(t: FormatToken) -> bool { t == FormatToken {} }
+
+/// Two tokens in a row, and where they are in the tree.
+@derive(Copy)
+struct FormattingContext {
+    settings: FormatCodeSettings
+    current: FormatToken
+    current_parent: ts.Node
+    next: FormatToken
+    next_parent: ts.Node
+    /// The node that has both.
+    node: ts.Node
+    on_same_line: bool
+}
+
+struct Rule {
+    left: Tokens
+    right: Tokens
+    /// What must hold for the rule to apply.
+    context: Vec<Condition>
+    action: RuleAction
+    can_delete_new_lines: bool = false
+}
+
+@derive(Copy, Eq)
+enum RuleAction {
+    /// Leaves the text between the tokens as it is.
+    Stop
+    InsertSpace
+    InsertNewLine
+    DeleteSpace
+    /// Removes the first token.
+    DeleteToken
+    InsertTrailingSemicolon
+}
+
+fn RuleAction.changes_space(action: RuleAction) -> bool { action is .InsertSpace | .InsertNewLine | .DeleteSpace }
+
+/// The tokens on one side of a rule.
+enum Tokens {
+    /// Any but the end of the file.
+    Any
+    AnyOrEnd
+    AnyBut(Vec<ts.Kind>)
+    Is(ts.Kind)
+    OneOf(Vec<ts.Kind>)
+    BeforeControlBrace
+    BeforeDeclarationBrace
+    BinaryKeywordOperator
+    BinaryOperator
+    Comment
+    Keyword
+    PostfixUpdateOperand
+    PrefixUpdateOperand
+    TypeName
+    UnaryPrefixOperand
+    UnaryPrefixOperator
+}
+
+fn Tokens.has(tokens: Tokens, kind: ts.Kind) -> bool {
+    match tokens {
+        .Any => kind != .EndOfFile,
+        .AnyOrEnd => true,
+        .AnyBut(kinds) => kind != .EndOfFile && !kinds.any({ k => k == kind }),
+        .Is(k) => kind == k,
+        .OneOf(kinds) => kinds.any({ k => k == kind }),
+        .BeforeControlBrace => {
+            kind is .CloseParenToken | .MultiLineCommentTrivia | .DoKeyword | .TryKeyword | .FinallyKeyword | .ElseKeyword | .CatchKeyword
+        }
+        .BeforeDeclarationBrace => {
+            kind is .Identifier | .GreaterThanToken | .MultiLineCommentTrivia | .ClassKeyword | .ExportKeyword | .ImportKeyword
+        }
+        .BinaryKeywordOperator => {
+            kind is .InKeyword | .InstanceOfKeyword | .OfKeyword | .AsKeyword | .IsKeyword | .SatisfiesKeyword
+        }
+        .BinaryOperator => kind.ix() >= ts.KindFirstBinaryOperator && kind.ix() <= ts.KindLastBinaryOperator,
+        .Comment => is_comment(kind),
+        .Keyword => ts.is_keyword(kind),
+        .PostfixUpdateOperand => kind is .Identifier | .CloseParenToken | .CloseBracketToken | .NewKeyword,
+        .PrefixUpdateOperand => kind is .Identifier | .OpenParenToken | .ThisKeyword | .NewKeyword,
+        .TypeName => {
+            kind is .Identifier | .AnyKeyword | .AssertsKeyword | .BigIntKeyword | .BooleanKeyword | .FalseKeyword | .InferKeyword
+                | .KeyOfKeyword | .NeverKeyword | .NullKeyword | .NumberKeyword | .ObjectKeyword | .ReadonlyKeyword | .StringKeyword
+                | .SymbolKeyword | .TypeOfKeyword | .TrueKeyword | .VoidKeyword | .UndefinedKeyword | .UniqueKeyword | .UnknownKeyword
+        }
+        .UnaryPrefixOperand => {
+            kind is .NumericLiteral | .BigIntLiteral | .Identifier | .OpenParenToken | .OpenBracketToken | .OpenBraceToken
+                | .ThisKeyword | .NewKeyword
+        }
+        .UnaryPrefixOperator => kind is .PlusPlusToken | .MinusToken | .TildeToken | .ExclamationToken,
+    }
+}
+
+fn is_comment(kind: ts.Kind) -> bool { kind is .SingleLineCommentTrivia | .MultiLineCommentTrivia }
+
+/// The rules for the two tokens, the most important one first, as indexes into `rules`. A rule that stops others or changes the
+/// space shuts out those after it that would do the same.
+fn FormattingContext.rules(x: FormattingContext, mut a: ts.Ast, file: ts.SourceFile, rules: [Rule]) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let space_is_settled = false
+    let token_is_settled = false
+    for i in 0..rules.len() {
+        let rule: view Rule = rules[i]
+        if !rule.left.has(x.current.kind) || !rule.right.has(x.next.kind) { continue }
+        let changes_space = rule.action.changes_space()
+        let changes_token = rule.action is .DeleteToken | .InsertTrailingSemicolon
+        if changes_space && space_is_settled || changes_token && token_is_settled { continue }
+        if !x.all_hold(mut a, file, rule.context) { continue }
+        found.push(i)
+        space_is_settled = space_is_settled || changes_space || rule.action == .Stop
+        token_is_settled = token_is_settled || changes_token
+    }
+    found
+}
+
+fn FormattingContext.all_hold(x: FormattingContext, mut a: ts.Ast, file: ts.SourceFile, conditions: [Condition]) -> bool {
+    for condition in conditions { if !x.holds(mut a, file, condition) { return false } }
+    true
+}
+
+/// A condition of a rule. The reference's functions have the same names with `is` before them, and most also `Context` after them.
+@derive(Copy)
+enum Condition {
+    On(FormatOption), Off(FormatOption), NotOn(FormatOption), NotOff(FormatOption), NotOnOrSameLine(FormatOption),
+    Semicolons(SemicolonPreference),
+    AfterCodeBlock, ArrowFunction, BeforeBlock, BeforeMultilineBlock, BinaryOp, BraceWrapped, ConditionalOperator,
+    ConstructorSignature, ControlDecl, EndOfDecoratorContextOnSameLine, For, FunctionCallOrNew, FunctionDecl,
+    FunctionDeclarationOrFunctionExpression, ImportType, JsxAttribute, JsxExpression, JsxSelfClosingElement, ModuleDecl,
+    MultilineBlock, NextTokenNotCloseBracket, NextTokenNotCloseParen, NextTokenParentJsxAttribute,
+    NextTokenParentJsxNamespacedName, NextTokenParentNotJsxNamespacedName, NonJsxElementOrFragment, NonJsxSameLineToken,
+    NonJsxText, NonNullAssertion, NonOptionalProperty, NonTypeAssertion, NotBeforeBlockInFunctionDeclaration, NotBinaryOp,
+    NotFor, NotFunctionDecl, NotPropertyAccessOnIntegerLiteral, NotStatementCondition, NotTypeAnnotation, Object, ObjectType,
+    PreviousTokenNotComma, SameLineTokenOrBeforeBlock, SemicolonDeletion, SemicolonInsertion, StartOfVariableDeclarationList,
+    TypeAnnotation, TypeArgumentOrParameterOrAssertion, TypeAssertion, TypeScriptDeclWithBlock, VoidOp,
+    YieldOrYieldStarWithOperand,
+}
+
+fn FormattingContext.holds(x: FormattingContext, mut a: ts.Ast, file: ts.SourceFile, condition: Condition) -> bool {
+    let kind = a.kind(x.node)
+    let next_parent = a.kind(x.next_parent)
+    match condition {
+        .On(option) => x.settings.option(option).is_true(),
+        .Off(option) => x.settings.option(option).is_false(),
+        .NotOn(option) => x.settings.option(option).is_false_or_unknown(),
+        .NotOff(option) => x.settings.option(option).is_true_or_unknown(),
+        .NotOnOrSameLine(option) => x.settings.option(option).is_false_or_unknown() || x.on_same_line,
+        .Semicolons(preference) => x.settings.semicolons == preference,
+        .AfterCodeBlock => {
+            match a.kind(x.current_parent) {
+                .ClassDeclaration | .ModuleDeclaration | .EnumDeclaration | .CatchClause | .ModuleBlock | .SwitchStatement => true,
+                // A printed node has no parent, which counts as a code block.
+                .Block => !(a.kind(a.parent(x.current_parent)) is .ArrowFunction | .FunctionExpression),
+                _ => false,
+            }
+        }
+        .ArrowFunction => kind is .ArrowFunction,
+        .BeforeBlock => is_block_like(next_parent),
+        .BeforeMultilineBlock => is_block_like(next_parent) && !is_on_one_line(mut a, file, x.next_parent),
+        .BinaryOp => x.is_binary_op(a),
+        .BraceWrapped => {
+            kind is .ObjectBindingPattern | .MappedType || is_block_like(kind) && is_on_one_line(mut a, file, x.node)
+        }
+        .ConditionalOperator => kind is .ConditionalExpression | .ConditionalType,
+        .ConstructorSignature => kind is .ConstructSignature,
+        .ControlDecl => {
+            kind is .IfStatement | .SwitchStatement | .ForStatement | .ForInStatement | .ForOfStatement | .WhileStatement
+                | .TryStatement | .DoStatement | .WithStatement | .CatchClause
+        }
+        .EndOfDecoratorContextOnSameLine => {
+            x.on_same_line && a.has_decorators(x.node) && is_in_decorator(a, x.current_parent) && !is_in_decorator(a, x.next_parent)
+        }
+        .For => kind is .ForStatement,
+        .FunctionCallOrNew => kind is .CallExpression | .NewExpression,
+        .FunctionDecl => is_function_decl(kind),
+        .FunctionDeclarationOrFunctionExpression => kind is .FunctionDeclaration | .FunctionExpression,
+        .ImportType => kind is .ImportType,
+        .JsxAttribute => kind is .JsxAttribute,
+        .JsxExpression => kind is .JsxExpression | .JsxSpreadAttribute,
+        .JsxSelfClosingElement => kind is .JsxSelfClosingElement,
+        .ModuleDecl => kind is .ModuleDeclaration,
+        .MultilineBlock => is_block_like(kind) && !is_on_one_line(mut a, file, x.node),
+        .NextTokenNotCloseBracket => x.next.kind != .CloseBracketToken,
+        .NextTokenNotCloseParen => x.next.kind != .CloseParenToken,
+        .NextTokenParentJsxAttribute => {
+            next_parent is .JsxAttribute || next_parent is .JsxNamespacedName && a.kind(a.parent(x.next_parent)) is .JsxAttribute
+        }
+        .NextTokenParentJsxNamespacedName => next_parent is .JsxNamespacedName,
+        .NextTokenParentNotJsxNamespacedName => !(next_parent is .JsxNamespacedName),
+        .NonJsxElementOrFragment => !(kind is .JsxElement | .JsxFragment),
+        .NonJsxSameLineToken => x.on_same_line && !(kind is .JsxText),
+        .NonJsxText => !(kind is .JsxText),
+        .NonNullAssertion => kind is .NonNullExpression,
+        .NonOptionalProperty => !(kind is .PropertyDeclaration && a.has_question_token(x.node)),
+        .NonTypeAssertion => !(kind is .TypeAssertionExpression),
+        .NotBeforeBlockInFunctionDeclaration => !is_function_decl(kind) && !is_block_like(next_parent),
+        .NotBinaryOp => !x.is_binary_op(a),
+        .NotFor => !(kind is .ForStatement),
+        .NotFunctionDecl => !is_function_decl(kind),
+        .NotPropertyAccessOnIntegerLiteral => {
+            !(kind is .PropertyAccessExpression) || !a.is_numeric_literal(a.expression(x.node))
+                || a.str(a.text(a.expression(x.node))).contains(".")
+        }
+        .NotStatementCondition => {
+            !(kind is .IfStatement | .ForStatement | .ForInStatement | .ForOfStatement | .DoStatement | .WhileStatement)
+        }
+        .NotTypeAnnotation => !is_type_annotated(kind),
+        .Object => kind is .ObjectLiteralExpression,
+        .ObjectType => kind is .TypeLiteral,
+        .PreviousTokenNotComma => x.current.kind != .CommaToken,
+        .SameLineTokenOrBeforeBlock => x.on_same_line || is_block_like(next_parent),
+        .SemicolonDeletion => x.can_delete_semicolon(mut a, file),
+        .SemicolonInsertion => position_is_asi_candidate(mut a, file, x.current.end, x.current_parent),
+        .StartOfVariableDeclarationList => {
+            a.kind(x.current_parent) is .VariableDeclarationList
+                && a.get_token_pos_of_node(file, x.current_parent, false) == x.current.pos
+        }
+        .TypeAnnotation => is_type_annotated(kind),
+        .TypeArgumentOrParameterOrAssertion => {
+            is_angle_bracket_of_types(x.current.kind, a.kind(x.current_parent)) || is_angle_bracket_of_types(x.next.kind, next_parent)
+        }
+        .TypeAssertion => kind is .TypeAssertionExpression,
+        .TypeScriptDeclWithBlock => is_declaration_with_block(kind),
+        .VoidOp => x.current.kind == .VoidKeyword && a.kind(x.current_parent) is .VoidExpression,
+        .YieldOrYieldStarWithOperand => kind is .YieldExpression && a.expression(x.node).some(),
+    }
+}
+
+fn FormattingContext.is_binary_op(x: FormattingContext, a: ts.Ast) -> bool {
+    match a.kind(x.node) {
+        .BinaryExpression => !(a.kind(a.operator_token(x.node)) is .CommaToken),
+        .ConditionalExpression | .ConditionalType | .AsExpression | .ExportSpecifier | .ImportSpecifier | .TypePredicate
+            | .UnionType | .IntersectionType | .SatisfiesExpression => true,
+        // equals in binding elements func foo([[x, y] = [1, 2]]), type X = ..., import a = module('a'), export = 1,
+        // let a = 0, p = 0
+        .BindingElement | .TypeAliasDeclaration | .ImportEqualsDeclaration | .ExportAssignment | .VariableDeclaration
+            | .Parameter | .EnumMember | .PropertyDeclaration | .PropertySignature => x.has_token(.EqualsToken),
+        // "in" keyword in for (let x in []) { } and in [P in keyof T] T[P]
+        .ForInStatement | .TypeParameter => x.has_token(.InKeyword) || x.has_token(.EqualsToken),
+        // Technically, "of" is not a binary operator, but format it the same way as "in"
+        .ForOfStatement => x.has_token(.OfKeyword),
+        _ => false,
+    }
+}
+
+fn FormattingContext.has_token(x: FormattingContext, kind: ts.Kind) -> bool { x.current.kind == kind || x.next.kind == kind }
+
+fn is_type_annotated(kind: ts.Kind) -> bool {
+    kind is .PropertyDeclaration | .PropertySignature | .Parameter | .VariableDeclaration || ts.is_function_like_kind(kind)
+}
+
+/// Whether a node of this kind has open and close braces as immediate children: `nodeIsBlockContext`.
+fn is_block_like(kind: ts.Kind) -> bool {
+    is_declaration_with_block(kind) || kind is .Block | .CaseBlock | .ObjectLiteralExpression | .ModuleBlock
+}
+
+/// Whether this looks like a block to the user, but in the grammar is actually not a node (it's a class, module, enum, object
+/// type literal, etc).
+fn is_declaration_with_block(kind: ts.Kind) -> bool {
+    kind is .ClassDeclaration | .ClassExpression | .InterfaceDeclaration | .EnumDeclaration | .TypeLiteral | .ModuleDeclaration
+        | .ExportDeclaration | .NamedExports | .ImportDeclaration | .NamedImports
+}
+
+fn is_function_decl(kind: ts.Kind) -> bool {
+    // An interface is not truly a function, but for formatting purposes, it acts just like one
+    kind is .FunctionDeclaration | .MethodDeclaration | .MethodSignature | .GetAccessor | .SetAccessor | .CallSignature
+        | .FunctionExpression | .Constructor | .ArrowFunction | .InterfaceDeclaration
+}
+
+/// Whether the node, or at least what is between its braces, is on one line.
+fn is_on_one_line(mut a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> bool {
+    if range_is_on_one_line(file, a.get_token_pos_of_node(file, node, false), a.end(node)) { return true }
+    let open_brace = find_child_of_kind(mut a, file, node, .OpenBraceToken)
+    let close_brace = find_child_of_kind(mut a, file, node, .CloseBraceToken)
+    if open_brace.nil() || close_brace.nil() { return false }
+    range_is_on_one_line(file, a.end(open_brace), a.get_token_pos_of_node(file, close_brace, false))
+}
+
+fn is_in_decorator(a: ts.Ast, node: ts.Node) -> bool {
+    let n = node
+    while n.some() && a.is_expression(n) { n = a.parent(n) }
+    a.kind(n) is .Decorator
+}
+
+fn is_angle_bracket_of_types(token: ts.Kind, parent: ts.Kind) -> bool {
+    token is .LessThanToken | .GreaterThanToken
+        && parent is .TypeReference | .TypeAssertionExpression | .TypeAliasDeclaration | .ClassDeclaration | .ClassExpression
+            | .InterfaceDeclaration | .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration
+            | .MethodSignature | .CallSignature | .ConstructSignature | .CallExpression | .NewExpression
+            | .ExpressionWithTypeArguments
+}
+
+/// Whether the code means the same without the semicolon.
+fn FormattingContext.can_delete_semicolon(x: FormattingContext, mut a: ts.Ast, file: ts.SourceFile) -> bool {
+    let next_kind = x.next.kind
+    let next_start = x.next.pos
+    if ts.is_trivia(next_kind) {
+        let next_token = if x.next_parent == x.current_parent {
+            find_next_token(mut a, file, x.next_parent, file.node)
+        } else {
+            get_first_token(mut a, file, x.next_parent)
+        }
+        if next_token.nil() { return true }
+        next_kind = a.kind(next_token)
+        next_start = a.get_token_pos_of_node(file, next_token, false)
+    }
+    if line_of(file, x.current.pos) == line_of(file, next_start) { return next_kind is .CloseBraceToken | .EndOfFile }
+    if next_kind is .SemicolonToken && x.current.kind is .SemicolonToken { return true }
+    if next_kind is .SemicolonClassElement | .SemicolonToken { return false }
+    let parent = x.current_parent
+    let parent_kind = a.kind(parent)
+    if a.kind(x.node) is .InterfaceDeclaration | .TypeAliasDeclaration {
+        // Can't remove semicolon after `foo`; it would parse as a method declaration:
+        //
+        // interface I {
+        //   foo;
+        //   () void
+        // }
+        return !(parent_kind is .PropertySignature) || a.ty(parent).some() || !(next_kind is .OpenParenToken)
+    }
+    if parent_kind is .PropertyDeclaration { return a.initializer(parent).nil() }
+    !(parent_kind is .ForStatement | .EmptyStatement | .SemicolonClassElement)
+        && !(next_kind is .OpenBracketToken | .OpenParenToken | .PlusToken | .MinusToken | .SlashToken | .RegularExpressionLiteral
+            | .CommaToken | .TemplateExpression | .TemplateHead | .NoSubstitutionTemplateLiteral | .DotToken)
+}
+
+/// All rules. An earlier one wins over a later one. The reference sorts them into this order for each pair of tokens: first the
+/// ones that stop others, then those that name their tokens, then those for any token.
+fn format_rules() -> Vec<Rule> {
+    [
+        // ---- Rules that stop others, for any token
+        // IgnoreBeforeComment
+        Rule { left: .Any, right: .Comment, context: [], action: .Stop },
+        // IgnoreAfterLineComment
+        Rule { left: .Is(.SingleLineCommentTrivia), right: .Any, context: [], action: .Stop },
+        // ---- Rules for certain tokens
+        // NoSpaceBetweenImportParenInImportType
+        Rule {
+            left: .Is(.ImportKeyword), right: .Is(.OpenParenToken), action: .DeleteSpace,
+            context: [.NonJsxSameLineToken, .ImportType],
+        },
+        // NoSpaceAfterUnaryPrefixOperator
+        Rule {
+            left: .UnaryPrefixOperator, right: .UnaryPrefixOperand, action: .DeleteSpace,
+            context: [.NonJsxSameLineToken, .NotBinaryOp],
+        },
+        // NoSpaceAfterUnaryPreincrementOperator
+        Rule { left: .Is(.PlusPlusToken), right: .PrefixUpdateOperand, context: [.NonJsxSameLineToken], action: .DeleteSpace },
+        // NoSpaceAfterUnaryPredecrementOperator
+        Rule { left: .Is(.MinusMinusToken), right: .PrefixUpdateOperand, context: [.NonJsxSameLineToken], action: .DeleteSpace },
+        // NoSpaceBeforeUnaryPostincrementOperator
+        Rule {
+            left: .PostfixUpdateOperand, right: .Is(.PlusPlusToken), action: .DeleteSpace,
+            context: [.NonJsxSameLineToken, .NotStatementCondition],
+        },
+        // NoSpaceBeforeUnaryPostdecrementOperator
+        Rule {
+            left: .PostfixUpdateOperand, right: .Is(.MinusMinusToken), action: .DeleteSpace,
+            context: [.NonJsxSameLineToken, .NotStatementCondition],
+        },
+        // SpaceAfterPostincrementWhenFollowedByAdd
+        Rule {
+            left: .Is(.PlusPlusToken), right: .Is(.PlusToken), action: .InsertSpace,
+            context: [.NonJsxSameLineToken, .BinaryOp],
+        },
+        // SpaceAfterAddWhenFollowedByUnaryPlus
+        Rule { left: .Is(.PlusToken), right: .Is(.PlusToken), context: [.NonJsxSameLineToken, .BinaryOp], action: .InsertSpace },
+        // SpaceAfterAddWhenFollowedByPreincrement
+        Rule {
+            left: .Is(.PlusToken), right: .Is(.PlusPlusToken), action: .InsertSpace,
+            context: [.NonJsxSameLineToken, .BinaryOp],
+        },
+        // SpaceAfterPostdecrementWhenFollowedBySubtract
+        Rule {
+            left: .Is(.MinusMinusToken), right: .Is(.MinusToken), action: .InsertSpace,
+            context: [.NonJsxSameLineToken, .BinaryOp],
+        },
+        // SpaceAfterSubtractWhenFollowedByUnaryMinus
+        Rule { left: .Is(.MinusToken), right: .Is(.MinusToken), context: [.NonJsxSameLineToken, .BinaryOp], action: .InsertSpace },
+        // SpaceAfterSubtractWhenFollowedByPredecrement
+        Rule {
+            left: .Is(.MinusToken), right: .Is(.MinusMinusToken), action: .InsertSpace,
+            context: [.NonJsxSameLineToken, .BinaryOp],
+        },
+        // NoSpaceAfterCloseBrace
+        Rule {
+            left: .Is(.CloseBraceToken), right: .OneOf([.CommaToken, .SemicolonToken]), action: .DeleteSpace,
+            context: [.NonJsxSameLineToken],
+        },
+        // NewLineBeforeCloseBraceInBlockContext
+        Rule { left: .Any, right: .Is(.CloseBraceToken), context: [.MultilineBlock], action: .InsertNewLine },
+        // SpaceBetweenCloseBraceAndElse
+        Rule { left: .Is(.CloseBraceToken), right: .Is(.ElseKeyword), context: [.NonJsxSameLineToken], action: .InsertSpace },
+        // SpaceBetweenCloseBraceAndWhile
+        Rule { left: .Is(.CloseBraceToken), right: .Is(.WhileKeyword), context: [.NonJsxSameLineToken], action: .InsertSpace },
+        // NoSpaceBetweenEmptyBraceBrackets
+        Rule {
+            left: .Is(.OpenBraceToken), right: .Is(.CloseBraceToken), action: .DeleteSpace,
+            context: [.NonJsxSameLineToken, .Object],
+        },
+        // SpaceAfterConditionalClosingParen
+        Rule { left: .Is(.CloseParenToken), right: .Is(.OpenBracketToken), context: [.ControlDecl], action: .InsertSpace },
+        // NoSpaceBetweenFunctionKeywordAndStar
+        Rule {
+            left: .Is(.FunctionKeyword), right: .Is(.AsteriskToken), action: .DeleteSpace,
+            context: [.FunctionDeclarationOrFunctionExpression],
+        },
+        // SpaceAfterStarInGeneratorDeclaration
+        Rule {
+            left: .Is(.AsteriskToken), right: .Is(.Identifier), action: .InsertSpace,
+            context: [.FunctionDeclarationOrFunctionExpression],
+        },
+        // SpaceAfterGetSetInMember
+        Rule { left: .OneOf([.GetKeyword, .SetKeyword]), right: .Is(.Identifier), context: [.FunctionDecl], action: .InsertSpace },
+        // NoSpaceBetweenYieldKeywordAndStar
+        Rule {
+            left: .Is(.YieldKeyword), right: .Is(.AsteriskToken), action: .DeleteSpace,
+            context: [.NonJsxSameLineToken, .YieldOrYieldStarWithOperand],
+        },
+        // NoSpaceBetweenReturnAndSemicolon
+        Rule { left: .Is(.ReturnKeyword), right: .Is(.SemicolonToken), context: [.NonJsxSameLineToken], action: .DeleteSpace },
+        // SpaceBetweenAsyncAndOpenParen
+        Rule {
+            left: .Is(.AsyncKeyword), right: .Is(.OpenParenToken), action: .InsertSpace,
+            context: [.ArrowFunction, .NonJsxSameLineToken],
+        },
+        // SpaceBetweenAsyncAndFunctionKeyword
+        Rule {
+            left: .Is(.AsyncKeyword), right: .OneOf([.FunctionKeyword, .Identifier]), action: .InsertSpace,
+            context: [.NonJsxSameLineToken],
+        },
+        // NoSpaceBetweenTagAndTemplateString
+        Rule {
+            left: .OneOf([.Identifier, .CloseParenToken]), right: .OneOf([.NoSubstitutionTemplateLiteral, .TemplateHead]), action: .DeleteSpace,
+            context: [.NonJsxSameLineToken],
+        },
+        // NoSpaceBeforeGreaterThanTokenInJsxOpeningElement
+        Rule {
+            left: .Is(.SlashToken), right: .Is(.GreaterThanToken), action: .DeleteSpace,
+            context: [.JsxSelfClosingElement, .NonJsxSameLineToken],
+        },
+        // NoSpaceBeforeJsxNamespaceColon
+        Rule {
+            left: .Is(.Identifier), right: .Is(.ColonToken), action: .DeleteSpace,
+            context: [.NextTokenParentJsxNamespacedName],
+        },
+        // NoSpaceAfterJsxNamespaceColon
+        Rule {
+            left: .Is(.ColonToken), right: .Is(.Identifier), action: .DeleteSpace,
+            context: [.NextTokenParentJsxNamespacedName],
+        },
+        // NoSpaceAfterModuleImport
+        Rule {
+            left: .OneOf([.ModuleKeyword, .RequireKeyword]), right: .Is(.OpenParenToken), action: .DeleteSpace,
+            context: [.NonJsxSameLineToken],
+        },
+        // SpaceAfterModuleName
+        Rule { left: .Is(.StringLiteral), right: .Is(.OpenBraceToken), context: [.ModuleDecl], action: .InsertSpace },
+        // NoSpaceAfterEllipsis
+        Rule { left: .Is(.DotDotDotToken), right: .Is(.Identifier), context: [.NonJsxSameLineToken], action: .DeleteSpace },
+        // NoSpaceAfterOptionalParameters
+        Rule {
+            left: .Is(.QuestionToken), right: .OneOf([.CloseParenToken, .CommaToken]), action: .DeleteSpace,
+            context: [.NonJsxSameLineToken, .NotBinaryOp],
+        },
+        // NoSpaceBetweenEmptyInterfaceBraceBrackets
+        Rule {
+            left: .Is(.OpenBraceToken), right: .Is(.CloseBraceToken), action: .DeleteSpace,
+            context: [.NonJsxSameLineToken, .ObjectType],
+        },
+        // NoSpaceBeforeOpenAngularBracket
+        Rule {
+            left: .TypeName, right: .Is(.LessThanToken), action: .DeleteSpace,
+            context: [.NonJsxSameLineToken, .TypeArgumentOrParameterOrAssertion],
+        },
+        // NoSpaceBetweenCloseParenAndAngularBracket
+        Rule {
+            left: .Is(.CloseParenToken), right: .Is(.LessThanToken), action: .DeleteSpace,
+            context: [.NonJsxSameLineToken, .TypeArgumentOrParameterOrAssertion],
+        },
+        // NoSpaceAfterCloseAngularBracket
+        Rule {
+            left: .Is(.GreaterThanToken), right: .OneOf([.OpenParenToken, .OpenBracketToken, .GreaterThanToken, .CommaToken]), action: .DeleteSpace,
+            context: [.NonJsxSameLineToken, .TypeArgumentOrParameterOrAssertion, .NotFunctionDecl, .NonTypeAssertion],
+        },
+        // SpaceBeforeAt
+        Rule {
+            left: .OneOf([.CloseParenToken, .Identifier]), right: .Is(.AtToken), action: .InsertSpace,
+            context: [.NonJsxSameLineToken],
+        },
+        // NoSpaceAfterNewKeywordOnConstructorSignature
+        Rule {
+            left: .Is(.NewKeyword), right: .Is(.OpenParenToken), action: .DeleteSpace,
+            context: [.NonJsxSameLineToken, .ConstructorSignature],
+        },
+        // SpaceLessThanAndNonJSXTypeAnnotation
+        Rule { left: .Is(.LessThanToken), right: .Is(.LessThanToken), context: [.NonJsxSameLineToken], action: .InsertSpace },
+        // SpaceAfterConstructor
+        Rule {
+            left: .Is(.ConstructorKeyword), right: .Is(.OpenParenToken), action: .InsertSpace,
+            context: [.On(.InsertSpaceAfterConstructor), .NonJsxSameLineToken],
+        },
+        // NoSpaceAfterConstructor
+        Rule {
+            left: .Is(.ConstructorKeyword), right: .Is(.OpenParenToken), action: .DeleteSpace,
+            context: [.NotOn(.InsertSpaceAfterConstructor), .NonJsxSameLineToken],
+        },
+        // SpaceAfterAnonymousFunctionKeyword
+        Rule {
+            left: .OneOf([.FunctionKeyword, .AsteriskToken]), right: .Is(.OpenParenToken), action: .InsertSpace,
+            context: [.On(.InsertSpaceAfterFunctionKeywordForAnonymousFunctions), .FunctionDecl],
+        },
+        // NoSpaceAfterAnonymousFunctionKeyword
+        Rule {
+            left: .OneOf([.FunctionKeyword, .AsteriskToken]), right: .Is(.OpenParenToken), action: .DeleteSpace,
+            context: [.NotOn(.InsertSpaceAfterFunctionKeywordForAnonymousFunctions), .FunctionDecl],
+        },
+        // SpaceAfterKeywordInControl
+        Rule {
+            left: .Keyword, right: .Is(.OpenParenToken), action: .InsertSpace,
+            context: [.On(.InsertSpaceAfterKeywordsInControlFlowStatements), .ControlDecl],
+        },
+        // NoSpaceAfterKeywordInControl
+        Rule {
+            left: .Keyword, right: .Is(.OpenParenToken), action: .DeleteSpace,
+            context: [.NotOn(.InsertSpaceAfterKeywordsInControlFlowStatements), .ControlDecl],
+        },
+        // SpaceBetweenOpenParens
+        Rule {
+            left: .Is(.OpenParenToken), right: .Is(.OpenParenToken), action: .InsertSpace,
+            context: [.On(.InsertSpaceAfterOpeningAndBeforeClosingNonemptyParenthesis), .NonJsxSameLineToken],
+        },
+        // NoSpaceBetweenParens
+        Rule { left: .Is(.OpenParenToken), right: .Is(.CloseParenToken), context: [.NonJsxSameLineToken], action: .DeleteSpace },
+        // NoSpaceBetweenBrackets
+        Rule {
+            left: .Is(.OpenBracketToken), right: .Is(.CloseBracketToken), action: .DeleteSpace,
+            context: [.NonJsxSameLineToken],
+        },
+        // NoSpaceBetweenEmptyBraceBrackets
+        Rule {
+            left: .Is(.OpenBraceToken), right: .Is(.CloseBraceToken), action: .DeleteSpace,
+            context: [.NonJsxSameLineToken, .Object],
+        },
+        // SpaceBetweenEmptyBraceBrackets
+        Rule {
+            left: .Is(.OpenBraceToken), right: .Is(.CloseBraceToken), action: .InsertSpace,
+            context: [.On(.InsertSpaceAfterOpeningAndBeforeClosingEmptyBraces)],
+        },
+        // NoSpaceBetweenEmptyBraceBrackets
+        Rule {
+            left: .Is(.OpenBraceToken), right: .Is(.CloseBraceToken), action: .DeleteSpace,
+            context: [.Off(.InsertSpaceAfterOpeningAndBeforeClosingEmptyBraces), .NonJsxSameLineToken],
+        },
+        // NewLineBeforeOpenBraceInControl
+        Rule {
+            left: .BeforeControlBrace, right: .Is(.OpenBraceToken), action: .InsertNewLine, can_delete_new_lines: true,
+            context: [.On(.PlaceOpenBraceOnNewLineForControlBlocks), .ControlDecl, .BeforeMultilineBlock],
+        },
+        // NewLineBeforeOpenBraceInFunction
+        Rule {
+            left: .Any, right: .Is(.OpenBraceToken), action: .InsertNewLine, can_delete_new_lines: true,
+            context: [.On(.PlaceOpenBraceOnNewLineForFunctions), .FunctionDecl, .BeforeMultilineBlock],
+        },
+        // NewLineBeforeOpenBraceInTypeScriptDeclWithBlock
+        Rule {
+            left: .BeforeDeclarationBrace, right: .Is(.OpenBraceToken), action: .InsertNewLine, can_delete_new_lines: true,
+            context: [.On(.PlaceOpenBraceOnNewLineForFunctions), .TypeScriptDeclWithBlock, .BeforeMultilineBlock],
+        },
+        // NoOptionalSemicolon
+        Rule {
+            left: .Is(.SemicolonToken), right: .AnyOrEnd, action: .DeleteToken,
+            context: [.Semicolons(.Remove), .SemicolonDeletion],
+        },
+        // SpaceBeforeOpenBraceInControl
+        Rule {
+            left: .BeforeControlBrace, right: .Is(.OpenBraceToken), action: .InsertSpace, can_delete_new_lines: true,
+            context: [.NotOnOrSameLine(.PlaceOpenBraceOnNewLineForControlBlocks), .ControlDecl, .SameLineTokenOrBeforeBlock],
+        },
+        // SpaceBeforeOpenBraceInFunction
+        Rule {
+            left: .Any, right: .Is(.OpenBraceToken), action: .InsertSpace, can_delete_new_lines: true,
+            context: [.NotOnOrSameLine(.PlaceOpenBraceOnNewLineForFunctions), .FunctionDecl, .BeforeBlock,
+                .SameLineTokenOrBeforeBlock],
+        },
+        // SpaceBeforeOpenBraceInTypeScriptDeclWithBlock
+        Rule {
+            left: .BeforeDeclarationBrace, right: .Is(.OpenBraceToken), action: .InsertSpace, can_delete_new_lines: true,
+            context: [.NotOnOrSameLine(.PlaceOpenBraceOnNewLineForFunctions), .TypeScriptDeclWithBlock, .SameLineTokenOrBeforeBlock],
+        },
+        // SpaceBetweenForAndAwaitKeyword
+        Rule { left: .Is(.ForKeyword), right: .Is(.AwaitKeyword), context: [.NonJsxSameLineToken], action: .InsertSpace },
+        // SpaceBetweenDotDotDotAndTypeName
+        Rule { left: .Is(.DotDotDotToken), right: .TypeName, context: [.NonJsxSameLineToken], action: .DeleteSpace },
+        // SpaceAfterTryCatchFinally
+        Rule {
+            left: .OneOf([.TryKeyword, .CatchKeyword, .FinallyKeyword]), right: .Is(.OpenBraceToken), action: .InsertSpace,
+            context: [.NonJsxSameLineToken],
+        },
+        // ---- Rules for any token
+        // NotSpaceBeforeColon
+        Rule {
+            left: .Any, right: .Is(.ColonToken), action: .DeleteSpace,
+            context: [.NonJsxSameLineToken, .NotBinaryOp, .NotTypeAnnotation],
+        },
+        // SpaceAfterColon
+        Rule {
+            left: .Is(.ColonToken), right: .Any, action: .InsertSpace,
+            context: [.NonJsxSameLineToken, .NotBinaryOp, .NextTokenParentNotJsxNamespacedName],
+        },
+        // NoSpaceBeforeQuestionMark
+        Rule {
+            left: .Any, right: .Is(.QuestionToken), action: .DeleteSpace,
+            context: [.NonJsxSameLineToken, .NotBinaryOp, .NotTypeAnnotation],
+        },
+        // SpaceAfterQuestionMarkInConditionalOperator
+        Rule {
+            left: .Is(.QuestionToken), right: .Any, action: .InsertSpace,
+            context: [.NonJsxSameLineToken, .ConditionalOperator],
+        },
+        // NoSpaceAfterQuestionMark
+        Rule {
+            left: .Is(.QuestionToken), right: .Any, action: .DeleteSpace,
+            context: [.NonJsxSameLineToken, .NonOptionalProperty],
+        },
+        // NoSpaceBeforeDot
+        Rule {
+            left: .Any, right: .OneOf([.DotToken, .QuestionDotToken]), action: .DeleteSpace,
+            context: [.NonJsxSameLineToken, .NotPropertyAccessOnIntegerLiteral],
+        },
+        // NoSpaceAfterDot
+        Rule { left: .OneOf([.DotToken, .QuestionDotToken]), right: .Any, context: [.NonJsxSameLineToken], action: .DeleteSpace },
+        // SpaceAfterCloseBrace
+        Rule {
+            left: .Is(.CloseBraceToken), right: .AnyBut([.CloseParenToken]), action: .InsertSpace,
+            context: [.NonJsxSameLineToken, .AfterCodeBlock],
+        },
+        // SpaceAfterFunctionInFuncDecl
+        Rule { left: .Is(.FunctionKeyword), right: .Any, context: [.FunctionDecl], action: .InsertSpace },
+        // NewLineAfterOpenBraceInBlockContext
+        Rule { left: .Is(.OpenBraceToken), right: .Any, context: [.MultilineBlock], action: .InsertNewLine },
+        // SpaceBetweenYieldOrYieldStarAndOperand
+        Rule {
+            left: .OneOf([.YieldKeyword, .AsteriskToken]), right: .Any, action: .InsertSpace,
+            context: [.NonJsxSameLineToken, .YieldOrYieldStarWithOperand],
+        },
+        // SpaceAfterCertainKeywords
+        Rule {
+            left: .OneOf([
+                .VarKeyword, .ThrowKeyword, .NewKeyword, .DeleteKeyword, .ReturnKeyword, .TypeOfKeyword, .AwaitKeyword,
+            ]),
+            right: .Any,
+            context: [.NonJsxSameLineToken],
+            action: .InsertSpace,
+        },
+        // SpaceAfterLetConstInVariableDeclaration
+        Rule {
+            left: .OneOf([.LetKeyword, .ConstKeyword]), right: .Any, action: .InsertSpace,
+            context: [.NonJsxSameLineToken, .StartOfVariableDeclarationList],
+        },
+        // NoSpaceBeforeOpenParenInFuncCall
+        Rule {
+            left: .Any, right: .Is(.OpenParenToken), action: .DeleteSpace,
+            context: [.NonJsxSameLineToken, .FunctionCallOrNew, .PreviousTokenNotComma],
+        },
+        // SpaceBeforeBinaryKeywordOperator
+        Rule { left: .Any, right: .BinaryKeywordOperator, context: [.NonJsxSameLineToken, .BinaryOp], action: .InsertSpace },
+        // SpaceAfterBinaryKeywordOperator
+        Rule { left: .BinaryKeywordOperator, right: .Any, context: [.NonJsxSameLineToken, .BinaryOp], action: .InsertSpace },
+        // SpaceAfterVoidOperator
+        Rule { left: .Is(.VoidKeyword), right: .Any, context: [.NonJsxSameLineToken, .VoidOp], action: .InsertSpace },
+        // SpaceBeforeJsxAttribute
+        Rule {
+            left: .Any, right: .Is(.Identifier), action: .InsertSpace,
+            context: [.NextTokenParentJsxAttribute, .NonJsxSameLineToken],
+        },
+        // SpaceBeforeSlashInJsxOpeningElement
+        Rule { left: .Any, right: .Is(.SlashToken), context: [.JsxSelfClosingElement, .NonJsxSameLineToken], action: .InsertSpace },
+        // NoSpaceBeforeEqualInJsxAttribute
+        Rule { left: .Any, right: .Is(.EqualsToken), context: [.JsxAttribute, .NonJsxSameLineToken], action: .DeleteSpace },
+        // NoSpaceAfterEqualInJsxAttribute
+        Rule { left: .Is(.EqualsToken), right: .Any, context: [.JsxAttribute, .NonJsxSameLineToken], action: .DeleteSpace },
+        // SpaceAfterCertainTypeScriptKeywords
+        Rule {
+            left: .OneOf([
+                .AbstractKeyword, .AccessorKeyword, .ClassKeyword, .DeclareKeyword, .DefaultKeyword, .EnumKeyword, .ExportKeyword,
+                .ExtendsKeyword, .GetKeyword, .ImplementsKeyword, .ImportKeyword, .InterfaceKeyword, .ModuleKeyword,
+                .NamespaceKeyword, .OverrideKeyword, .PrivateKeyword, .PublicKeyword, .ProtectedKeyword, .ReadonlyKeyword,
+                .SetKeyword, .StaticKeyword, .TypeKeyword, .FromKeyword, .KeyOfKeyword, .InferKeyword,
+            ]),
+            right: .Any,
+            context: [.NonJsxSameLineToken],
+            action: .InsertSpace,
+        },
+        // SpaceBeforeCertainTypeScriptKeywords
+        Rule {
+            left: .Any, right: .OneOf([.ExtendsKeyword, .ImplementsKeyword, .FromKeyword]), action: .InsertSpace,
+            context: [.NonJsxSameLineToken],
+        },
+        // SpaceBeforeArrow
+        Rule { left: .Any, right: .Is(.EqualsGreaterThanToken), context: [.NonJsxSameLineToken], action: .InsertSpace },
+        // SpaceAfterArrow
+        Rule { left: .Is(.EqualsGreaterThanToken), right: .Any, context: [.NonJsxSameLineToken], action: .InsertSpace },
+        // NoSpaceAfterOpenAngularBracket
+        Rule {
+            left: .Is(.LessThanToken), right: .Any, action: .DeleteSpace,
+            context: [.NonJsxSameLineToken, .TypeArgumentOrParameterOrAssertion],
+        },
+        // NoSpaceBeforeCloseAngularBracket
+        Rule {
+            left: .Any, right: .Is(.GreaterThanToken), action: .DeleteSpace,
+            context: [.NonJsxSameLineToken, .TypeArgumentOrParameterOrAssertion],
+        },
+        // NoSpaceAfterAt
+        Rule { left: .Is(.AtToken), right: .Any, context: [.NonJsxSameLineToken], action: .DeleteSpace },
+        // SpaceAfterDecorator
+        Rule {
+            left: .Any,
+            right: .OneOf([
+                .AbstractKeyword, .Identifier, .ExportKeyword, .DefaultKeyword, .ClassKeyword, .StaticKeyword, .PublicKeyword,
+                .PrivateKeyword, .ProtectedKeyword, .GetKeyword, .SetKeyword, .OpenBracketToken, .AsteriskToken,
+            ]),
+            context: [.EndOfDecoratorContextOnSameLine],
+            action: .InsertSpace,
+        },
+        // NoSpaceBeforeNonNullAssertionOperator
+        Rule {
+            left: .Any, right: .Is(.ExclamationToken), action: .DeleteSpace,
+            context: [.NonJsxSameLineToken, .NonNullAssertion],
+        },
+        // SpaceAfterComma
+        Rule {
+            left: .Is(.CommaToken), right: .Any, action: .InsertSpace,
+            context: [.On(.InsertSpaceAfterCommaDelimiter), .NonJsxSameLineToken, .NonJsxElementOrFragment,
+                .NextTokenNotCloseBracket, .NextTokenNotCloseParen],
+        },
+        // NoSpaceAfterComma
+        Rule {
+            left: .Is(.CommaToken), right: .Any, action: .DeleteSpace,
+            context: [.NotOn(.InsertSpaceAfterCommaDelimiter), .NonJsxSameLineToken, .NonJsxElementOrFragment],
+        },
+        // SpaceAfterOpenParen
+        Rule {
+            left: .Is(.OpenParenToken), right: .Any, action: .InsertSpace,
+            context: [.On(.InsertSpaceAfterOpeningAndBeforeClosingNonemptyParenthesis), .NonJsxSameLineToken],
+        },
+        // SpaceBeforeCloseParen
+        Rule {
+            left: .Any, right: .Is(.CloseParenToken), action: .InsertSpace,
+            context: [.On(.InsertSpaceAfterOpeningAndBeforeClosingNonemptyParenthesis), .NonJsxSameLineToken],
+        },
+        // NoSpaceAfterOpenParen
+        Rule {
+            left: .Is(.OpenParenToken), right: .Any, action: .DeleteSpace,
+            context: [.NotOn(.InsertSpaceAfterOpeningAndBeforeClosingNonemptyParenthesis), .NonJsxSameLineToken],
+        },
+        // NoSpaceBeforeCloseParen
+        Rule {
+            left: .Any, right: .Is(.CloseParenToken), action: .DeleteSpace,
+            context: [.NotOn(.InsertSpaceAfterOpeningAndBeforeClosingNonemptyParenthesis), .NonJsxSameLineToken],
+        },
+        // SpaceAfterOpenBracket
+        Rule {
+            left: .Is(.OpenBracketToken), right: .Any, action: .InsertSpace,
+            context: [.On(.InsertSpaceAfterOpeningAndBeforeClosingNonemptyBrackets), .NonJsxSameLineToken],
+        },
+        // SpaceBeforeCloseBracket
+        Rule {
+            left: .Any, right: .Is(.CloseBracketToken), action: .InsertSpace,
+            context: [.On(.InsertSpaceAfterOpeningAndBeforeClosingNonemptyBrackets), .NonJsxSameLineToken],
+        },
+        // NoSpaceAfterOpenBracket
+        Rule {
+            left: .Is(.OpenBracketToken), right: .Any, action: .DeleteSpace,
+            context: [.NotOn(.InsertSpaceAfterOpeningAndBeforeClosingNonemptyBrackets), .NonJsxSameLineToken],
+        },
+        // NoSpaceBeforeCloseBracket
+        Rule {
+            left: .Any, right: .Is(.CloseBracketToken), action: .DeleteSpace,
+            context: [.NotOn(.InsertSpaceAfterOpeningAndBeforeClosingNonemptyBrackets), .NonJsxSameLineToken],
+        },
+        // SpaceAfterOpenBrace
+        Rule {
+            left: .Is(.OpenBraceToken), right: .Any, action: .InsertSpace,
+            context: [.NotOff(.InsertSpaceAfterOpeningAndBeforeClosingNonemptyBraces), .BraceWrapped],
+        },
+        // SpaceBeforeCloseBrace
+        Rule {
+            left: .Any, right: .Is(.CloseBraceToken), action: .InsertSpace,
+            context: [.NotOff(.InsertSpaceAfterOpeningAndBeforeClosingNonemptyBraces), .BraceWrapped],
+        },
+        // NoSpaceAfterOpenBrace
+        Rule {
+            left: .Is(.OpenBraceToken), right: .Any, action: .DeleteSpace,
+            context: [.Off(.InsertSpaceAfterOpeningAndBeforeClosingNonemptyBraces), .NonJsxSameLineToken],
+        },
+        // NoSpaceBeforeCloseBrace
+        Rule {
+            left: .Any, right: .Is(.CloseBraceToken), action: .DeleteSpace,
+            context: [.Off(.InsertSpaceAfterOpeningAndBeforeClosingNonemptyBraces), .NonJsxSameLineToken],
+        },
+        // SpaceAfterTemplateHeadAndMiddle
+        Rule {
+            left: .OneOf([.TemplateHead, .TemplateMiddle]), right: .Any, action: .InsertSpace, can_delete_new_lines: true,
+            context: [.On(.InsertSpaceAfterOpeningAndBeforeClosingTemplateStringBraces), .NonJsxText],
+        },
+        // SpaceBeforeTemplateMiddleAndTail
+        Rule {
+            left: .Any, right: .OneOf([.TemplateMiddle, .TemplateTail]), action: .InsertSpace,
+            context: [.On(.InsertSpaceAfterOpeningAndBeforeClosingTemplateStringBraces), .NonJsxSameLineToken],
+        },
+        // NoSpaceAfterTemplateHeadAndMiddle
+        Rule {
+            left: .OneOf([.TemplateHead, .TemplateMiddle]), right: .Any, action: .DeleteSpace, can_delete_new_lines: true,
+            context: [.NotOn(.InsertSpaceAfterOpeningAndBeforeClosingTemplateStringBraces), .NonJsxText],
+        },
+        // NoSpaceBeforeTemplateMiddleAndTail
+        Rule {
+            left: .Any, right: .OneOf([.TemplateMiddle, .TemplateTail]), action: .DeleteSpace,
+            context: [.NotOn(.InsertSpaceAfterOpeningAndBeforeClosingTemplateStringBraces), .NonJsxSameLineToken],
+        },
+        // SpaceAfterOpenBraceInJsxExpression
+        Rule {
+            left: .Is(.OpenBraceToken), right: .Any, action: .InsertSpace,
+            context: [.On(.InsertSpaceAfterOpeningAndBeforeClosingJsxExpressionBraces), .NonJsxSameLineToken, .JsxExpression],
+        },
+        // SpaceBeforeCloseBraceInJsxExpression
+        Rule {
+            left: .Any, right: .Is(.CloseBraceToken), action: .InsertSpace,
+            context: [.On(.InsertSpaceAfterOpeningAndBeforeClosingJsxExpressionBraces), .NonJsxSameLineToken, .JsxExpression],
+        },
+        // NoSpaceAfterOpenBraceInJsxExpression
+        Rule {
+            left: .Is(.OpenBraceToken), right: .Any, action: .DeleteSpace,
+            context: [.NotOn(.InsertSpaceAfterOpeningAndBeforeClosingJsxExpressionBraces), .NonJsxSameLineToken, .JsxExpression],
+        },
+        // NoSpaceBeforeCloseBraceInJsxExpression
+        Rule {
+            left: .Any, right: .Is(.CloseBraceToken), action: .DeleteSpace,
+            context: [.NotOn(.InsertSpaceAfterOpeningAndBeforeClosingJsxExpressionBraces), .NonJsxSameLineToken, .JsxExpression],
+        },
+        // SpaceAfterSemicolonInFor
+        Rule {
+            left: .Is(.SemicolonToken), right: .Any, action: .InsertSpace,
+            context: [.On(.InsertSpaceAfterSemicolonInForStatements), .NonJsxSameLineToken, .For],
+        },
+        // NoSpaceAfterSemicolonInFor
+        Rule {
+            left: .Is(.SemicolonToken), right: .Any, action: .DeleteSpace,
+            context: [.NotOn(.InsertSpaceAfterSemicolonInForStatements), .NonJsxSameLineToken, .For],
+        },
+        // SpaceBeforeBinaryOperator
+        Rule {
+            left: .Any, right: .BinaryOperator, action: .InsertSpace,
+            context: [.On(.InsertSpaceBeforeAndAfterBinaryOperators), .NonJsxSameLineToken, .BinaryOp],
+        },
+        // SpaceAfterBinaryOperator
+        Rule {
+            left: .BinaryOperator, right: .Any, action: .InsertSpace,
+            context: [.On(.InsertSpaceBeforeAndAfterBinaryOperators), .NonJsxSameLineToken, .BinaryOp],
+        },
+        // NoSpaceBeforeBinaryOperator
+        Rule {
+            left: .Any, right: .BinaryOperator, action: .DeleteSpace,
+            context: [.NotOn(.InsertSpaceBeforeAndAfterBinaryOperators), .NonJsxSameLineToken, .BinaryOp],
+        },
+        // NoSpaceAfterBinaryOperator
+        Rule {
+            left: .BinaryOperator, right: .Any, action: .DeleteSpace,
+            context: [.NotOn(.InsertSpaceBeforeAndAfterBinaryOperators), .NonJsxSameLineToken, .BinaryOp],
+        },
+        // SpaceBeforeOpenParenInFuncDecl
+        Rule {
+            left: .Any, right: .Is(.OpenParenToken), action: .InsertSpace,
+            context: [.On(.InsertSpaceBeforeFunctionParenthesis), .NonJsxSameLineToken, .FunctionDecl],
+        },
+        // NoSpaceBeforeOpenParenInFuncDecl
+        Rule {
+            left: .Any, right: .Is(.OpenParenToken), action: .DeleteSpace,
+            context: [.NotOn(.InsertSpaceBeforeFunctionParenthesis), .NonJsxSameLineToken, .FunctionDecl],
+        },
+        // SpaceAfterTypeAssertion
+        Rule {
+            left: .Is(.GreaterThanToken), right: .Any, action: .InsertSpace,
+            context: [.On(.InsertSpaceAfterTypeAssertion), .NonJsxSameLineToken, .TypeAssertion],
+        },
+        // NoSpaceAfterTypeAssertion
+        Rule {
+            left: .Is(.GreaterThanToken), right: .Any, action: .DeleteSpace,
+            context: [.NotOn(.InsertSpaceAfterTypeAssertion), .NonJsxSameLineToken, .TypeAssertion],
+        },
+        // SpaceBeforeTypeAnnotation
+        Rule {
+            left: .Any, right: .OneOf([.QuestionToken, .ColonToken]), action: .InsertSpace,
+            context: [.On(.InsertSpaceBeforeTypeAnnotation), .NonJsxSameLineToken, .TypeAnnotation],
+        },
+        // NoSpaceBeforeTypeAnnotation
+        Rule {
+            left: .Any, right: .OneOf([.QuestionToken, .ColonToken]), action: .DeleteSpace,
+            context: [.NotOn(.InsertSpaceBeforeTypeAnnotation), .NonJsxSameLineToken, .TypeAnnotation],
+        },
+        // OptionalSemicolon
+        Rule {
+            left: .Any, right: .AnyOrEnd, action: .InsertTrailingSemicolon,
+            context: [.Semicolons(.Insert), .SemicolonInsertion],
+        },
+        // NoSpaceBeforeSemicolon
+        Rule { left: .Any, right: .Is(.SemicolonToken), context: [.NonJsxSameLineToken], action: .DeleteSpace },
+        // NoSpaceBeforeComma
+        Rule { left: .Any, right: .Is(.CommaToken), context: [.NonJsxSameLineToken], action: .DeleteSpace },
+        // NoSpaceBeforeOpenBracket
+        Rule {
+            left: .AnyBut([.AsyncKeyword, .CaseKeyword]), right: .Is(.OpenBracketToken), action: .DeleteSpace,
+            context: [.NonJsxSameLineToken],
+        },
+        // NoSpaceAfterCloseBracket
+        Rule {
+            left: .Is(.CloseBracketToken), right: .Any, action: .DeleteSpace,
+            context: [.NonJsxSameLineToken, .NotBeforeBlockInFunctionDeclaration],
+        },
+        // SpaceAfterSemicolon
+        Rule { left: .Is(.SemicolonToken), right: .Any, context: [.NonJsxSameLineToken], action: .InsertSpace },
+        // SpaceBetweenStatements
+        Rule {
+            left: .OneOf([.CloseParenToken, .DoKeyword, .ElseKeyword, .CaseKeyword]), right: .Any, action: .InsertSpace,
+            context: [.NonJsxSameLineToken, .NonJsxElementOrFragment, .NotFor],
+        },
+    ]
+}

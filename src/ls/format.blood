@@ -1,0 +1,582 @@
+// Formats a printed text: internal/format/span.go and `FormatNodeGivenIndentation` of api.go.
+//
+// Nothing formats a file of the user yet. So this leaves out what `FormatSpan` needs: a range within the text, syntax errors, and
+// the indentation that the text around a node has.
+namespace ts.ls
+
+/// The changes that format a printed `file`, whose tree starts at `node` and has the positions of the text.
+fn format_node_given_indentation(
+    mut a: ts.Ast, file: ts.SourceFile, node: ts.Node, settings: FormatCodeSettings, initial_indentation: i32, delta: i32,
+) -> Vec<ts.TextChange> {
+    let w = FormatWorker { scanner: FormattingScanner.new(file), rules: format_rules(), settings, enclosing_node: node }
+    w.format(mut a, file, initial_indentation, delta)
+    std.mem.take(mut w.edits)
+}
+
+/// Prints a node without source and formats the text, as code for `target`: `getFormattedTextOfNode`, given the indentation, and
+/// `printAndFormatNodeWithSettings`. With `is_snippet` the names and literals get the escapes that a snippet needs.
+pub fn print_and_format_node(
+    mut c: ts.Checker, node: ts.Node, target: ts.SourceFile, file: ts.FileId, options: ts.PrinterOptions, settings: FormatCodeSettings,
+    initial_indentation: i32, delta: i32, is_snippet: bool,
+) -> str {
+    let printed = c.print_and_position_node(node, file, options, is_snippet)
+    let synthetic = new_synthetic_source_file(mut c.a, printed.text.clone(), target)
+    let changes = format_node_given_indentation(mut c.a, synthetic, printed.node, settings, initial_indentation, delta)
+    for e in printed.escapes { changes.push(ts.TextChange { pos: e.pos, end: e.end, text: e.text.clone() }) }
+    changes.sort_by_key({ e => (e.pos, e.end) })
+    ts.apply_bulk_edits(synthetic.text, changes)
+}
+
+/// A file for a printed text. Its node has no statements: `CreateSyntheticSourceFile`.
+fn new_synthetic_source_file(mut a: ts.Ast, move text: str, target: ts.SourceFile) -> ts.SourceFile {
+    let end = text.len().to_u32()
+    let end_of_file = a.new_token(.EndOfFile)
+    a.set_range(end_of_file, end, end)
+    let node = a.new_source_file(a.new_list([], 0, 0), end_of_file)
+    a.set_range(node, 0, end)
+    a.adopt_children(node)
+    let line_starts = ts.compute_ecma_line_starts(text)
+    ts.SourceFile {
+        file_name: target.file_name.clone(), path: target.path.clone(), text: move text, node, line_starts,
+        language_variant: target.language_variant, script_kind: target.script_kind,
+    }
+}
+
+struct FormatWorker {
+    scanner: FormattingScanner
+    rules: Vec<Rule>
+    settings: FormatCodeSettings
+    enclosing_node: ts.Node
+    edits: Vec<ts.TextChange> = []
+    /// The last token or comment, its parent, its line, and the end of the trivia after it.
+    previous: FormatToken = FormatToken {}
+    previous_parent: ts.Node = ts.NIL
+    previous_start_line: u32 = 0
+    previous_trivia_end: u32 = 0
+    child_context_node: ts.Node = ts.NIL
+    /// The last line that got an indentation, and which; -1 before the first.
+    last_indented_line: i64 = -1
+    indentation_on_last_indented_line: i32 = -1
+}
+
+@derive(Copy, Eq)
+enum LineAction { None, LineAdded, LineRemoved }
+
+/// The indentation inside a node: `dynamicIndenter`.
+@derive(Copy)
+struct Indenter { node: ts.Node, node_start_line: u32, indentation: i32, delta: i32 }
+
+fn get_non_decorator_token_pos_of_node(a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> u32 {
+    let last_decorator = ts.NIL
+    if a.has_decorators(node) { for m in a.nodes(a.modifiers(node)) { if a.is_decorator(m) { last_decorator = m } } }
+    if last_decorator.nil() { a.get_token_pos_of_node(file, node, false) } else { ts.skip_trivia(file.text, a.end(last_decorator)) }
+}
+
+fn FormatWorker.format(mut w: FormatWorker, mut a: ts.Ast, file: ts.SourceFile, initial_indentation: i32, delta: i32) {
+    let node = w.enclosing_node
+    w.scanner.advance()
+    if w.scanner.is_on_token() {
+        let start_line = start_line_of(a, file, node)
+        let undecorated_start_line = line_of(file, get_non_decorator_token_pos_of_node(a, file, node))
+        w.process_node(mut a, file, node, node, start_line, undecorated_start_line, initial_indentation, delta)
+    }
+    // Trivia at the end has no token after it to go with. Only the end of the text and comments use this indenter.
+    let indenter = Indenter { node, node_start_line: 0, indentation: initial_indentation, delta }
+    let remaining = w.scanner.leading_trivia.clone()
+    if !remaining.is_empty() {
+        let indentation = initial_indentation
+        if node_will_indent_child(a, file, w.settings, node, ts.NIL, false) { indentation += w.settings.indent_size }
+        let indent_next = true
+        for item in remaining {
+            if item.kind == .SingleLineCommentTrivia && indent_next {
+                w.process_range(mut a, file, item, line_of(file, item.pos), node, node, mut indenter)
+                w.insert_indentation(file, item.pos, indentation, false)
+            }
+            if item.kind == .MultiLineCommentTrivia { w.indent_multiline_comment(file, item, indentation, !indent_next) }
+            if is_comment(item.kind) { indent_next = false } else if item.kind == .NewLineTrivia { indent_next = true }
+        }
+        if w.settings.trim_trailing_whitespace.is_true() { w.trim_trailing_whitespaces_for_remaining_range(file, remaining) }
+    }
+    if w.previous.nil() || !w.scanner.is_on_end() { return }
+    // The end of the file is a token too: a rule can delete the semicolon before it.
+    let end = FormatToken { pos: w.scanner.s.token_full_start(), end: w.scanner.s.token_end(), kind: .EndOfFile }
+    if end.pos != w.previous_trivia_end { return }
+    let last_token = find_preceding_token(mut a, file, end.end)
+    let parent = a.parent(last_token)
+    if parent.nil() { parent = w.previous_parent }
+    let _ = w.process_pair(mut a, file, end, line_of(file, end.pos), parent, parent, mut indenter)
+}
+
+fn FormatWorker.process_node(
+    mut w: FormatWorker, mut a: ts.Ast, file: ts.SourceFile, node: ts.Node, context_node: ts.Node, node_start_line: u32,
+    undecorated_node_start_line: u32, indentation: i32, delta: i32,
+) {
+    let indenter = Indenter { node, node_start_line, indentation, delta }
+    // a useful observations when tracking context node
+    //        /
+    //      [a]
+    //   /   |   \
+    //  [b] [c] [d]
+    // node 'a' is a context node for nodes 'b', 'c', 'd'
+    // except for the leftmost leaf token in [b] - in this case context node ('e') is located somewhere above 'a'
+    // this rule can be applied recursively to child nodes of 'a'.
+    //
+    // context node is set to parent node value after processing every child node
+    // context node is set to parent of the token after processing every token
+    w.child_context_node = context_node
+    // if there are any tokens that logically belong to node and interleave child nodes
+    // such tokens will be consumed in processChildNode for the child that follows them
+    let kind = a.kind(node)
+    for i in 0..ts.child_slot_count(kind) {
+        let slot = a.visit_slot(node, kind, i)
+        let v = a.slot(node, slot.to_u8())
+        if v == 0 { continue }
+        match ts.slot_class(kind, slot) {
+            'N' => {
+                w.process_child_node(mut a, file, node, ts.Node { i: v }, -1, mut indenter, undecorated_node_start_line, false, false)
+            }
+            // Modifiers are visited one by one.
+            _ if ts.slot_role(kind, slot) == 'M' => {
+                for child in a.nodes(ts.NodeList { i: v }) {
+                    w.process_child_node(mut a, file, node, child, -1, mut indenter, undecorated_node_start_line, false, false)
+                }
+            }
+            _ => w.process_child_nodes(mut a, file, node, ts.NodeList { i: v }, node_start_line, mut indenter),
+        }
+    }
+    // proceed any tokens in the node that are located after child nodes
+    while w.scanner.is_on_token() {
+        let token = w.scanner.read(a, node)
+        if token.end > a.end(node) { break }
+        w.consume_token(mut a, file, token, node, mut indenter, node, false)
+    }
+}
+
+/// Formats a child of `node` and the tokens before it, and answers the indentation for the next item of its list.
+fn FormatWorker.process_child_node(
+    mut w: FormatWorker, mut a: ts.Ast, file: ts.SourceFile, node: ts.Node, child: ts.Node, inherited_indentation: i32,
+    mut indenter: Indenter, undecorated_parent_start_line: u32, is_list_item: bool, is_first_list_item: bool,
+) -> i32 {
+    if a.node_is_missing(child) || is_reparsed(a, child) { return inherited_indentation }
+    let child_start = a.get_token_pos_of_node(file, child, false)
+    let child_start_line = line_of(file, child_start)
+    while w.scanner.is_on_token() {
+        // proceed any parent tokens that are located prior to child.getStart()
+        let token = w.scanner.read(a, node)
+        if token.end > child_start {
+            if token.pos > child_start { w.scanner.skip_to(a.pos(child)) }
+            // stop when formatting scanner advances past the beginning of the child
+            break
+        }
+        w.consume_token(mut a, file, token, node, mut indenter, node, false)
+    }
+    if !w.scanner.is_on_token() { return inherited_indentation }
+    let child_kind = a.kind(child)
+    if ts.is_token_kind(child_kind) {
+        // if child node is a token, it does not impact indentation, proceed it using parent indentation scope rules
+        let token = w.scanner.read(a, child)
+        // JSX text shouldn't affect indenting
+        if !(child_kind is .JsxText) {
+            assert token.end == a.end(child)
+            w.consume_token(mut a, file, token, node, mut indenter, child, false)
+            return inherited_indentation
+        }
+    }
+    let effective_parent_start_line = if child_kind is .Decorator { child_start_line } else { undecorated_parent_start_line }
+    let (indentation, delta) = w.compute_indentation(
+        mut a, file, child, child_start_line, if is_list_item { inherited_indentation } else { -1 }, node, indenter, effective_parent_start_line,
+    )
+    let undecorated_child_start_line = line_of(file, get_non_decorator_token_pos_of_node(a, file, child))
+    let child_context_node = w.child_context_node
+    w.process_node(mut a, file, child, child_context_node, child_start_line, undecorated_child_start_line, indentation, delta)
+    w.child_context_node = node
+    if is_first_list_item && a.is_array_literal_expression(node) && inherited_indentation == -1 { indentation } else { inherited_indentation }
+}
+
+fn FormatWorker.process_child_nodes(
+    mut w: FormatWorker, mut a: ts.Ast, file: ts.SourceFile, parent: ts.Node, nodes: ts.NodeList, parent_start_line: u32,
+    mut parent_indenter: Indenter,
+) {
+    let start_token = get_open_token_for_list(a, parent, nodes)
+    let start_line = parent_start_line
+    // An indentation scope of its own for the list, including its start and end tokens.
+    let own: Option<Indenter> = .None
+    if start_token != .Unknown {
+        while w.scanner.is_on_token() {
+            let token = w.scanner.read(a, parent)
+            // stop when formatting scanner moves past the beginning of node list
+            if token.end > a.list_pos(nodes) { break }
+            if token.kind == start_token { start_line = line_of(file, token.pos) }
+            w.consume_token(mut a, file, token, parent, mut parent_indenter, parent, false)
+            if token.kind == start_token {
+                // scanner just processed list start token so consider last indentation as list indentation
+                // function foo(): { // last indentation was 0, list item will be indented based on this value
+                //   foo: number;
+                // }: {};
+                let indentation = if w.indentation_on_last_indented_line != -1 {
+                    w.indentation_on_last_indented_line
+                } else {
+                    find_line_indentation(file, token.pos, w.settings)
+                }
+                own = .Some(Indenter { node: parent, node_start_line: parent_start_line, indentation, delta: w.settings.indent_size })
+            }
+        }
+    }
+    if own is .Some(indenter) {
+        w.process_list_items(mut a, file, parent, nodes, start_line, mut indenter, start_token)
+    } else {
+        w.process_list_items(mut a, file, parent, nodes, start_line, mut parent_indenter, start_token)
+    }
+}
+
+fn FormatWorker.process_list_items(
+    mut w: FormatWorker, mut a: ts.Ast, file: ts.SourceFile, parent: ts.Node, nodes: ts.NodeList, start_line: u32, mut indenter: Indenter,
+    start_token: ts.Kind,
+) {
+    let inherited_indentation = -1
+    for i in 0..a.len(nodes) {
+        let child = a.at(nodes, i)
+        inherited_indentation = w.process_child_node(mut a, file, parent, child, inherited_indentation, mut indenter, start_line, true, i == 0)
+    }
+    let end_token = get_close_token_for_open_token(start_token)
+    if end_token == .Unknown || !w.scanner.is_on_token() { return }
+    let token = w.scanner.read(a, parent)
+    if token.kind == .CommaToken {
+        w.consume_token(mut a, file, token, parent, mut indenter, parent, false)
+        if !w.scanner.is_on_token() { return }
+        token = w.scanner.read(a, parent)
+    }
+    // consume the list end token only if it is still belong to the parent
+    // there might be the case when current token matches end token but does not considered as one
+    // function (x: function) <--
+    // without this check close paren will be interpreted as list end token for function expression which is wrong
+    if token.kind == end_token && token.pos >= a.pos(parent) && token.end <= a.end(parent) {
+        w.consume_token(mut a, file, token, parent, mut indenter, parent, true)
+    }
+}
+
+/// The indentation and delta for a node that starts on `start_line`.
+fn FormatWorker.compute_indentation(
+    w: FormatWorker, mut a: ts.Ast, file: ts.SourceFile, node: ts.Node, start_line: u32, inherited_indentation: i32, parent: ts.Node,
+    parent_indenter: Indenter, effective_parent_start_line: u32,
+) -> (i32, i32) {
+    let indent_size = w.settings.indent_size
+    let delta = if should_indent_child_node(a, file, w.settings, node, ts.NIL) { indent_size } else { 0 }
+    let parent_delta = parent_indenter.delta_for(a, file, w.settings, node)
+    if effective_parent_start_line == start_line {
+        // if node is located on the same line with the parent
+        // - inherit indentation from the parent
+        // - push children if either parent of node itself has non-zero delta
+        let is_indented = start_line.to_i64() == w.last_indented_line
+        return (if is_indented { w.indentation_on_last_indented_line } else { parent_indenter.indentation }, std.num.min(indent_size, parent_delta + delta))
+    }
+    if inherited_indentation != -1 { return (inherited_indentation, delta) }
+    if parent_indenter.indentation == -1
+        || child_starts_on_the_same_line_with_else_in_if_statement(mut a, file, parent, node, start_line)
+        || child_is_unindented_branch_of_conditional_expression(a, file, parent, node, start_line)
+        || argument_starts_on_same_line_as_previous_argument(a, file, parent, node, start_line) {
+        return (parent_indenter.indentation, delta)
+    }
+    (parent_indenter.indentation + parent_delta, delta)
+}
+
+/// Applies the rules for the token before `current` and `current`.
+fn FormatWorker.process_pair(
+    mut w: FormatWorker, mut a: ts.Ast, file: ts.SourceFile, current: FormatToken, current_start_line: u32, current_parent: ts.Node,
+    context_node: ts.Node, mut indenter: Indenter,
+) -> LineAction {
+    let previous = w.previous
+    let context = FormattingContext {
+        settings: w.settings, current: previous, current_parent: w.previous_parent, next: current, next_parent: current_parent, node: context_node,
+        on_same_line: range_is_on_one_line(file, previous.pos, current.pos),
+    }
+    let rules = context.rules(mut a, file, w.rules)
+    let trims = !w.settings.trim_trailing_whitespace.is_false()
+    if rules.is_empty() { trims = trims && current.kind != .EndOfFile }
+    let line_action = LineAction.None
+    // Apply rules in reverse order so that higher priority rules (which are first in the array)
+    // win in a conflict with lower priority rules.
+    for i in 0..rules.len() {
+        let rule: view Rule = w.rules[rules[rules.len() - 1 - i]]
+        let (action, can_delete_new_lines) = (rule.action, rule.can_delete_new_lines)
+        line_action = w.apply_rule_edits(file, action, can_delete_new_lines, current, current_start_line)
+        // The next line moved to the end of this one, and isn't indented in the next pass; or the token moved to a new line, where
+        // the indentation is within the line.
+        if line_action != .None && a.get_token_pos_of_node(file, current_parent, false) == current.pos {
+            indenter.recompute(a, file, w.settings, line_action == .LineAdded, context_node)
+        }
+        trims = trims && action != .DeleteSpace && !can_delete_new_lines
+    }
+    // We need to trim trailing whitespace between the tokens if they were on different lines, and no rule was applied to put them on the same line
+    if current_start_line != w.previous_start_line && trims {
+        w.trim_trailing_whitespaces_for_lines(file, w.previous_start_line, current_start_line, previous)
+    }
+    line_action
+}
+
+fn FormatWorker.apply_rule_edits(
+    mut w: FormatWorker, file: ts.SourceFile, action: RuleAction, can_delete_new_lines: bool, current: FormatToken, current_start_line: u32,
+) -> LineAction {
+    let on_later_line = current_start_line != w.previous_start_line
+    let from = w.previous.end
+    // Only some rules can change the number of lines.
+    let is_kept = on_later_line && !can_delete_new_lines
+    match action {
+        .Stop => .None,
+        .DeleteSpace => {
+            if from == current.pos { return .None }
+            w.record(from, current.pos, "")
+            if on_later_line { .LineRemoved } else { .None }
+        }
+        .DeleteToken => {
+            w.record(w.previous.pos, w.previous.end, "")
+            .None
+        }
+        .InsertNewLine => {
+            if is_kept || current_start_line == w.previous_start_line + 1 { return .None }
+            w.record(from, current.pos, w.settings.new_line())
+            if on_later_line { .None } else { .LineAdded }
+        }
+        .InsertSpace => {
+            if is_kept || current.pos == from + 1 && file.text.byte(from.to_u64()) == ' ' { return .None }
+            w.record(from, current.pos, " ")
+            if on_later_line { .LineRemoved } else { .None }
+        }
+        .InsertTrailingSemicolon => {
+            w.record(from, from, ";")
+            .None
+        }
+    }
+}
+
+fn FormatWorker.process_range(
+    mut w: FormatWorker, mut a: ts.Ast, file: ts.SourceFile, token: FormatToken, start_line: u32, parent: ts.Node, context_node: ts.Node,
+    mut indenter: Indenter,
+) -> LineAction {
+    let line_action = LineAction.None
+    if w.previous.nil() {
+        // trim whitespaces starting from the beginning of the span up to the current line
+        w.trim_trailing_whitespaces_for_lines(file, 0, start_line, FormatToken {})
+    } else {
+        line_action = w.process_pair(mut a, file, token, start_line, parent, context_node, mut indenter)
+    }
+    w.previous = token
+    w.previous_trivia_end = token.end
+    w.previous_parent = parent
+    w.previous_start_line = start_line
+    line_action
+}
+
+fn FormatWorker.process_trivia(
+    mut w: FormatWorker, mut a: ts.Ast, file: ts.SourceFile, trivia: [FormatToken], parent: ts.Node, context_node: ts.Node, mut indenter: Indenter,
+) {
+    for i in 0..trivia.len() {
+        let item = trivia[i]
+        if is_comment(item.kind) { let _ = w.process_range(mut a, file, item, line_of(file, item.pos), parent, context_node, mut indenter) }
+    }
+}
+
+/// Formats around a token that the scanner has read, and goes on to the next one. `container` is the token's node, or its parent.
+fn FormatWorker.consume_token(
+    mut w: FormatWorker, mut a: ts.Ast, file: ts.SourceFile, token: FormatToken, parent: ts.Node, mut indenter: Indenter,
+    container: ts.Node, is_list_end_token: bool,
+) {
+    let leading = std.mem.take(mut w.scanner.leading_trivia)
+    let trailing = std.mem.take(mut w.scanner.trailing_trivia)
+    // `advance` looks at it to tell whether the token is the last of its line.
+    for item in trailing { w.scanner.trailing_trivia.push(item) }
+    let last_trivia_was_new_line = w.scanner.was_new_line
+    let context_node = w.child_context_node
+    w.process_trivia(mut a, file, leading, parent, context_node, mut indenter)
+    let start_line = line_of(file, token.pos)
+    let previous = w.previous
+    let line_action = w.process_range(mut a, file, token, start_line, parent, context_node, mut indenter)
+    let indents_token = if line_action != .None {
+        line_action == .LineAdded
+    } else {
+        // indent token only if end line of previous range does not match start line of the token
+        last_trivia_was_new_line && (previous.nil() || start_line != line_of(file, previous.end))
+    }
+    if !trailing.is_empty() {
+        w.previous_trivia_end = trailing[trailing.len() - 1].end
+        w.process_trivia(mut a, file, trailing, parent, context_node, mut indenter)
+    }
+    if indents_token {
+        let indentation = indenter.indentation_for_token(a, file, w.settings, start_line, token.kind, container, is_list_end_token)
+        // preceding comment to the token that closes the indentation scope inherits the indentation from the scope
+        // ..  {
+        //     // comment
+        // }
+        let comment_indentation = if token.kind is .CloseBraceToken | .CloseBracketToken | .CloseParenToken {
+            indenter.indentation + indenter.delta_for(a, file, w.settings, container)
+        } else {
+            indentation
+        }
+        let indent_next = true
+        for item in leading {
+            if item.kind == .SingleLineCommentTrivia && indent_next { w.insert_indentation(file, item.pos, comment_indentation, false) }
+            if item.kind == .MultiLineCommentTrivia { w.indent_multiline_comment(file, item, comment_indentation, !indent_next) }
+            if is_comment(item.kind) { indent_next = false } else if item.kind == .NewLineTrivia { indent_next = true }
+        }
+        if indent_next && indentation != -1 {
+            w.insert_indentation(file, token.pos, indentation, line_action == .LineAdded)
+            w.last_indented_line = start_line.to_i64()
+            w.indentation_on_last_indented_line = indentation
+        }
+    }
+    w.scanner.advance()
+    w.child_context_node = parent
+}
+
+// ---- Trailing white space
+
+/// Trimming will be done for lines after the previous range.
+/// Exclude comments as they had been previously processed.
+fn FormatWorker.trim_trailing_whitespaces_for_remaining_range(mut w: FormatWorker, file: ts.SourceFile, trivia: [FormatToken]) {
+    let start = w.previous.end
+    for item in trivia {
+        if !is_comment(item.kind) { continue }
+        if start < item.pos { w.trim_trailing_whitespaces_for_lines(file, line_of(file, start), line_of(file, item.pos - 1) + 1, w.previous) }
+        start = item.end + 1
+    }
+    let end = file.text.len().to_u32()
+    if start < end { w.trim_trailing_whitespaces_for_lines(file, line_of(file, start), line_of(file, end) + 1, w.previous) }
+}
+
+fn FormatWorker.trim_trailing_whitespaces_for_lines(mut w: FormatWorker, file: ts.SourceFile, line1: u32, line2: u32, token: FormatToken) {
+    for line in line1..line2 {
+        let line_start = file.line_starts[line.to_u64()].to_i64()
+        // The last character of the line, which is before the start for an empty line.
+        let line_end = ts.get_ecma_end_line_position(file.text, file.line_starts, line)
+        // do not trim whitespaces in comments or template expression
+        if (is_comment(token.kind) || is_string_or_regular_expression_or_template_literal(token.kind))
+            && token.pos.to_i64() <= line_end && token.end.to_i64() > line_end {
+            continue
+        }
+        let end = (line_end + 1).to_u64()
+        let pos = end
+        while pos.to_i64() > line_start {
+            let r = ts.decode_last_rune(file.text, pos)
+            if !ts.is_white_space_single_line(r.ch) { break }
+            pos -= r.size.to_u64()
+        }
+        w.record(pos.to_u32(), end.to_u32(), "")
+    }
+}
+
+// ---- Indentation
+
+fn FormatWorker.insert_indentation(mut w: FormatWorker, file: ts.SourceFile, pos: u32, indentation: i32, line_added: bool) {
+    let text = get_indentation_string(indentation, w.settings)
+    if line_added {
+        // new line is added before the token by the formatting rules
+        // insert indentation string at the very beginning of the token
+        w.record(pos, pos, text)
+        return
+    }
+    let line_start = get_line_start_position_for_position(file, pos)
+    let column: i32 = 0
+    for i in line_start..pos {
+        if file.text.byte(i.to_u64()) != '\t' { column += 1 } else if w.settings.tab_size > 0 { column += w.settings.tab_size - column % w.settings.tab_size }
+    }
+    let bytes: [u8] = file.text
+    if indentation != column || !bytes[line_start.to_u64()..].starts_with(text) { w.record(line_start, pos, text) }
+}
+
+fn FormatWorker.indent_multiline_comment(mut w: FormatWorker, file: ts.SourceFile, comment: FormatToken, indentation: i32, first_line_is_indented: bool) {
+    let start_line = line_of(file, comment.pos)
+    let end_line = line_of(file, comment.end)
+    if start_line == end_line {
+        // treat as single line comment
+        if !first_line_is_indented { w.insert_indentation(file, comment.pos, indentation, false) }
+        return
+    }
+    let (first_character, first_column) = find_first_non_whitespace_character_and_column(file, file.line_starts[start_line.to_u64()], comment.pos, w.settings)
+    // shift all parts on the delta size
+    let delta = indentation - first_column
+    for line in (if first_line_is_indented { start_line + 1 } else { start_line })..end_line + 1 {
+        let line_start = file.line_starts[line.to_u64()]
+        let (character, column) = if line == start_line {
+            (first_character, first_column)
+        } else {
+            let end = if line == end_line { comment.end } else { (ts.get_ecma_end_line_position(file.text, file.line_starts, line) + 1).to_u32() }
+            find_first_non_whitespace_character_and_column(file, line_start, end, w.settings)
+        }
+        w.record(line_start, line_start + character, if column + delta > 0 { get_indentation_string(column + delta, w.settings) } else { "" })
+    }
+}
+
+fn get_indentation_string(indentation: i32, settings: FormatCodeSettings) -> str {
+    let columns = std.num.max(indentation, 0)
+    if settings.convert_tabs_to_spaces.is_true() { return " ".repeat(columns.to_u64()) }
+    if settings.tab_size == 0 { return "" }
+    let (tabs, spaces) = ("\t".repeat((columns / settings.tab_size).to_u64()), " ".repeat((columns % settings.tab_size).to_u64()))
+    "${tabs}${spaces}"
+}
+
+fn FormatWorker.record(mut w: FormatWorker, pos: u32, end: u32, text: str) {
+    if pos != end || text != "" { w.edits.push(ts.TextChange { pos, end, text: text.clone() }) }
+}
+
+/// if list end token is LessThanToken '>' then its delta should be explicitly suppressed
+/// so that LessThanToken as a binary operator can still be indented.
+/// ```
+/// foo.then
+///     <
+///         number,
+///         string,
+///     >();
+/// ```
+/// vs
+/// ```
+/// var a = xValue
+///     > yValue;
+/// ```
+fn Indenter.indentation_for_token(
+    n: Indenter, a: ts.Ast, file: ts.SourceFile, settings: FormatCodeSettings, line: u32, kind: ts.Kind, container: ts.Node, suppress_delta: bool,
+) -> i32 {
+    if !suppress_delta && n.should_add_delta(a, line, kind, container) { n.indentation + n.delta_for(a, file, settings, container) } else { n.indentation }
+}
+
+/// Delta value should be zero when the node explicitly prevents indentation of the child node
+fn Indenter.delta_for(n: Indenter, a: ts.Ast, file: ts.SourceFile, settings: FormatCodeSettings, child: ts.Node) -> i32 {
+    if node_will_indent_child(a, file, settings, n.node, child, true) { n.delta } else { 0 }
+}
+
+fn Indenter.recompute(mut n: Indenter, a: ts.Ast, file: ts.SourceFile, settings: FormatCodeSettings, line_added: bool, parent: ts.Node) {
+    if !should_indent_child_node(a, file, settings, parent, n.node) { return }
+    n.indentation += if line_added { settings.indent_size } else { -settings.indent_size }
+    n.delta = if should_indent_child_node(a, file, settings, n.node, ts.NIL) { settings.indent_size } else { 0 }
+}
+
+fn Indenter.should_add_delta(n: Indenter, a: ts.Ast, line: u32, kind: ts.Kind, container: ts.Node) -> bool {
+    let container_kind = a.kind(container)
+    // open and close brace, 'else' and 'while' (in do statement) tokens has indentation of the parent
+    if kind is .OpenBraceToken | .CloseBraceToken | .CloseParenToken | .ElseKeyword | .WhileKeyword | .AtToken { return false }
+    if kind is .SlashToken | .GreaterThanToken && container_kind is .JsxOpeningElement | .JsxClosingElement | .JsxSelfClosingElement { return false }
+    if kind is .OpenBracketToken | .CloseBracketToken && !(container_kind is .MappedType) { return false }
+    // if token line equals to the line of containing node (this is a first token in the node) - use node indentation
+    n.node_start_line != line
+        // if this token is the first token following the list of decorators, we do not need to indent
+        && !(a.has_decorators(n.node) && kind == get_first_non_decorator_token_of_node(a, n.node))
+}
+
+fn get_first_non_decorator_token_of_node(a: ts.Ast, node: ts.Node) -> ts.Kind {
+    let after_decorator = false
+    for m in a.nodes(a.modifiers(node)) {
+        if a.is_decorator(m) { after_decorator = true } else if after_decorator { return a.kind(m) }
+    }
+    match a.kind(node) {
+        .ClassDeclaration => return .ClassKeyword,
+        .InterfaceDeclaration => return .InterfaceKeyword,
+        .FunctionDeclaration => return .FunctionKeyword,
+        .EnumDeclaration => return .EnumKeyword,
+        .GetAccessor => return .GetKeyword,
+        .SetAccessor => return .SetKeyword,
+        .MethodDeclaration => { if a.asterisk_token(node).some() { return .AsteriskToken } }
+        .PropertyDeclaration | .Parameter => {}
+        _ => return .Unknown,
+    }
+    let name = a.get_name_of_declaration(node)
+    if name.some() { a.kind(name) } else { .Unknown }
+}
