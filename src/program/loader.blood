@@ -12,6 +12,7 @@ pub struct FileLoader {
     pub default_library_path: str
     pub case_sensitive: bool
     pub resolver: ts.module.Resolver
+    pub references: ProjectReferences = ProjectReferences {}
     /// The extensions a file may have. The first `implied_extensions` of them are tried on a name without one.
     pub supported_extensions: Vec<str>
     pub implied_extensions: u64
@@ -111,6 +112,10 @@ pub struct LibResolution {
 
 /// Everything loading a file found out. `file` and `parts` are missing when there was nothing to read.
 pub struct LoadedFile {
+    /// The output that a source of a referenced project is replaced with: its name and path. Nothing else is set then.
+    pub redirect: Option<(str, str)> = .None
+    /// The file's row in `FileLoader.references.files`, or `NO_PROJECT_FILE`.
+    pub project_file: u32 = NO_PROJECT_FILE
     pub parts: Option<AstParts> = .None
     /// Without `parts`, the tree is the one in `FileLoader.libs`.
     pub file: Option<SourceFile> = .None
@@ -133,6 +138,14 @@ pub fn FileLoader.load(l: FileLoader, job: LoadJob) -> LoadedFile needs { ts.vfs
         l.resolve_automatic_type_directives(job.file_name, mut out)
         return out
     }
+    if l.references.find_source(job.path) is .Some(source) {
+        let output = l.references.files[source.to_u64()].output_dts.clone()
+        if !output.is_empty() {
+            let path = l.to_path(output)
+            out.redirect = .Some((output, path))
+            return out
+        }
+    }
     if has_extension(job.file_name) && !l.options.allow_non_ts_extensions.is_true() && !l.is_supported_extension(job.path) {
         let (msg, args) = l.unsupported_extension(job.path, job.file_name)
         out.problems.push(LoadProblem { msg, args: move args })
@@ -141,6 +154,7 @@ pub fn FileLoader.load(l: FileLoader, job: LoadJob) -> LoadedFile needs { ts.vfs
     // The bundled libs are all scripts, so there is no need to look for a package.json.
     out.meta = if job.is_lib_file { SourceFileMetaData { implied_node_format: RESOLUTION_MODE_COMMON_JS } }
         else { l.load_source_file_meta_data(job.file_name) }
+    out.project_file = l.find_project_file(job.file_name, job.path)
     if l.libs is .Some(libs) && libs.find(job.file_name) is .Some(lib) {
         let file = lib.file.clone()
         file.implied_node_format = out.meta.implied_node_format.value().to_u32()
@@ -149,7 +163,7 @@ pub fn FileLoader.load(l: FileLoader, job: LoadJob) -> LoadedFile needs { ts.vfs
         return out
     }
     let .Some(text) = ts.vfs.Fs.read_file(job.file_name) else { return out }
-    let module_options = get_external_module_indicator_options(job.file_name, l.options, out.meta)
+    let module_options = get_external_module_indicator_options(job.file_name, l.options_for(out.project_file), out.meta)
     let script_kind = ensure_script_kind_from_file_name(job.file_name)
     let parsed = bind_source_file(parse_source_file(job.file_name.clone(), job.path.clone(), move text, script_kind, module_options))
     let ParsedFile { ast, file } = move parsed
@@ -170,6 +184,31 @@ fn FileLoader.resolve_references(l: FileLoader, file: SourceFile, mut out: Loade
     if !l.options.no_lib.is_true() {
         for i in 0..file.lib_reference_directives.len() { l.resolve_lib_reference(file, i, mut out) }
     }
+}
+
+// ---- Files of referenced projects
+
+/// The row of a file in `references.files`. Under `preserveSymlinks` a declaration file in node_modules can be a link to the
+/// output of a project.
+fn FileLoader.find_project_file(l: FileLoader, file_name: str, path: str) -> u32 needs { ts.vfs.Fs } {
+    if l.references.files.is_empty() { return NO_PROJECT_FILE }
+    let found = l.references.find_file(path)
+    if found != NO_PROJECT_FILE || !l.options.preserve_symlinks.is_true() || !is_in_node_modules(file_name) { return found }
+    l.references.find_output_dts(l.to_path(ts.vfs.Fs.realpath(file_name))) ?? NO_PROJECT_FILE
+}
+
+/// The project that resolves the imports of a file, for a row of `references.files`.
+fn FileLoader.resolver_project(l: FileLoader, project_file: u32) -> Option<view ts.module.ResolverProject> {
+    if l.references.project_of(project_file) is .Some(project) { .Some(project.resolver) } else { .None }
+}
+
+fn FileLoader.options_for(l: FileLoader, project_file: u32) -> view CompilerOptions {
+    if l.references.project_of(project_file) is .Some(project) { project.resolver.options } else { l.options }
+}
+
+/// The name of the file to resolve imports from. The imports of an output are those of its source.
+fn FileLoader.name_for_resolution(l: FileLoader, file_name: str, project_file: u32) -> str from {} {
+    if project_file == NO_PROJECT_FILE { file_name.clone() } else { l.references.files[project_file.to_u64()].source.clone() }
 }
 
 // ---- Names and extensions
@@ -264,9 +303,11 @@ fn FileLoader.resolve_type_reference_directive(l: FileLoader, file: SourceFile, 
 {
     let name = file.type_reference_directives[index].file_name.clone()
     let written = ModuleKind.from_value(file.type_reference_directives[index].resolution_mode.to_i64()) ?? .None
-    let mode = if written != .None { written } else { get_default_resolution_mode_for_file_worker(file.file_name, out.meta, l.options) }
+    let mode = if written != .None { written } else { get_default_resolution_mode_for_file_worker(file.file_name, out.meta, l.options_for(out.project_file)) }
+    let containing_file = l.name_for_resolution(file.file_name, out.project_file)
     let reason = reference_reason(.TypeReferenceDirective, file, index)
-    let (resolved, traces) = l.resolver.resolve_type_reference_directive(name, file.file_name, mode, .None)
+    let (resolved, traces) = l.resolver.resolve_type_reference_directive(
+        name, containing_file, mode, l.resolver_project(out.project_file))
     out.traces.append_move(move traces)
     out.add_type_reference(resolved, move reason, .None)
     out.types.push(TypeReferenceResolution { name, mode, resolved: move resolved })
@@ -342,13 +383,16 @@ fn FileLoader.resolve_imports_and_module_augmentations(l: FileLoader, mut a: Ast
     let is_js = file.script_kind is ScriptKindJS | ScriptKindJSX
     let is_module = file.external_module_indicator.some()
     let names: Vec<Node> = []
-    if l.options.import_helpers.is_true()
-        && (is_js || !file.is_declaration_file && (l.options.get_isolated_modules() || is_module)) {
+    let options = l.options_for(out.project_file)
+    let project = l.resolver_project(out.project_file)
+    let containing_file = l.name_for_resolution(file.file_name, out.project_file)
+    if options.import_helpers.is_true()
+        && (is_js || !file.is_declaration_file && (options.get_isolated_modules() || is_module)) {
         out.import_helpers_specifier = new_synthetic_import(mut a, EXTERNAL_HELPERS_MODULE_NAME_TEXT, file.node)
         names.push(out.import_helpers_specifier)
     }
     if is_js || file.script_kind == ScriptKindTSX {
-        let jsx_import = get_jsx_runtime_import(get_jsx_implicit_import_base(l.options, file), l.options)
+        let jsx_import = get_jsx_runtime_import(get_jsx_implicit_import_base(options, file), options)
         if jsx_import != "" {
             out.jsx_runtime_specifier = new_synthetic_import(mut a, jsx_import, file.node)
             names.push(out.jsx_runtime_specifier)
@@ -363,9 +407,9 @@ fn FileLoader.resolve_imports_and_module_augmentations(l: FileLoader, mut a: Ast
         let entry = names[i]
         let name = a.str(a.text(entry)).to_owned()
         if name == "" || a.is_source_phase_import(a.parent(entry)) { continue }
-        let mode = a.get_mode_for_usage_location(file.file_name, out.meta, entry, l.options)
+        let mode = a.get_mode_for_usage_location(file.file_name, out.meta, entry, options)
         if file.ambient_module_names.contains(name) {
-            if l.options.trace_resolution.is_true() {
+            if options.trace_resolution.is_true() {
                 out.traces.push(ts.module.Trace {
                     msg: .Module_0_was_resolved_as_locally_declared_ambient_module_in_file_1,
                     args: [name.clone(), file.file_name.clone()],
@@ -374,7 +418,7 @@ fn FileLoader.resolve_imports_and_module_augmentations(l: FileLoader, mut a: Ast
             out.modules.push(ModuleResolution { name, mode, resolved: ts.module.ResolvedModule {} })
             continue
         }
-        let (resolved, traces) = l.resolver.resolve_module_name(name, file.file_name, mode, .None)
+        let (resolved, traces) = l.resolver.resolve_module_name(name, containing_file, mode, project)
         out.traces.append_move(move traces)
         if !resolved.is_resolved() { resolved.suggested_extension = l.get_suggested_import_extension(file.file_name, name, mode) }
         if resolved.is_resolved() {
@@ -407,11 +451,14 @@ fn FileLoader.get_suggested_import_extension(l: FileLoader, file_name: str, name
 fn FileLoader.add_imported_file(
     l: FileLoader, file: SourceFile, resolved: ts.module.ResolvedModule, synthetic: SyntheticImportKind, index: u64,
     mut out: LoadedFile,
-) {
+) needs { ts.vfs.Fs } {
+    let options = l.options_for(out.project_file)
+    // The source of another project doesn't count as JavaScript, because the program gets its declarations.
     let is_js_file = !resolved.resolved_using_extra_extensions
         && !file_extension_is_one_of(resolved.resolved_file_name, SUPPORTED_TS_EXTENSIONS_WITH_JSON_FLAT)
-    if l.options.no_resolve.is_true() || is_js_file && !l.options.get_allow_js()
-        || ts.module.get_resolution_diagnostic(l.options, resolved, file.is_declaration_file).is_some() { return }
+        && l.find_project_file(resolved.resolved_file_name, resolved.resolved_path) == NO_PROJECT_FILE
+    if options.no_resolve.is_true() || is_js_file && !options.get_allow_js()
+        || ts.module.get_resolution_diagnostic(options, resolved, file.is_declaration_file).is_some() { return }
     let is_from_node_modules = resolved.is_external_library_import && is_in_node_modules(resolved.resolved_file_name)
     out.refs.push(ResolvedRef {
         file_name: resolved.resolved_file_name.clone(), path: resolved.resolved_path.clone(),

@@ -1,0 +1,203 @@
+// The projects that a config's `references` lead to, and which file belongs to which: projectreferenceparser.go and
+// projectreferencefilemapper.go in internal/compiler, and `ParseInputOutputNames` in internal/tsoptions/parsedcommandline.go.
+//
+// A command compiles against the output of a referenced project. Only the editor takes its sources, so that half isn't here.
+namespace ts
+
+/// No row of `ProjectReferences.files`: the file belongs to the program's own project.
+pub const NO_PROJECT_FILE: u32 = 0xffff_ffff
+
+/// A config file that the program's own refers to, directly or through others.
+pub struct ReferencedProject {
+    pub file_name: str
+    /// The file can't be read, and `config` is empty.
+    pub is_missing: bool
+    pub config: ParsedCommandLine
+    /// What resolves the imports of the project's files.
+    pub resolver: ts.module.ResolverProject
+    /// The projects that this one refers to, in its order.
+    pub references: Vec<u32> = []
+}
+
+/// A root file of a referenced project: `SourceOutputAndProjectReference`.
+pub struct ProjectFile {
+    pub source: str
+    /// The declaration file it's compiled to, or "" for JSON and declaration files.
+    pub output_dts: str
+    pub project: u32
+}
+
+@derive(Default)
+pub struct ProjectReferences {
+    pub projects: Vec<ReferencedProject> = []
+    /// What the program's own config refers to.
+    pub references: Vec<u32> = []
+    pub files: Vec<ProjectFile> = []
+    /// The rows of `files`, by the path key of the source and of the output.
+    priv by_source: Map<str, u32> = Map.new()
+    priv by_output_dts: Map<str, u32> = Map.new()
+    /// The sources that the program has the output of, by the path key of the output.
+    pub included_outputs: Map<str, str> = Map.new()
+}
+
+/// Reads every config that `config` leads to. Their texts go to `config_files`, for errors in them.
+pub fn parse_project_references(config: ParsedCommandLine, mut config_files: DiagFileList) -> ProjectReferences needs { ts.vfs.Fs } {
+    let r = ProjectReferences {}
+    let known: Map<str, u32> = Map.new()
+    r.references = r.add_references(config.project_references.clone() ?? [], config.case_sensitive, mut known, mut config_files)
+    // This list grows while it is walked.
+    let next: u64 = 0
+    while next < r.projects.len() {
+        let own = r.projects[next].config.project_references.clone() ?? []
+        r.projects[next].references = r.add_references(own, config.case_sensitive, mut known, mut config_files)
+        next += 1
+    }
+    let seen: Set<u32> = Set.new()
+    let roots = r.references.clone()
+    r.map_files(roots, mut seen)
+    r
+}
+
+/// The rows of the projects that `references` lead to. New ones are parsed.
+fn ProjectReferences.add_references(
+    mut r: ProjectReferences, references: Vec<ProjectReference>, case_sensitive: bool, mut known: Map<str, u32>,
+    mut config_files: DiagFileList,
+) -> Vec<u32> needs { ts.vfs.Fs } {
+    let out: Vec<u32> = []
+    for reference in references {
+        let file_name = resolve_project_reference_path(reference)
+        let path = path_key(file_name, case_sensitive)
+        if known.lookup(path) is .Some(row) {
+            out.push(row)
+            continue
+        }
+        let row = r.projects.len().to_u32()
+        known.insert(path, row)
+        out.push(row)
+        let is_missing = false
+        let config = get_parsed_command_line_of_config_file(file_name, CompilerOptions {}, ConfigObject.new(), mut config_files) catch {
+            _ => {
+                is_missing = true
+                ParsedCommandLine.new(CompilerOptions {}, [], directory_of(file_name).to_owned())
+            }
+        }
+        let resolver = ts.module.ResolverProject.new(config.options.clone(), file_name.clone())
+        r.projects.push(ReferencedProject { file_name, is_missing, config: move config, resolver })
+    }
+    out
+}
+
+/// Assigns the files of `projects`. A project's own come before those of the projects it refers to, so a file that belongs to
+/// both is the latter's.
+fn ProjectReferences.map_files(mut r: ProjectReferences, projects: Vec<u32>, mut seen: Set<u32>) {
+    for project in projects {
+        if seen.contains(project) { continue }
+        seen.insert(project)
+        r.add_files(project)
+        let references = r.projects[project.to_u64()].references.clone()
+        r.map_files(references, mut seen)
+    }
+}
+
+/// `ParseInputOutputNames`
+fn ProjectReferences.add_files(mut r: ProjectReferences, project: u32) {
+    let config: view ParsedCommandLine = r.projects[project.to_u64()].config
+    let case_sensitive = config.case_sensitive
+    let directory = config.common_source_directory()
+    let files: Vec<ProjectFile> = []
+    for source in config.file_names {
+        let output_dts = ""
+        if !is_declaration_file_name(source) && !file_extension_is(source, EXTENSION_JSON) {
+            output_dts = get_output_declaration_file_name(source, config.options, directory, case_sensitive)
+        }
+        files.push(ProjectFile { source: source.clone(), output_dts, project })
+    }
+    for f in move files {
+        let row = r.files.len().to_u32()
+        if !f.output_dts.is_empty() { r.by_output_dts.insert(path_key(f.output_dts, case_sensitive), row) }
+        r.by_source.insert(path_key(f.source, case_sensitive), row)
+        r.files.push(f)
+    }
+}
+
+/// The directory whose layout the project's output copies.
+pub fn ParsedCommandLine.common_source_directory(config: ParsedCommandLine) -> str {
+    if configured_common_source_directory(config.options) is .Some(directory) { return directory }
+    let names: Vec<str> = []
+    for name in config.file_names {
+        let is_left_out = config.options.no_emit_for_js_files.is_true() && has_js_file_extension(name)
+        if !is_left_out && !is_declaration_file_name(name) { names.push(name.clone()) }
+    }
+    if names.is_empty() { config.base_directory.clone() } else { common_directory_of_files(names, config.case_sensitive) }
+}
+
+/// The row of `files` whose source is at `path`: `getProjectReferenceFromSource`.
+pub fn ProjectReferences.find_source(r: ProjectReferences, path: str) -> Option<u32> { r.by_source.lookup(path) }
+
+/// The row of `files` that is compiled to `path`: `getProjectReferenceFromOutputDts`.
+pub fn ProjectReferences.find_output_dts(r: ProjectReferences, path: str) -> Option<u32> { r.by_output_dts.lookup(path) }
+
+/// The row of `files` for a source or an output, or `NO_PROJECT_FILE`: `getRedirectForResolution`.
+pub fn ProjectReferences.find_file(r: ProjectReferences, path: str) -> u32 {
+    r.by_source.lookup(path) ?? r.by_output_dts.lookup(path) ?? NO_PROJECT_FILE
+}
+
+/// The project of a row of `files`, if it is one.
+pub fn ProjectReferences.project_of(r: ProjectReferences, file: u32) -> Option<view ReferencedProject> {
+    if file == NO_PROJECT_FILE { .None } else { .Some(r.projects[r.files[file.to_u64()].project.to_u64()]) }
+}
+
+/// One reference between two projects, as `rangeResolvedProjectReference` visits them.
+pub struct ProjectReferenceVisit {
+    /// `.None` for the program's own config.
+    pub parent: Option<u32>
+    /// Which reference of the parent it is.
+    pub index: u64
+    pub project: u32
+}
+
+/// The first reference to each project, depth first.
+pub fn ProjectReferences.visits(r: ProjectReferences, root_file_name: str, case_sensitive: bool) -> Vec<ProjectReferenceVisit> {
+    let out: Vec<ProjectReferenceVisit> = []
+    let seen: Set<u32> = Set.new()
+    // A cycle doesn't lead back to the program's own config.
+    let root = path_key(root_file_name, case_sensitive)
+    for i in 0..r.projects.len() {
+        if path_key(r.projects[i].file_name, case_sensitive) == root { seen.insert(i.to_u32()) }
+    }
+    r.visit_references(r.references, .None, mut seen, mut out)
+    out
+}
+
+fn ProjectReferences.visit_references(
+    r: ProjectReferences, references: Vec<u32>, parent: Option<u32>, mut seen: Set<u32>, mut out: Vec<ProjectReferenceVisit>,
+) {
+    for i in 0..references.len() {
+        let project = references[i]
+        if seen.contains(project) { continue }
+        seen.insert(project)
+        out.push(ProjectReferenceVisit { parent, index: i, project })
+        r.visit_references(r.projects[project.to_u64()].references, .Some(project), mut seen, mut out)
+    }
+}
+
+// ---- What a program knows about its referenced projects
+
+/// The options that the file is compiled with: `getCompilerOptionsForFile`.
+pub fn Program.options_of_file(p: Program, file: FileId) -> view CompilerOptions {
+    if p.references.project_of(p.facts[file.i.to_u64()].project_file) is .Some(project) { project.resolver.options } else { p.options }
+}
+
+/// The project whose output the file is, if it is one: `GetProjectReferenceFromOutputDts`.
+pub fn Program.get_project_reference_from_output_dts(p: Program, file: FileId) -> Option<view ReferencedProject> {
+    p.references.project_of(p.references.find_output_dts(p.files[file.i.to_u64()].path) ?? NO_PROJECT_FILE)
+}
+
+/// Whether the file belongs to a referenced project: `GetRedirectForResolution(file) != nil`.
+pub fn Program.is_from_referenced_project(p: Program, file: FileId) -> bool { p.facts[file.i.to_u64()].project_file != NO_PROJECT_FILE }
+
+/// The file that was asked for when the program has its output instead, or the file itself.
+pub fn Program.get_source_of_project_reference_if_output_included(p: Program, file: FileId) -> view str {
+    let f: view SourceFile = p.files[file.i.to_u64()]
+    if p.references.included_outputs.get_view(f.path) is .Some(source) { source } else { f.file_name }
+}

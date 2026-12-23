@@ -68,9 +68,6 @@ pub fn Checker.resolve_external_module(
     let pattern_ambient_module = c.try_resolve_pattern_ambient_module(NIL_SYMBOL, module_reference, attributes_type)
     if pattern_ambient_module.some() { return pattern_ambient_module }
     if error_node.nil() { return NIL_SYMBOL }
-    // The reference reports an unbuilt output of a project reference here and below. The loader stops at a config with
-    // references, so there is none.
-
     // May be an untyped module. If so, ignore resolutionDiagnostic.
     if is_resolved && !c.resolution_extension_is_ts_or_json(extension) && resolution_diagnostic == Msg.None
         || resolution_diagnostic == Msg.Could_not_find_a_declaration_file_for_module_0_1_implicitly_has_an_any_type {
@@ -83,6 +80,8 @@ pub fn Checker.resolve_external_module(
         return NIL_SYMBOL
     }
     if module_not_found_error == Msg.None { return NIL_SYMBOL }
+    // See if this was possibly a projectReference redirect
+    if is_resolved && c.report_unbuilt_project_reference_output(error_node, row ?? 0) { return NIL_SYMBOL }
     if resolution_diagnostic != Msg.None {
         c.error(error_node, resolution_diagnostic, [text, resolved_file_name])
         return NIL_SYMBOL
@@ -169,10 +168,40 @@ priv fn Checker.check_extension_of_module_reference(
             let _ = c.error(error_node, .This_relative_import_path_is_unsafe_to_rewrite_because_it_looks_like_a_file_name_but_actually_resolves_to_0, [ensure_path_is_non_module_name(relative)])
         } else if resolved_using_ts_extension && !should_rewrite && c.p.source_file_may_be_emitted(file) {
             let _ = c.error(error_node, .This_import_uses_a_0_extension_to_resolve_to_an_input_TypeScript_file_but_will_not_be_rewritten_2877, [get_any_extension_from_path(text, [], true)])
+        } else if resolved_using_ts_extension && should_rewrite {
+            c.check_rewrite_across_projects(error_node, file)
         }
-        // The last case of the reference is about files of another project.
     }
 }
+
+/// The last case of the extension check: rewriting `./a.ts` to `./a.js` only works when the output of both projects lies as
+/// their sources do.
+priv fn Checker.check_rewrite_across_projects(mut c: Checker, error_node: Node, file: FileId) {
+    let is_unsafe = false
+    if c.p.references.project_of(c.p.facts[file.i].project_file) is .Some(project) {
+        let own_root = c.p.common_source_directory.clone()
+        let other_root = project.config.common_source_directory()
+        let own_out = if c.options.out_dir.is_empty() { own_root.clone() } else { c.options.out_dir.clone() }
+        let other_out = if project.config.options.out_dir.is_empty() { other_root.clone() } else { project.config.options.out_dir.clone() }
+        let between_roots = relative_path_from_directory(own_root, other_root, c.p.case_sensitive)
+        let between_outputs = relative_path_from_directory(own_out, other_out, c.p.case_sensitive)
+        is_unsafe = between_roots.is_none() || between_outputs.is_none() || between_roots != between_outputs
+    }
+    if is_unsafe {
+        let _ = c.error(error_node, .This_import_path_is_unsafe_to_rewrite_because_it_resolves_to_another_project_and_the_relative_path_2878, [])
+    }
+}
+
+/// Reports that the output of a referenced project, which the import leads to, isn't there. `row` is one of `resolved_modules`.
+priv fn Checker.report_unbuilt_project_reference_output(mut c: Checker, error_node: Node, row: u32) -> bool {
+    let source = c.p.resolved_modules[row].resolved_file_name.clone()
+    let .Some(file) = c.p.references.find_source(c.p.resolved_modules[row].resolved_path) else { return false }
+    let output = c.p.references.files[file].output_dts.clone()
+    if output.is_empty() { return false }
+    let _ = c.error(error_node, .Output_file_0_has_not_been_built_from_source_file_1, [output, source])
+    true
+}
+
 /// `options.AllowImportingTsExtensionsFrom(fileName)`
 priv fn Checker.allow_importing_ts_extensions_from(c: Checker, file: FileId) -> bool {
     c.options.get_allow_importing_ts_extensions() || is_declaration_file_name(c.p.files[file.i].file_name)
@@ -759,7 +788,8 @@ pub fn Checker.can_have_synthetic_default(mut c: Checker, file: Node, module_sym
         usage_mode = c.get_emit_syntax_for_module_specifier_expression(usage)
     }
     if file.some() && usage_mode != .None {
-        let target_mode = c.p.get_implied_node_format_for_emit(c.p.file_of(file))
+        let target = c.p.file_of(file)
+        let target_mode = c.p.get_implied_node_format_for_emit(target)
         if usage_mode == .ESNext && target_mode == .CommonJS && c.module_kind >= .Node16 && c.module_kind <= .NodeNext {
             // In Node.js, CommonJS modules always have a synthetic default when imported into ESM
             return true
@@ -771,8 +801,12 @@ pub fn Checker.can_have_synthetic_default(mut c: Checker, file: Node, module_sym
         }
         // For other files (not node16/nodenext with impliedNodeFormat), check if we can determine
         // the module format from project references
-        // The reference also looks at the output format of a file from a project reference here. The loader stops at a
-        // config with references, so no such file gets here.
+        if target_mode == .None && c.file(file).is_declaration_file && c.p.is_from_referenced_project(target) {
+            // This is a declaration file from a project reference, so we can determine
+            // its module format from the referenced project's options
+            let target_module_kind = c.p.get_emit_module_format_of_file(target)
+            if usage_mode == .ESNext && target_module_kind >= .ES2015 && target_module_kind <= .ESNext { return false }
+        }
     }
     // Declaration files (and ambient modules)
     if file.nil() || c.file(file).is_declaration_file {
