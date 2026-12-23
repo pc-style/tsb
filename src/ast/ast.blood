@@ -155,6 +155,10 @@ pub struct Ast {
     pub entries: Vec<TableEntry> = []
     /// Per table a power of two of slots, 0 when free: the entry's position plus 1, under `index_tag` of its name.
     pub table_index: Vec<u32> = []
+    /// Blocks of `entries` and of `table_index` that a table of an overlay left when it grew, for other tables: by the power of two
+    /// that fits in the block, where the first one starts plus 1. Its first symbol or slot says the same of the next one.
+    priv free_entries: [u32; 32] = [0; 32]
+    priv free_index: [u32; 32] = [0; 32]
 
     pub flows: Vec<FlowRec> = []
     pub flow_cells: Vec<FlowCell> = []
@@ -753,9 +757,35 @@ pub fn Ast.new_table(mut a: Ast) -> SymbolTable { a.new_table_with_capacity(0) }
 
 pub fn Ast.new_table_with_capacity(mut a: Ast, cap: u32) -> SymbolTable {
     let t = SymbolTable { i: a.table_lo + a.tables.len().to_u32() }
-    a.tables.push(TableRec { off: a.entries.len().to_u32(), len: 0, cap, index: 0, index_len: 0 })
-    for _ in 0..cap { a.entries.push(NO_ENTRY) }
+    let off = a.take_entries(cap)
+    a.tables.push(TableRec { off, len: 0, cap, index: 0, index_len: 0 })
     t
+}
+
+/// The largest power of two that fits in `n`, which isn't 0, as an exponent.
+@inline
+priv fn power_within(n: u32) -> u32 { 31 - n.leading_zeros() }
+
+/// Where `cap` entries start that no table has: a block that another table left, or new ones at the end.
+priv fn Ast.take_entries(mut a: Ast, cap: u32) -> u32 {
+    let off = a.entries.len().to_u32()
+    if cap == 0 { return off }
+    let size = if cap == 1 { 0 } else { power_within(cap - 1) + 1 }
+    let left = a.free_entries[size]
+    if left != 0 {
+        a.free_entries[size] = a.entries[left - 1].symbol.i
+        return left - 1
+    }
+    for _ in 0..cap { a.entries.push(NO_ENTRY) }
+    off
+}
+
+/// Lets another table have a block. Only in an overlay: `absorb` takes all that a root store has in `entries` for names and symbols.
+priv fn Ast.leave_entries(mut a: Ast, off: u32, cap: u32) {
+    if cap == 0 || a.up.is_none() { return }
+    let size = power_within(cap)
+    a.entries[off].symbol = Symbol { i: a.free_entries[size] }
+    a.free_entries[size] = off + 1
 }
 
 @inline
@@ -892,13 +922,14 @@ pub fn Ast.table_reserve(mut a: Ast, t: SymbolTable, more: u32) {
 
 priv fn Ast.grow_table(mut a: Ast, ti: u32, cap: u32) {
     let r = a.tables[ti]
-    let off = a.entries.len().to_u32()
-    for i in 0..cap {
-        let entry = if i < r.len { a.entries[r.off + i] } else { NO_ENTRY }
-        a.entries.push(entry)
+    let off = a.take_entries(cap)
+    for i in 0..r.len {
+        let entry = a.entries[r.off + i]
+        a.entries[off + i] = entry
     }
     a.tables[ti].off = off
     a.tables[ti].cap = cap
+    a.leave_entries(r.off, r.cap)
 }
 
 /// Adds a name known to be absent.
@@ -906,7 +937,7 @@ pub fn Ast.table_append(mut a: Ast, t: SymbolTable, name: Atom, s: Symbol) {
     let ti = t.i - a.table_lo
     let r = a.tables[ti]
     if r.len == r.cap {
-        a.grow_table(ti, if r.cap == 0 { 2 } else { r.cap * 2 })
+        a.grow_table(ti, if r.cap == 0 { 2 } else { 2u32 << power_within(r.cap) })
         r = a.tables[ti]
     }
     a.entries[r.off + r.len] = TableEntry { name, symbol: s }
@@ -914,7 +945,7 @@ pub fn Ast.table_append(mut a: Ast, t: SymbolTable, name: Atom, s: Symbol) {
     if r.index_len != 0 && (r.len + 1) * 4 <= r.index_len * 3 {
         index_entry(r, a.entries, mut a.table_index, r.len)
     } else if r.len + 1 > TABLE_LINEAR_MAX {
-        a.tables[ti] = index_table(a.tables[ti], a.entries, mut a.table_index)
+        a.index_again(ti)
     } else {
         a.tables[ti].index = r.index | table_bit(name)
     }
@@ -928,8 +959,19 @@ priv fn index_entry(r: TableRec, entries: Vec<TableEntry>, mut index: Vec<u32>, 
     index[r.index + at] = hash & index_tags(r.index_len) | (i + 1)
 }
 
-/// The table with an index, which goes at the end of `index`, or with a mask of its names if it's short.
-priv fn index_table(table: TableRec, entries: Vec<TableEntry>, mut index: Vec<u32>) -> TableRec {
+/// Gives a table a new index, and lets another table have the old one. Only in an overlay, where the others can ask for it.
+priv fn Ast.index_again(mut a: Ast, ti: u32) {
+    let r = a.tables[ti]
+    if r.index_len != 0 && a.up.is_some() {
+        let size = power_within(r.index_len)
+        a.table_index[r.index] = a.free_index[size]
+        a.free_index[size] = r.index + 1
+    }
+    a.tables[ti] = index_table(r, a.entries, mut a.table_index, mut a.free_index)
+}
+
+/// The table with an index, in a block of `free` or at the end of `index`, or with a mask of its names if it's short.
+priv fn index_table(table: TableRec, entries: Vec<TableEntry>, mut index: Vec<u32>, mut free: [u32; 32]) -> TableRec {
     let r = table
     if r.len <= TABLE_LINEAR_MAX {
         r.index = 0
@@ -939,9 +981,16 @@ priv fn index_table(table: TableRec, entries: Vec<TableEntry>, mut index: Vec<u3
     }
     let size: u32 = 16
     while size * 3 < std.num.max(r.len * 6, r.cap * 4) { size *= 2 }
-    r.index = index.len().to_u32()
     r.index_len = size
-    for _ in 0..size { index.push(0) }
+    let left = free[power_within(size)]
+    if left != 0 {
+        r.index = left - 1
+        free[power_within(size)] = index[r.index]
+        for i in 0..size { index[r.index + i] = 0 }
+    } else {
+        r.index = index.len().to_u32()
+        for _ in 0..size { index.push(0) }
+    }
     for i in 0..r.len { index_entry(r, entries, mut index, i) }
     r
 }
@@ -957,7 +1006,7 @@ pub fn Ast.table_remove(mut a: Ast, t: SymbolTable, name: Atom) {
         a.entries[r.off + j] = next
     }
     a.tables[ti].len = r.len - 1
-    a.tables[ti] = index_table(a.tables[ti], a.entries, mut a.table_index)
+    a.index_again(ti)
 }
 
 /// A new table in this store with the same entries.
@@ -1051,7 +1100,8 @@ pub fn Ast.into_parts(move a: Ast) -> AstParts from {} {
         heads, links, spans, extra, lists, jsdoc_hosts, jsdoc_lists, syms, sym_data, tables,
         entries, table_index, flows, flow_cells, atoms,
         // Named, not `..`, so that a column added to `Ast` can't be forgotten here.
-        next_row: _, next_slot: _, lo: _, list_lo: _, sym_lo: _, data_lo: _, table_lo: _, flow_lo: _, cell_lo: _, up: _,
+        next_row: _, next_slot: _, free_entries: _, free_index: _,
+        lo: _, list_lo: _, sym_lo: _, data_lo: _, table_lo: _, flow_lo: _, cell_lo: _, up: _,
     } = move a
     AstParts {
         heads, links, spans, extra, lists, jsdoc_hosts, jsdoc_lists, syms, sym_data, tables,
@@ -1471,8 +1521,9 @@ fn AstParts.move_lists_and_tables(mut f: AstParts, by: Shift, atoms: [u32]) {
         f.entries[i] = TableEntry { name: Atom { i: absorbed(atoms, e.name.i) }, symbol: Symbol { i: moved(e.symbol.i, by.sym) } }
     }
     f.table_index.clear()
+    let none: [u32; 32] = [0; 32]
     for i in 0..f.tables.len() {
-        f.tables[i] = index_table(f.tables[i], f.entries, mut f.table_index)
+        f.tables[i] = index_table(f.tables[i], f.entries, mut f.table_index, mut none)
     }
 }
 
@@ -1498,6 +1549,30 @@ test "a node reads back through its accessors, in its own store and through an o
         seen.push(c)
     }
     assert seen.len() == 3 && seen[0] == sum && seen[1] == z && seen[2] == x
+}
+
+test "tables of an overlay grow into blocks that others left, and keep their own names" {
+    let p = Ast.new()
+    let a = Ast.over(p)
+    // Each table has the names in an order of its own, so that no two indexes are the same.
+    let names: Vec<Vec<Atom>> = [[a.intern("n${(i * 37 + k * 11) % 100}") for i in 0u64..100] for k in 0u64..5]
+    let tables: Vec<SymbolTable> = [a.new_table_with_capacity(cap) for cap in [0u32, 0, 5, 1, 0]]
+    for i in 0u64..100 { a.set(tables[0], names[0][i], Symbol { i: i.to_u32() + 1 }) }
+    let (entries, slots) = (a.entries.len(), a.table_index.len())
+    for i in 0u64..64 { a.set(tables[1], names[1][i], Symbol { i: 1001 + i.to_u32() }) }
+    // The first table left a block of every size up to 64.
+    assert a.entries.len() == entries && a.table_index.len() == slots
+    for i in 0u64..100 {
+        for k in 2..tables.len() { a.set(tables[k], names[k][i], Symbol { i: (k * 1000 + i).to_u32() + 1 }) }
+    }
+    a.table_remove(tables[2], names[2][50])
+    for k in 0..tables.len() {
+        for i in 0u64..100 {
+            let expected = if k == 1 && i >= 64 || k == 2 && i == 50 { 0 } else { (k * 1000 + i).to_u32() + 1 }
+            assert a.get(tables[k], names[k][i]).i == expected
+        }
+    }
+    assert a.table_name_at(tables[2], 50) == names[2][51] && a.table_len(tables[2]) == 99
 }
 
 test "absorbing a file moves every handle" {
