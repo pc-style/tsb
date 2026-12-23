@@ -1,0 +1,352 @@
+// Asking the tools of content mappers to turn files into TypeScript: internal/contentmapper/host.go and hostimpl.go. A tool is
+// asked for one file after another, by one thread, so its failures are counted in the same order every time.
+namespace ts.contentmapper
+
+/// Why a request has no answer.
+pub enum ToolFailure {
+    NotStarted { detail: str }
+    Exited { code: i64 }
+    /// It took too long.
+    NoAnswer
+    /// The tool answered with an error, or with something that isn't an answer.
+    Refused { message: str }
+}
+
+/// What a tool said about itself when it was started.
+pub struct Greeting {
+    /// It counts positions in UTF-16 code units, and otherwise in bytes.
+    pub utf16: bool = false
+    /// What its diagnostics are printed with in place of "TS".
+    pub diagnostic_source: str = ""
+    /// Why it can't be used.
+    pub problem: Option<ts.Diagnostic> = .None
+}
+
+/// The running tools. Only a `Project` makes requests, and there's no `Project` without `--runExternalCode`.
+pub shareable service Tools {
+    /// Sends a request to the tool of a mapper, which starts it if it isn't running, and waits for the result. Both are JSON.
+    fn request(mapper: Mapper, method: str, params: str) -> std.Result<str, ToolFailure>
+    /// Mappers with the same identity share a tool, which is greeted once.
+    fn greeting(identity: str) -> Option<Greeting>
+    fn put_greeting(identity: str, greeting: Greeting)
+    /// A number that no other call gets.
+    fn next_project() -> u64
+}
+
+/// For programs that never run a tool.
+pub layer Tools.None: Tools {
+    fn request(mapper: Mapper, method: str, params: str) -> std.Result<str, ToolFailure> {
+        .Err(.NotStarted { detail: "content mappers can't run here" })
+    }
+    fn greeting(identity: str) -> Option<Greeting> { .None }
+    fn put_greeting(identity: str, greeting: Greeting) {}
+    fn next_project() -> u64 { 0 }
+}
+
+/// Why a file wasn't transformed.
+pub enum TransformProblem {
+    /// The tool can't be used for any file. The diagnostic explains the one that says so.
+    Initialize(ts.Diagnostic)
+    /// The explanation of the error in this file.
+    File(ts.Diagnostic)
+    Mapping(MappingError)
+}
+
+/// A comment in the original file that turns off errors, or expects one.
+pub struct MappedDirective {
+    pub original_pos: u32 = 0
+    pub original_end: u32 = 0
+    pub virtual_pos: u32
+    pub virtual_end: u32
+    /// The error to report when there is nothing to turn off.
+    pub unused: Option<ts.Diagnostic> = .None
+}
+
+/// A file that a mapper made.
+pub struct MappedFile {
+    pub text: str
+    pub extension: str
+    pub mappings: SpanMap = SpanMap {}
+    pub directives: Vec<MappedDirective> = []
+}
+
+pub struct TransformResult {
+    pub main: MappedFile
+    /// Syntax errors, at positions of the original file.
+    pub diagnostics: Vec<ts.Diagnostic> = []
+    pub supplemental: Vec<MappedFile> = []
+}
+
+/// A step from a mapper's `options` to the value that an error is about.
+pub enum OptionPathSegment { Property(str), Index(u64) }
+
+pub struct OptionDiagnostic {
+    /// The mapper's place in the config file's list.
+    pub mapper: u64
+    pub path: Vec<OptionPathSegment>
+    pub diagnostic: ts.Diagnostic
+}
+
+priv struct ProjectEntry {
+    /// The name that the tool knows it by.
+    handle: str
+    opened: bool = false
+    config_identity: str = ""
+    watched_files: Vec<str> = []
+}
+
+/// The content mappers of one config file, while its program is being loaded.
+pub struct Project {
+    config_file_name: str
+    mappers: Vec<Mapper>
+    options: ts.CompilerOptions
+    entries: Vec<ProjectEntry>
+    /// What the tools have against their options in the config file.
+    pub option_diagnostics: Vec<OptionDiagnostic> = []
+}
+
+/// `None` unless `--runExternalCode` allows to run the mappers. Nothing else may start a tool. A config file can't set that
+/// option.
+pub fn Project.new(config_file_name: str, mappers: Vec<Mapper>, options: ts.CompilerOptions) -> Option<Project> needs { Tools } {
+    if options.run_external_code != .True || mappers.is_empty() { return .None }
+    let entries: Vec<ProjectEntry> = []
+    for m in mappers { entries.push(ProjectEntry { handle: "${m.identity()}:${Tools.next_project()}" }) }
+    .Some(Project { config_file_name: config_file_name.clone(), mappers: mappers.clone(), options: options.clone(), entries })
+}
+
+/// Tells the tools that the program is loaded. An error here changes nothing any more.
+pub fn Project.close(mut p: Project) needs { Tools } {
+    for i in 0..p.entries.len() {
+        if !p.entries[i].opened { continue }
+        p.entries[i].opened = false
+        let params = ts.ConfigObject.new()
+        params.set("projectHandle", .Text(p.entries[i].handle.clone()))
+        let _ = Tools.request(p.mappers[i], "closeProject", json_of(params))
+    }
+}
+
+// ---- Identities
+
+/// Changes whenever the mapper may give another result for the same file, except for what a tool with `dynamicConfig` reads.
+pub fn Mapper.transform_identity(m: Mapper, options: ts.CompilerOptions) -> str {
+    let out: Vec<u8> = []
+    push_text(mut out, m.identity())
+    out.push(0)
+    push_text(mut out, m.options_json())
+    out.push(0)
+    push_text(mut out, json_of(options_object(options, m.compiler_options)))
+    if !m.output_extensions.is_empty() {
+        let extensions = ts.ConfigObject.new()
+        for e in m.output_extensions { extensions.set(e.source, .Text(e.output.clone())) }
+        out.push(0)
+        push_text(mut out, json_of(extensions))
+    }
+    if m.include is .Some(include) {
+        out.push(0)
+        push_text(mut out, ts.stringify_json(ts.ConfigValue.from_strings(include), ""))
+    }
+    ts.xxh3_128_hex(out)
+}
+
+priv fn push_text(mut out: Vec<u8>, text: str) {
+    let bytes: [u8] = text
+    for b in bytes { out.push(b) }
+}
+
+/// What the config file passes to the tool, or "".
+priv fn Mapper.options_json(m: Mapper) -> str { if m.options is .Some(options) { json_of(options) } else { "" } }
+
+priv fn json_of(object: ts.ConfigObject) -> str { ts.stringify_json(.Object(object.clone()), "") }
+
+/// The options called `names` that have a value.
+priv fn options_object(options: ts.CompilerOptions, names: [str]) -> ts.ConfigObject {
+    let out = ts.ConfigObject.new()
+    for name in names {
+        let value = options.get_option(name)
+        if !value.is_null() { out.set(name, move value) }
+    }
+    out
+}
+
+/// What identifies the results of a mapper in this project. A mapper with `dynamicConfig` has to be asked.
+pub fn Project.identity(mut p: Project, index: u64) -> std.Result<str, TransformProblem> needs { Tools } {
+    let identity = p.mappers[index].identity()
+    let transform = p.mappers[index].transform_identity(p.options)
+    if !p.mappers[index].dynamic_config { return .Ok("$identity:$transform") }
+    if p.open(index) is .Err(problem) { return .Err(problem.clone()) }
+    let out: Vec<u8> = []
+    push_text(mut out, identity)
+    out.push(0)
+    push_text(mut out, p.mappers[index].options_json())
+    out.push(0)
+    push_text(mut out, p.entries[index].config_identity)
+    out.push(0)
+    let digits: [u8] = transform
+    for i in 0..digits.len() / 2 { out.push(hex_digit(digits[2 * i]) * 16 + hex_digit(digits[2 * i + 1])) }
+    .Ok("$identity:${ts.xxh3_128_hex(out)}")
+}
+
+priv fn hex_digit(c: u8) -> u8 { if c >= 'a' { c - 'a' + 10 } else { c - '0' } }
+
+/// The identities of all mappers, for a `.tsbuildinfo` file. `None` when a mapper with `dynamicConfig` can't be asked.
+pub fn Project.identities(mut p: Project) -> Option<Vec<str>> needs { Tools } {
+    let out: Vec<str> = []
+    for i in 0..p.mappers.len() {
+        match p.identity(i) { .Ok(identity) => out.push(identity.clone()), .Err(_) => return .None }
+    }
+    .Some(out)
+}
+
+// ---- Requests
+
+/// The error about a tool that can't be used at all.
+pub fn could_not_be_initialized(m: Mapper, problem: ts.Diagnostic) -> ts.Diagnostic {
+    ts.new_diagnostic_chain(.Some(problem.clone()), .The_content_mapper_0_could_not_be_initialized, [m.diagnostic_name()])
+}
+
+priv fn detail(msg: ts.Msg, move args: Vec<str>) -> ts.Diagnostic { ts.new_compiler_diagnostic(msg, move args) }
+
+/// What a mapper's tool said when it was started, which happens here the first time.
+priv fn greeting_of(mapper: Mapper, options: ts.CompilerOptions) -> Greeting needs { Tools } {
+    let identity = mapper.identity()
+    if Tools.greeting(identity) is .Some(known) { return known }
+    let params = ts.ConfigObject.new()
+    if options.locale != "" { params.set("locale", .Text(options.locale.clone())) }
+    params.set("positionEncodings", ts.ConfigValue.from_strings(["utf-8", "utf-16"]))
+    let greeting = match Tools.request(mapper, "initialize", json_of(params)) {
+        .Ok(answer) => read_greeting(answer),
+        .Err(failure) => Greeting {
+            problem: .Some(match failure {
+                .NotStarted { detail: reason } =>
+                    detail(.The_content_mapper_command_0_could_not_be_started_Colon_1, [mapper.exec[0].clone(), reason.clone()]),
+                .Exited { code } =>
+                    detail(.The_content_mapper_process_exited_before_responding_to_the_initialize_request_exit_code_0, ["$code"]),
+                .NoAnswer =>
+                    detail(.The_content_mapper_did_not_respond_to_the_initialize_request_within_0_seconds, ["$INITIALIZE_TIMEOUT_SECONDS"]),
+                .Refused { message } =>
+                    detail(.The_content_mapper_s_initialize_request_failed_Colon_0, [message.clone()]),
+            }),
+        },
+    }
+    Tools.put_greeting(identity, greeting)
+    greeting
+}
+
+/// How long a tool may take to start.
+pub const INITIALIZE_TIMEOUT_SECONDS: u64 = 5
+
+/// `handshake`: checks the answer to `initialize`.
+priv fn read_greeting(answer: str) -> Greeting {
+    let bad = Greeting {
+        problem: .Some(detail(
+            .The_content_mapper_returned_an_initialize_response_that_could_not_be_decoded_Colon_0, ["it isn't the expected JSON"],
+        )),
+    }
+    let result = try { std.json.Value.parse(answer)? } catch { std.json.Bad { .. } => return bad }
+    let .Some(encoding) = text_member(result, "positionEncoding") else { return bad }
+    let .Some(source) = text_member(result, "diagnosticSource") else { return bad }
+    if encoding != "utf-8" && encoding != "utf-16" {
+        return Greeting { problem: .Some(detail(.The_content_mapper_selected_unsupported_position_encoding_0, [encoding])) }
+    }
+    if source.trim() == "" {
+        return Greeting { problem: .Some(detail(.The_content_mapper_diagnostic_source_must_not_be_empty, [])) }
+    }
+    let lower = ts.canonicalize(source, false)
+    let is_reserved = lower == "typescript" || lower == "tsc" || is_supported_virtual_extension(".$lower")
+        || lower == "d.ts" || lower == "d.mts" || lower == "d.cts"
+    if is_reserved {
+        return Greeting { problem: .Some(detail(.The_content_mapper_diagnostic_source_0_is_reserved_by_TypeScript, [source])) }
+    }
+    Greeting { utf16: encoding == "utf-16", diagnostic_source: source }
+}
+
+/// Tells the tool about the project, once.
+priv fn Project.open(mut p: Project, index: u64) -> std.Result<(), TransformProblem> needs { Tools } {
+    if p.entries[index].opened { return .Ok(()) }
+    let greeting = greeting_of(p.mappers[index], p.options)
+    if greeting.problem is .Some(problem) { return .Err(.Initialize(problem.clone())) }
+    let params = ts.ConfigObject.new()
+    params.set("configFileName", .Text(p.config_file_name.clone()))
+    params.set("projectHandle", .Text(p.entries[index].handle.clone()))
+    if p.mappers[index].options is .Some(options) { params.set("options", .Object(options.clone())) }
+    params.set("compilerOptions", .Object(options_object(p.options, ts.COMPILER_OPTION_FIELDS)))
+    let msg = match Tools.request(p.mappers[index], "openProject", json_of(params)) {
+        .Ok(answer) => p.read_project(index, answer, greeting.diagnostic_source),
+        .Err(_) => ts.Msg.The_content_mapper_process_failed_while_handling_the_project_request,
+    }
+    if msg != ts.Msg.None { return .Err(.File(detail(msg, []))) }
+    p.entries[index].opened = true
+    .Ok(())
+}
+
+/// Takes in the answer to `openProject`. The result says what's wrong with it, or is `Msg.None`.
+priv fn Project.read_project(mut p: Project, index: u64, answer: str, source: str) -> ts.Msg {
+    let malformed: ts.Msg = .The_content_mapper_returned_a_project_response_that_could_not_be_decoded
+    let result = try { std.json.Value.parse(answer)? } catch { std.json.Bad { .. } => return malformed }
+    if !result.is_object() && !result.is_null() { return malformed }
+    let config_identity = text_member(result, "configIdentity") ?? return malformed
+    let watched = list_member(result, "watchedFiles") ?? return malformed
+    let found = list_member(result, "optionDiagnostics") ?? return malformed
+    let is_dynamic = p.mappers[index].dynamic_config
+    if is_dynamic && config_identity == "" {
+        return .The_content_mapper_did_not_return_configIdentity_which_is_required_when_the_content_mapper_has_18092
+    }
+    if !is_dynamic && config_identity != "" {
+        return .The_content_mapper_returned_configIdentity_which_is_only_allowed_when_it_declares_dynamicConfig_Colon_true_in_its_package_json
+    }
+    if !is_dynamic && !watched.is_empty() {
+        return .The_content_mapper_returned_watchedFiles_which_is_only_allowed_when_it_declares_dynamicConfig_Colon_true_in_its_package_json
+    }
+    let watched_files: Vec<str> = []
+    for file in watched {
+        let name = file.as_str() ?? return malformed
+        if !ts.path_is_absolute(name) { return .The_content_mapper_returned_a_non_absolute_path_in_watchedFiles }
+        watched_files.push(name)
+    }
+    let diagnostics: Vec<OptionDiagnostic> = []
+    for d in found {
+        let path: Vec<OptionPathSegment> = []
+        let segments = list_member(d, "path") ?? return malformed
+        for segment in segments {
+            if segment.as_str() is .Some(property) {
+                path.push(.Property(property))
+            } else if segment.as_u64() is .Some(i) {
+                path.push(.Index(i))
+            } else {
+                return malformed
+            }
+        }
+        let text = text_member(d, "messageText") ?? return malformed
+        let code = number_member(d, "code") ?? return malformed
+        diagnostics.push(OptionDiagnostic {
+            mapper: index, path, diagnostic: ts.new_external_diagnostic(ts.NO_FILE, ts.NO_POS, ts.NO_POS, source, code, text),
+        })
+    }
+    p.entries[index].config_identity = config_identity
+    p.entries[index].watched_files = watched_files
+    p.option_diagnostics.append_move(move diagnostics)
+    .None
+}
+
+/// Turns a file into TypeScript.
+pub fn Project.transform(
+    mut p: Project, index: u64, file_name: str, content: str,
+) -> std.Result<TransformResult, TransformProblem> needs { Tools } {
+    if p.open(index) is .Err(problem) { return .Err(problem.clone()) }
+    let params = ts.ConfigObject.new()
+    params.set("fileName", .Text(file_name.clone()))
+    params.set("content", .Text(content.clone()))
+    params.set("projectHandle", .Text(p.entries[index].handle.clone()))
+    let greeting = greeting_of(p.mappers[index], p.options)
+    let answer = match Tools.request(p.mappers[index], "transform", json_of(params)) {
+        .Ok(text) => text.clone(),
+        .Err(_) => return .Err(.File(detail(.The_content_mapper_process_failed_while_handling_the_transform_request, []))),
+    }
+    let result = match decode_transform_result(answer, content, greeting) {
+        .Ok(r) => r.clone(),
+        .Err(d) => return .Err(.File(d.clone())),
+    }
+    if result.main.mappings.validate(result.main.text, content) is .Some(e) { return .Err(.Mapping(e)) }
+    for s in result.supplemental { if s.mappings.validate(s.text, content) is .Some(e) { return .Err(.Mapping(e)) } }
+    .Ok(result)
+}

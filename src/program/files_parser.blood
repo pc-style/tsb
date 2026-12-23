@@ -30,6 +30,8 @@ struct ParseTask {
     problems: Vec<ProcessingDiagnostic> = []
     /// The task for the output that replaces this source of a referenced project.
     redirected: u32 = NO_TASK
+    /// The text of a supplemental file, which was made together with the file that asks for it.
+    mapped: Option<Vec<MappedSource>> = .None
     /// The row of `FilesParser.results`, when it was loaded.
     result: u32 = NO_TASK
 }
@@ -57,6 +59,7 @@ struct FilesParser {
     libs: Vec<LibResolution> = []
     parsed: Vec<ParsedLib> = []
     max_depth: u32 = 0
+    mapping: ContentMapping = ContentMapping {}
 }
 
 /// A copy of a package that is in the program already. Its importers get the first copy's file.
@@ -81,8 +84,12 @@ pub struct LoadedProgram {
     /// What is wrong with the options, and with loading.
     pub program_diagnostics: Vec<Diagnostic> = []
     pub include_diagnostics: Vec<Diagnostic> = []
+    /// Why a content mapper isn't used.
+    pub content_mapper_diagnostics: Vec<Diagnostic> = []
     /// The files that `earlier` didn't have.
     pub parsed: Vec<ParsedLib> = []
+    /// What a `.tsbuildinfo` file records of the content mappers. Only filled in for an incremental build.
+    pub content_mapper_identities: Vec<str> = []
 }
 
 /// Loads the files that `config` asks for, and checks its options: `NewProgram`. `default_library_path` is the directory of the
@@ -93,10 +100,11 @@ pub fn new_program(
     move config: ParsedCommandLine, mut config_files: DiagFileList, default_library_path: str = ts.vfs.LIB_PATH,
     libs: Option<view ParsedLibs> = .None, earlier: Option<view ParsedFiles> = .None, configs: Option<view ProjectConfigs> = .None,
 ) -> LoadedProgram
-    needs { ts.vfs.Fs, ts.module.Cache, std.tasks.Tasks }
+    needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks }
 {
     let p = process_all_program_files(move config, configs, mut config_files, default_library_path, libs, earlier)
     p.program.common_source_directory = p.program.compute_common_source_directory()
+    p.program.content_mapper_format_diagnostics = p.program.compute_content_mapper_format_diagnostics()
     p.verify_compiler_options()
     p.include_diagnostics = p.compute_include_diagnostics()
     p
@@ -105,17 +113,27 @@ pub fn new_program(
 fn process_all_program_files(
     move config: ParsedCommandLine, configs: Option<view ProjectConfigs>, mut config_files: DiagFileList,
     default_library_path: str, libs: Option<view ParsedLibs>, earlier: Option<view ParsedFiles>,
-) -> LoadedProgram needs { ts.vfs.Fs, ts.module.Cache, std.tasks.Tasks } {
+) -> LoadedProgram needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks } {
     let l = FileLoader.new(config.options.clone(), config.base_directory.clone(), default_library_path.clone())
     l.libs = libs
     l.earlier = earlier
     l.references = parse_project_references(config, configs, mut config_files)
+    l.use_content_mappers(config)
     let w = FilesParser { max_depth: (config.options.max_node_module_js_depth ?? 0).to_u32() }
     w.add_root_tasks(l, config)
     w.root_tasks = w.tasks.len().to_u32()
-    w.parse(l)
+    w.mapping = ContentMapping.new(config)
+    w.parse(l, config)
+    let option_diagnostics = w.mapping.option_diagnostics(config)
+    let identities = w.mapping.finish(config)
     let r = w.get_processed_files(l, move config)
-    r.program.has_content_mappers = !r.config.content_mappers.is_empty()
+    r.content_mapper_diagnostics = std.mem.take(mut w.mapping.diagnostics)
+    r.program_diagnostics.append_move(move option_diagnostics)
+    r.content_mapper_identities = move identities
+    if !r.config.content_mappers.is_empty() {
+        r.program.content_mappers = r.config.content_mappers.clone()
+        r.program.mapped_outputs = r.config.mapped_outputs()
+    }
     let included_outputs = std.mem.take(mut r.program.references.included_outputs)
     r.program.references = std.mem.take(mut l.references)
     r.program.references.included_outputs = move included_outputs
@@ -179,23 +197,27 @@ fn FilesParser.add_root_lib_task(mut w: FilesParser, l: FileLoader, name: str, m
 
 // ---- Loading
 
-fn FilesParser.parse(mut w: FilesParser, l: FileLoader) needs { ts.vfs.Fs, ts.module.Cache, std.tasks.Tasks } {
+fn FilesParser.parse(mut w: FilesParser, l: FileLoader, config: ParsedCommandLine)
+    needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks }
+{
     let round: Vec<(u32, u32)> = []
     for t in 0..w.root_tasks { round.push((t, 0)) }
     let roots: Vec<LoadJob> = []
     for t in 0..w.root_tasks { if !w.tasks[t].failed_lookup { roots.push(w.tasks[t].load_job(t)) } }
-    let files = l.load_ahead(roots)
+    // A content mapper makes a file's text before it loads, and which files are mapped is only known round by round.
+    let files = if config.content_mappers.is_empty() { l.load_ahead(roots) } else { LoadedFiles {} }
     while !round.is_empty() {
         let jobs: Vec<LoadJob> = []
         let visits: Vec<Visited> = []
         for (t, depth) in round { w.visit(t, depth, mut jobs, mut visits) }
+        w.mapping.transform(l, config, mut jobs)
         // What `load_ahead` leaves out: files that depend on how deep in packages they are, and what those ask for.
         let rest: Vec<LoadJob> = []
         for job in jobs { if !files.rows.contains(job.key()) { rest.push(job.clone()) } }
         files.add(rest, std.tasks.par_map_dynamic(rest, 1) { job => l.load(job, true) })
         for job in jobs {
             let loaded = files.take(job)
-            w.finish(job.task, if loaded.too_deep { l.load(job, false) } else { move loaded })
+            w.finish(job.task, if loaded.too_deep { l.load(job, false) } else { move loaded }, l.case_sensitive)
         }
         let next: Vec<(u32, u32)> = []
         for v in visits {
@@ -360,13 +382,15 @@ fn FilesParser.visit(mut w: FilesParser, t: u32, depth: u32, mut jobs: Vec<LoadJ
         if w.tasks[other].loaded { continue }
         w.tasks[other].loaded = true
         if w.tasks[other].failed_lookup { continue }
-        jobs.push(w.tasks[other].load_job(other))
+        let job = w.tasks[other].load_job(other)
+        job.mapped = std.mem.take(mut w.tasks[other].mapped)
+        jobs.push(move job)
     }
     visits.push(Visited { data: d, start_sub_tasks, lowered })
 }
 
 /// Files what a task loaded, and makes a task of each file it asks for.
-fn FilesParser.finish(mut w: FilesParser, t: u32, move loaded: LoadedFile) {
+fn FilesParser.finish(mut w: FilesParser, t: u32, move loaded: LoadedFile, case_sensitive: bool) {
     if loaded.redirect is .Some((file_name, path)) {
         // The output counts as included for the same reason. Its depth is the source's, not one more.
         let (lib_file, include_reason) = (w.tasks[t].lib_file.clone(), w.tasks[t].include_reason)
@@ -391,6 +415,16 @@ fn FilesParser.finish(mut w: FilesParser, t: u32, move loaded: LoadedFile) {
         let include_reason = w.includes.add_reason(move reason)
         w.tasks[t].sub_tasks.push(w.tasks.len().to_u32())
         w.tasks.push(ParseTask { file_name, path, lib_file, include_reason, package_id, increase_depth, elide_on_depth })
+    }
+    for source in std.mem.take(mut loaded.supplemental) {
+        let file_name = source.info.virtual_file_name.clone()
+        let include_reason = w.includes.add_reason(FileIncludeReason {
+            kind: .ContentMapperSupplemental, file: source.info.canonical_path.clone(),
+        })
+        w.tasks[t].sub_tasks.push(w.tasks.len().to_u32())
+        w.tasks.push(ParseTask {
+            path: path_key(file_name, case_sensitive), file_name, include_reason, mapped: .Some([source.clone()]),
+        })
     }
     for lib in move libs { w.libs.push(move lib) }
     if std.mem.take(mut loaded.parsed) is .Some(parsed) { w.parsed.push(move parsed) }

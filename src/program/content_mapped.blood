@@ -1,0 +1,419 @@
+// Content-mapped files on their way into a program: `parseContentMappedFile` and its errors in internal/compiler/fileloader.go,
+// and internal/contentmapper/transform.go. The files are transformed between two rounds of loading, one after another, so that
+// which failure is a mapper's last doesn't depend on timing. The reference does this while it loads files in parallel.
+namespace ts
+
+/// How often a mapper may fail before it isn't used any more.
+const MAX_CONTENT_MAPPER_FAILURES: u32 = 5
+
+/// What a content-mapped file is in place of the text in the file system.
+pub struct ContentMapperInfo {
+    /// `name@version` of the mapper.
+    pub mapper: str
+    /// Changes when the mapper may give another result for the same text.
+    pub transform_identity: str
+    /// The file name with the extension that says how the text is parsed.
+    pub virtual_file_name: str
+    pub original_text: str
+    pub original_line_starts: Vec<u32>
+    /// `None` when the mapper failed and the text is empty instead.
+    pub span_map: Option<ts.contentmapper.SpanMap> = .None
+    pub directives: Vec<ts.contentmapper.MappedDirective> = []
+    /// For a supplemental file: the name and path of the file it was made from. Otherwise "".
+    pub canonical_file_name: str = ""
+    pub canonical_path: str = ""
+    /// The names of the supplemental files that were made together with this one.
+    pub supplemental_files: Vec<str> = []
+}
+
+/// The text of a content-mapped file, ready to be parsed.
+pub struct MappedSource {
+    pub text: str
+    pub info: ContentMapperInfo
+    /// The errors that the mapper found, or the one that says why it failed.
+    pub diagnostics: Vec<Diagnostic> = []
+}
+
+pub fn SourceFile.is_content_mapped(f: SourceFile) -> bool { !f.content_mapper.is_empty() }
+
+pub fn SourceFile.is_content_mapper_supplemental(f: SourceFile) -> bool {
+    if f.is_content_mapped() { !f.content_mapper[0].canonical_path.is_empty() } else { false }
+}
+
+/// The file is empty, because its mapper failed.
+pub fn SourceFile.is_content_mapper_failure_stub(f: SourceFile) -> bool {
+    if f.is_content_mapped() { f.content_mapper[0].span_map.is_none() } else { false }
+}
+
+/// Its text was made by a content mapper that didn't fail.
+pub fn SourceFile.has_span_map(f: SourceFile) -> bool { f.is_content_mapped() && f.content_mapper[0].span_map.is_some() }
+
+/// The name whose extension decides the module format.
+pub fn SourceFile.module_format_name(f: SourceFile) -> view str {
+    if f.is_content_mapped() { f.content_mapper[0].virtual_file_name } else { f.file_name }
+}
+
+/// The text in the file system.
+pub fn SourceFile.original_text(f: SourceFile) -> view str {
+    if f.is_content_mapped() { f.content_mapper[0].original_text } else { f.text }
+}
+
+/// The name of the file it was made from, for a supplemental file.
+pub fn SourceFile.canonical_file_name(f: SourceFile) -> view str {
+    if f.is_content_mapped() && !f.content_mapper[0].canonical_file_name.is_empty() { f.content_mapper[0].canonical_file_name } else { f.file_name }
+}
+
+/// The path of the file it was made from, for a supplemental file.
+pub fn SourceFile.canonical_path(f: SourceFile) -> view str {
+    if f.is_content_mapped() && !f.content_mapper[0].canonical_path.is_empty() { f.content_mapper[0].canonical_path } else { f.path }
+}
+
+/// Lets the loader find the files that the content mappers of the program and of the projects it refers to handle.
+fn FileLoader.use_content_mappers(mut l: FileLoader, config: ParsedCommandLine) {
+    if !config.content_mappers.is_empty() {
+        let extensions = ts.contentmapper.extensions_of(config.content_mappers)
+        l.supported_extensions = []
+        for group in get_supported_extensions(config.options, extensions) { l.supported_extensions.append_cloned(group) }
+        l.content_mapper_matcher = config.content_mapper_file_matcher()
+        l.resolver.project.content_mapper_extensions = extensions
+        l.resolver.project.file_matcher = .Some(config.content_mapper_file_matcher())
+    }
+    for i in 0..l.references.projects.len() {
+        let mappers = l.references.projects[i].config.content_mappers.clone()
+        if mappers.is_empty() { continue }
+        let extensions = ts.contentmapper.extensions_of(mappers)
+        let matcher = l.references.projects[i].config.content_mapper_file_matcher()
+        // Its files have to be found, though the program gets their output.
+        for k in 0..l.references.files.len() {
+            if l.references.files[k].project.to_u64() != i || matcher.find(l.references.files[k].source).is_none() { continue }
+            let key = path_key(l.references.files[k].source, l.case_sensitive)
+            l.resolver.reference_sources.insert(key, ())
+        }
+        l.resolver.reference_extensions.append_cloned(extensions)
+        l.references.projects[i].resolver.content_mapper_extensions = extensions
+        l.references.projects[i].resolver.file_matcher = .Some(matcher)
+    }
+}
+
+/// The mappers of a program while it's loaded.
+@derive(Default)
+struct ContentMapping {
+    /// `None` when they may not run.
+    project: Option<ts.contentmapper.Project> = .None
+    /// By mapper: it couldn't be started, or may not be.
+    unavailable: Vec<bool> = []
+    failures: Vec<u32> = []
+    /// Errors that aren't about one file: `contentMapperDiagnostics`.
+    diagnostics: Vec<Diagnostic> = []
+}
+
+fn ContentMapping.new(config: ParsedCommandLine) -> ContentMapping needs { ts.contentmapper.Tools } {
+    let config_name = if config.config_file is .Some(f) { f.file_name.clone() } else { "" }
+    let count = config.content_mappers.len()
+    ContentMapping {
+        project: ts.contentmapper.Project.new(config_name, config.content_mappers, config.options),
+        unavailable: Vec.filled(count, false), failures: Vec.filled(count, 0),
+    }
+}
+
+/// Transforms the content-mapped files among `jobs`. Their supplemental files are loaded with them.
+fn ContentMapping.transform(mut m: ContentMapping, l: FileLoader, config: ParsedCommandLine, mut jobs: Vec<LoadJob>)
+    needs { ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    if config.content_mappers.is_empty() { return }
+    for i in 0..jobs.len() {
+        if jobs[i].is_for_automatic_type_directive || jobs[i].mapped.is_some() { continue }
+        // The program gets the output of a referenced project's file.
+        if l.references.find_source(jobs[i].path).is_some() { continue }
+        let .Some((mapper, _)) = l.content_mapper_matcher.find(jobs[i].file_name) else { continue }
+        let file_name = jobs[i].file_name.clone()
+        let path = jobs[i].path.clone()
+        let .Some(content) = ts.vfs.Fs.read_file(file_name) else { continue }
+        jobs[i].mapped = .Some(m.transform_file(config, mapper, file_name, path, content))
+    }
+}
+
+/// The virtual file first, then the supplemental ones.
+fn ContentMapping.transform_file(
+    mut m: ContentMapping, config: ParsedCommandLine, mapper: u64, file_name: str, path: str, content: str,
+) -> Vec<MappedSource> needs { ts.vfs.Fs, ts.contentmapper.Tools } {
+    let definition: view ts.contentmapper.Mapper = config.content_mappers[mapper]
+    let info = ContentMapperInfo {
+        mapper: definition.identity(), transform_identity: definition.transform_identity(config.options),
+        virtual_file_name: "$file_name${EXTENSION_TS}", original_text: content.clone(),
+        original_line_starts: compute_ecma_line_starts(content),
+    }
+    let .Some(project) = std.mem.take(mut m.project) else {
+        if !m.unavailable[mapper] {
+            m.unavailable[mapper] = true
+            m.diagnostics.push(content_mappers_location(config).diagnostic(
+                .Content_mappers_require_the_runExternalCode_command_line_flag_to_be_enabled, [],
+            ))
+        }
+        return [MappedSource { text: "", info }]
+    }
+    let out = m.transform_in(mut project, config, mapper, file_name, path, content, move info)
+    m.project = .Some(move project)
+    out
+}
+
+fn ContentMapping.transform_in(
+    mut m: ContentMapping, mut project: ts.contentmapper.Project, config: ParsedCommandLine, mapper: u64, file_name: str, path: str,
+    content: str, move info: ContentMapperInfo,
+) -> Vec<MappedSource> needs { ts.vfs.Fs, ts.contentmapper.Tools } {
+    let definition: view ts.contentmapper.Mapper = config.content_mappers[mapper]
+    let label = definition.diagnostic_name()
+    let identity = project.identity(mapper)
+    if identity is .Ok(known) { info.transform_identity = known.clone() }
+    if m.unavailable[mapper] || m.failures[mapper] >= MAX_CONTENT_MAPPER_FAILURES { return [MappedSource { text: "", info }] }
+    let result: std.Result<ts.contentmapper.TransformResult, ts.contentmapper.TransformProblem> = if identity is .Err(problem) {
+        // The reference doesn't say more when the tool of a mapper with `dynamicConfig` can't be started.
+        if problem is .File(_) { .Err(problem.clone()) } else {
+            .Err(ts.contentmapper.TransformProblem.File(
+                new_compiler_diagnostic(.The_content_mapper_process_failed_while_handling_the_project_request, []),
+            ))
+        }
+    } else {
+        project.transform(mapper, file_name, content)
+    }
+    let problem = match result {
+        .Ok(files) => {
+            let sources = mapped_sources(files, info, file_name, path)
+            let .Some(taken) = find_existing_file(sources) else { return sources }
+            ts.contentmapper.TransformProblem.File(new_compiler_diagnostic(
+                .Content_mapper_supplemental_output_file_0_conflicts_with_an_existing_file, [taken],
+            ))
+        }
+        .Err(e) => e.clone(),
+    }
+    let shown: Diagnostic = match problem {
+        .Initialize(d) => {
+            m.unavailable[mapper] = true
+            m.diagnostics.push(ts.contentmapper.could_not_be_initialized(definition, d))
+            return [MappedSource { text: "", info }]
+        }
+        .File(d) => {
+            let head = new_diagnostic(NO_FILE, 0, 0, .The_content_mapper_0_failed_to_transform_this_file, [label.clone()])
+            head.add_message_chain(d.clone())
+            head
+        }
+        .Mapping(e) => content_mapper_mapping_diagnostic(label, e),
+    }
+    m.failures[mapper] += 1
+    if m.failures[mapper] == MAX_CONTENT_MAPPER_FAILURES {
+        m.diagnostics.push(new_compiler_diagnostic(
+            .The_content_mapper_0_failed_1_times_and_will_not_be_used, [label.clone(), "$MAX_CONTENT_MAPPER_FAILURES"],
+        ))
+    }
+    [MappedSource { text: "", info, diagnostics: [shown] }]
+}
+
+fn mapped_sources(files: ts.contentmapper.TransformResult, common: ContentMapperInfo, file_name: str, path: str) -> Vec<MappedSource> {
+    let main = MappedSource { text: files.main.text.clone(), info: common.clone(), diagnostics: files.diagnostics.clone() }
+    main.info.virtual_file_name = "$file_name${files.main.extension}"
+    main.info.span_map = .Some(files.main.mappings.clone())
+    main.info.directives = files.main.directives.clone()
+    let rest: Vec<MappedSource> = []
+    for i in 0..files.supplemental.len() {
+        let s: view ts.contentmapper.MappedFile = files.supplemental[i]
+        let info = common.clone()
+        info.virtual_file_name = "$file_name.$i${s.extension}"
+        info.span_map = .Some(s.mappings.clone())
+        info.directives = s.directives.clone()
+        info.canonical_file_name = file_name.clone()
+        info.canonical_path = path.clone()
+        main.info.supplemental_files.push(info.virtual_file_name.clone())
+        rest.push(MappedSource { text: s.text.clone(), info })
+    }
+    let out = [move main]
+    out.append_move(move rest)
+    out
+}
+
+/// The supplemental file whose name another file has.
+fn find_existing_file(sources: Vec<MappedSource>) -> Option<str> needs { ts.vfs.Fs } {
+    for i in 1..sources.len() {
+        if ts.vfs.Fs.file_exists(sources[i].info.virtual_file_name) { return .Some(sources[i].info.virtual_file_name.clone()) }
+    }
+    .None
+}
+
+/// What a mapper's author needs to find a wrong mapping.
+fn content_mapper_mapping_diagnostic(label: str, e: ts.contentmapper.MappingError) -> Diagnostic {
+    let (msg, args): (Msg, Vec<str>) = match e.kind {
+        .Overlap => (
+            .The_content_mapper_0_produced_overlapping_or_out_of_order_position_mappings_near_virtual_offset_1,
+            [label.clone(), "${e.virtual_pos}"],
+        ),
+        .OutOfBounds => (
+            .The_content_mapper_0_produced_a_position_mapping_that_points_outside_the_original_content_original_offset_1,
+            [label.clone(), "${e.original_pos}"],
+        ),
+        .VerbatimMismatch => (
+            .The_content_mapper_0_produced_a_verbatim_mapping_that_does_not_match_the_original_content_virtual_offset_1_original_offset_2,
+            [label.clone(), "${e.virtual_pos}", "${e.original_pos}"],
+        ),
+        .Kind => (
+            .The_content_mapper_0_produced_a_position_mapping_with_an_invalid_kind_near_virtual_offset_1,
+            [label.clone(), "${e.virtual_pos}"],
+        ),
+        .Feature => (
+            .The_content_mapper_0_produced_invalid_mapping_features_near_original_offset_1,
+            [label.clone(), "${e.original_pos}"],
+        ),
+    }
+    new_diagnostic(NO_FILE, 0, 0, msg, args)
+}
+
+/// What a `.tsbuildinfo` file records of the mappers, for an incremental build. The tools get no more requests after this.
+fn ContentMapping.finish(mut m: ContentMapping, config: ParsedCommandLine) -> Vec<str> needs { ts.contentmapper.Tools } {
+    let .Some(project) = std.mem.take(mut m.project) else { return [] }
+    let out: Vec<str> = []
+    if config.options.is_incremental() { out = project.identities() ?? [] }
+    project.close()
+    out
+}
+
+/// What the mappers have against their options, once every file is loaded.
+fn ContentMapping.option_diagnostics(m: ContentMapping, config: ParsedCommandLine) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    if m.project is .Some(project) {
+        for o in project.option_diagnostics {
+            let d = o.diagnostic.clone()
+            let at = content_mapper_option_location(config, o.mapper, o.path)
+            d.file = at.file
+            d.pos = at.pos
+            d.end = at.end
+            out.push(d)
+        }
+    }
+    out
+}
+
+/// `getContentMapperModuleFormatDiagnostic` for every file. It needs the program's common source directory.
+fn Program.compute_content_mapper_format_diagnostics(p: Program) -> Vec<Diagnostic> needs { ts.vfs.Fs, ts.module.Cache } {
+    let out: Vec<Diagnostic> = []
+    if p.content_mappers.is_empty() { return out }
+    let resolver = ts.module.Resolver.new(p.options.clone(), p.base_directory.clone())
+    for i in 0..p.files.len() {
+        let f: view SourceFile = p.files[i]
+        if f.is_content_mapper_failure_stub() || f.is_content_mapper_supplemental() { continue }
+        let .Some((mapper, _)) = p.mapped_outputs.matcher.find(f.file_name) else { continue }
+        let declaration = get_output_declaration_file_name(
+            f.file_name, p.options, p.common_source_directory, p.case_sensitive, p.mapped_outputs)
+        let virtual_name = f.module_format_name()
+        if module_format_of(resolver, virtual_name) == module_format_of(resolver, declaration) { continue }
+        out.push(new_diagnostic(FileId { i: i.to_u32() }, 0, 0,
+            .The_content_mapper_0_returned_virtual_extension_1_whose_module_format_does_not_match_declaration_output_2,
+            [p.content_mappers[mapper].diagnostic_name(), get_any_extension_from_path(virtual_name, [], true),
+                get_base_file_name(declaration)],
+        ))
+    }
+    out
+}
+
+/// `getContentMappedFileModuleFormat`
+fn module_format_of(r: ts.module.Resolver, file_name: str) -> ModuleKind needs { ts.vfs.Fs, ts.module.Cache } {
+    let package_json_type = ""
+    if r.get_package_scope_for_path(get_directory_path(file_name)) is .Some((_, contents)) {
+        if contents.string_field(.Type) is .Some(value) { package_json_type = value.to_owned() }
+    }
+    get_implied_node_format_for_file(file_name, package_json_type)
+}
+
+/// Drops the errors in the ranges that directives of the mapper name, and adds those for directives that expected an error:
+/// `applyContentMapperDiagnosticDirectives`.
+fn SourceFile.apply_content_mapper_directives(f: SourceFile, file: FileId, move diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    if !f.is_content_mapped() { return diagnostics }
+    let directives: view Vec<ts.contentmapper.MappedDirective> = f.content_mapper[0].directives
+    if directives.is_empty() { return diagnostics }
+    let used = Vec.filled(directives.len(), false)
+    let out: Vec<Diagnostic> = []
+    for d in move diagnostics {
+        let covering: Option<u64> = .None
+        if d.file == file && d.external.is_none() {
+            for i in 0..directives.len() {
+                if d.pos >= directives[i].virtual_pos && d.pos < directives[i].virtual_end {
+                    covering = .Some(i)
+                    break
+                }
+            }
+        }
+        if covering is .Some(i) { used[i] = true } else { out.push(move d) }
+    }
+    for i in 0..directives.len() {
+        if used[i] { continue }
+        if directives[i].unused is .Some(unused) {
+            let d = unused.clone()
+            d.file = file
+            d.pos = directives[i].original_pos
+            d.end = directives[i].original_end
+            out.push(d)
+        }
+    }
+    out
+}
+
+/// Drops hints that code isn't needed when the mapper made that code up: `filterAndSortDiagnostics`.
+pub fn SourceFile.drop_unnecessary_in_virtual_code(f: SourceFile, file: FileId, mut diagnostics: Vec<Diagnostic>) {
+    if !f.is_content_mapped() { return }
+    let .Some(map) = f.content_mapper[0].span_map else { return }
+    diagnostics.retain { d =>
+        !d.msg.reports_unnecessary() || d.file != file || d.external.is_some()
+            || map.virtual_to_original_span(d.pos.to_i64(), d.end.to_i64()).2 != .None
+    }
+}
+
+// ---- Text and positions to show
+
+/// The errors as a reader should see them: `ASTDiagnostic` in internal/diagnosticwriter/diagnosticwriter.go. Positions in a
+/// content-mapped file become positions in its original text, unless its mapper made up what is there.
+pub fn Program.diagnostics_to_show(p: Program, move diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    if p.content_mappers.is_empty() { return diagnostics }
+    let out: Vec<Diagnostic> = []
+    for d in move diagnostics { out.push(p.diagnostic_to_show(d)) }
+    out
+}
+
+fn Program.diagnostic_to_show(p: Program, move d: Diagnostic) -> Diagnostic {
+    d.related_information = p.diagnostics_to_show(std.mem.take(mut d.related_information))
+    if d.file.i >= VIRTUAL_TEXT { return d }
+    let f: view SourceFile = p.files[d.file.i.to_u64()]
+    if !f.is_content_mapped() { return d }
+    let info: view ContentMapperInfo = f.content_mapper[0]
+    let original = FileId { i: d.file.i | ORIGINAL_TEXT }
+    if d.external.is_some() {
+        d.file = original
+        return d
+    }
+    let .Some(map) = info.span_map else { return d }
+    restore_alias(p.files[d.file.i.to_u64()], map, mut d)
+    let (pos, end, fidelity) = map.virtual_to_original_span(d.pos.to_i64(), d.end.to_i64())
+    if fidelity == .None {
+        // It's shown in the virtual text.
+        d.message_chain.push(new_compiler_diagnostic(
+            .This_location_is_in_virtual_code_produced_by_the_content_mapper_0_and_has_no_corresponding_location_in_the_original_file,
+            [info.mapper.clone()],
+        ))
+        d.file = FileId { i: d.file.i | VIRTUAL_TEXT }
+        return d
+    }
+    d.file = original
+    d.pos = pos.to_u32()
+    d.end = end.to_u32()
+    d
+}
+
+/// Puts the name that the original text has into a message about an alias.
+fn restore_alias(f: SourceFile, map: ts.contentmapper.SpanMap, mut d: Diagnostic) {
+    if map.alias_for_virtual_span(d.pos.to_i64(), d.end.to_i64()) is .Some(s) {
+        let text: [u8] = f.text
+        let original: [u8] = f.original_text()
+        let name = std.text.from_utf8_lossy(text[s.virtual_start.to_u64()..s.virtual_end.to_u64()])
+        for i in 0..d.args.len() {
+            if d.args[i] != name { continue }
+            d.args[i] = std.text.from_utf8_lossy(original[s.original_start.to_u64()..s.original_end.to_u64()])
+        }
+    }
+    for i in 0..d.message_chain.len() { if d.message_chain[i].has_file() { restore_alias(f, map, mut d.message_chain[i]) } }
+}

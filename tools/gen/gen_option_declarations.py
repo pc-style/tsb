@@ -315,6 +315,9 @@ def option_fields(t: Tables) -> str:
     out += ["", "/// The names of the options a `.tsbuildinfo` file records, in the reference's order.",
             f"pub const BUILD_INFO_OPTIONS: [str; {len(names)}] = ["]
     out += [f"    {text(n)}," for n in names] + ["]"]
+    out += ["", "/// Every option, in the order of the reference's `CompilerOptions`.",
+            f"pub const COMPILER_OPTION_FIELDS: [str; {len(fields)}] = ["]
+    out += [f"    {text(name)}," for name, _ in fields] + ["]"]
     out += ["", "/// The option's stored value, or `.Null` when it is unset or no field has that name.",
             "pub fn CompilerOptions.get_option(options: CompilerOptions, name: str) -> ConfigValue {", "    match name {"]
     for name, go in fields:

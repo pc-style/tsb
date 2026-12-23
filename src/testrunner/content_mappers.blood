@@ -1,0 +1,267 @@
+// The content mappers that test cases name in `exec`: internal/testutil/contentmappertest. They answer the requests a real tool
+// gets, in this process, so no case starts a program.
+namespace ts.testrunner
+
+@derive(Default)
+priv struct MapperState {
+    greetings: Map<str, ts.contentmapper.Greeting> = Map.new()
+    /// The compiler options of each open project.
+    options: Map<str, std.json.Value> = Map.new()
+    projects: u64 = 0
+}
+
+pub layer TestMappers.Live: ts.contentmapper.Tools {
+    let state: Mutex<MapperState> = Mutex.new(MapperState {});
+    defer release_state(move state);
+
+    fn request(mapper: ts.contentmapper.Mapper, method: str, params: str) -> std.Result<str, ts.contentmapper.ToolFailure> {
+        let known: Vec<str> = [
+            "compiler-test-mapper", "failing-mapper", "lisp-mapper", "supplemental-mapper", "supplemental-diagnostics-mapper",
+            "supplemental-globals-mapper", "supplemental-module-mapper",
+        ]
+        let name = mapper.exec[0].clone()
+        if !known.contains(name) {
+            return .Err(.NotStarted { detail: "contentmappertest: unknown mapper command [${std.text.join(mapper.exec, " ")}]" })
+        }
+        let p = try { std.json.Value.parse(params)? } catch { std.json.Bad { .. } => return .Err(.Refused { message: "bad request" }) }
+        match method {
+            "initialize" => .Ok(initialize_result(name)),
+            "openProject" => {
+                let handle = text_of(p, "projectHandle")
+                let options = p.get("compilerOptions") ?? std.json.Value.Null
+                state.with { mut s => s.options.insert(handle, options) }
+                let bad_option = p.get_view("options") is .Some(o) && std.json.encode(o) == "{\"plugins\":[{\"name\":1}]}"
+                .Ok(if bad_option {
+                    "{\"optionDiagnostics\":[{\"path\":[\"plugins\",0,\"name\"],\"messageText\":\"Option 'name' requires a string.\",\"code\":123}]}"
+                } else { "{}" })
+            }
+            "closeProject" => {
+                let handle = text_of(p, "projectHandle")
+                state.with { mut s => let _ = s.options.remove(handle) }
+                .Ok("null")
+            }
+            _ => {
+                let handle = text_of(p, "projectHandle")
+                let options = state.with { mut s => s.options.get_cloned(handle) } ?? std.json.Value.Null
+                transform(name, text_of(p, "fileName"), text_of(p, "content"), options)
+            }
+        }
+    }
+    fn greeting(identity: str) -> Option<ts.contentmapper.Greeting> { state.with { mut s => s.greetings.get_cloned(identity) } }
+    fn put_greeting(identity: str, greeting: ts.contentmapper.Greeting) {
+        state.with { mut s => s.greetings.insert(identity.clone(), greeting.clone()) }
+    }
+    fn next_project() -> u64 {
+        state.with { mut s =>
+            s.projects += 1
+            s.projects
+        }
+    }
+}
+
+priv fn release_state(move state: Mutex<MapperState>) { let _ = Mutex.into_inner(move state) }
+
+priv fn text_of(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(m) { m.as_str() ?? "" } else { "" } }
+
+priv fn initialize_result(name: str) -> str {
+    let source = match name { "compiler-test-mapper" => "box", "lisp-mapper" => "lisp", _ => "mapper" }
+    "{\"positionEncoding\":\"utf-8\",\"diagnosticSource\":\"$source\"}"
+}
+
+/// One file of an answer.
+priv fn output(text: str, extension: str, mappings: Vec<ts.contentmapper.Segment>) -> Vec<(str, str)> {
+    let tuples: Vec<str> = []
+    for s in ts.contentmapper.SpanMap.new(mappings.clone()).segments {
+        let kind: u32 = match s.kind { .Some(.Atom) => 1, .Some(.Alias) => 2, _ => 0 }
+        tuples.push("[${s.virtual_start},${s.virtual_end - s.virtual_start},${s.original_start},${s.original_end - s.original_start},$kind]")
+    }
+    [("text", std.json.encode(text)), ("extension", std.json.encode(extension)), ("mappings", "[${std.text.join(tuples, ",")}]")]
+}
+
+priv fn object(members: Vec<(str, str)>) -> str {
+    let out: Vec<str> = []
+    for (name, value) in members { out.push("\"$name\":$value") }
+    "{${std.text.join(out, ",")}}"
+}
+
+priv fn segment(kind: ts.contentmapper.SegmentKind, virtual_start: u64, virtual_end: u64, original_start: u64, original_end: u64) -> ts.contentmapper.Segment {
+    ts.contentmapper.Segment {
+        virtual_start: virtual_start.to_i64(), virtual_end: virtual_end.to_i64(),
+        original_start: original_start.to_i64(), original_end: original_end.to_i64(), kind: .Some(kind),
+    }
+}
+
+priv fn refused(message: str) -> std.Result<str, ts.contentmapper.ToolFailure> { .Err(.Refused { message: "contentmappertest: $message" }) }
+
+priv fn transform(name: str, file_name: str, content: str, options: std.json.Value) -> std.Result<str, ts.contentmapper.ToolFailure> {
+    let whole = content.len()
+    match name {
+        "compiler-test-mapper" => .Ok(transform_boxes(content, options)),
+        "failing-mapper" => .Err(.Refused { message: "content mapper failed to transform the file" }),
+        "lisp-mapper" => {
+            if content != "(+ 1 2 \"oops\")" && content != "(+ 1 2 \"oops\")\n" { return refused("unsupported Lisp expression") }
+            .Ok(object(output("add(1, 2, \"oops\");", ".ts", [
+                segment(.Alias, 0, 3, 1, 2), segment(.Verbatim, 4, 5, 3, 4), segment(.Verbatim, 7, 8, 5, 6),
+                segment(.Verbatim, 10, 16, 7, 13),
+            ])))
+        }
+        "supplemental-mapper" =>
+            .Ok(with_supplemental("export {};", output(content, ".ts", [segment(.Verbatim, 0, whole, 0, whole)]))),
+        "supplemental-diagnostics-mapper" => {
+            let prefix = "missingSupplementalGlobal;\n"
+            let mappings: Vec<ts.contentmapper.Segment> = [segment(.Verbatim, prefix.len(), prefix.len() + whole, 0, whole)]
+            .Ok(with_supplemental("export {};", output("$prefix$content", ".ts", mappings)))
+        }
+        "supplemental-globals-mapper" => {
+            let text = if file_name.ends_with("/a.vue") {
+                "/// <reference path=\"./extra.d.ts\" />\ninterface Shared extends Extra { value: string }"
+            } else if file_name.ends_with("/b.vue") { "declare const shared: Shared;" }
+            else { return refused("unexpected supplemental global input") }
+            .Ok(with_supplemental("export default shared.value;", output(text, ".ts", [])))
+        }
+        _ => .Ok(with_supplemental(
+            "export default 1;", output("export const privateValue: number = \"wrong\";", ".ts", []))),
+    }
+}
+
+priv fn with_supplemental(text: str, move supplemental: Vec<(str, str)>) -> str {
+    let members = output(text, ".ts", [])
+    members.push(("supplemental", "[${object(supplemental)}]"))
+    object(members)
+}
+
+// ---- The mapper that replaces `#{option}` by the value of a compiler option
+
+const PREAMBLE: str = "const __VERSION = \"1.0.0\";\n"
+
+/// What is written of a file so far.
+@derive(Default)
+priv struct BoxOutput { text: str = "", segments: Vec<ts.contentmapper.Segment> = [] }
+
+/// Adds `text`, which stands for the original from `from` to `to`.
+priv fn BoxOutput.add(mut o: BoxOutput, kind: ts.contentmapper.SegmentKind, text: str, from: u64, to: u64) {
+    if kind == .Verbatim && to <= from { return }
+    let start = o.text.len()
+    o.text.push(text)
+    o.segments.push(segment(kind, start, o.text.len(), from, to))
+}
+
+/// The place of `byte` in `text` from `start` on, or the end of the text.
+priv fn index_of_byte(text: [u8], byte: u8, start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && text[i] != byte { i += 1 }
+    i
+}
+
+priv fn slice(text: str, from: u64, to: u64) -> str { std.text.from_utf8_lossy(text[from..to]) }
+
+priv fn transform_boxes(content: str, options: std.json.Value) -> str {
+    let bytes: [u8] = content
+    let whole = content.len()
+    let out = BoxOutput { text: PREAMBLE.clone() }
+    let diagnostics: Vec<str> = []
+    let pos: u64 = 0
+    while pos < whole {
+        let start = pos
+        while start < whole && !(bytes[start] == '#' && start + 1 < whole && bytes[start + 1] == '{') { start += 1 }
+        out.add(.Verbatim, slice(content, pos, start), pos, start)
+        if start == whole { break }
+        let line_end = index_of_byte(bytes, '\n', start, whole)
+        let close = index_of_byte(bytes, '}', start, line_end)
+        if close == line_end {
+            out.add(.Atom, "undefined", start, line_end)
+            diagnostics.push("{\"messageText\":\"Unclosed interpolation.\",\"start\":$start,\"length\":${line_end - start},\"code\":1000}")
+            pos = line_end
+            continue
+        }
+        let value = if options.get_view(slice(content, start + 2, close)) is .Some(v) { std.json.encode(v) } else { "undefined" }
+        out.add(.Atom, value, start, close + 1)
+        pos = close + 1
+    }
+    let extension = ".ts"
+    let marker = "// @box-extension:"
+    let first_end = index_of_byte(bytes, '\n', 0, whole)
+    if content.starts_with(marker) && first_end < whole { extension = slice(content, marker.len(), first_end).trim() }
+    let members = output(out.text, extension, out.segments)
+    members.push(("diagnostics", "[${std.text.join(diagnostics, ",")}]"))
+    let directives = box_directives(content, out.segments)
+    if !directives.is_empty() { members.push(("diagnosticDirectives", directives)) }
+    object(members)
+}
+
+/// `unused` has the errors for directives that expect one, and `directives` tuples.
+priv fn directives_json(unused: Vec<str>, directives: Vec<str>) -> str {
+    "{\"unusedExpectDirectiveDiagnostics\":[${std.text.join(unused, ",")}],\"directives\":[${std.text.join(directives, ",")}]}"
+}
+
+/// `diagnosticDirectives`, or "".
+priv fn box_directives(content: str, segments: Vec<ts.contentmapper.Segment>) -> str {
+    let bytes: [u8] = content
+    let whole = content.len()
+    let marker = "// @box-invalid-directive:"
+    if content.starts_with(marker) {
+        let empty = "{\"code\":0,\"messageText\":\"\"}"
+        match slice(content, marker.len(), index_of_byte(bytes, '\n', 0, whole)).trim() {
+            "invalid-range" => return directives_json([], ["[0,0,-1,0,0]"]),
+            "original-range-out-of-bounds" => return directives_json([], ["[${whole + 1},0,0,0,0]"]),
+            "virtual-range-out-of-bounds" => return directives_json([], ["[0,0,1048576,1048576,0]"]),
+            "invalid-policy" => return directives_json([], ["[0,0,0,0,2]"]),
+            "ignore-with-unused-diagnostic" => return directives_json([empty], ["[0,0,0,0,0]"]),
+            "expect-without-unused-diagnostic" => return directives_json([], ["[0,0,0,0,1]"]),
+            "invalid-unused-diagnostic-index" => return directives_json([empty], ["[0,0,0,0,1,1]"]),
+            "overlap" => return directives_json([], ["[0,0,0,2,0]", "[0,0,1,3,0]"]),
+            _ => {}
+        }
+    }
+    let unused: Vec<str> = []
+    // Without the index of the error, which is left out when there's only one.
+    let found: Vec<(str, Option<u64>)> = []
+    let start: u64 = 0
+    while start < whole {
+        let end = index_of_byte(bytes, '\n', start, whole)
+        let line = slice(content, start, end).trim()
+        let expects = line.starts_with("// @box-expect-error:")
+        let index: Option<u64> = .None
+        if expects {
+            index = .Some(unused.len())
+            let message = slice(line, "// @box-expect-error:".len(), line.len()).trim()
+            unused.push("{\"code\":2578,\"messageText\":${std.json.encode(message)}}")
+        }
+        if end == whole { break }
+        if expects || line == "// @box-ignore" {
+            let affected = original_to_virtual_spans(segments, end + 1, index_of_byte(bytes, '\n', end + 1, whole))
+            if affected.len() == 1 {
+                let policy: u32 = if expects { 1 } else { 0 }
+                found.push(("$start,${end - start},${affected[0].0},${affected[0].1},$policy", index))
+            }
+        }
+        start = end + 1
+    }
+    if found.is_empty() && unused.is_empty() { return "" }
+    let directives: Vec<str> = []
+    for (numbers, index) in found {
+        directives.push(if index is .Some(i) && unused.len() > 1 { "[$numbers,$i]" } else { "[$numbers]" })
+    }
+    directives_json(unused, directives)
+}
+
+/// Where the original from `start` to `end` is in the virtual text: `ts.contentmapper.SpanMap.OriginalToVirtualSpans` for segments whose original
+/// ranges don't overlap, as those of this mapper.
+priv fn original_to_virtual_spans(segments: Vec<ts.contentmapper.Segment>, start: u64, end: u64) -> Vec<(i64, i64)> {
+    let (from, to) = (start.to_i64(), end.to_i64())
+    let first: Option<ts.contentmapper.Segment> = .None
+    let last: Option<ts.contentmapper.Segment> = .None
+    let last_character = if from == to { from } else { to - 1 }
+    for s in segments {
+        let starts_there = s.original_start <= from && (from < s.original_end || s.original_start == from)
+        let ends_there = s.original_start <= last_character && (last_character < s.original_end || s.original_start == last_character)
+        if starts_there { first = .Some(s) }
+        if ends_there { last = .Some(s) }
+    }
+    let .Some(a) = first else { return [] }
+    let .Some(b) = last else { return [] }
+    let at = if a.kind is .Some(.Verbatim) { a.virtual_start + from - a.original_start } else { a.virtual_start }
+    let until = if b.kind is .Some(.Verbatim) { b.virtual_start + to - b.original_start } else { b.virtual_end }
+    if from == to { return [(at, at)] }
+    [(at, until)]
+}

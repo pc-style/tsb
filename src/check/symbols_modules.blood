@@ -1,8 +1,7 @@
 // Aliases, imports and exports: what an import resolves to, module resolution's errors, and entity names.
 namespace ts
 
-/// `resolveExternalModule`. `module_reference` is the text of the specifier. The reference's content mappers are left out:
-/// without one, their rewrites are empty and no file or specifier counts as mapped.
+/// `resolveExternalModule`. `module_reference` is the text of the specifier.
 pub fn Checker.resolve_external_module(
     mut c: Checker, location: Node, module_reference: Atom, module_not_found_error: Msg, error_node: Node, is_for_augmentation: bool,
     import_attributes_type: Type,
@@ -42,7 +41,8 @@ pub fn Checker.resolve_external_module(
         // If there's a resolutionDiagnostic we need to report it even if a sourceFile is found.
         if resolution_diagnostic != Msg.None { c.error(error_node, resolution_diagnostic, [text.clone(), resolved_file_name.clone()]) }
         if error_node.some() {
-            c.check_extension_of_module_reference(location, error_node, text, importing_file, file, resolved_file_name, resolved_using_ts_extension, mode)
+            c.check_extension_of_module_reference(location, error_node, text, importing_file, file, resolved_file_name, resolved_using_ts_extension,
+                if row is .Some(r) { c.p.resolved_modules[r].resolved_using_extra_extensions } else { false }, mode)
         }
         let file_symbol = c.a.symbol(c.p.files[file.i].node)
         if file_symbol.some() {
@@ -68,6 +68,10 @@ pub fn Checker.resolve_external_module(
     let pattern_ambient_module = c.try_resolve_pattern_ambient_module(NIL_SYMBOL, module_reference, attributes_type)
     if pattern_ambient_module.some() { return pattern_ambient_module }
     if error_node.nil() { return NIL_SYMBOL }
+    // A content-mapped source has another extension, but its mapper gives it types. So a referenced project that isn't built
+    // counts before an untyped module.
+    if module_not_found_error != Msg.None && is_resolved && row is .Some(r) && c.p.resolved_modules[r].resolved_using_extra_extensions
+        && c.report_unbuilt_project_reference_output(error_node, r) { return NIL_SYMBOL }
     // May be an untyped module. If so, ignore resolutionDiagnostic.
     if is_resolved && !c.resolution_extension_is_ts_or_json(extension) && resolution_diagnostic == Msg.None
         || resolution_diagnostic == Msg.Could_not_find_a_declaration_file_for_module_0_1_implicitly_has_an_any_type {
@@ -137,9 +141,17 @@ priv fn Checker.get_context_specifier(c: Checker, location: Node) -> Node {
 /// The part of `resolveExternalModule` that reports a TypeScript extension in a module name, or one that can't be rewritten.
 priv fn Checker.check_extension_of_module_reference(
     mut c: Checker, location: Node, error_node: Node, text: str, importing_file: FileId, file: FileId, resolved_file_name: str,
-    resolved_using_ts_extension: bool, mode: ModuleKind,
+    resolved_using_ts_extension: bool, resolved_using_extra_extensions: bool, mode: ModuleKind,
 ) {
     let is_declaration_name = is_declaration_file_name(text)
+    let importing_name = c.p.files[importing_file.i].file_name.clone()
+    let rewrites = c.p.mapped_outputs.rewrites_for_import(importing_name, text)
+    let is_mapped = c.p.files[file.i].is_content_mapped()
+    let resolved_rewrites = c.p.mapped_outputs.rewrites_for_file(c.p.files[file.i].file_name)
+    let mapped_specifier = rewrite_extension(text, rewrites, c.p.case_sensitive).is_some()
+    let mapped_source = is_mapped && rewrite_extension(c.p.files[file.i].file_name, resolved_rewrites, c.p.case_sensitive).is_some()
+    let checks_declaration_rewrite = c.options.get_emit_declarations() && (mapped_specifier || mapped_source) && path_is_relative(text)
+        && !c.p.files[importing_file.i].is_declaration_file
     if resolved_using_ts_extension && is_declaration_name {
         if c.a.find_ancestor(location, { n => c.a.is_emittable_import(n) }).some() {
             let ts_extension = try_extract_ts_extension(text).to_owned()
@@ -160,18 +172,50 @@ priv fn Checker.check_extension_of_module_reference(
             assert ts_extension != ""
             let _ = c.error(error_node, .An_import_path_can_only_end_with_a_0_extension_when_allowImportingTsExtensions_is_enabled, [ts_extension])
         }
-    } else if c.options.rewrite_relative_import_extensions.is_true() && c.a.node_flags(location) & NodeFlagsAmbient == 0 && !is_declaration_name
-        && !c.a.is_literal_import_type_node(location) && !c.a.is_part_of_type_only_import_or_export_declaration(location) {
-        let should_rewrite = path_is_relative(text) && has_ts_file_extension(text)
-        if !resolved_using_ts_extension && should_rewrite {
-            let relative = get_relative_path_from_file(c.p.files[importing_file.i].file_name, resolved_file_name, c.p.case_sensitive)
+    } else if c.options.rewrite_relative_import_extensions.is_true() && !is_declaration_name && (checks_declaration_rewrite
+        || c.a.node_flags(location) & NodeFlagsAmbient == 0 && !c.a.is_literal_import_type_node(location)
+            && !c.a.is_part_of_type_only_import_or_export_declaration(location)) {
+        let should_rewrite = should_rewrite_extension(text, rewrites, c.p.case_sensitive)
+        let resolved_using_rewritable_extension = resolved_using_ts_extension || resolved_using_extra_extensions && mapped_source
+        if is_mapped && path_is_relative(text)
+            && c.is_mapped_rewrite_unsafe(text, rewrites, resolved_rewrites, mapped_source && resolved_using_extra_extensions) {
+            let has_root_dirs = !(c.options.root_dirs ?? []).is_empty()
+            let has_module_suffixes = !(c.options.module_suffixes ?? []).is_empty()
+            let msg: Msg = if mapped_specifier == mapped_source { .This_relative_import_path_is_unsafe_to_rewrite_because_the_content_mapper_s_outputExtensions_mapping_18132 }
+                else { match (has_root_dirs, has_module_suffixes, mapped_specifier) {
+                    (true, true, false) => .This_relative_import_path_is_unsafe_to_rewrite_because_it_appears_not_to_match_the_content_mapper_s_18139,
+                    (true, true, true) => .This_relative_import_path_is_unsafe_to_rewrite_because_it_appears_to_match_the_content_mapper_s_18138,
+                    (true, false, false) => .This_relative_import_path_is_unsafe_to_rewrite_because_it_appears_not_to_match_the_content_mapper_s_18135,
+                    (true, false, true) => .This_relative_import_path_is_unsafe_to_rewrite_because_it_appears_to_match_the_content_mapper_s_18134,
+                    (false, true, false) => .This_relative_import_path_is_unsafe_to_rewrite_because_it_appears_not_to_match_the_content_mapper_s_18137,
+                    (false, true, true) => .This_relative_import_path_is_unsafe_to_rewrite_because_it_appears_to_match_the_content_mapper_s_18136,
+                    (false, false, _) => .This_relative_import_path_is_unsafe_to_rewrite_because_the_content_mapper_s_outputExtensions_mapping_18132,
+                } }
+            let _ = c.error(error_node, msg, [])
+        } else if !resolved_using_rewritable_extension && should_rewrite {
+            let relative = get_relative_path_from_file(importing_name, resolved_file_name, c.p.case_sensitive)
             let _ = c.error(error_node, .This_relative_import_path_is_unsafe_to_rewrite_because_it_looks_like_a_file_name_but_actually_resolves_to_0, [ensure_path_is_non_module_name(relative)])
-        } else if resolved_using_ts_extension && !should_rewrite && c.p.source_file_may_be_emitted(file) {
-            let _ = c.error(error_node, .This_import_uses_a_0_extension_to_resolve_to_an_input_TypeScript_file_but_will_not_be_rewritten_2877, [get_any_extension_from_path(text, [], true)])
-        } else if resolved_using_ts_extension && should_rewrite {
+        } else if resolved_using_rewritable_extension && !should_rewrite && (mapped_source || c.p.source_file_may_be_emitted(file)) {
+            let shown = get_any_extension_from_path(text, [], true)
+            if mapped_source && get_extension_rewrite(c.p.files[file.i].file_name, resolved_rewrites, c.p.case_sensitive) is .Some(i) {
+                shown = resolved_rewrites[i].source.clone()
+            }
+            let _ = c.error(error_node, .This_import_uses_a_0_extension_to_resolve_to_an_input_TypeScript_file_but_will_not_be_rewritten_2877, [shown])
+        } else if resolved_using_rewritable_extension && should_rewrite {
             c.check_rewrite_across_projects(error_node, file)
         }
     }
+}
+
+/// Whether an import of a content-mapped file is written in a way that another rewrite applies to than to the file itself.
+/// `must_rewrite` says that the file's extension changes and that the import has it.
+priv fn Checker.is_mapped_rewrite_unsafe(
+    c: Checker, text: str, rewrites: Vec<ExtensionRewrite>, resolved_rewrites: Vec<ExtensionRewrite>, must_rewrite: bool,
+) -> bool {
+    let resolved = rewrite_extension(text, resolved_rewrites, c.p.case_sensitive)
+    if must_rewrite && resolved.is_none() { return true }
+    let predicted = rewrite_extension(text, rewrites, c.p.case_sensitive) ?? text.clone()
+    canonicalize(predicted, c.p.case_sensitive) != canonicalize(resolved ?? text.clone(), c.p.case_sensitive)
 }
 
 /// The last case of the extension check: rewriting `./a.ts` to `./a.js` only works when the output of both projects lies as

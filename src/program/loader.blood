@@ -16,6 +16,7 @@ pub struct FileLoader {
     /// The extensions a file may have. The first `implied_extensions` of them are tried on a name without one.
     pub supported_extensions: Vec<str>
     pub implied_extensions: u64
+    pub content_mapper_matcher: ts.module.FileMatcher
     pub libs: Option<view ParsedLibs> = .None
     /// For a language server: the files of an earlier program, to take those from that didn't change. `LoadedProgram.parsed` gets
     /// the others, and all JSDoc comments are kept.
@@ -89,6 +90,7 @@ pub fn FileLoader.new(move options: CompilerOptions, move base_directory: str, m
         case_sensitive: ts.vfs.Fs.use_case_sensitive_file_names(),
         supported_extensions: if allow_js { ALL_SUPPORTED_EXTENSIONS.to_vec() } else { SUPPORTED_TS_EXTENSIONS_FLAT.to_vec() },
         implied_extensions: if allow_js { 5 } else { 3 },
+        content_mapper_matcher: ts.module.FileMatcher.new(ts.vfs.Fs.use_case_sensitive_file_names()),
         options, base_directory, default_library_path,
     }
 }
@@ -108,6 +110,8 @@ pub struct LoadJob {
     pub path: str
     pub is_lib_file: bool = false
     pub is_for_automatic_type_directive: bool = false
+    /// For a content-mapped file: what its mapper made, with the supplemental files after it.
+    pub mapped: Option<Vec<MappedSource>> = .None
 }
 
 /// A file that another one needs, and why.
@@ -161,6 +165,8 @@ pub struct LoadedFile {
     pub jsx_runtime_specifier: Node = NIL
     /// For `ParsedFiles`, when the file isn't there yet.
     pub parsed: Option<ParsedLib> = .None
+    /// The files that a content mapper made besides this one.
+    pub supplemental: Vec<MappedSource> = []
 }
 
 pub fn FileLoader.to_path(l: FileLoader, file_name: str) -> str { path_key(file_name, l.case_sensitive) }
@@ -180,7 +186,15 @@ pub fn FileLoader.load(l: FileLoader, job: LoadJob, on_worker: bool) -> LoadedFi
             return out
         }
     }
-    if has_extension(job.file_name) && !l.options.allow_non_ts_extensions.is_true() && !l.is_supported_extension(job.path) {
+    let is_supplemental = if job.mapped is .Some(m) { !m[0].info.canonical_path.is_empty() } else { false }
+    if !is_supplemental && has_extension(job.file_name) && l.is_unclaimed_by_content_mappers(job.file_name, job.path) {
+        out.problems.push(LoadProblem {
+            msg: .File_0_has_a_registered_content_mapper_extension_but_does_not_match_any_content_mapper_s_include,
+            args: [job.file_name.clone()],
+        })
+        return out
+    }
+    if !is_supplemental && has_extension(job.file_name) && !l.options.allow_non_ts_extensions.is_true() && !l.is_supported_extension(job.path) {
         let (msg, args) = l.unsupported_extension(job.path, job.file_name)
         out.problems.push(LoadProblem { msg, args: move args })
         return out
@@ -196,10 +210,13 @@ pub fn FileLoader.load(l: FileLoader, job: LoadJob, on_worker: bool) -> LoadedFi
         out.file = .Some(move file)
         return out
     }
-    let .Some(text) = ts.vfs.Fs.read_file(job.file_name) else { return out }
-    let module_options = get_external_module_indicator_options(job.file_name, l.options_for(out.project_file), out.meta)
-    let script_kind = ensure_script_kind_from_file_name(job.file_name)
-    let parsed = l.parse(job, move text, script_kind, module_options, on_worker, mut out)
+    let parsed = if job.mapped is .Some(sources) {
+        l.parse_content_mapped(job, sources, on_worker, mut out)
+    } else {
+        let .Some(text) = ts.vfs.Fs.read_file(job.file_name) else { return out }
+        let module_options = get_external_module_indicator_options(job.file_name, l.options_for(out.project_file), out.meta)
+        l.parse(job, move text, ensure_script_kind_from_file_name(job.file_name), module_options, on_worker, mut out)
+    }
     if on_worker && parsed.file.nests_deeply { return LoadedFile { too_deep: true } }
     let ParsedFile { ast, file } = move parsed
     file.implied_node_format = out.meta.implied_node_format.value().to_u32()
@@ -209,6 +226,27 @@ pub fn FileLoader.load(l: FileLoader, job: LoadJob, on_worker: bool) -> LoadedFi
     out.parts = .Some(Ast.into_parts(move ast))
     out.file = .Some(move file)
     out
+}
+
+/// Parses and binds what a content mapper made of a file. The extension that it chose says how, and which module format.
+fn FileLoader.parse_content_mapped(l: FileLoader, job: LoadJob, sources: Vec<MappedSource>, on_worker: bool, mut out: LoadedFile) -> ParsedFile
+    needs { ts.vfs.Fs, ts.module.Cache }
+{
+    let source: view MappedSource = sources[0]
+    let info: view ContentMapperInfo = source.info
+    // The package.json scope of the original file counts, also for a supplemental file.
+    let canonical = if info.canonical_file_name.is_empty() { out.meta.clone() } else { l.load_source_file_meta_data(info.canonical_file_name) }
+    let named = if info.canonical_file_name.is_empty() { job.file_name.clone() } else { info.canonical_file_name.clone() }
+    let module_options = get_external_module_indicator_options(named, l.options_for(out.project_file), canonical)
+    let is_stub = info.span_map.is_none()
+    if !is_stub && file_extension_is_one_of(info.virtual_file_name, [".mts", ".cts", ".mjs", ".cjs"]) { module_options.force = true }
+    let script_kind = if is_stub { ScriptKindTS } else { ensure_script_kind_from_file_name(info.virtual_file_name) }
+    let parsed = l.parse(job, source.text.clone(), script_kind, module_options, on_worker, mut out)
+    parsed.file.diagnostics.append_cloned(source.diagnostics)
+    out.meta.implied_node_format = get_implied_node_format_for_file(info.virtual_file_name, out.meta.package_json_type)
+    parsed.file.content_mapper = [info.to_owned()]
+    if sources.len() > 1 { out.supplemental = sources[1..].to_vec() }
+    parsed
 }
 
 /// Parses and binds a file, or copies it from the earlier program.
@@ -271,7 +309,22 @@ fn FileLoader.name_for_resolution(l: FileLoader, file_name: str, project_file: u
 
 // ---- Names and extensions
 
+/// Whether content mappers handle the extension of a file, but none handles the file. The mappers of its own project count.
+fn FileLoader.is_unclaimed_by_content_mappers(l: FileLoader, file_name: str, path: str) -> bool {
+    if l.references.find_source(path) is .Some(i) {
+        let project = l.references.files[i.to_u64()].project
+        return if l.references.projects[project.to_u64()].resolver.file_matcher is .Some(m) { m.is_unclaimed(file_name) } else { false }
+    }
+    l.content_mapper_matcher.is_unclaimed(file_name)
+}
+
 pub fn FileLoader.is_supported_extension(l: FileLoader, path: str) -> bool {
+    if l.references.find_source(path) is .Some(i) {
+        let project: view ReferencedProject = l.references.projects[l.references.files[i.to_u64()].project.to_u64()]
+        let groups = get_supported_extensions(project.config.options, project.resolver.content_mapper_extensions)
+        for group in groups { if file_extension_is_one_of(path, group) { return true } }
+        return project.config.options.get_resolve_json_module() && file_extension_is(path, EXTENSION_JSON)
+    }
     file_extension_is_one_of(path, l.supported_extensions)
         || l.options.get_resolve_json_module() && file_extension_is(path, EXTENSION_JSON)
 }
@@ -361,7 +414,7 @@ fn FileLoader.resolve_type_reference_directive(l: FileLoader, file: SourceFile, 
 {
     let name = file.type_reference_directives[index].file_name.clone()
     let written = ModuleKind.from_value(file.type_reference_directives[index].resolution_mode.to_i64()) ?? .None
-    let mode = if written != .None { written } else { get_default_resolution_mode_for_file_worker(file.file_name, out.meta, l.options_for(out.project_file)) }
+    let mode = if written != .None { written } else { get_default_resolution_mode_for_file_worker(file.module_format_name(), out.meta, l.options_for(out.project_file)) }
     let containing_file = l.name_for_resolution(file.file_name, out.project_file)
     let reason = reference_reason(.TypeReferenceDirective, file, index)
     let (resolved, traces) = l.resolver.resolve_type_reference_directive(
@@ -465,7 +518,7 @@ fn FileLoader.resolve_imports_and_module_augmentations(l: FileLoader, mut a: Ast
         let entry = names[i]
         let name = a.str(a.text(entry)).to_owned()
         if name == "" || a.is_source_phase_import(a.parent(entry)) { continue }
-        let mode = a.get_mode_for_usage_location(file.file_name, out.meta, entry, options)
+        let mode = a.get_mode_for_usage_location(file.module_format_name(), out.meta, entry, options)
         if file.ambient_module_names.contains(name) {
             if options.trace_resolution.is_true() {
                 out.traces.push(ts.module.Trace {
