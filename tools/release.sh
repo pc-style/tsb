@@ -95,7 +95,21 @@ step "3/4 merging the profiles with $profdata"
 
 step "4/4 building with the profile"
 mkdir -p "$(dirname "$out")"
-# With symbols, a crash report names the functions that led to it. The debug information, half of the file, adds nothing to that.
+# Blood gives each function that calls another one a frame pointer. That costs three instructions a call and a register, 3% of a check,
+# and serves only crash reports: with them a report also names the callers of the function that crashed. The README's plain build
+# keeps them. Blood has no option for it, so a clang in between edits the code it is given.
+if [ "$(uname)" = Linux ]; then
+  cat >"$work/clang" <<'EOF'
+#!/usr/bin/env bash
+for file in "$@"; do
+  case $file in *.ll) sed -i 's/"frame-pointer"="non-leaf"/"frame-pointer"="none"/' "$file" ;; esac
+done
+exec "$TSB_CLANG" "$@"
+EOF
+  chmod +x "$work/clang"
+  export TSB_CLANG=${BLOOD_CC:-clang} BLOOD_CC=$work/clang
+fi
+# With symbols, a crash report has the function's name. The debug information, half of the file, adds nothing to that.
 blood --db "$work/db-release" build --release --lto thin --symbols --pgo use="$work/tsb.profdata" -o "$out" >"$work/log" 2>&1 \
   || { tail -20 "$work/log" >&2; fail "the build with the profile failed"; }
 strip -S "$out"

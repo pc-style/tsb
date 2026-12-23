@@ -46,7 +46,8 @@ has small projects to try, and a linter and a codemod written with tsb as a libr
 
 `tools/release.sh` builds the faster binary that the benchmarks use, and takes about four times as long. It records an instrumented tsb while that compiles
 TypeScript's own source and tests, and builds again with the profile. It needs the source that `tools/swarm/setup.sh` installs, and
-`llvm-profdata` (`sudo apt-get install llvm`).
+`llvm-profdata` (`sudo apt-get install llvm`). On Linux its crash
+reports name only the function that crashed, because it also leaves out the frame pointers that a longer report needs.
 
 Use an empty `--db` directory for each full build. In Blood 0.0.19 an incremental build of a package this size is several
 times slower than a fresh one.
