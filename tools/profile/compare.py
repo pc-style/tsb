@@ -116,7 +116,8 @@ def owner(symbol, rust):
     if m := re.match(r"ts\.(?:Checker|Relater|Inference\w*|Flow\w*)\.(\w+)", symbol):
         name = reference_name(m[1])
         return ("checker", name) if name else None
-    if re.match(r"ts\.(Parser|Scanner|JsDoc\w*)\.", symbol):
+    # The parser leaves the parents of a file's nodes to `adopt_from`.
+    if re.match(r"ts\.(Parser|Scanner|JsDoc\w*)\.|ts\.Ast\.adopt_from\b", symbol):
         return ("parse",)
     return ("bind",) if symbol.startswith("ts.Binder.") else None
 
