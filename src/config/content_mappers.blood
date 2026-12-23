@@ -1,0 +1,387 @@
+// The `contentMappers` of a config file: `parseContentMapper` in internal/tsoptions/parsinghelpers.go, contentmappers.go, and
+// the part of tsconfigparsing.go that checks them.
+namespace ts
+
+/// A mapper and where it came from.
+priv struct ContentMapperEntry {
+    mapper: ts.contentmapper.Mapper
+    /// Its place in the config file.
+    index: u64
+    /// Neither the config file nor the package lists extensions so far.
+    lacks_extensions: bool
+    /// Whether the config file has these properties, so that they don't come from the package.
+    has_extensions: bool
+    has_output_extensions: bool
+    default_extensions: Option<Vec<str>> = .None
+}
+
+/// Reads and checks the mappers, and finds their packages. It never runs any of them. `source` is the config file that has
+/// them, which can be one that `config_file_name` extends.
+priv fn parse_content_mappers(
+    items: Vec<ConfigValue>, source: Option<ConfigFile>, containing_file: str, base_path: str,
+    options: CompilerOptions, mut errors: Vec<Diagnostic>,
+) -> Vec<ts.contentmapper.Mapper> needs { ts.vfs.Fs } {
+    let case_sensitive = ts.vfs.Fs.use_case_sensitive_file_names()
+    let entries: Vec<ContentMapperEntry> = []
+    for i in 0..items.len() {
+        let .Some(entry) = parse_content_mapper(items[i], i, content_mapper_location(source, i, ""), mut errors) else {
+            continue
+        }
+        if resolve_content_mapper_manifest(containing_file, mut entry) is .Some(problem) {
+            errors.push(content_mapper_location(source, i, "package").diagnostic(problem.0, problem.1.clone()))
+        } else if entry.lacks_extensions {
+            errors.push(content_mapper_location(source, i, "package").diagnostic(
+                .Content_mapper_0_must_specify_extensions_in_tsconfig_or_its_package_manifest, [entry.mapper.package.clone()],
+            ))
+            continue
+        }
+        if entry.mapper.include is .Some(include) {
+            for spec in include {
+                let msg = spec_to_diagnostic(spec, true, base_path)
+                if msg == Msg.None { continue }
+                errors.push(content_mapper_location(source, i, "include").diagnostic(msg, [spec.clone()]))
+            }
+            let substituted = get_substituted_string_array_with_config_dir_template(include, base_path)
+            entry.mapper.include = .Some(move substituted)
+        }
+        entries.push(move entry)
+    }
+
+    // The extensions of mappers without an `include`.
+    let seen_by_fallback: Vec<str> = []
+    for e in 0..entries.len() {
+        let valid = check_content_mapper_extensions(entries[e], source, case_sensitive, mut seen_by_fallback, mut errors)
+        check_content_mapper_output_extensions(entries[e], valid, source, case_sensitive, mut errors)
+        entries[e].mapper.extensions = move valid
+    }
+
+    let resolved: Vec<ContentMapperEntry> = []
+    for entry in entries {
+        // Its package couldn't be read.
+        if entry.mapper.name == "" { continue }
+        for extension in entry.mapper.extensions {
+            let .Some(output) = entry.mapper.output_extension(extension, case_sensitive) else { continue }
+            let changes = canonicalize(extension, case_sensitive) != canonicalize(output, case_sensitive)
+            if changes && options.rewrite_relative_import_extensions != .True {
+                errors.push(content_mapper_location(source, entry.index, "").diagnostic(
+                    .Content_mapper_output_extension_mapping_from_0_to_1_requires_rewriteRelativeImportExtensions_to_be_enabled,
+                    [extension.clone(), move output],
+                ))
+            }
+        }
+        resolved.push(entry.clone())
+    }
+    check_content_mapper_conflicts(resolved, source, case_sensitive, mut errors)
+    let mappers: Vec<ts.contentmapper.Mapper> = []
+    for entry in resolved { mappers.push(entry.mapper.clone()) }
+    mappers
+}
+
+/// One entry of `contentMappers`. `None` when a property has the wrong type, or when it isn't an object at all, which has
+/// been reported before.
+priv fn parse_content_mapper(
+    value: ConfigValue, index: u64, at: OptionLocation, mut errors: Vec<Diagnostic>,
+) -> Option<ContentMapperEntry> {
+    let .Object(v) = value else { return .None }
+    let before = errors.len()
+    let package = property_or_null(v, "package").as_text() ?? ""
+    if package == "" { errors.push(wrong_content_mapper_type(at, "package", "string")) }
+    let mapper = ts.contentmapper.Mapper { package: package.to_owned() }
+    if v.get("extensions") is .Some(extensions) {
+        if parse_string_array_strict(extensions) is .Some(list) {
+            mapper.extensions = move list
+        } else {
+            errors.push(wrong_content_mapper_type(at, "extensions", "string[]"))
+        }
+    }
+    if v.get("include") is .Some(include) {
+        mapper.include = parse_string_array_strict(include)
+        if mapper.include.is_none() { errors.push(wrong_content_mapper_type(at, "include", "string[]")) }
+    }
+    if v.get("outputExtensions") is .Some(extensions) && !extensions.is_null() {
+        if parse_output_extensions(extensions) is .Some(list) {
+            mapper.output_extensions = move list
+        } else {
+            errors.push(wrong_content_mapper_type(at, "outputExtensions", "object or null"))
+        }
+    }
+    if v.get("options") is .Some(options) {
+        if options is .Object(_) {
+            mapper.options = stringify_json(options, "")
+        } else {
+            errors.push(wrong_content_mapper_type(at, "options", "object"))
+        }
+    }
+    if errors.len() != before { return .None }
+    let has_extensions = v.has("extensions")
+    .Some(ContentMapperEntry {
+        mapper, index, has_extensions, lacks_extensions: !has_extensions, has_output_extensions: v.has("outputExtensions"),
+    })
+}
+
+priv fn wrong_content_mapper_type(at: OptionLocation, name: str, wanted: str) -> Diagnostic {
+    at.diagnostic(.Compiler_option_0_requires_a_value_of_type_1, ["contentMapper.$name", wanted.clone()])
+}
+
+/// The strings of an array of nothing but strings.
+priv fn parse_string_array_strict(value: ConfigValue) -> Option<Vec<str>> {
+    let .Array(items) = value else { return if value is .NilArray { .Some([]) } else { .None } }
+    let result: Vec<str> = []
+    for item in items {
+        let .Text(text) = item else { return .None }
+        result.push(text.clone())
+    }
+    .Some(result)
+}
+
+priv fn parse_output_extensions(value: ConfigValue) -> Option<Vec<ts.contentmapper.OutputExtension>> {
+    let .Object(object) = value else { return .None }
+    let result: Vec<ts.contentmapper.OutputExtension> = []
+    let is_valid = true
+    object.for_each { source, output =>
+        if output is .Text(text) {
+            result.push(ts.contentmapper.OutputExtension { source: source.clone(), output: text.clone() })
+        } else {
+            is_valid = false
+        }
+    }
+    if !is_valid { return .None }
+    result.sort_by { a, b => a.source.cmp(b.source) }
+    .Some(result)
+}
+
+/// Finds the package, by path or in node_modules, and reads how to run it. The result says what's wrong.
+priv fn resolve_content_mapper_manifest(
+    containing_file: str, mut entry: ContentMapperEntry,
+) -> Option<(Msg, Vec<str>)> needs { ts.vfs.Fs } {
+    let package = entry.mapper.package.clone()
+    let options = CompilerOptions { module_resolution: .Bundler }
+    let resolver = ts.module.Resolver.new(options, get_directory_path(containing_file))
+    let found = provide { ts.module.Cache.Live } {
+        resolver.resolve_package_directory(package, containing_file, .None, .None)
+    }
+    let directory = if found is .Some(f) { f.resolved_file_name.clone() } else { "" }
+    if directory == "" { return .Some((.The_content_mapper_package_0_could_not_be_resolved, [package])) }
+    entry.mapper.package_directory = directory.clone()
+
+    let .Some(text) = ts.vfs.Fs.read_file(resolve_in_directory(directory, "package.json")) else {
+        return .Some((.The_content_mapper_package_0_could_not_be_resolved, [package]))
+    }
+    let p = ts.module.PackageJson.parse(text)
+    if !p.parseable {
+        return .Some((.The_package_json_of_the_content_mapper_package_0_could_not_be_parsed, [package]))
+    }
+    let name = (p.string_field(.Name) ?? "").to_owned()
+    if name == "" {
+        return .Some((.The_package_json_of_the_content_mapper_package_0_does_not_specify_a_name, [package]))
+    }
+    let manifest = p.field(.ContentMapper)
+    if p.kind(manifest) != .Object {
+        return .Some((
+            .The_package_json_of_the_content_mapper_package_0_does_not_declare_a_typescript_contentMapper_object, [package],
+        ))
+    }
+    let exec = p.string_array(p.get(manifest, "exec")) ?? []
+    if exec.is_empty() {
+        return .Some((
+            .The_typescript_contentMapper_exec_of_the_content_mapper_package_0_must_be_a_non_empty_array_of_strings, [package],
+        ))
+    }
+    let listed = p.get(manifest, "extensions")
+    let extensions = p.string_array(listed)
+    if listed != ts.module.ABSENT && extensions.is_none() {
+        return .Some((
+            .Compiler_option_0_requires_a_value_of_type_1, ["typescript.contentMapper.extensions", "string[]"],
+        ))
+    }
+    let mapped = p.get(manifest, "outputExtensions")
+    let output_extensions: Vec<ts.contentmapper.OutputExtension> = []
+    if mapped != ts.module.ABSENT {
+        let is_valid = p.kind(mapped) == .Object
+        let key = p.first(mapped)
+        for _ in 0..p.len(mapped) {
+            let value = p.next(key)
+            if p.kind(value) != .String { is_valid = false }
+            output_extensions.push(ts.contentmapper.OutputExtension {
+                source: p.string(key).to_owned(), output: p.string(value).to_owned(),
+            })
+            key = p.next(value)
+        }
+        if !is_valid {
+            return .Some((
+                .The_typescript_contentMapper_outputExtensions_of_the_content_mapper_package_0_must_be_an_object_with_string_values,
+                [package],
+            ))
+        }
+        output_extensions.sort_by { a, b => a.source.cmp(b.source) }
+    }
+    for e in output_extensions {
+        for extension in [e.source.clone(), e.output.clone()] {
+            if ts.contentmapper.has_path_separator(extension) {
+                return .Some((.Content_mapper_extension_0_must_not_contain_path_separators, [extension.clone()]))
+            }
+        }
+        if !ts.contentmapper.is_valid_extension(e.source) || !ts.contentmapper.is_valid_extension(e.output) {
+            return .Some((
+                .The_typescript_contentMapper_outputExtensions_of_the_content_mapper_package_0_contains_an_invalid_18121,
+                [package, e.source.clone(), e.output.clone()],
+            ))
+        }
+    }
+
+    entry.mapper.name = move name
+    entry.mapper.version = (p.string_field(.Version) ?? "").to_owned()
+    entry.mapper.exec = move exec
+    entry.mapper.compiler_options = p.string_array(p.get(manifest, "compilerOptions")) ?? []
+    entry.mapper.dynamic_config = p.is_true(p.get(manifest, "dynamicConfig"))
+    if entry.lacks_extensions && extensions is .Some(list) {
+        entry.mapper.extensions = list.clone()
+        entry.lacks_extensions = false
+    }
+    if !entry.has_output_extensions { entry.mapper.output_extensions = move output_extensions }
+    .None
+}
+
+/// The extensions that the mapper gets.
+priv fn check_content_mapper_extensions(
+    entry: ContentMapperEntry, source: Option<ConfigFile>, case_sensitive: bool, mut seen_by_fallback: Vec<str>,
+    mut errors: Vec<Diagnostic>,
+) -> Vec<str> {
+    let valid: Vec<str> = []
+    let seen: Vec<str> = []
+    for extension in entry.mapper.extensions {
+        let key = canonicalize(extension, case_sensitive)
+        let msg: Msg = if !extension.starts_with(".") {
+            .Content_mapper_file_extension_0_must_begin_with_a
+        } else if ts.contentmapper.has_path_separator(extension) {
+            .Content_mapper_extension_0_must_not_contain_path_separators
+        } else if ts.contentmapper.has_reserved_source_extension(extension) {
+            .Content_mapper_file_extension_0_cannot_be_registered_because_it_ends_in_a_built_in_extension
+        } else if seen.contains(key) || entry.mapper.include.is_none() && seen_by_fallback.contains(key) {
+            .Content_mapper_file_extension_0_is_registered_by_more_than_one_content_mapper
+        } else {
+            .None
+        }
+        if msg != Msg.None {
+            let at = if entry.has_extensions {
+                content_mapper_extension_location(source, entry.index, extension)
+            } else {
+                content_mapper_location(source, entry.index, "package")
+            }
+            errors.push(at.diagnostic(msg, [extension.clone()]))
+            continue
+        }
+        if entry.mapper.include.is_none() { seen_by_fallback.push(key.clone()) }
+        seen.push(move key)
+        valid.push(extension.clone())
+    }
+    valid
+}
+
+priv fn check_content_mapper_output_extensions(
+    entry: ContentMapperEntry, valid_extensions: Vec<str>, source: Option<ConfigFile>, case_sensitive: bool,
+    mut errors: Vec<Diagnostic>,
+) {
+    let at = content_mapper_location(source, entry.index, "outputExtensions")
+    for e in entry.mapper.output_extensions {
+        for extension in [e.source.clone(), e.output.clone()] {
+            if ts.contentmapper.has_path_separator(extension) {
+                errors.push(at.diagnostic(
+                    .Content_mapper_extension_0_must_not_contain_path_separators, [extension.clone()],
+                ))
+            } else if !ts.contentmapper.is_valid_extension(extension) {
+                errors.push(at.diagnostic(
+                    .Content_mapper_output_extension_0_must_be_non_empty_and_begin_with_a, [extension.clone()],
+                ))
+            }
+        }
+        if !entry.has_output_extensions { continue }
+        let is_registered = false
+        for extension in valid_extensions {
+            if canonicalize(extension, case_sensitive) == canonicalize(e.source, case_sensitive) { is_registered = true }
+        }
+        if !is_registered {
+            errors.push(at.diagnostic(
+                .Content_mapper_output_extension_mapping_source_0_is_not_registered_by_this_content_mapper,
+                [e.source.clone()],
+            ))
+        }
+    }
+}
+
+priv struct ExtensionOutput {
+    extension: str
+    output: str
+    /// Which of the entries it belongs to.
+    entry: u64
+    mapped: bool
+}
+
+/// Reports mappers for the same files whose compiled files would get different names. A helper in compiled code only sees a
+/// file's extension, so it can't tell which `include` has the file.
+priv fn check_content_mapper_conflicts(
+    entries: Vec<ContentMapperEntry>, source: Option<ConfigFile>, case_sensitive: bool, mut errors: Vec<Diagnostic>,
+) {
+    let outputs: Vec<ExtensionOutput> = []
+    for e in 0..entries.len() {
+        for extension in entries[e].mapper.extensions {
+            let output = entries[e].mapper.output_extension(extension, case_sensitive)
+            outputs.push(ExtensionOutput {
+                extension: canonicalize(extension, case_sensitive), entry: e, mapped: output.is_some(),
+                output: canonicalize(output ?? extension.clone(), case_sensitive),
+            })
+        }
+    }
+    for i in 0..outputs.len() {
+        for j in i + 1..outputs.len() {
+            if outputs[i].entry == outputs[j].entry { continue }
+            let is_first_longer = outputs[i].extension.len() >= outputs[j].extension.len()
+            let longer: view ExtensionOutput = outputs[if is_first_longer { i } else { j }]
+            let shorter: view ExtensionOutput = outputs[if is_first_longer { j } else { i }]
+            if !longer.extension.ends_with(shorter.extension) { continue }
+            if entries[longer.entry].mapper.include.is_none() && entries[shorter.entry].mapper.include.is_none() { continue }
+            // Compare the resulting names: `.part.vue` to `.js` and `.vue` to `.js` remove different amounts of a name.
+            let kept: view str = longer.extension[..longer.extension.len() - shorter.extension.len()]
+            if longer.output == "$kept${shorter.output}" { continue }
+
+            let entry: view ContentMapperEntry = entries[outputs[i].entry]
+            let msg: Msg = if outputs[i].mapped {
+                .Content_mapper_0_is_also_registered_for_the_extension_1_but_has_a_conflicting_outputExtensions_18127
+            } else {
+                .Content_mapper_0_is_also_registered_for_the_extension_1_but_has_no_outputExtensions_mapping_Each_18128
+            }
+            let related: Msg = if outputs[i].mapped && !entry.has_output_extensions {
+                .The_conflicting_mapper_registration_is_declared_here_Its_outputExtensions_setting_is_inherited_from_the_mapper_s_package_json
+            } else {
+                .The_conflicting_mapper_registration_is_declared_here
+            }
+            let d = content_mapper_location(source, entries[outputs[j].entry].index, "").diagnostic(
+                msg, [entry.mapper.package.clone(), outputs[i].extension.clone()],
+            )
+            d.add_related_info(content_mapper_location(source, entry.index, "").diagnostic(related, []))
+            errors.push(move d)
+        }
+    }
+}
+
+// ---- where they are in the config file
+
+/// The syntax of property `name` of the mapper at `index`, or of the mapper when it doesn't have that property or `name` is
+/// "". A mapper that isn't there gives the whole property.
+priv fn find_content_mapper_syntax(f: ConfigFile, index: u64, name: str) -> Option<u64> {
+    let .Some(array) = f.find_root_property("contentMappers") else { return .None }
+    let .Some(element) = f.find_element(array, index) else { return .Some(array) }
+    if name == "" { return .Some(element) }
+    .Some(f.find_property(element, name) ?? element)
+}
+
+priv fn content_mapper_location(source: Option<ConfigFile>, index: u64, name: str) -> OptionLocation {
+    let .Some(f) = source else { return NO_LOCATION }
+    if find_content_mapper_syntax(f, index, name) is .Some(i) { f.syntax[i].value } else { NO_LOCATION }
+}
+
+priv fn content_mapper_extension_location(source: Option<ConfigFile>, index: u64, extension: str) -> OptionLocation {
+    let .Some(f) = source else { return NO_LOCATION }
+    let .Some(i) = find_content_mapper_syntax(f, index, "extensions") else { return NO_LOCATION }
+    f.syntax[f.find_element_by_value(i, extension) ?? i].value
+}

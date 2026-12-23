@@ -101,6 +101,9 @@ priv struct ParsedTsconfig {
     type_acquisition: TypeAcquisition
     extended_config_paths: Vec<str> = []
     extended_source_files: Vec<str> = []
+    /// The config file that `contentMappers` comes from, which can be an extended one, and its name.
+    content_mappers_source: Option<ConfigFile> = .None
+    content_mappers_file_name: str = ""
 }
 
 priv fn parse_config(
@@ -122,6 +125,8 @@ priv fn parse_config(
         options: reader.options.clone(),
         type_acquisition: reader.type_acquisition.clone(),
         extended_config_paths: reader.extended_config_paths.clone(),
+        content_mappers_source: if raw.has("contentMappers") { .Some(ConfigFile.new(source)) } else { .None },
+        content_mappers_file_name: name.clone(),
     }
     config.apply_extended_configs(name, base_path, resolution_stack, mut files, mut errors)
     config
@@ -155,7 +160,9 @@ priv fn parse_own_config_of_json(
         extended_config_paths =
             get_extends_config_path_or_array(extends, base_path, config_file_name, OptionSyntax {}, mut errors)
     }
-    ParsedTsconfig { raw: move json, options, type_acquisition, extended_config_paths }
+    ParsedTsconfig {
+        raw: move json, options, type_acquisition, extended_config_paths, content_mappers_file_name: config_file_name.clone(),
+    }
 }
 
 priv fn property_or_null(object: ConfigObject, key: str) -> ConfigValue {
@@ -238,6 +245,8 @@ priv fn ParsedTsconfig.apply_extended_configs(
     let options = ParsedCompilerOptions { unresolved_paths: ConfigObject.new() }
     let inherited = ConfigObject.new()
     let extended_source_files: Vec<str> = []
+    let content_mappers_source: Option<ConfigFile> = .None
+    let content_mappers_file_name = ""
     for path in own.extended_config_paths {
         extended_source_files.push(path.clone())
         let extended = parse_extended_config(path, stack, mut files, mut errors)
@@ -251,6 +260,8 @@ priv fn ParsedTsconfig.apply_extended_configs(
         }
         if config.raw.has("contentMappers") {
             inherited.set("contentMappers", rebase_content_mappers(property_or_null(config.raw, "contentMappers"), from_here))
+            content_mappers_source = config.content_mappers_source.clone()
+            content_mappers_file_name = config.content_mappers_file_name.clone()
         }
         let compile_on_save = property_or_null(config.raw, "compileOnSave")
         if compile_on_save is .Bool(_) { inherited.set("compileOnSave", move compile_on_save) }
@@ -262,6 +273,8 @@ priv fn ParsedTsconfig.apply_extended_configs(
     let content_mappers = property_or_null(inherited, "contentMappers")
     if content_mappers is .Array(_) && !own.raw.has("contentMappers") {
         own.raw.set("contentMappers", move content_mappers)
+        own.content_mappers_source = move content_mappers_source
+        own.content_mappers_file_name = move content_mappers_file_name
     }
     if property_or_null(inherited, "compileOnSave") == .Bool(true) && !own.raw.has("compileOnSave") {
         own.raw.set("compileOnSave", .Bool(true))
@@ -461,11 +474,19 @@ priv fn parse_config_file_content(
         is_default_include_spec,
     }
 
-    if !get_prop_from_raw(config.raw, "contentMappers", true, is_json, mut errors).is_empty() {
-        todo<()>("parseContentMapper")
+    let content_mappers: Vec<ts.contentmapper.Mapper> = []
+    if get_prop_from_raw(config.raw, "contentMappers", true, is_json, mut errors).items is .Some(items) {
+        let containing_file = if config.content_mappers_file_name != "" {
+            config.content_mappers_file_name.clone()
+        } else {
+            resolve_in_directory(base_directory, "tsconfig.json")
+        }
+        content_mappers = parse_content_mappers(
+            items, config.content_mappers_source, containing_file, base_directory, config.options.options, mut errors,
+        )
     }
 
-    let found = get_file_names_from_config_specs(specs, base_directory, config.options.options)
+    let found = get_file_names_from_config_specs(specs, base_directory, config.options.options, content_mappers)
     if found.0.is_empty() && !config.raw.has("files") && !config.raw.has("references") {
         errors.push(new_compiler_diagnostic(
             .No_inputs_were_found_in_config_file_0_Specified_include_paths_were_1_and_exclude_paths_were_2,
@@ -478,6 +499,7 @@ priv fn parse_config_file_content(
         type_acquisition: config.type_acquisition.clone(),
         file_names: found.0.clone(),
         project_references: move project_references,
+        content_mappers: move content_mappers,
         errors: move errors,
         compile_on_save: .Some(property_or_null(config.raw, "compileOnSave") == .Bool(true)),
         raw: config.raw.clone(),
@@ -603,16 +625,19 @@ priv fn project_reference_location(source: Option<ConfigFile>, index: u64, name:
 /// The root files and how many of them `files` lists. Those come first, then what `include` finds, then the JSON files
 /// that an `include` ending in `.json` finds.
 priv fn get_file_names_from_config_specs(
-    specs: ConfigFileSpecs, base_path: str, options: CompilerOptions,
+    specs: ConfigFileSpecs, base_path: str, options: CompilerOptions, content_mappers: Vec<ts.contentmapper.Mapper>,
 ) -> (Vec<str>, u64) needs { ts.vfs.Fs } {
     let case_sensitive = ts.vfs.Fs.use_case_sensitive_file_names()
+    let mapper_matcher = new_content_mapper_file_matcher(content_mappers, base_path, case_sensitive)
     // By path key, so that spellings of one path count once where case doesn't matter.
     let literal: std.OrderedMap<str, str> = std.OrderedMap.new()
     let wildcard: std.OrderedMap<str, str> = std.OrderedMap.new()
     let wildcard_json: std.OrderedMap<str, str> = std.OrderedMap.new()
-    for name in specs.validated_file_names { literal.insert(path_key(name, case_sensitive), name.clone()) }
+    for name in specs.validated_file_names {
+        if !mapper_matcher.is_unclaimed(name) { literal.insert(path_key(name, case_sensitive), name.clone()) }
+    }
 
-    let groups = get_supported_extensions(options, [])
+    let groups = get_supported_extensions(options, ts.contentmapper.extensions_of(content_mappers))
     if !specs.validated_include_specs.is_empty() {
         let extensions: Vec<str> = []
         for group in groups { extensions.append_cloned(group) }
@@ -624,6 +649,7 @@ priv fn get_file_names_from_config_specs(
             base_path, extensions, specs.validated_exclude_specs, specs.validated_include_specs, .None,
         )
         for file in found {
+            if mapper_matcher.is_unclaimed(file) { continue }
             let key = path_key(file, case_sensitive)
             if file_extension_is(file, EXTENSION_JSON) {
                 let is_included = if json_matcher is .Some(m) { m.matches(file) } else { false }
