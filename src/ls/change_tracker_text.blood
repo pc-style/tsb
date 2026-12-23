@@ -1,0 +1,355 @@
+// The texts of a tracker's edits and the positions around nodes: internal/ls/change/trackerimpl.go.
+namespace ts.ls
+
+/// `getTextChangesFromChanges`
+fn ChangeTracker.get_text_changes_from_changes(mut t: ChangeTracker, p: ts.LoadedProgram, mut c: ts.Checker) -> Vec<RenameEdit> {
+    // By original file: a content-mapped file can have several projections that share one. Their edits are ordered and checked
+    // together.
+    let files: Vec<(ts.FileId, Vec<ts.FileId>)> = []
+    let texts: Vec<(ts.FileId, RenameEdit)> = []
+    for change in std.mem.take(mut t.changes) {
+        let original = original_file_of(p, change.file)
+        let row = files.len()
+        for i in 0..files.len() { if files[i].0 == original { row = i } }
+        if row == files.len() { files.push((original, [])) }
+        if !files[row].1.contains(change.file) { files[row].1.push(change.file) }
+        if t.unmappable_files.contains(original) { continue }
+        let text = t.compute_new_text(p, mut c, change)
+        let .Some(place) = exact_original_range(p, change.file, change.pos, change.end) else {
+            t.unmappable_files.push(original)
+            continue
+        }
+        texts.push((original, RenameEdit { place, text }))
+    }
+
+    let out: Vec<RenameEdit> = []
+    for (original, projections) in files {
+        if t.unmappable_files.contains(original) { continue }
+        // order changes by start position
+        // If the start position is the same, put the shorter range first, since an empty range (x, x) may precede (x, y) but not vice-versa.
+        let order: Vec<u64> = []
+        for i in 0..texts.len() { if texts[i].0 == original { order.push(i) } }
+        order.sort_by { x, y =>
+            let (a, b) = (texts[x].1.place, texts[y].1.place)
+            a.pos.cmp(b.pos).then(a.end.cmp(b.end)).then(x.cmp(y))
+        }
+        let edits: Vec<RenameEdit> = []
+        for i in order {
+            let e = RenameEdit { place: texts[i].1.place, text: texts[i].1.text.clone() }
+            if projections.len() > 1 && !edits.is_empty() {
+                // When a mapper copies one span of the original into more than one projection, an edit computed against each
+                // projection describes the same change to the same original range.
+                let last: view RenameEdit = edits[edits.len() - 1]
+                if last.place == e.place && last.text == e.text { continue }
+            }
+            edits.push(e)
+        }
+        // verify that change intervals do not overlap, except possibly at end points.
+        let is_mapped_exactly = true
+        for i in 1..edits.len() {
+            let (a, b): (view RenameEdit, view RenameEdit) = (edits[i - 1], edits[i])
+            // Different insertions at the same position are ambiguous when they may come from different projections.
+            let is_ambiguous = projections.len() > 1 && a.place.pos == a.place.end && a.place == b.place && a.text != b.text
+            if a.place.end <= b.place.pos && !is_ambiguous { continue }
+            // Projections of one original range that disagree about how to edit it are a property of the mapper's output.
+            if projections.len() == 1 {
+                return ts.unreachable("changes overlap: ${a.place.pos}-${a.place.end} and ${b.place.pos}-${b.place.end}")
+            }
+            is_mapped_exactly = false
+        }
+        if is_mapped_exactly { for e in move edits { out.push(e) } } else { t.unmappable_files.push(original) }
+    }
+    out
+}
+
+/// The file whose original text is that of `file`.
+fn original_file_of(p: ts.LoadedProgram, file: ts.FileId) -> ts.FileId {
+    let source = source_of(p, file)
+    if source.is_content_mapper_supplemental() { p.program.get_source_file_by_path(source.canonical_path()) ?? file } else { file }
+}
+
+/// The place of a range in the text that edits apply to: `toLSPEditRange`. `.None` when it isn't inside one verbatim segment.
+fn exact_original_range(p: ts.LoadedProgram, file: ts.FileId, pos: u32, end: u32) -> Option<FileRange> {
+    let source = source_of(p, file)
+    if !source.is_content_mapped() { return .Some(FileRange { file, pos, end }) }
+    let .Some(map) = source.content_mapper[0].span_map else { return .None }
+    let (from, to, fidelity) = map.virtual_to_original_span(pos.to_i64(), end.to_i64())
+    if fidelity != .Exact { return .None }
+    .Some(FileRange { file: original_file_of(p, file).in_original_text(), pos: from.to_u32(), end: to.to_u32() })
+}
+
+fn ChangeTracker.compute_new_text(mut t: ChangeTracker, p: ts.LoadedProgram, mut c: ts.Checker, change: TrackerEdit) -> str {
+    let .Some(nodes) = change.nodes else { return change.text.clone() }
+    let options: view NodeOptions = change.options
+    let result: Option<str> = .None
+    // The original range may have multiple verbatim copies; it is safe to lose their identity only when
+    // formatting at every exact projection produces the same edit.
+    for (projection, pos) in exact_projections(p, change.file, change.pos) {
+        let text = ""
+        if nodes.len() == 1 {
+            text = t.get_formatted_text_of_node(p, mut c, nodes[0], change.file, projection, pos, options)
+        } else {
+            let texts: Vec<str> = []
+            for node in nodes {
+                let one = t.get_formatted_text_of_node(p, mut c, node, change.file, projection, pos, options)
+                let kept: view str = if one.ends_with(t.new_line) { one[..one.len() - t.new_line.len()] } else { one[..] }
+                texts.push(kept.to_owned())
+            }
+            text = std.text.join(texts, if options.joiner == "" { t.new_line } else { options.joiner })
+        }
+        // Strip initial indentation if text will be inserted in the middle of the line.
+        let start: u64 = 0
+        if options.indentation.is_none() && get_line_start_position_for_position(source_of(p, projection), pos) != pos {
+            while start < text.len() {
+                let r = ts.decode_rune(text, start)
+                if !ts.is_white_space_like(r.ch) || r.ch is 0x200b | 0xfeff { break }
+                start += r.size.to_u64()
+            }
+        }
+        let body: view str = text[start..]
+        let candidate = "${options.prefix}$body${if body.ends_with(options.suffix) { "" } else { options.suffix }}"
+        if result is .Some(known) && known != candidate {
+            t.unmappable_files.push(original_file_of(p, change.file))
+            return ""
+        }
+        result = .Some(candidate)
+    }
+    let .Some(text) = result else {
+        t.unmappable_files.push(original_file_of(p, change.file))
+        return ""
+    }
+    t.reindent_inserted_lines(source_of(p, change.file), change, text)
+}
+
+/// Every place in the program's texts that has exactly the original position of `pos`.
+fn exact_projections(p: ts.LoadedProgram, file: ts.FileId, pos: u32) -> Vec<(ts.FileId, u32)> {
+    let source = source_of(p, file)
+    if !source.is_content_mapped() { return [(file, pos)] }
+    let .Some(place) = exact_original_range(p, file, pos, pos) else { return [] }
+    let out: Vec<(ts.FileId, u32)> = []
+    let files: Vec<ts.FileId> = [file]
+    for i in 0..p.program.files.len() {
+        let other: view ts.SourceFile = p.program.files[i]
+        if other.is_content_mapper_supplemental() && other.canonical_path() == source.path { files.push(ts.FileId { i: i.to_u32() }) }
+    }
+    for f in files {
+        let .Some(map) = source_of(p, f).content_mapper[0].span_map else { continue }
+        for at in map.original_to_virtual_positions_exact(place.pos.to_i64()) { out.push((f, at.to_u32())) }
+    }
+    out
+}
+
+/// Fixes the indentation of a line that an insertion brings into the text the edit applies to. The inserted text is a line of its
+/// own when it ends in a line break, and that line has to pick up the indentation of the line it goes into:
+///
+/// - Inserted after a line's indentation, the text is indented but pushes the rest of the line down bare, so the indentation is
+///   repeated after the text.
+/// - Inserted at the very start of a line, the text is at column zero, so the indentation goes before it.
+///
+/// The indentation is read from the original text, which may be indented differently from the file's virtual text.
+fn ChangeTracker.reindent_inserted_lines(t: ChangeTracker, source: ts.SourceFile, change: TrackerEdit, text: str) -> str {
+    if text == "" || change.pos != change.end || change.options.indentation.is_some() { return text.clone() }
+    if !text.ends_with(t.new_line) { return text.clone() }
+    let original = source.original_text()
+    let pos = change.pos.to_u64()
+    if source.has_span_map() && source.content_mapper[0].span_map is .Some(map) {
+        let (mapped, fidelity) = map.virtual_to_original_position(change.pos.to_i64())
+        if fidelity != .Exact { return text.clone() }
+        pos = mapped.to_u64()
+    }
+    if pos > original.len() { return text.clone() }
+    let line_start = pos
+    while line_start > 0 && !(original.byte(line_start - 1) is '\r' | '\n') { line_start -= 1 }
+    if line_start == pos {
+        // At the start of a line: the existing text keeps its indentation, and the inserted line needs it —
+        // but only when the formatter left the text at column zero. Where the formatter already indented it
+        // (inserting into a multi-line list, say), that indentation is the correct one.
+        if indentation_end(text, 0) != 0 { return text.clone() }
+        let indentation: view str = original[line_start..indentation_end(original, line_start)]
+        return "$indentation$text"
+    }
+    if indentation_end(original[..pos], line_start) != pos { return text.clone() }
+    // Just past the indentation: the inserted line already has it, the text pushed down needs it back.
+    let indentation: view str = original[line_start..pos]
+    "$text$indentation"
+}
+
+/// Where the spaces and tabs from `at` on end: `leadingIndentation`.
+fn indentation_end(text: [u8], at: u64) -> u64 {
+    let end = at
+    while end < text.len() && (text[end] == ' ' || text[end] == '\t') { end += 1 }
+    end
+}
+
+fn ChangeTracker.get_formatted_text_of_node(
+    t: ChangeTracker, p: ts.LoadedProgram, mut c: ts.Checker, node: ts.Node, target: ts.FileId, file: ts.FileId, pos: u32, options: NodeOptions,
+) -> str {
+    let target_source = source_of(p, target)
+    let source = source_of(p, file)
+    let settings = t.settings.for_writing(mut c.a, target_source)
+    let is_new_line = options.prefix == t.new_line || get_line_start_position_for_position(source, pos) == pos
+    let initial_indentation = options.indentation ?? get_indentation(mut c.a, source, pos, settings, is_new_line)
+    let delta = options.delta ?? if settings.indent_size != 0 && should_indent_child_node(c.a, source, settings, node, ts.NIL) {
+        settings.indent_size
+    } else {
+        0
+    }
+    let print = ts.PrinterOptions {
+        crlf: t.new_line == "\r\n", never_ascii_escape: true, preserve_source_newlines: true, terminate_unterminated_literals: true,
+    }
+    print_and_format_node(mut c, node, target_source, target, print, settings, initial_indentation, delta, false)
+}
+
+// ---- Positions around nodes
+
+/// `GetAdjustedRange`: the range from `start_node` to `end_node` with the trivia that the options ask for.
+pub fn get_adjusted_range(
+    a: ts.Ast, file: ts.SourceFile, start_node: ts.Node, end_node: ts.Node, leading: LeadingTrivia, trailing: TrailingTrivia,
+) -> (u32, u32) {
+    (get_adjusted_start_position(a, file, start_node, leading), get_adjusted_end_position(a, file, end_node, trailing))
+}
+
+/// `getAdjustedStartPosition`. No caller in the reference says that there is a trailing comment before the node.
+fn get_adjusted_start_position(a: ts.Ast, file: ts.SourceFile, node: ts.Node, leading: LeadingTrivia) -> u32 {
+    if leading == .JSDoc {
+        let comments = ts.get_jsdoc_comment_ranges(a, file.text, node)
+        if !comments.is_empty() { return get_line_start_position_for_position(file, comments[0].pos) }
+    }
+    let start = get_start_of_node(a, file, node, false)
+    let start_of_line = get_line_start_position_for_position(file, start)
+    match leading {
+        .Exclude => return start,
+        .StartLine => return if a.pos(node) <= start_of_line && start_of_line <= a.end(node) { start_of_line } else { start },
+        _ => {}
+    }
+
+    let full_start = a.pos(node)
+    if full_start == start { return start }
+    let full_start_line = ts.compute_line_of_position(file.line_starts, full_start)
+    if start_of_line == file.line_starts[full_start_line.to_u64()] {
+        // full start and start of the node are on the same line
+        //   a,     b;
+        //    ^     ^
+        //    |   start
+        // fullstart
+        // when b is replaced - we usually want to keep the leading trvia
+        // when b is deleted - we delete it
+        return if leading == .IncludeAll { full_start } else { start }
+    }
+
+    // get start position of the line following the line that contains fullstart position
+    // (but only if the fullstart isn't the very beginning of the file)
+    let next_line = full_start_line + (if full_start > 0 { 1 } else { 0 })
+    // skip whitespaces/newlines
+    let adjusted = ts.skip_trivia_ex(file.text, file.line_starts[next_line.to_u64()], ts.SkipTriviaOptions { stop_at_comments: true })
+    get_line_start_position_for_position(file, adjusted)
+}
+
+/// Where a comment after `node` that goes on to other lines ends, or 0.
+fn get_end_position_of_multiline_trailing_comment(a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> u32 {
+    // If the trailing comment is a multiline comment that extends to the next lines,
+    // return the end of the comment and track it for the next nodes to adjust.
+    let node_end_line = line_of(file, a.end(node))
+    for comment in ts.get_trailing_comment_ranges(file.text, a.end(node)) {
+        // Single line can break the loop as trivia will only be this line.
+        // Comments on subsequent lines are also ignored.
+        if comment.kind is .SingleLineCommentTrivia || line_of(file, comment.pos) > node_end_line { break }
+
+        // Get the end line of the comment and compare against the end line of the node.
+        // If the comment end line position and the multiline comment extends to multiple lines,
+        // then is safe to return the end position.
+        if line_of(file, comment.end) > node_end_line {
+            return ts.skip_trivia_ex(file.text, comment.end, ts.SkipTriviaOptions { stop_after_line_break: true, stop_at_comments: true })
+        }
+    }
+    0
+}
+
+fn get_adjusted_end_position(a: ts.Ast, file: ts.SourceFile, node: ts.Node, trailing: TrailingTrivia) -> u32 {
+    let end = a.end(node)
+    match trailing {
+        .Exclude => return end,
+        .ExcludeWhitespace => {
+            let leading = ts.get_leading_comment_ranges(file.text, end)
+            if !leading.is_empty() { return leading[leading.len() - 1].end }
+            let comments = ts.get_trailing_comment_ranges(file.text, end)
+            return if comments.is_empty() { end } else { comments[comments.len() - 1].end }
+        }
+        .Include => {
+            let multiline_end = get_end_position_of_multiline_trailing_comment(a, file, node)
+            if multiline_end != 0 { return multiline_end }
+        }
+        .None => {}
+    }
+    let new_end = ts.skip_trivia_ex(file.text, end, ts.SkipTriviaOptions { stop_after_line_break: true })
+    if new_end != end && (trailing == .Include || is_line_break_byte(file.text, new_end - 1)) { new_end } else { end }
+}
+
+fn is_line_break_byte(text: [u8], at: u32) -> bool { text[at.to_u64()] is '\n' | '\r' }
+
+fn positions_are_on_same_line(file: ts.SourceFile, a: u32, b: u32) -> bool { line_of(file, a) == line_of(file, b) }
+
+fn has_comments_before_line_break(text: [u8], start: u32) -> bool {
+    let at = start.to_u64()
+    while at < text.len() {
+        let r = ts.decode_rune(text, at)
+        if !ts.is_white_space_single_line(r.ch) { return r.ch == '/' }
+        at += r.size.to_u64()
+    }
+    false
+}
+
+fn need_semicolon_between(a: ts.Ast, before: ts.Node, after: ts.Node) -> bool {
+    a.kind(before) is .PropertySignature | .PropertyDeclaration && a.is_class_or_type_element(after)
+        && a.kind(a.name(after)) is .ComputedPropertyName
+        || a.is_statement_but_not_declaration(before) && a.is_statement_but_not_declaration(after)
+}
+
+/// After the prologue directives. Without any, after the `#!` line and the comments that belong to the file, not to its first statement.
+fn get_insertion_position_at_source_file_top(a: ts.Ast, file: ts.SourceFile) -> u32 {
+    let text: [u8] = file.text
+    let statements = a.statements(file.node)
+    let last_prologue = ts.NIL
+    for i in 0..a.len(statements) {
+        if !a.is_prologue_directive(a.at(statements, i)) { break }
+        last_prologue = a.at(statements, i)
+    }
+    if last_prologue.some() { return past_line_break(text, a.end(last_prologue)) }
+
+    let position: u32 = 0
+    let shebang = ts.get_shebang(text)
+    if !shebang.is_empty() { position = past_line_break(text, shebang.len().to_u32()) }
+
+    // Find the first attached comment to the first node and add before it
+    let last_comment: Option<ts.CommentRange> = .None
+    let pinned_or_triple_slash = false
+    for r in ts.get_leading_comment_ranges(text, position) {
+        let is_pinned = if r.kind is .MultiLineCommentTrivia { ts.is_pinned_comment(text, r) } else { ts.is_recognized_triple_slash_comment(text, r) }
+        if is_pinned {
+            last_comment = .Some(r)
+            pinned_or_triple_slash = true
+            continue
+        }
+        if last_comment is .Some(last) {
+            // Always insert after pinned or triple slash comments
+            if pinned_or_triple_slash { break }
+
+            // There was a blank line between the last comment and this comment.
+            // This comment is not part of the copyright comments
+            if line_of(file, r.pos) >= line_of(file, last.end) + 2 { break }
+        }
+        if a.len(statements) > 0 {
+            let first_node_line = line_of(file, get_start_of_node(a, file, a.at(statements, 0), false))
+            if first_node_line < line_of(file, r.end) + 2 { break }
+        }
+        last_comment = .Some(r)
+        pinned_or_triple_slash = false
+    }
+    if last_comment is .Some(last) { past_line_break(text, last.end) } else { position }
+}
+
+fn past_line_break(text: [u8], pos: u32) -> u32 {
+    let at = pos.to_u64()
+    if at >= text.len() || !is_line_break_byte(text, pos) { return pos }
+    if text[at] == '\r' && at + 1 < text.len() && text[at + 1] == '\n' { pos + 2 } else { pos + 1 }
+}

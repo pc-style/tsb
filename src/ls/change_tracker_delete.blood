@@ -1,0 +1,231 @@
+// Deletes nodes together with the separators and trivia that belong to them: internal/ls/change/delete.go, and the deletions
+// of tracker.go.
+namespace ts.ls
+
+/// Deletes a node at the end, when it is known which other nodes of its list go too.
+pub fn ChangeTracker.delete(mut t: ChangeTracker, file: ts.FileId, node: ts.Node) { t.deleted_nodes.push((file, node)) }
+
+pub fn ChangeTracker.delete_range(mut t: ChangeTracker, file: ts.FileId, pos: u32, end: u32) { t.replace_range_with_text(file, pos, end, "") }
+
+/// Deletes a node as it is. `delete` also takes care of lists.
+pub fn ChangeTracker.delete_node(
+    mut t: ChangeTracker, p: ts.LoadedProgram, a: ts.Ast, file: ts.FileId, node: ts.Node, leading: LeadingTrivia, trailing: TrailingTrivia,
+) {
+    t.delete_node_range(p, a, file, node, node, leading, trailing)
+}
+
+pub fn ChangeTracker.delete_node_range(
+    mut t: ChangeTracker, p: ts.LoadedProgram, a: ts.Ast, file: ts.FileId, start_node: ts.Node, end_node: ts.Node, leading: LeadingTrivia,
+    trailing: TrailingTrivia,
+) {
+    let (pos, end) = get_adjusted_range(a, source_of(p, file), start_node, end_node, leading, trailing)
+    t.delete_range(file, pos, end)
+}
+
+fn ChangeTracker.finish_delete_declarations(mut t: ChangeTracker, p: ts.LoadedProgram, mut a: ts.Ast) {
+    let deleted_nodes = std.mem.take(mut t.deleted_nodes)
+    // Those that were deleted from a list with others in it.
+    let deleted_in_lists: Vec<(ts.FileId, ts.Node)> = []
+    for (file, node) in deleted_nodes {
+        // Skip if this node is contained within another deleted node
+        let is_contained = false
+        for (other_file, other) in deleted_nodes {
+            if other_file == file && other != node && a.pos(other) < a.pos(node) && a.end(node) < a.end(other) { is_contained = true }
+        }
+        if !is_contained { t.delete_declaration(p, mut a, mut deleted_in_lists, file, node) }
+    }
+
+    // Handle trailing commas for last elements in lists
+    for (file, node) in deleted_in_lists {
+        let source = source_of(p, file)
+        let list = get_containing_list(mut a, source, node)
+        if list.nil() || node != a.last(list) { continue }
+        let kept = a.len(list) - 1
+        while kept > 0 && deleted_in_lists.contains((file, a.at(list, kept - 1))) { kept -= 1 }
+        if kept == 0 { continue }
+        let start = a.end(a.at(list, kept - 1))
+        t.delete_range(file, start, start_position_to_delete_node_in_list(a, source, a.at(list, kept)))
+    }
+}
+
+fn ChangeTracker.delete_declaration(
+    mut t: ChangeTracker, p: ts.LoadedProgram, mut a: ts.Ast, mut deleted_in_lists: Vec<(ts.FileId, ts.Node)>, file: ts.FileId, node: ts.Node,
+) {
+    let source = source_of(p, file)
+    let parent = a.parent(node)
+    match a.kind(node) {
+        .Parameter => {
+            if a.is_arrow_function(parent) && a.len(a.parameters(parent)) == 1
+                && find_child_of_kind(mut a, source, parent, .OpenParenToken).nil() {
+                // Lambdas with exactly one parameter are special because, after removal, there
+                // must be an empty parameter list (i.e. `()`) and this won't necessarily be the
+                // case if the parameter is simply removed (e.g. in `x => 1`).
+                let (pos, end) = get_adjusted_range(a, source, node, node, .IncludeAll, .Include)
+                t.replace_range_with_text(file, pos, end, "()")
+            } else {
+                t.delete_node_in_list(p, mut a, mut deleted_in_lists, file, node)
+            }
+        }
+        .ImportDeclaration | .ImportEqualsDeclaration => {
+            let is_first_import = !source.imports.is_empty() && node == a.parent(source.imports[0])
+            if !is_first_import {
+                for s in a.nodes(a.statements(source.node)) {
+                    if a.is_any_import_syntax(s) {
+                        is_first_import = s == node
+                        break
+                    }
+                }
+            }
+            // For first import, leave header comment in place, otherwise only delete JSDoc comments
+            t.delete_node(p, a, file, node, if is_first_import { .Exclude } else { leading_trivia_with_jsdoc(a, node) }, .Include)
+        }
+        .BindingElement => {
+            // An array pattern keeps the comma, so that the elements after it keep their places.
+            if a.is_array_binding_pattern(parent) && node != a.last(a.elements(parent)) {
+                t.delete_node(p, a, file, node, .IncludeAll, .Exclude)
+            } else {
+                t.delete_node_in_list(p, mut a, mut deleted_in_lists, file, node)
+            }
+        }
+        .VariableDeclaration => t.delete_variable_declaration(p, mut a, mut deleted_in_lists, file, node),
+        .TypeParameter => t.delete_node_in_list(p, mut a, mut deleted_in_lists, file, node),
+        .ImportSpecifier => {
+            if a.len(a.elements(parent)) == 1 {
+                t.delete_import_binding(p, mut a, file, parent)
+            } else {
+                t.delete_node_in_list(p, mut a, mut deleted_in_lists, file, node)
+            }
+        }
+        .NamespaceImport => t.delete_import_binding(p, mut a, file, node),
+        .SemicolonToken => t.delete_node(p, a, file, node, .IncludeAll, .Exclude),
+        // The space after the keyword goes too: it is part of the next token's leading trivia.
+        .TypeKeyword | .FunctionKeyword => t.delete_node(p, a, file, node, .Exclude, .Include),
+        .ClassDeclaration | .FunctionDeclaration => t.delete_node(p, a, file, node, leading_trivia_with_jsdoc(a, node), .Include),
+        _ => {
+            if parent.some() && a.is_import_clause(parent) && a.name(parent) == node {
+                t.delete_default_import(p, mut a, file, parent)
+            } else if parent.some() && a.is_call_expression(parent) && a.index_of(a.arguments(parent), node) >= 0 {
+                t.delete_node_in_list(p, mut a, mut deleted_in_lists, file, node)
+            } else {
+                t.delete_node(p, a, file, node, .IncludeAll, .Include)
+            }
+        }
+    }
+}
+
+fn leading_trivia_with_jsdoc(a: ts.Ast, node: ts.Node) -> LeadingTrivia { if a.len(a.jsdoc(node)) > 0 { .JSDoc } else { .StartLine } }
+
+fn ChangeTracker.delete_default_import(mut t: ChangeTracker, p: ts.LoadedProgram, mut a: ts.Ast, file: ts.FileId, import_clause: ts.Node) {
+    if a.named_bindings(import_clause).nil() {
+        // Delete the whole import
+        t.delete_node(p, a, file, a.parent(import_clause), .IncludeAll, .Include)
+        return
+    }
+    // import |d,| * as ns from './file'
+    let source = source_of(p, file)
+    let name = a.name(import_clause)
+    let start = get_start_of_node(a, source, name, false)
+    let next_token = get_token_at_position(mut a, source, a.end(name))
+    if next_token.some() && a.kind(next_token) is .CommaToken {
+        // shift first non-whitespace position after comma to the start position of the node
+        t.delete_range(file, start, ts.skip_trivia_ex(source.text, a.end(next_token), ts.SkipTriviaOptions { stop_at_comments: true }))
+    } else {
+        t.delete_node(p, a, file, name, .IncludeAll, .Include)
+    }
+}
+
+fn ChangeTracker.delete_import_binding(mut t: ChangeTracker, p: ts.LoadedProgram, mut a: ts.Ast, file: ts.FileId, node: ts.Node) {
+    if a.name(a.parent(node)).some() {
+        // Delete named imports while preserving the default import
+        // import d|, * as ns| from './file'
+        // import d|, { a }| from './file'
+        let source = source_of(p, file)
+        let previous_token = get_token_at_position(mut a, source, a.pos(node) - 1)
+        assert previous_token.some()
+        t.delete_range(file, get_start_of_node(a, source, previous_token, false), a.end(node))
+    } else {
+        // Delete the entire import declaration
+        // |import * as ns from './file'|
+        // |import { a } from './file'|
+        let declaration = a.find_ancestor_kind(node, .ImportDeclaration)
+        assert declaration.some()
+        t.delete_node(p, a, file, declaration, .IncludeAll, .Include)
+    }
+}
+
+fn ChangeTracker.delete_variable_declaration(
+    mut t: ChangeTracker, p: ts.LoadedProgram, mut a: ts.Ast, mut deleted_in_lists: Vec<(ts.FileId, ts.Node)>, file: ts.FileId, node: ts.Node,
+) {
+    let source = source_of(p, file)
+    let parent = a.parent(node)
+    if a.kind(parent) is .CatchClause {
+        // TODO: There's currently no unused diagnostic for this, could be a suggestion
+        let open_paren = find_child_of_kind(mut a, source, parent, .OpenParenToken)
+        let close_paren = find_child_of_kind(mut a, source, parent, .CloseParenToken)
+        assert open_paren.some() && close_paren.some()
+        t.delete_node_range(p, a, file, open_paren, close_paren, .IncludeAll, .Include)
+        return
+    }
+    if a.len(a.declarations(parent)) != 1 {
+        t.delete_node_in_list(p, mut a, mut deleted_in_lists, file, node)
+        return
+    }
+    let grandparent = a.parent(parent)
+    match a.kind(grandparent) {
+        .ForOfStatement | .ForInStatement => {
+            let none = a.new_list([], ts.NO_POS, ts.NO_POS)
+            let nothing = a.new_object_literal_expression(none, false)
+            t.replace_node(p, a, file, node, nothing)
+        }
+        .ForStatement => t.delete_node(p, a, file, parent, .IncludeAll, .Include),
+        .VariableStatement => t.delete_node(p, a, file, grandparent, leading_trivia_with_jsdoc(a, grandparent), .Include),
+        kind => return ts.unreachable("Unexpected grandparent kind: ${kind.name()}"),
+    }
+}
+
+fn ChangeTracker.delete_node_in_list(
+    mut t: ChangeTracker, p: ts.LoadedProgram, mut a: ts.Ast, mut deleted_in_lists: Vec<(ts.FileId, ts.Node)>, file: ts.FileId, node: ts.Node,
+) {
+    let source = source_of(p, file)
+    let list = get_containing_list(mut a, source, node)
+    let index = a.index_of(list, node)
+    assert index >= 0
+    if a.len(list) == 1 {
+        t.delete_node(p, a, file, node, .IncludeAll, .Include)
+        return
+    }
+
+    // Note: We will only delete a comma *after* a node. This will leave a trailing comma if we delete the last node.
+    // That's handled in the end by finishTrailingCommaAfterDeletingNodesInList.
+    assert !deleted_in_lists.contains((file, node))
+    deleted_in_lists.push((file, node))
+
+    let at = index.to_u32()
+    let start = start_position_to_delete_node_in_list(a, source, node)
+    let end = if at == a.len(list) - 1 {
+        get_adjusted_end_position(a, source, node, .None)
+    } else {
+        end_position_to_delete_node_in_list(mut a, source, node, if at > 0 { a.at(list, at - 1) } else { ts.NIL }, a.at(list, at + 1))
+    }
+    t.delete_range(file, start, end)
+}
+
+/// The first position in the leading trivia of the node that isn't white space.
+fn start_position_to_delete_node_in_list(a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> u32 {
+    ts.skip_trivia_ex(file.text, get_adjusted_start_position(a, file, node, .IncludeAll), ts.SkipTriviaOptions { stop_at_comments: true })
+}
+
+fn end_position_to_delete_node_in_list(mut a: ts.Ast, file: ts.SourceFile, node: ts.Node, previous: ts.Node, next: ts.Node) -> u32 {
+    let end = start_position_to_delete_node_in_list(a, file, next)
+    if previous.nil() || positions_are_on_same_line(file, get_adjusted_end_position(a, file, node, .Include), end) { return end }
+    let token = find_preceding_token(mut a, file, get_start_of_node(a, file, next, false))
+    if !is_separator(a, node, token) { return end }
+    let previous_token = find_preceding_token(mut a, file, get_start_of_node(a, file, node, false))
+    if !is_separator(a, previous, previous_token) { return end }
+    let options = ts.SkipTriviaOptions { stop_after_line_break: true, stop_at_comments: true }
+    let pos = ts.skip_trivia_ex(file.text, a.end(token), options)
+    if positions_are_on_same_line(file, get_start_of_node(a, file, previous_token, false), get_start_of_node(a, file, token, false)) {
+        return if pos > 0 && is_line_break_byte(file.text, pos - 1) { pos - 1 } else { pos }
+    }
+    if is_line_break_byte(file.text, pos) { pos } else { end }
+}

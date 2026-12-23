@@ -1,0 +1,451 @@
+// Collects edits that insert, replace and delete nodes: internal/ls/change/tracker.go.
+//
+// New nodes are made in the checker's own store, `mut c.a`. Positions are byte offsets in the file's virtual text, where the
+// reference sometimes takes the protocol's lines and characters. `get_changes` ends the use of a tracker.
+namespace ts.ls
+
+@derive(Copy, Eq)
+pub enum LeadingTrivia { None, Exclude, IncludeAll, JSDoc, StartLine }
+
+@derive(Copy, Eq)
+pub enum TrailingTrivia { None, Exclude, ExcludeWhitespace, Include }
+
+pub struct NodeOptions {
+    /// Text before and after the new node.
+    pub prefix: str = ""
+    pub suffix: str = ""
+    /// The indentation of the new node. Without one it comes from the position.
+    pub indentation: Option<i32> = .None
+    /// How much deeper the lines inside the new node are. Without one it comes from the node's kind.
+    pub delta: Option<i32> = .None
+    pub leading: LeadingTrivia = .None
+    pub trailing: TrailingTrivia = .None
+    /// Between the new nodes when there are several, in place of a line break.
+    pub joiner: str = ""
+}
+
+struct TrackerEdit {
+    file: ts.FileId
+    pos: u32
+    end: u32
+    /// What replaces the range when `nodes` is `.None`.
+    text: str = ""
+    nodes: Option<Vec<ts.Node>> = .None
+    options: NodeOptions = NodeOptions {}
+}
+
+pub struct ChangeTracker {
+    settings: FormatCodeSettings
+    pub new_line: str
+    changes: Vec<TrackerEdit> = []
+    deleted_nodes: Vec<(ts.FileId, ts.Node)> = []
+    nodes_with_insertions_at_start: Vec<(ts.FileId, ts.Node)> = []
+    /// Content-mapped files with an edit that has no exact place in the original.
+    unmappable_files: Vec<ts.FileId> = []
+}
+
+const REPLACE_ONLY_NODE: NodeOptions = NodeOptions { leading: .Exclude, trailing: .Exclude }
+
+fn source_of(p: ts.LoadedProgram, file: ts.FileId) -> view ts.SourceFile { p.program.files[file.i.to_u64()] }
+
+pub fn ChangeTracker.new(p: ts.LoadedProgram, settings: FormatCodeSettings) -> ChangeTracker {
+    ChangeTracker { settings, new_line: if p.config.options.new_line == .CRLF { "\r\n" } else { "\n" } }
+}
+
+pub fn ChangeTracker.is_empty(t: ChangeTracker) -> bool {
+    t.changes.is_empty() && t.deleted_nodes.is_empty() && t.nodes_with_insertions_at_start.is_empty()
+}
+
+/// The edits, in order within each file. When an edit of a content-mapped file has no exact place in the original, none of that
+/// file's edits are here, so that a change is never made in part.
+pub fn ChangeTracker.get_changes(mut t: ChangeTracker, p: ts.LoadedProgram, mut c: ts.Checker) -> Vec<RenameEdit> {
+    t.finish_delete_declarations(p, mut c.a)
+    t.finish_nodes_with_insertions_at_start(p, mut c.a)
+    t.get_text_changes_from_changes(p, mut c)
+}
+
+// ---- Replacing
+
+pub fn ChangeTracker.replace_node(
+    mut t: ChangeTracker, p: ts.LoadedProgram, a: ts.Ast, file: ts.FileId, old_node: ts.Node, new_node: ts.Node,
+    options: NodeOptions = REPLACE_ONLY_NODE,
+) {
+    let (pos, end) = get_adjusted_range(a, source_of(p, file), old_node, old_node, options.leading, options.trailing)
+    t.replace_range(file, pos, end, new_node, options)
+}
+
+pub fn ChangeTracker.replace_node_with_nodes(
+    mut t: ChangeTracker, p: ts.LoadedProgram, a: ts.Ast, file: ts.FileId, old_node: ts.Node, new_nodes: [ts.Node],
+    options: NodeOptions = REPLACE_ONLY_NODE,
+) {
+    let (pos, end) = get_adjusted_range(a, source_of(p, file), old_node, old_node, options.leading, options.trailing)
+    t.replace_range_with_nodes(file, pos, end, new_nodes, options)
+}
+
+pub fn ChangeTracker.replace_range(mut t: ChangeTracker, file: ts.FileId, pos: u32, end: u32, new_node: ts.Node, options: NodeOptions) {
+    t.replace_range_with_nodes(file, pos, end, [new_node], options)
+}
+
+pub fn ChangeTracker.replace_range_with_nodes(
+    mut t: ChangeTracker, file: ts.FileId, pos: u32, end: u32, new_nodes: [ts.Node], options: NodeOptions,
+) {
+    t.changes.push(TrackerEdit { file, pos, end, nodes: .Some(new_nodes.to_vec()), options: options.clone() })
+}
+
+/// `ReplaceTextRangeWithText`
+pub fn ChangeTracker.replace_range_with_text(mut t: ChangeTracker, file: ts.FileId, pos: u32, end: u32, text: str) {
+    t.changes.push(TrackerEdit { file, pos, end, text: text.clone() })
+}
+
+// ---- Inserting
+
+pub fn ChangeTracker.insert_text(mut t: ChangeTracker, file: ts.FileId, pos: u32, text: str) { t.replace_range_with_text(file, pos, pos, text) }
+
+pub fn ChangeTracker.insert_node_at(mut t: ChangeTracker, file: ts.FileId, pos: u32, new_node: ts.Node, options: NodeOptions) {
+    t.replace_range(file, pos, pos, new_node, options)
+}
+
+pub fn ChangeTracker.insert_nodes_at(mut t: ChangeTracker, file: ts.FileId, pos: u32, new_nodes: [ts.Node], options: NodeOptions) {
+    t.replace_range_with_nodes(file, pos, pos, new_nodes, options)
+}
+
+pub fn ChangeTracker.insert_node_after(
+    mut t: ChangeTracker, p: ts.LoadedProgram, mut a: ts.Ast, file: ts.FileId, after: ts.Node, new_node: ts.Node,
+) {
+    t.insert_nodes_after(p, mut a, file, after, [new_node])
+}
+
+pub fn ChangeTracker.insert_nodes_after(
+    mut t: ChangeTracker, p: ts.LoadedProgram, mut a: ts.Ast, file: ts.FileId, after: ts.Node, new_nodes: [ts.Node],
+) {
+    let end = t.end_pos_for_insert_node_after(p, mut a, file, after, new_nodes[0])
+    let options = t.get_insert_node_after_options(a, source_of(p, file), after)
+    t.insert_nodes_at(file, end, new_nodes, options)
+}
+
+pub fn ChangeTracker.insert_node_before(
+    mut t: ChangeTracker, p: ts.LoadedProgram, a: ts.Ast, file: ts.FileId, before: ts.Node, new_node: ts.Node, blank_line_between: bool,
+    leading: LeadingTrivia = .None,
+) {
+    let pos = get_adjusted_start_position(a, source_of(p, file), before, leading)
+    t.insert_node_at(file, pos, new_node, t.get_options_for_insert_node_before(a, before, new_node, blank_line_between))
+}
+
+/// Inserts a type annotation at its place in a declaration: after the close paren of a function, and after the name, exclamation
+/// mark or question mark of the others. Returns whether there was a place.
+pub fn ChangeTracker.try_insert_type_annotation(
+    mut t: ChangeTracker, p: ts.LoadedProgram, mut a: ts.Ast, file: ts.FileId, node: ts.Node, type_node: ts.Node,
+) -> bool {
+    let end_node = ts.NIL
+    if a.is_function_like(node) {
+        end_node = find_child_of_kind(mut a, source_of(p, file), node, .CloseParenToken)
+        if end_node.nil() {
+            if !a.is_arrow_function(node) { return false }
+            // If no `)`, is an arrow function `x => x`, so use the end of the first parameter
+            end_node = a.first(a.parameters(node))
+        }
+    } else {
+        end_node = match a.kind(node) {
+            .VariableDeclaration => a.exclamation_token(node),
+            .PropertySignature | .PropertyDeclaration => a.postfix_token(node),
+            .Parameter => a.question_token(node),
+            _ => ts.NIL,
+        }
+        if end_node.nil() { end_node = a.name(node) }
+    }
+    if end_node.nil() { return false }
+    t.insert_node_at(file, a.end(end_node), type_node, NodeOptions { prefix: ": " })
+    true
+}
+
+/// Puts the parameter of an arrow function without parentheses in `(` and `)`.
+pub fn ChangeTracker.parenthesize_arrow_parameters(
+    mut t: ChangeTracker, p: ts.LoadedProgram, mut a: ts.Ast, file: ts.FileId, arrow_function: ts.Node,
+) {
+    let source = source_of(p, file)
+    if find_child_of_kind(mut a, source, arrow_function, .CloseParenToken).some() { return }
+    let parameters = a.parameters(arrow_function)
+    if a.len(parameters) == 0 { return }
+    t.insert_text(file, get_start_of_node(a, source, a.first(parameters), false), "(")
+    t.insert_text(file, a.end(a.last(parameters)), ")")
+}
+
+/// Inserts a modifier, such as `type`, and a space before a node.
+pub fn ChangeTracker.insert_modifier_before(
+    mut t: ChangeTracker, p: ts.LoadedProgram, mut a: ts.Ast, file: ts.FileId, modifier: ts.Kind, before: ts.Node,
+) {
+    let pos = get_start_of_node(a, source_of(p, file), before, false)
+    t.insert_node_at(file, pos, new_token_at(mut a, modifier, pos, pos, a.parent(before)), NodeOptions { suffix: " " })
+}
+
+fn new_token_at(mut a: ts.Ast, kind: ts.Kind, pos: u32, end: u32, parent: ts.Node) -> ts.Node {
+    let token = a.new_token(kind)
+    a.set_range(token, pos, end)
+    a.set_parent(token, parent)
+    token
+}
+
+/// Where a new node after `after` goes. Queues a semicolon first when the two would otherwise be read as one statement.
+fn ChangeTracker.end_pos_for_insert_node_after(
+    mut t: ChangeTracker, p: ts.LoadedProgram, mut a: ts.Ast, file: ts.FileId, after: ts.Node, new_node: ts.Node,
+) -> u32 {
+    let source = source_of(p, file)
+    let end = a.end(after)
+    if need_semicolon_between(a, after, new_node) && source.text.byte(end.to_u64() - 1) != ';' {
+        // check if previous statement ends with semicolon
+        // if not - insert semicolon to preserve the code from changing the meaning due to ASI
+        t.insert_node_at(file, end, new_token_at(mut a, .SemicolonToken, end, end, a.parent(after)), NodeOptions {})
+    }
+    get_adjusted_end_position(a, source, after, .None)
+}
+
+/// Inserts into a list whose elements don't have the separators as a part of them, such as arguments and parameters. In statements
+/// and class elements the separators are part of the node. Without `containing_list` it is the one that `after` is in.
+pub fn ChangeTracker.insert_node_in_list_after(
+    mut t: ChangeTracker, p: ts.LoadedProgram, mut a: ts.Ast, file: ts.FileId, after: ts.Node, new_node: ts.Node,
+    containing_list: ts.NodeList = ts.NIL_LIST,
+) {
+    let source = source_of(p, file)
+    let text: [u8] = source.text
+    let list = if containing_list.some() { containing_list } else { get_containing_list(mut a, source, after) }
+    if list.nil() { return }
+    let index = a.index_of(list, after)
+    if index < 0 { return }
+    let end = a.end(after)
+    if index.to_u32() != a.len(list) - 1 {
+        // any element except the last one
+        // use next sibling as an anchor
+        let next_token = get_token_at_position(mut a, source, end)
+        if is_separator(a, after, next_token) {
+            // for list
+            // a, b, c
+            // create change for adding 'e' after 'a' as
+            // - find start of next element after a (it is b)
+            // - use next element start as start and end position in final change
+            // - build text of change by formatting the text of node + whitespace trivia of b
+
+            // in multiline case it will work as
+            //   a,
+            //   b,
+            //   c,
+            // result - '*' denotes leading trivia that will be inserted after new text (displayed as '#')
+            //   a,
+            //   insertedtext<separator>#
+            // ###b,
+            //   c,
+            let next_node = a.at(list, index.to_u32() + 1)
+            let start = ts.skip_trivia_ex(text, a.pos(next_node), ts.SkipTriviaOptions { stop_at_comments: true })
+
+            // write separator and leading trivia of the next element as suffix
+            let trivia: view str = source.text[a.end(next_token).to_u64()..start.to_u64()]
+            t.insert_node_at(file, start, new_node, NodeOptions { suffix: "${ts.token_to_string(a.kind(next_token))}$trivia" })
+        }
+        return
+    }
+
+    let after_start = get_start_of_node(a, source, after, false)
+    let after_start_line = get_line_start_position_for_position(source, after_start)
+
+    // insert element after the last element in the list that has more than one item
+    // pick the element preceding the after element to:
+    // - pick the separator
+    // - determine if list is a multiline
+    let multiline_list = false
+
+    // if list has only one element then we'll format is as multiline if node has comment in trailing trivia, or as singleline otherwise
+    // i.e. var x = 1 // this is x
+    //     | new element will be inserted at this position
+    let separator: ts.Kind = .CommaToken
+    if a.len(list) != 1 {
+        // otherwise, if list has more than one element, pick separator from the list
+        let token_before = find_preceding_token(mut a, source, a.pos(after))
+        if is_separator(a, after, token_before) { separator = a.kind(token_before) }
+        // determine if list is multiline by checking lines of after element and element that precedes it.
+        let previous_start = get_start_of_node(a, source, a.at(list, index.to_u32() - 1), false)
+        multiline_list = get_line_start_position_for_position(source, previous_start) != after_start_line
+    }
+    if has_comments_before_line_break(text, end) || !positions_are_on_same_line(source, a.list_pos(list), a.list_end(list)) {
+        // in this case we'll always treat containing list as multiline
+        multiline_list = true
+    }
+    let separator_text = ts.token_to_string(separator)
+    if multiline_list {
+        // insert separator immediately following the 'after' node to preserve comments in trailing trivia
+        let separator_token = new_token_at(mut a, separator, end, end + separator_text.len().to_u32(), a.parent(after))
+        t.insert_node_at(file, end, separator_token, NodeOptions {})
+        // use the same indentation as 'after' item
+        let indentation = find_first_non_whitespace_column(source, after_start_line, after_start, t.settings)
+        // insert element before the line break on the line that contains 'after' element
+        let insert_pos = ts.skip_trivia_ex(text, end, ts.SkipTriviaOptions { stop_after_line_break: true })
+        // find position before "\n" or "\r\n"
+        while insert_pos != end && is_line_break_byte(text, insert_pos - 1) { insert_pos -= 1 }
+        t.insert_node_at(file, insert_pos, new_node, NodeOptions { indentation: .Some(indentation), prefix: t.new_line.clone() })
+    } else {
+        t.insert_node_at(file, end, new_node, NodeOptions { prefix: "$separator_text " })
+    }
+}
+
+/// Inserts an import specifier so that it gets `index` in a `NamedImports`.
+pub fn ChangeTracker.insert_import_specifier_at_index(
+    mut t: ChangeTracker, p: ts.LoadedProgram, mut a: ts.Ast, file: ts.FileId, new_specifier: ts.Node, named_imports: ts.Node, index: u32,
+) {
+    let elements = a.elements(named_imports)
+    if index > 0 && index - 1 < a.len(elements) {
+        t.insert_node_in_list_after(p, mut a, file, a.at(elements, index - 1), new_specifier)
+        return
+    }
+    let source = source_of(p, file)
+    let first = a.at(elements, 0)
+    let first_start = get_start_of_node(a, source, first, false)
+    let import_start = get_start_of_node(a, source, a.parent(a.parent(named_imports)), false)
+    t.insert_node_before(p, a, file, first, new_specifier, !positions_are_on_same_line(source, first_start, import_start))
+}
+
+pub fn ChangeTracker.insert_at_top_of_file(
+    mut t: ChangeTracker, p: ts.LoadedProgram, a: ts.Ast, file: ts.FileId, insert: [ts.Node], blank_line_between: bool,
+) {
+    if insert.is_empty() { return }
+    let source = source_of(p, file)
+    let pos = get_insertion_position_at_source_file_top(a, source)
+    let original_pos = pos
+    // A content mapper may synthesize a header. Advance to the first writable segment so the insertion
+    // maps exactly to the original file, and use its original position when deciding leading trivia.
+    if source.has_span_map() && source.content_mapper[0].span_map is .Some(map) {
+        for s in map.segments {
+            if s.kind != .Some(.Verbatim) || s.virtual_end <= pos.to_i64() { continue }
+            if s.virtual_start > pos.to_i64() { pos = s.virtual_start.to_u32() }
+            original_pos = (s.original_start + pos.to_i64() - s.virtual_start).to_u32()
+            break
+        }
+    }
+    let options = NodeOptions {}
+    if original_pos != 0 { options.prefix = t.new_line.clone() }
+    if source.text.is_empty() || !is_line_break_byte(source.text, pos) { options.suffix = t.new_line.clone() }
+    if blank_line_between { options.suffix = "${options.suffix}${t.new_line}" }
+    t.insert_nodes_at(file, pos, insert, options)
+}
+
+pub fn ChangeTracker.insert_member_at_start(
+    mut t: ChangeTracker, p: ts.LoadedProgram, a: ts.Ast, file: ts.FileId, node: ts.Node, new_element: ts.Node,
+) {
+    let source = source_of(p, file)
+    let indentation = t.try_compute_indentation_from_existing_members(a, source, node)
+    if indentation < 0 { indentation = t.compute_indentation_for_new_member(a, source, node) }
+    let members = get_members_or_properties(a, node)
+    if members.nil() { return }
+    let options = t.get_insert_node_at_start_insert_options(a, file, node, indentation)
+    t.insert_node_at(file, a.list_pos(members), new_element, options)
+}
+
+/// `tryComputeIndentationForNewMember`
+fn ChangeTracker.compute_indentation_for_new_member(t: ChangeTracker, a: ts.Ast, source: ts.SourceFile, node: ts.Node) -> i32 {
+    let node_start = get_start_of_node(a, source, node, false)
+    let line_start = get_line_start_position_for_position(source, node_start)
+    let indent_size = if t.settings.indent_size <= 0 { 4 } else { t.settings.indent_size }
+    std.num.max(find_indentation_column(source.text, line_start, node_start, t.tab_size()), 0) + indent_size
+}
+
+fn ChangeTracker.tab_size(t: ChangeTracker) -> i32 { if t.settings.tab_size <= 0 { 4 } else { t.settings.tab_size } }
+
+/// The column where all members start, each on a line of its own, or -1.
+fn ChangeTracker.try_compute_indentation_from_existing_members(t: ChangeTracker, a: ts.Ast, source: ts.SourceFile, node: ts.Node) -> i32 {
+    let indentation: i32 = -1
+    let last = node
+    for member in a.nodes(get_members_or_properties(a, node)) {
+        let member_start = get_start_of_node(a, source, member, false)
+        if positions_are_on_same_line(source, get_start_of_node(a, source, last, false), member_start) { return -1 }
+        let line_start = get_line_start_position_for_position(source, member_start)
+        let column = find_indentation_column(source.text, line_start, member_start, t.tab_size())
+        if column < 0 || indentation >= 0 && indentation != column { return -1 }
+        indentation = column
+        last = member
+    }
+    indentation
+}
+
+fn ChangeTracker.get_insert_node_after_options(t: ChangeTracker, a: ts.Ast, source: ts.SourceFile, node: ts.Node) -> NodeOptions {
+    let options = match a.kind(node) {
+        .Parameter => NodeOptions {},
+        .ClassDeclaration | .ModuleDeclaration => NodeOptions { prefix: t.new_line.clone(), suffix: t.new_line.clone() },
+        .VariableDeclaration | .StringLiteral | .Identifier => NodeOptions { prefix: ", " },
+        .PropertyAssignment => NodeOptions { suffix: ",${t.new_line}" },
+        .ExportKeyword => NodeOptions { prefix: " " },
+        kind => {
+            if !(a.is_statement(node) || a.is_class_or_type_element(node)) {
+                // Else we haven't handled this kind of node yet -- add it
+                return ts.unreachable("unimplemented node type ${kind.name()} in changeTracker.getInsertNodeAfterOptions")
+            }
+            NodeOptions { suffix: t.new_line.clone() }
+        }
+    }
+    if a.end(node) == a.end(source.node) && a.is_statement(node) { options.prefix = "${t.new_line}${options.prefix}" }
+    options
+}
+
+fn ChangeTracker.get_options_for_insert_node_before(
+    t: ChangeTracker, a: ts.Ast, before: ts.Node, inserted: ts.Node, blank_line_between: bool,
+) -> NodeOptions {
+    if a.is_statement(before) || a.is_class_or_type_element(before) {
+        return NodeOptions { suffix: if blank_line_between { "${t.new_line}${t.new_line}" } else { t.new_line.clone() } }
+    }
+    match a.kind(before) {
+        // insert `x = 1, ` into `const x = 1, y = 2;
+        .VariableDeclaration | .NamedImports => NodeOptions { suffix: ", " },
+        .Parameter => if a.kind(inserted) is .Parameter { NodeOptions { suffix: ", " } } else { NodeOptions {} },
+        .StringLiteral if a.kind(a.parent(before)) is .ImportDeclaration => NodeOptions { suffix: ", " },
+        .ImportSpecifier => NodeOptions { suffix: if blank_line_between { ",${t.new_line}" } else { ", " } },
+        // We haven't handled this kind of node yet -- add it
+        kind => ts.unreachable("unimplemented node type ${kind.name()} in changeTracker.getOptionsForInsertNodeBefore"),
+    }
+}
+
+fn ChangeTracker.get_insert_node_at_start_insert_options(
+    mut t: ChangeTracker, a: ts.Ast, file: ts.FileId, node: ts.Node, indentation: i32,
+) -> NodeOptions {
+    let has_previous_insertion = t.nodes_with_insertions_at_start.contains((file, node))
+    if !has_previous_insertion { t.nodes_with_insertions_at_start.push((file, node)) }
+
+    let is_object_literal = a.is_object_literal_expression(node)
+    let is_json = a.is_in_json_file(node)
+    let has_members = a.len(get_members_or_properties(a, node)) > 0
+
+    let insert_trailing_comma = is_object_literal && (has_members || !is_json)
+    let insert_leading_comma = is_object_literal && is_json && !has_members && has_previous_insertion
+    NodeOptions {
+        indentation: .Some(indentation),
+        prefix: if insert_leading_comma { ",${t.new_line}" } else { t.new_line.clone() },
+        suffix: if insert_trailing_comma { "," } else if a.is_interface_declaration(node) && !has_members { ";" } else { "" },
+    }
+}
+
+fn ChangeTracker.finish_nodes_with_insertions_at_start(mut t: ChangeTracker, p: ts.LoadedProgram, mut a: ts.Ast) {
+    for (file, node) in std.mem.take(mut t.nodes_with_insertions_at_start) {
+        let source = source_of(p, file)
+        let open_brace = find_child_of_kind(mut a, source, node, .OpenBraceToken)
+        if open_brace.nil() { continue }
+        let close_brace = find_child_of_kind(mut a, source, node, .CloseBraceToken)
+        if close_brace.nil() { continue }
+
+        let is_empty = a.len(get_members_or_properties(a, node)) == 0
+        let (open_end, close_end) = (a.end(open_brace), a.end(close_brace))
+        let is_single_line = positions_are_on_same_line(source, open_end, close_end)
+        if is_empty && is_single_line && open_end != close_end - 1 { t.delete_range(file, open_end, close_end - 1) }
+        if is_single_line { t.insert_text(file, close_end - 1, t.new_line.clone()) }
+    }
+}
+
+fn get_members_or_properties(a: ts.Ast, node: ts.Node) -> ts.NodeList {
+    if a.is_object_literal_expression(node) { a.properties(node) } else { a.members(node) }
+}
+
+/// The column of `member_start` when only white space is before it on its line. Otherwise that of the first other character.
+fn find_indentation_column(text: [u8], line_start: u32, member_start: u32, tab_size: i32) -> i32 {
+    let column: i32 = 0
+    for i in line_start.to_u64()..std.num.min(member_start.to_u64(), text.len()) {
+        let ch = text[i].to_u32()
+        if ts.is_line_break(ch) { return -1 }
+        if !ts.is_white_space_single_line(ch) { return column }
+        column = if ch == '\t' { column + tab_size - column % tab_size } else { column + 1 }
+    }
+    column
+}
