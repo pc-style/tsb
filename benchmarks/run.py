@@ -209,7 +209,7 @@ def measure(project, mode, compilers, options):
 
 # The edited file ends with these two lines from the start. Changing the first number leaves the file's declarations as
 # they were; changing the second one changes them, for every file that imports this one.
-EDIT = "\nexport function tsbBenchmarkEdit(): number { return %d; }\nexport type TsbBenchmarkEdit = %d;\n"
+EDIT = b"\nexport function tsbBenchmarkEdit(): number { return %d; }\nexport type TsbBenchmarkEdit = %d;\n"
 STEPS = ["first run", "no edit", "edited body", "edited export"]
 
 
@@ -220,10 +220,10 @@ def measure_rebuilds(project, mode, compilers, options):
     output = output_of(options.scenario)
     kept = {c: output.with_name(f"{output.name}.{c}") for c in compilers}
     source = corpora.CORPORA / (corpora.SOLUTION if solution else corpora.PROJECTS[project])["edit"]
-    original, numbers, entries = source.read_text(), {"edited body": 0, "edited export": 0}, []
+    original, numbers, entries = source.read_bytes(), {"edited body": 0, "edited export": 0}, []
     try:
         clear(output)
-        source.write_text(original + EDIT % tuple(numbers.values()))
+        source.write_bytes(original + EDIT % tuple(numbers.values()))
         for step in STEPS:
             entry = {"project": name, "mode": mode, "step": step, "compilers": {
                 c: {"command": command(c, project, mode, options.scenario), "not_comparable": [], "samples": []} for c in compilers}}
@@ -231,7 +231,7 @@ def measure_rebuilds(project, mode, compilers, options):
             for turn in range(options.warmups + options.runs):
                 if step in numbers:
                     numbers[step] += 1
-                    source.write_text(original + EDIT % tuple(numbers.values()))
+                    source.write_bytes(original + EDIT % tuple(numbers.values()))
                 results = {}
                 for compiler in compilers[turn % len(compilers):] + compilers[:turn % len(compilers)]:
                     if step == STEPS[0]:
@@ -252,7 +252,7 @@ def measure_rebuilds(project, mode, compilers, options):
             for data in entry["compilers"].values():
                 data["summary"] = summarize(data["samples"])
     finally:
-        source.write_text(original)
+        source.write_bytes(original)
         for directory in (output, *kept.values()):
             clear(directory)
     return entries
