@@ -1,0 +1,741 @@
+// Marking aliases as referenced, which decides the imports that emit keeps, and the emit helpers that code needs (checker.go,
+// `markLinkedReferences` to `markTypeNodeAsReferenced`).
+namespace ts
+
+pub fn Checker.mark_linked_references(mut c: Checker, location: Node, hint: u32, prop_symbol: Symbol, parent_type: Type) {
+    if !c.can_collect_symbol_alias_accessibility_data {
+        return
+    }
+    if c.a.node_flags(location) & NodeFlagsAmbient != 0 && !c.a.is_property_signature_declaration(location) && !c.a.is_property_declaration(location) {
+        // References within types and declaration files are never going to contribute to retaining a JS import,
+        // except for properties (which can be decorated).
+        return
+    }
+    if hint == ReferenceHintIdentifier {
+        c.mark_identifier_alias_referenced(location)
+        return
+    }
+    if hint == ReferenceHintProperty {
+        c.mark_property_alias_referenced(location, prop_symbol, parent_type)
+        return
+    }
+    if hint == ReferenceHintExportAssignment {
+        c.mark_export_assignment_alias_referenced(location)
+        return
+    }
+    if hint == ReferenceHintJsx {
+        c.mark_jsx_alias_referenced(location)
+        return
+    }
+    if hint == ReferenceHintExportImportEquals {
+        c.mark_import_equals_alias_referenced(location)
+        return
+    }
+    if hint == ReferenceHintExportSpecifier {
+        c.mark_export_specifier_alias_referenced(location)
+        return
+    }
+    if hint == ReferenceHintDecorator {
+        c.mark_decorator_alias_referenced(location)
+        return
+    }
+    assert hint == ReferenceHintUnspecified
+    if c.a.node_flags(location) & NodeFlagsInWithStatement != 0 {
+        // We cannot answer semantic questions within a with block, do not proceed any further
+        return
+    }
+    if c.a.is_jsx_tag_name(location) && c.is_jsx_intrinsic_tag_name(location) {
+        return
+    }
+    if c.a.is_identifier(location) {
+        // A shorthand property with an object-assignment-initializer (e.g. `{ s = 5 }`) is only valid inside a
+        // destructuring assignment target. When it appears in an ordinary object literal expression, the checker
+        // checks the initializer and never resolves the property name, so resolving it here would report a spurious
+        // "No value exists in scope for the shorthand property" diagnostic. Skip such names to match checking.
+        let parent = c.a.parent(location)
+        if c.a.is_shorthand_property_assignment(parent) && c.a.name(parent) == location && c.a.object_assignment_initializer(parent).some() && !c.a.is_assignment_target(c.a.parent(parent)) {
+            return
+        }
+        // The nearest ancestor of each kind that rules a location out.
+        let decorator: Node = NIL
+        let for_node: Node = NIL
+        let computed_name: Node = NIL
+        let heritage_clause: Node = NIL
+        let ancestor = location
+        while ancestor.some() {
+            match c.a.kind(ancestor) {
+                // identifiers in meta properties shouldn't be resolved, but are expressions, so must be filtered
+                .MetaProperty => return,
+                .Decorator => { if decorator.nil() { decorator = ancestor } }
+                .ForInStatement | .ForOfStatement => { if for_node.nil() { for_node = ancestor } }
+                .ComputedPropertyName => { if computed_name.nil() { computed_name = ancestor } }
+                .HeritageClause => { if heritage_clause.nil() { heritage_clause = ancestor } }
+                _ => {}
+            }
+            ancestor = c.a.parent(ancestor)
+        }
+        if decorator.some() {
+            // Decorators on nodes that cannot be decorated (e.g. class expressions, static blocks,
+            // `this` parameters) are never resolved during normal checking, so resolving them here would
+            // report spurious diagnostics. Only bail out for such invalid-position decorators; valid
+            // decorator expressions must still be resolved and marked for emit.
+            let decorated = c.a.parent(decorator)
+            if decorated.some() && !node_can_be_decorated(c.a, c.legacy_decorators, decorated, c.a.parent(decorated), c.a.parent(c.a.parent(decorated))) {
+                return
+            }
+        }
+        // The right-hand side of a 'for-in'/'for-of' statement whose initializer is an empty variable
+        // declaration list (a grammar error, e.g. `for (var of X)`) is never checked, because the RHS
+        // is only checked while inferring the type of a variable declaration and there is none here.
+        // Resolving identifiers in the RHS here would report spurious diagnostics.
+        if for_node.some() {
+            if c.a.is_variable_declaration_list(c.a.initializer(for_node)) && c.a.len(c.a.declarations(c.a.initializer(for_node))) == 0 && c.a.expression(for_node).some() && (location == c.a.expression(for_node) || c.a.is_node_descendant_of(location, c.a.expression(for_node))) {
+                return
+            }
+        }
+        if computed_name.some() {
+            if c.is_invalid_computed_property_name(computed_name) {
+                return
+            }
+        }
+        if heritage_clause.some() {
+            // extends heritage clauses on interfaces are not expressions and are unchecked if they are
+            if c.a.is_interface_declaration(c.a.parent(heritage_clause)) {
+                return
+            }
+            // On a class, only the first `extends` type is resolved as a value (the base class); any
+            // additional `extends` types are grammar errors (e.g. `class C extends A extends B` or
+            // `class C extends A, B`) and are never resolved during checking.
+            if c.a.is_class_like(c.a.parent(heritage_clause)) && c.a.token(heritage_clause) is .ExtendsKeyword {
+                let first_extends = c.a.get_class_extends_heritage_element(c.a.parent(heritage_clause))
+                if first_extends.some() && location != first_extends && !c.a.is_node_descendant_of(location, first_extends) {
+                    return
+                }
+            }
+        }
+        // Identifiers in expression contexts are emitted, so we need to follow their referenced aliases and mark them as used
+        // Some non-expression identifiers are also treated as expression identifiers for this purpose, eg, `a` in `b = {a}` or `q` in `import r = q`
+        // This is the exception, rather than the rule - most non-expression identifiers are declaration names.
+        if (c.a.is_expression_node(location) || c.a.is_shorthand_property_assignment(c.a.parent(location))) && c.should_mark_identifier_alias_referenced(location) {
+            if c.a.is_property_access_or_qualified_name(c.a.parent(location)) {
+                let left: Node = NIL
+                if c.a.is_property_access_expression(c.a.parent(location)) {
+                    left = c.a.expression(c.a.parent(location))
+                } else {
+                    left = c.a.left(c.a.parent(location))
+                }
+                if left != location {
+                    return
+                }
+            }
+            c.mark_identifier_alias_referenced(location)
+            return
+        }
+    }
+    if c.a.is_property_access_or_qualified_name(location) {
+        let top_prop = location
+        while c.a.is_property_access_or_qualified_name(top_prop) {
+            // Names in an import type's qualifier (`ns.y` in `typeof import("./b").ns.y`) are exports of the imported module, not references to this file's imports
+            if c.a.is_part_of_type_node(top_prop) || c.is_import_type_qualifier_part(top_prop).some() {
+                return
+            }
+            top_prop = c.a.parent(top_prop)
+        }
+        c.mark_property_alias_referenced(location, NIL_SYMBOL, NIL_TYPE)
+        return
+    }
+    if c.a.is_export_assignment(location) {
+        c.mark_export_assignment_alias_referenced(location)
+        return
+    }
+    if c.a.is_jsx_opening_like_element(location) || c.a.is_jsx_opening_fragment(location) {
+        c.mark_jsx_alias_referenced(location)
+        return
+    }
+    if c.a.is_import_equals_declaration(location) {
+        if c.is_internal_module_import_equals_declaration(location) || c.check_external_import_or_export_declaration(location) {
+            c.mark_import_equals_alias_referenced(location)
+            return
+        }
+        return
+    }
+    if c.a.is_export_specifier(location) {
+        c.mark_export_specifier_alias_referenced(location)
+        return
+    }
+    if !c.options.emit_decorator_metadata.is_true() {
+        return
+    }
+    if !c.a.can_have_decorators(location) || !c.a.has_decorators(location) || c.a.modifiers(location).nil() || !node_can_be_decorated(c.a, c.legacy_decorators, location, c.a.parent(location), c.a.parent(c.a.parent(location))) {
+        return
+    }
+    c.mark_decorator_alias_referenced(location)
+    return
+}
+
+pub fn Checker.is_export_or_export_expression(c: Checker, location: Node) -> bool {
+    c.a.find_ancestor(location, { n =>
+        let parent = c.a.parent(n)
+        if parent.some() {
+            if c.a.is_export_assignment(parent) {
+                return c.a.expression(parent) == n && c.a.is_entity_name_expression(n)
+            }
+            if c.a.is_export_specifier(parent) {
+                return c.a.name(parent) == n || c.a.property_name(parent) == n
+            }
+        }
+        false
+    }).some()
+}
+
+pub fn Checker.should_mark_identifier_alias_referenced(c: Checker, node: Node) -> bool {
+    let parent = c.a.parent(node)
+    if parent.some() {
+        // A property access expression LHS? checkPropertyAccessExpression will handle that.
+        if c.a.is_property_access_expression(parent) && c.a.expression(parent) == node {
+            return false
+        }
+        // Next two check for an identifier inside a type only export.
+        if c.a.is_export_specifier(parent) && c.a.is_type_only(parent) {
+            return false
+        }
+        if c.a.parent(parent).some() {
+            let great_grandparent = c.a.parent(c.a.parent(parent))
+            if great_grandparent.some() && c.a.is_export_declaration(great_grandparent) && c.a.is_type_only(great_grandparent) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn Checker.is_internal_module_import_equals_declaration(c: Checker, node: Node) -> bool {
+    c.a.kind(node) is .ImportEqualsDeclaration && !(c.a.kind(c.a.module_reference(node)) is .ExternalModuleReference)
+}
+
+pub fn Checker.mark_identifier_alias_referenced(mut c: Checker, location: Node) {
+    if c.a.is_this_in_type_query(location) {
+        return
+    }
+    let symbol = c.get_resolved_symbol(location)
+    if symbol.some() && symbol != c.arguments_symbol && symbol != c.unknown_symbol {
+        c.mark_alias_referenced(symbol, location)
+    }
+}
+
+pub fn Checker.mark_property_alias_referenced(mut c: Checker, location: Node, prop_symbol: Symbol, parent_type: Type) {
+    if c.is_part_of_import_equals_module_reference(location) {
+        return
+    }
+    let left: Node = NIL
+    if c.a.is_property_access_expression(location) {
+        left = c.a.expression(location)
+    } else {
+        left = c.a.left(location)
+    }
+    if c.a.is_this_identifier(left) || !c.a.is_identifier(left) {
+        return
+    }
+    let parent_symbol = c.get_resolved_symbol(left)
+    if parent_symbol.nil() || parent_symbol == c.unknown_symbol {
+        return
+    }
+    // In `Foo.Bar.Baz`, 'Foo' is not referenced if 'Bar' is a const enum or a module containing only const enums.
+    // `Foo` is also not referenced in `enum FooCopy { Bar = Foo.Bar }`, because the enum member value gets inlined
+    // here even if `Foo` is not a const enum.
+    //
+    // The exceptions are:
+    //   1. if 'isolatedModules' is enabled, because the const enum value will not be inlined, and
+    //   2. if 'preserveConstEnums' is enabled and the expression is itself an export, e.g. `export = Foo.Bar.Baz`.
+    //
+    // The property lookup is deferred as much as possible, in as many situations as possible, to avoid alias marking
+    // pulling on types/symbols it doesn't strictly need to.
+    if c.options.get_isolated_modules() || c.options.should_preserve_const_enums() && c.is_export_or_export_expression(location) {
+        c.mark_alias_referenced(parent_symbol, location)
+        return
+    }
+    // Hereafter, this relies on type checking - but every check prior to this only used symbol information
+    let left_type = parent_type
+    if left_type.nil() {
+        left_type = c.check_expression_cached(left)
+    }
+    if c.is_type_any(left_type) || left_type == c.silent_never_type {
+        c.mark_alias_referenced(parent_symbol, location)
+        return
+    }
+    let prop = prop_symbol
+    if prop.nil() && parent_type.nil() {
+        let right: Node = NIL
+        if c.a.is_property_access_expression(location) {
+            right = c.a.name(location)
+        } else {
+            right = c.a.right(location)
+        }
+        let lexically_scoped_symbol: Symbol = NIL_SYMBOL
+        if c.a.is_private_identifier(right) {
+            lexically_scoped_symbol = c.lookup_symbol_for_private_identifier_declaration(c.a.text(right), right)
+        }
+        let assignment_kind = c.get_assignment_target_kind(location)
+        let apparent_type: Type = NIL_TYPE
+        if assignment_kind != AssignmentKindNone || c.is_method_access_for_call(location) {
+            apparent_type = c.get_apparent_type(c.get_widened_type(left_type))
+        } else {
+            apparent_type = c.get_apparent_type(left_type)
+        }
+        if c.a.is_private_identifier(right) {
+            if lexically_scoped_symbol.some() {
+                prop = c.get_private_identifier_property_of_type(apparent_type, lexically_scoped_symbol)
+            }
+        } else {
+            prop = c.get_property_of_type(apparent_type, c.a.text(right))
+        }
+    }
+    if !(prop.some() && (c.is_const_enum_or_const_enum_only_module(prop) || c.a.sym_flags(prop) & SymbolFlagsEnumMember != 0 && c.a.kind(c.a.parent(location)) is .EnumMember)) {
+        c.mark_alias_referenced(parent_symbol, location)
+    }
+}
+
+pub fn Checker.is_part_of_import_equals_module_reference(c: Checker, location: Node) -> bool {
+    let import_equals = c.a.find_ancestor_kind(location, .ImportEqualsDeclaration)
+    if import_equals.nil() {
+        return false
+    }
+    let node = location
+    while node.some() && node != import_equals {
+        if node == c.a.module_reference(import_equals) {
+            return true
+        }
+        node = c.a.parent(node)
+    }
+    false
+}
+
+pub fn Checker.mark_export_assignment_alias_referenced(mut c: Checker, location: Node) {
+    let id = c.a.expression(location)
+    if c.a.is_identifier(id) {
+        let sym = c.get_export_symbol_of_value_symbol_if_exported(c.resolve_entity_name(id, SymbolFlagsAll, true, true, location))
+        if sym.some() {
+            c.mark_alias_referenced(sym, id)
+        }
+    }
+}
+
+pub fn Checker.mark_jsx_alias_referenced(mut c: Checker, node: Node) {
+    if c.get_jsx_namespace_container_for_implicit_import(node).some() {
+        return
+    }
+    // The reactNamespace/jsxFactory's root symbol should be marked as 'used' so we don't incorrectly elide its import.
+    // And if there is no reactNamespace/jsxFactory's symbol in scope when targeting React emit, we should issue an error.
+    let jsx_factory_ref_err: Msg = (if c.options.jsx == .React { .This_JSX_tag_requires_0_to_be_in_scope_but_it_could_not_be_found } else { .None })
+    let jsx_factory_namespace = c.get_jsx_namespace(node)
+    let jsx_factory_location = node
+    if c.a.is_jsx_opening_like_element(node) {
+        jsx_factory_location = c.a.tag_name(node)
+    }
+    let should_factory_ref_err = c.options.jsx != .Preserve && c.options.jsx != .ReactNative
+    // #38720/60122, allow null as jsxFragmentFactory
+    let jsx_factory_sym: Symbol = NIL_SYMBOL
+    if !(c.a.is_jsx_opening_fragment(node) && c.a.str(jsx_factory_namespace) == "null") {
+        let flags = SymbolFlagsValue
+        if !should_factory_ref_err {
+            flags &= ~SymbolFlagsEnum
+        }
+        jsx_factory_sym = c.resolve_name(jsx_factory_location, jsx_factory_namespace, flags, jsx_factory_ref_err, true, false)
+    }
+    if jsx_factory_sym.some() {
+        // Mark local symbol as referenced here because it might not have been marked
+        // if jsx emit was not jsxFactory as there wont be error being emitted
+        c.symbol_referenced(jsx_factory_sym, SymbolFlagsAll)
+        // If react/jsxFactory symbol is alias, mark it as referenced
+        if c.can_collect_symbol_alias_accessibility_data && c.a.sym_flags(jsx_factory_sym) & SymbolFlagsAlias != 0 && c.get_type_only_alias_declaration(jsx_factory_sym).nil() {
+            c.mark_alias_symbol_as_referenced(jsx_factory_sym)
+        }
+    }
+    // if JsxFragment, additionally mark jsx pragma as referenced, since `getJsxNamespace` above would have resolved to only the fragment factory if they are distinct
+    if c.a.is_jsx_opening_fragment(node) {
+        let file = c.a.get_source_file_of_node(node)
+        let entity = c.get_jsx_factory_entity(file)
+        if entity.some() {
+            let local_jsx_namespace = c.a.text(c.a.get_first_identifier(entity))
+            let flags = SymbolFlagsValue
+            if !should_factory_ref_err {
+                flags &= ~SymbolFlagsEnum
+            }
+            let _ = c.resolve_name(jsx_factory_location, local_jsx_namespace, flags, jsx_factory_ref_err, true, false)
+        }
+    }
+}
+
+pub fn Checker.mark_import_equals_alias_referenced(mut c: Checker, location: Node) {
+    if c.a.has_syntactic_modifier(location, ModifierFlagsExport) {
+        c.mark_export_as_referenced(location)
+    }
+}
+
+pub fn Checker.mark_export_specifier_alias_referenced(mut c: Checker, location: Node) {
+    if c.a.module_specifier(c.a.parent(c.a.parent(location))).nil() && !c.a.is_type_only(location) && !c.a.is_type_only(c.a.parent(c.a.parent(location))) {
+        let exported_name = c.a.property_name_or_name(location)
+        if c.a.kind(exported_name) is .StringLiteral {
+            return
+        }
+        let symbol = c.resolve_name(exported_name, c.a.text(exported_name), SymbolFlagsValue | SymbolFlagsType | SymbolFlagsNamespace | SymbolFlagsAlias, .None, true, false)
+        if symbol.some() && (symbol == c.undefined_symbol || symbol == c.global_this_symbol || c.a.len(c.a.sym_declarations(symbol)) != 0 && c.a.is_global_source_file(c.a.get_declaration_container(c.a.at(c.a.sym_declarations(symbol), 0)))) {
+        } else {
+            let target = symbol
+            if target.some() && c.a.sym_flags(target) & SymbolFlagsAlias != 0 {
+                target = c.resolve_alias(target)
+            }
+            if target.nil() || c.get_symbol_flags(target) & SymbolFlagsValue != 0 {
+                c.mark_export_as_referenced(location)
+                c.mark_identifier_alias_referenced(exported_name)
+            }
+        }
+    }
+}
+
+pub fn Checker.check_external_emit_helpers(mut c: Checker, location: Node, helpers: u32) {
+    if !c.options.import_helpers.is_true() {
+        return
+    }
+    let source_file = c.a.get_source_file_of_node(location)
+    if !c.a.is_effective_external_module(source_file, c.options) || c.a.node_flags(location) & NodeFlagsAmbient != 0 {
+        return
+    }
+    let helpers_module = c.resolve_helpers_module(source_file, location)
+    if helpers_module == c.unknown_symbol {
+        return
+    }
+    let links = c.source_file_links.at(source_file.i)
+    if c.source_file_links.rows[links].requested_external_emit_helpers & helpers != helpers {
+        let unchecked_helpers = helpers & ~c.source_file_links.rows[links].requested_external_emit_helpers
+        let helper = ExternalEmitHelpersFirstEmitHelper
+        while helper <= ExternalEmitHelpersLastEmitHelper {
+            if unchecked_helpers & helper == 0 {
+                helper <<= 1
+                continue
+            }
+            for name in c.get_helper_names(helper) {
+                let symbol = c.resolve_symbol(c.get_symbol(c.get_exports_of_module(helpers_module), c.a.intern(name), SymbolFlagsValue))
+                if symbol.nil() {
+                    let _ = c.error(location, .This_syntax_requires_an_imported_helper_named_1_which_does_not_exist_in_0_Consider_upgrading_your_version_of_0, [EXTERNAL_HELPERS_MODULE_NAME_TEXT.clone(), name.clone()])
+                // The reference also checks `__rewriteRelativeImportExtension` when content mappers rewrite extensions; there are no mappers here.
+                } else if helper & ExternalEmitHelpersClassPrivateFieldGet != 0 {
+                    if !c.has_signature_with_arity_greater_than(symbol, 3) {
+                        let _ = c.error(location, .This_syntax_requires_an_imported_helper_named_1_with_2_parameters_which_is_not_compatible_with_the_2807, [EXTERNAL_HELPERS_MODULE_NAME_TEXT.clone(), name.clone(), "4"])
+                    }
+                } else if helper & ExternalEmitHelpersClassPrivateFieldSet != 0 {
+                    if !c.has_signature_with_arity_greater_than(symbol, 4) {
+                        let _ = c.error(location, .This_syntax_requires_an_imported_helper_named_1_with_2_parameters_which_is_not_compatible_with_the_2807, [EXTERNAL_HELPERS_MODULE_NAME_TEXT.clone(), name.clone(), "5"])
+                    }
+                }
+            }
+            helper <<= 1
+        }
+    }
+    c.source_file_links.rows[links].requested_external_emit_helpers |= helpers
+}
+
+pub fn Checker.has_signature_with_arity_greater_than(mut c: Checker, symbol: Symbol, arity: i32) -> bool {
+    let list = c.get_signatures_of_symbol(symbol)
+    for i in 0..c.len(list) {
+        let signature = c.at(list, i)
+        if c.get_parameter_count(signature) > arity {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Checker.get_helper_names(c: Checker, helper: u32) -> Vec<str> {
+    if helper == ExternalEmitHelpersRest { return ["__rest"] }
+    if helper == ExternalEmitHelpersDecorate { return if c.legacy_decorators { ["__decorate"] } else { ["__esDecorate", "__runInitializers"] } }
+    if helper == ExternalEmitHelpersMetadata { return ["__metadata"] }
+    if helper == ExternalEmitHelpersParam { return ["__param"] }
+    if helper == ExternalEmitHelpersAwaiter { return ["__awaiter"] }
+    if helper == ExternalEmitHelpersAwait { return ["__await"] }
+    if helper == ExternalEmitHelpersAsyncGenerator { return ["__asyncGenerator"] }
+    if helper == ExternalEmitHelpersAsyncDelegator { return ["__asyncDelegator"] }
+    if helper == ExternalEmitHelpersAsyncValues { return ["__asyncValues"] }
+    if helper == ExternalEmitHelpersExportStar { return ["__exportStar"] }
+    if helper == ExternalEmitHelpersImportStar { return ["__importStar"] }
+    if helper == ExternalEmitHelpersImportDefault { return ["__importDefault"] }
+    if helper == ExternalEmitHelpersMakeTemplateObject { return ["__makeTemplateObject"] }
+    if helper == ExternalEmitHelpersClassPrivateFieldGet { return ["__classPrivateFieldGet"] }
+    if helper == ExternalEmitHelpersClassPrivateFieldSet { return ["__classPrivateFieldSet"] }
+    if helper == ExternalEmitHelpersClassPrivateFieldIn { return ["__classPrivateFieldIn"] }
+    if helper == ExternalEmitHelpersSetFunctionName { return ["__setFunctionName"] }
+    if helper == ExternalEmitHelpersPropKey { return ["__propKey"] }
+    if helper == ExternalEmitHelpersAddDisposableResourceAndDisposeResources { return ["__addDisposableResource", "__disposeResources"] }
+    if helper == ExternalEmitHelpersRewriteRelativeImportExtension { return ["__rewriteRelativeImportExtension"] }
+    unreachable("Unrecognized helper")
+}
+
+pub fn Checker.resolve_helpers_module(mut c: Checker, file: Node, error_node: Node) -> Symbol {
+    let links = c.source_file_links.at(file.i)
+    if c.source_file_links.rows[links].external_helpers_module.nil() {
+        let location = c.p.get_import_helpers_import_specifier(c.p.file_of(file))
+        let helpers_module = c.resolve_external_module(location, c.a.intern(EXTERNAL_HELPERS_MODULE_NAME_TEXT), .This_syntax_requires_an_imported_helper_but_module_0_cannot_be_found, error_node, false, NIL_TYPE)
+        if helpers_module.nil() {
+            helpers_module = c.unknown_symbol
+        }
+        c.source_file_links.rows[links].external_helpers_module = helpers_module
+    }
+    c.source_file_links.rows[links].external_helpers_module
+}
+
+pub fn Checker.mark_decorator_alias_referenced(mut c: Checker, node: Node) {
+    if c.options.emit_decorator_metadata != .True {
+        return
+    }
+    let first_decorator: Node = NIL
+    let modifiers = c.a.modifiers(node)
+    for i in 0..c.a.len(modifiers) {
+        if c.a.is_decorator(c.a.at(modifiers, i)) {
+            first_decorator = c.a.at(modifiers, i)
+            break
+        }
+    }
+    if first_decorator.nil() {
+        return
+    }
+    c.check_external_emit_helpers(first_decorator, ExternalEmitHelpersMetadata)
+    // we only need to perform these checks if we are emitting serialized type metadata for the target of a decorator.
+    match c.a.kind(node) {
+        .ClassDeclaration => {
+            let ctor = c.a.get_first_constructor_with_body(node)
+            if ctor.some() {
+                let list = c.a.parameters(ctor)
+                for i in 0..c.a.len(list) {
+                    let p = c.a.at(list, i)
+                    let type_node = c.get_parameter_type_node_for_decorator_check(p)
+                    c.mark_decorator_medata_data_type_node_as_referenced(type_node)
+                }
+            }
+        }
+        .GetAccessor | .SetAccessor => {
+            let other_kind = Kind.SetAccessor
+            if c.a.kind(node) is .SetAccessor {
+                other_kind = Kind.GetAccessor
+            }
+            let accessor_symbol = c.get_symbol_of_declaration(node)
+            let other_accessor = c.a.get_declaration_of_kind(accessor_symbol, other_kind)
+            let annotation = c.get_annotated_accessor_type_node(node)
+            if annotation.nil() && other_accessor.some() {
+                annotation = c.get_annotated_accessor_type_node(other_accessor)
+            }
+            c.mark_decorator_medata_data_type_node_as_referenced(annotation)
+        }
+        .MethodDeclaration => {
+            let list2 = c.a.parameters(node)
+            for j in 0..c.a.len(list2) {
+                let p = c.a.at(list2, j)
+                let type_node = c.get_parameter_type_node_for_decorator_check(p)
+                c.mark_decorator_medata_data_type_node_as_referenced(type_node)
+            }
+            c.mark_decorator_medata_data_type_node_as_referenced(c.a.ty(node))
+        }
+        .PropertyDeclaration => c.mark_decorator_medata_data_type_node_as_referenced(c.a.ty(node)),
+        .Parameter => {
+            let type_node = c.get_parameter_type_node_for_decorator_check(node)
+            c.mark_decorator_medata_data_type_node_as_referenced(type_node)
+            let containing_signature = c.a.parent(node)
+            let list3 = c.a.parameters(containing_signature)
+            for k in 0..c.a.len(list3) {
+                let p = c.a.at(list3, k)
+                let type_node = c.get_parameter_type_node_for_decorator_check(p)
+                c.mark_decorator_medata_data_type_node_as_referenced(type_node)
+            }
+            c.mark_decorator_medata_data_type_node_as_referenced(c.a.ty(containing_signature))
+        }
+        _ => {}
+    }
+}
+
+pub fn Checker.get_parameter_type_node_for_decorator_check(c: Checker, node: Node) -> Node {
+    let ty = c.a.ty(node)
+    if c.a.dot_dot_dot_token(node).some() {
+        return c.a.get_rest_parameter_element_type(ty)
+    }
+    ty
+}
+
+pub fn Checker.mark_decorator_medata_data_type_node_as_referenced(mut c: Checker, node: Node) {
+    let entity_name = c.get_entity_name_for_decorator_metadata(node)
+    if entity_name.some() && c.a.is_entity_name(entity_name) {
+        c.mark_entity_name_or_entity_expression_as_reference(entity_name, true)
+    }
+}
+
+pub fn Checker.get_entity_name_for_decorator_metadata(c: Checker, node: Node) -> Node {
+    if node.nil() {
+        return node
+    }
+    match c.a.kind(node) {
+        .IntersectionType => {
+            return c.common_entity_name_for_decorator_metadata(c.a.nodes(c.a.types(node)))
+        }
+        .UnionType => {
+            return c.common_entity_name_for_decorator_metadata(c.a.nodes(c.a.types(node)))
+        }
+        .ConditionalType => {
+            return c.common_entity_name_for_decorator_metadata([c.a.true_type(node), c.a.false_type(node)])
+        }
+        .ParenthesizedType => {
+            return c.get_entity_name_for_decorator_metadata(c.a.ty(node))
+        }
+        .NamedTupleMember => {
+            return c.get_entity_name_for_decorator_metadata(c.a.ty(node))
+        }
+        .TypeReference => {
+            return c.a.type_name(node)
+        }
+        _ => {}
+    }
+    NIL
+}
+
+pub fn Checker.common_entity_name_for_decorator_metadata(c: Checker, type_nodes: [Node]) -> Node {
+    let common_entity_name: Node = NIL
+    for ty in type_nodes {
+        if c.a.kind(ty) is .NeverKeyword {
+            continue
+        }
+        if !c.strict_null_checks && (c.a.kind(ty) is .LiteralType && c.a.kind(c.a.literal(ty)) is .NullKeyword || c.a.kind(ty) is .UndefinedKeyword) {
+            continue
+        }
+        let individual_entity_name = c.get_entity_name_for_decorator_metadata(ty)
+        if individual_entity_name.nil() {
+            // Individual is something like string number
+            // So it would be serialized to either that type or object
+            // Safe to return here
+            return NIL
+        }
+        if common_entity_name.nil() {
+            common_entity_name = individual_entity_name
+        } else {
+            // Note this is in sync with the transformation that happens for type node.
+            // Keep this in sync with serializeUnionOrIntersectionType
+            // Verify if they refer to same entity and is identifier
+            // return undefined if they dont match because we would emit object
+            if !c.a.is_identifier(common_entity_name) || !c.a.is_identifier(individual_entity_name) || c.a.text(common_entity_name) != c.a.text(individual_entity_name) {
+                return NIL
+            }
+        }
+    }
+    common_entity_name
+}
+
+pub fn Checker.mark_alias_referenced(mut c: Checker, symbol: Symbol, location: Node) {
+    if !c.can_collect_symbol_alias_accessibility_data {
+        return
+    }
+    if c.a.is_non_local_alias(symbol, SymbolFlagsValue) && !c.is_in_type_query(location) {
+        let target = c.resolve_alias(symbol)
+        if c.get_symbol_flags_ex(symbol, true, false) & (SymbolFlagsValue | SymbolFlagsExportValue) != 0 {
+            // An alias resolving to a const enum cannot be elided if (1) 'isolatedModules' is enabled
+            // (because the const enum value will not be inlined), or if (2) the alias is an export
+            // of a const enum declaration that will be preserved.
+            if c.options.get_isolated_modules() || c.options.should_preserve_const_enums() && c.is_export_or_export_expression(location) || !{ let x = c.get_export_symbol_of_value_symbol_if_exported(target); c.is_const_enum_or_const_enum_only_module(x) } {
+                c.mark_alias_symbol_as_referenced(symbol)
+            }
+        }
+    }
+}
+
+// When an alias symbol is referenced, we need to mark the entity it references as referenced and in turn repeat that until
+// we reach a non-alias or an exported entity (which is always considered referenced). We do this by checking the target of
+// the alias as an expression (which recursively takes us back here if the target references another alias).
+pub fn Checker.mark_alias_symbol_as_referenced(mut c: Checker, symbol: Symbol) {
+    let links = c.alias_symbol_links.at(symbol.i)
+    if !c.alias_symbol_links.rows[links].referenced {
+        c.alias_symbol_links.rows[links].referenced = true
+        let node = c.get_declaration_of_alias_symbol(symbol)
+        assert node.some()
+        // We defer checking of the reference of an `import =` until the import itself is referenced,
+        // This way a chain of imports can be elided if ultimately the final input is only used in a type
+        // position.
+        if c.a.is_import_equals_declaration(node) && !(c.a.kind(c.a.module_reference(node)) is .ExternalModuleReference) {
+            if c.get_symbol_flags(c.resolve_symbol(symbol)) & SymbolFlagsValue != 0 {
+                // import foo = <symbol>
+                let left = c.a.get_first_identifier(c.a.module_reference(node))
+                c.mark_identifier_alias_referenced(left)
+            }
+        }
+    }
+}
+
+pub fn Checker.mark_export_as_referenced(mut c: Checker, node: Node) {
+    let symbol = c.get_symbol_of_declaration(node)
+    let target = c.resolve_alias(symbol)
+    if target.some() {
+        let mark_alias = target == c.unknown_symbol || c.get_symbol_flags_ex(symbol, true, false) & SymbolFlagsValue != 0 && !c.is_const_enum_or_const_enum_only_module(target)
+        if mark_alias {
+            c.mark_alias_symbol_as_referenced(symbol)
+        }
+    }
+}
+
+pub fn Checker.mark_entity_name_or_entity_expression_as_reference(mut c: Checker, type_name: Node, for_decorator_metadata: bool) {
+    if type_name.nil() {
+        return
+    }
+    let root_name = c.a.get_first_identifier(type_name)
+    let meaning = (if c.a.kind(type_name) is .Identifier { SymbolFlagsType } else { SymbolFlagsNamespace }) | SymbolFlagsAlias
+    let root_symbol = c.resolve_name(root_name, c.a.text(root_name), meaning, .None, true, false)
+    if root_symbol.some() && c.a.sym_flags(root_symbol) & SymbolFlagsAlias != 0 {
+        if c.can_collect_symbol_alias_accessibility_data && c.symbol_is_value(root_symbol) && !{ let x = c.resolve_alias(root_symbol); c.is_const_enum_or_const_enum_only_module(x) } && c.get_type_only_alias_declaration(root_symbol).nil() {
+            c.mark_alias_symbol_as_referenced(root_symbol)
+        } else if for_decorator_metadata && c.options.get_isolated_modules() && c.options.get_emit_module_kind() >= .ES2015 && !c.symbol_is_value(root_symbol) && !c.has_type_only_declaration(root_symbol) {
+            let diag = c.error(type_name, .A_type_referenced_in_a_decorated_signature_must_be_imported_with_import_type_or_a_namespace_import_1272, [])
+            let alias_declaration: Node = NIL
+            let list = c.a.sym_declarations(root_symbol)
+            for i in 0..c.a.len(list) {
+                let decl = c.a.at(list, i)
+                if c.a.is_alias_symbol_declaration(decl) {
+                    alias_declaration = decl
+                    break
+                }
+            }
+            if alias_declaration.some() {
+                let related = c.create_diagnostic_for_node(alias_declaration, .X_0_was_imported_here, [c.str(c.a.text(root_name))])
+                c.diag_set_related_info(diag, [related])
+            }
+        }
+    }
+}
+
+fn Checker.has_type_only_declaration(c: Checker, symbol: Symbol) -> bool {
+    let declarations = c.a.sym_declarations(symbol)
+    for i in 0..c.a.len(declarations) {
+        if c.a.is_type_only_import_or_export_declaration(c.a.at(declarations, i)) { return true }
+    }
+    false
+}
+
+pub fn Checker.get_entity_name_from_type_node(c: Checker, node: Node) -> Node {
+    match c.a.kind(node) {
+        .TypeReference => {
+            return c.a.type_name(node)
+        }
+        .ExpressionWithTypeArguments => {
+            if c.a.is_entity_name_expression(c.a.expression(node)) {
+                return c.a.expression(node)
+            }
+            return NIL
+        }
+        // These aren't valid TypeNodes, but we treat them as such because of `isPartOfTypeNode`, which returns `true` for things that aren't `TypeNode`s.
+        .Identifier | .QualifiedName => {
+            return node
+        }
+        _ => {}
+    }
+    NIL
+}
+
+// If a TypeNode can be resolved to a value symbol imported from an external module, it is
+// marked as referenced to prevent import elision.
+pub fn Checker.mark_type_node_as_referenced(mut c: Checker, node: Node) {
+    if node.some() {
+        c.mark_entity_name_or_entity_expression_as_reference(c.get_entity_name_from_type_node(node), false)
+    }
+}
