@@ -40,17 +40,25 @@ error and needs a message to go on.
 
 ## Who owns what
 
-A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-23T11:30Z; the others are done:
+A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-23T12:20Z; the others are done:
 
-- Lead: the speed of comparing types against tsrs, in `src/check`.
+- Lead: the speed of checking against tsrs, in `src/check`.
 - 01: `-b` building several projects at once, then memory with several checkers.
 - 07: what loading keeps in memory, and loading speed.
-- 18: running TypeScript's own editor tests (`fourslash`, `lsp`, `api`, `astnav`, `project`).
-- 20: edits that change imports. 26: referenced projects through their sources, stopping requests, `locale`.
-- 29: `missingPackageJsons`, then completions that import a name. 22: `switch` and snippet completions.
+- 18: TypeScript's own editor tests. `tests/conformance/editor/failing.txt` lists those that don't pass, by group.
+- 20: edits that change imports.
+- 21: removing code that nothing calls, now in `src/check`.
 - 25: content mappers in the language server, and their other gaps.
-- 21: removing code that nothing calls.
 - 32: a model of what an edit makes stale, and a review of `--watch` and content mappers.
+- The groups of failing editor tests:
+  - 08: formatting, and all of `src/ls/format*.blood`.
+  - 15: source definition.
+  - 22: class member, object literal method and JSX attribute snippets, lone surrogates.
+  - 24: call hierarchy, workspace symbols, linked editing, code lens, multi-document highlights, `_vs_*`.
+  - 26: declaration maps, project references, file renames; also stopping requests, `locale`, and `src/lsp/server.blood`.
+  - 27: the change tracker, code actions other than import fixes, organize imports.
+  - 28: names in JSDoc, colored text for Visual Studio.
+  - 29: auto-imports, import fixes, ignored preferences; also `missingPackageJsons`.
 
 macOS and Windows wait: testing on a Mac needs a machine that costs money.
 
@@ -128,12 +136,12 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 
 ## Missing
 
-- The editor: completions that import a name or insert a snippet for a member; colored hover text and icons for
-  Visual Studio; the user's `locale`; stopping a request that is under way; content mappers. A referenced project is seen through its
-  declaration files, and a new import loads the whole program again.
-- TypeScript's own tests for editors and tools: the `lsp`, `api`, `astnav` and `project` baselines, 14 files, aren't run. The editor tests
-  (`fourslash`) are: see `tests/conformance/editor/README.md`.
-  `tests/lsp/` compares answers with `tsc --lsp` on chosen files instead.
+- The editor: `tsb --lsp` refuses requests for formatting, code actions (import fixes, organize imports and other fixes), source
+  definition, call hierarchy, workspace symbols, linked editing, code lens and multi-document highlights. Completions don't import
+  a name or insert a snippet for a member or a JSX attribute. Colored text for Visual Studio, the user's `locale`, stopping a
+  request that is under way and content mappers are missing too, and a new import loads the whole program again.
+- TypeScript's `lsp`, `api`, `astnav` and `project` baselines, 14 files, aren't run. The editor tests (`fourslash`) are: see
+  `tests/conformance/editor/README.md`.
 - `--watch` works on Linux only. Nothing has run on macOS or Windows.
 - `-b` builds projects one after another, each with several checkers. `tsc` builds four projects at once.
 - `TS_WATCH_DEBUG` and `TS_CONTENT_MAPPER_DEBUG`.
