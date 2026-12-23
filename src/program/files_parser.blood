@@ -1,9 +1,9 @@
 // Which files a program has and in what order: internal/compiler/filesparser.go and `processAllProgramFiles` in
 // fileloader.go.
 //
-// The reference starts a goroutine per file and sorts out afterwards who asked for what. Here loading goes in rounds: every
-// file asked for so far is loaded in parallel, then one thread notes what those files ask for. The order of the program comes
-// from walking the finished graph from the root files, so it doesn't depend on the order of loading.
+// The reference starts a goroutine per file and sorts out afterwards who asked for what. Here workers load files from a queue
+// and add what those files ask for (`load_ahead`). Then one thread goes through the requests in rounds and notes who asked for
+// what, so the numbers it gives out don't depend on which file was loaded first.
 namespace ts
 
 const ALL_SUPPORTED_EXTENSIONS: [str; 11] = [".ts", ".tsx", ".d.ts", ".js", ".jsx", ".cts", ".d.cts", ".cjs", ".mts", ".d.mts", ".mjs"]
@@ -182,15 +182,20 @@ fn FilesParser.add_root_lib_task(mut w: FilesParser, l: FileLoader, name: str, m
 fn FilesParser.parse(mut w: FilesParser, l: FileLoader) needs { ts.vfs.Fs, ts.module.Cache, std.tasks.Tasks } {
     let round: Vec<(u32, u32)> = []
     for t in 0..w.root_tasks { round.push((t, 0)) }
+    let roots: Vec<LoadJob> = []
+    for t in 0..w.root_tasks { if !w.tasks[t].failed_lookup { roots.push(w.tasks[t].load_job(t)) } }
+    let files = l.load_ahead(roots)
     while !round.is_empty() {
         let jobs: Vec<LoadJob> = []
         let visits: Vec<Visited> = []
         for (t, depth) in round { w.visit(t, depth, mut jobs, mut visits) }
-        let done = std.tasks.par_map_dynamic(jobs, 1) { job => l.load(job, true) }
-        let k: u64 = 0
-        for loaded in move done {
-            w.finish(jobs[k].task, if loaded.too_deep { l.load(jobs[k], false) } else { move loaded })
-            k += 1
+        // What `load_ahead` leaves out: files that depend on how deep in packages they are, and what those ask for.
+        let rest: Vec<LoadJob> = []
+        for job in jobs { if !files.rows.contains(job.key()) { rest.push(job.clone()) } }
+        files.add(rest, std.tasks.par_map_dynamic(rest, 1) { job => l.load(job, true) })
+        for job in jobs {
+            let loaded = files.take(job)
+            w.finish(job.task, if loaded.too_deep { l.load(job, false) } else { move loaded })
         }
         let next: Vec<(u32, u32)> = []
         for v in visits {
@@ -204,6 +209,120 @@ fn FilesParser.parse(mut w: FilesParser, l: FileLoader) needs { ts.vfs.Fs, ts.mo
         }
         round = move next
     }
+}
+
+fn ParseTask.load_job(t: ParseTask, task: u32) -> LoadJob {
+    LoadJob {
+        task, file_name: t.file_name.clone(), path: t.path.clone(), is_lib_file: t.lib_file.is_some(),
+        is_for_automatic_type_directive: t.is_for_automatic_type_directive,
+    }
+}
+
+/// What a file is loaded as. Jobs with the same key give the same result.
+fn LoadJob.key(job: LoadJob) -> str {
+    "${if job.is_lib_file { "lib" } else if job.is_for_automatic_type_directive { "types" } else { "file" }} ${job.path}\n${job.file_name}"
+}
+
+/// Loaded files by the key of their job.
+struct LoadedFiles { rows: Map<str, u64> = Map.new(), files: Vec<Option<LoadedFile>> = [] }
+
+fn LoadedFiles.add(mut f: LoadedFiles, jobs: [LoadJob], move loaded: Vec<LoadedFile>) {
+    for job in jobs { f.rows.insert(job.key(), f.rows.len()) }
+    for one in move loaded { f.files.push(.Some(move one)) }
+}
+
+/// Each file is asked for once.
+fn LoadedFiles.take(mut f: LoadedFiles, job: LoadJob) -> LoadedFile {
+    let row = f.rows.lookup(job.key()) ?? unreachable("a job that was not loaded")
+    std.mem.take(mut f.files[row]) ?? unreachable("a file that was taken before")
+}
+
+/// The files that wait to be loaded. A permit of the semaphore beside it stands for each.
+struct LoadQueue {
+    asked: Set<str> = Set.new()
+    /// The library goes first: `lib.dom.d.ts` takes longer than any other file, so nothing should be waiting for it at the end.
+    libs: Vec<LoadJob> = []
+    next_lib: u64 = 0
+    files: Vec<LoadJob> = []
+    next_file: u64 = 0
+    /// How many wait or are being loaded.
+    unfinished: u64 = 0
+}
+
+/// Answers how many files are new: 1 or 0.
+fn LoadQueue.push(mut q: LoadQueue, move job: LoadJob) -> u64 {
+    if !q.asked.insert(job.key()) { return 0 }
+    q.unfinished += 1
+    if job.is_lib_file { q.libs.push(move job) } else { q.files.push(move job) }
+    1
+}
+
+fn LoadQueue.pop(mut q: LoadQueue) -> Option<LoadJob> {
+    if q.next_lib < q.libs.len() {
+        q.next_lib += 1
+        return .Some(q.libs[q.next_lib - 1].clone())
+    }
+    if q.next_file == q.files.len() { return .None }
+    q.next_file += 1
+    .Some(q.files[q.next_file - 1].clone())
+}
+
+/// Takes in what a file asks for once it's loaded, and answers how many of those are new.
+fn LoadQueue.finish(mut q: LoadQueue, job: LoadJob, loaded: LoadedFile) -> u64 {
+    let new: u64 = 0
+    if loaded.redirect is .Some((file_name, path)) {
+        new += q.push(LoadJob { task: 0, file_name: file_name.clone(), path: path.clone(), is_lib_file: job.is_lib_file })
+    }
+    for r in loaded.refs {
+        if r.elide_on_depth { continue }
+        new += q.push(LoadJob { task: 0, file_name: r.file_name.clone(), path: r.path.clone(), is_lib_file: r.lib_file.is_some() })
+    }
+    q.unfinished -= 1
+    new
+}
+
+/// Loads `roots` and every file they lead to, as many at once as there are threads.
+fn FileLoader.load_ahead(l: FileLoader, roots: Vec<LoadJob>) -> LoadedFiles
+    needs { ts.vfs.Fs, ts.module.Cache, std.tasks.Tasks }
+{
+    let out = LoadedFiles {}
+    if roots.is_empty() { return out }
+    let q = LoadQueue {}
+    let ready: u64 = 0
+    for job in roots { ready += q.push(job.clone()) }
+    let queue = std.sync.Mutex.new(move q)
+    let waiting = std.sync.Semaphore.new(ready)
+    let workers: Vec<u64> = []
+    for i in 0..std.tasks.Tasks.width() { workers.push(i) }
+    let done = std.tasks.par_map_dynamic(workers, 1) { _ => l.load_from_queue(queue, waiting, workers.len()) }
+    let _ = std.sync.Mutex.into_inner(move queue)
+    for one in move done {
+        let (jobs, files) = move one
+        out.add(jobs, move files)
+    }
+    out
+}
+
+/// What one worker does until all files are loaded. There is a permit for each file that waits, and in the end one for each worker.
+fn FileLoader.load_from_queue(
+    l: FileLoader, queue: view std.sync.Mutex<LoadQueue>, waiting: view std.sync.Semaphore, workers: u64,
+) -> (Vec<LoadJob>, Vec<LoadedFile>) needs { ts.vfs.Fs, ts.module.Cache } {
+    let jobs: Vec<LoadJob> = []
+    let files: Vec<LoadedFile> = []
+    loop {
+        waiting.acquire(1)
+        let next = queue.with { mut q => q.pop() }
+        let .Some(job) = move next else { break }
+        let loaded = l.load(job, true)
+        let (new, all_done) = queue.with { mut q =>
+            let new = q.finish(job, loaded)
+            (new, q.unfinished == 0)
+        }
+        waiting.release(if all_done { workers } else { new })
+        jobs.push(move job)
+        files.push(move loaded)
+    }
+    (jobs, files)
 }
 
 /// Takes in one request at a depth. The files of its path that nobody has loaded go into `jobs`.
@@ -241,11 +360,7 @@ fn FilesParser.visit(mut w: FilesParser, t: u32, depth: u32, mut jobs: Vec<LoadJ
         if w.tasks[other].loaded { continue }
         w.tasks[other].loaded = true
         if w.tasks[other].failed_lookup { continue }
-        jobs.push(LoadJob {
-            task: other, file_name: w.tasks[other].file_name.clone(), path: w.tasks[other].path.clone(),
-            is_lib_file: w.tasks[other].lib_file.is_some(),
-            is_for_automatic_type_directive: w.tasks[other].is_for_automatic_type_directive,
-        })
+        jobs.push(w.tasks[other].load_job(other))
     }
     visits.push(Visited { data: d, start_sub_tasks, lowered })
 }
