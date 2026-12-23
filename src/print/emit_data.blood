@@ -1,0 +1,387 @@
+namespace ts
+
+/// A source range as the emitter uses it: -1 marks a synthesized position, as in the reference.
+@derive(Copy, Eq)
+pub struct TextRange { pub pos: i32, pub end: i32 }
+
+pub const NO_RANGE: TextRange = TextRange { pos: -1, end: -1 }
+
+@inline
+pub fn TextRange.new(pos: i32, end: i32) -> TextRange { TextRange { pos, end } }
+
+/// A stored position as a signed one: `NO_POS` becomes -1.
+@inline
+@overflow(wrap)
+pub fn signed_pos(p: u32) -> i32 { if p == NO_POS { -1 } else { p.to_i32() } }
+
+@inline
+pub fn unsigned_pos(p: i32) -> u32 { if p < 0 { NO_POS } else { p.to_u32() } }
+
+/// What a transform tells the printer about a node, beside the tree (printer/emitcontext.go). It is separate from the
+/// store so that anything that owns an overlay, such as the checker when it displays a type, can keep one.
+///
+/// Notes about nodes of the overlay sit in a column by handle; notes about the program's own nodes are rare and sit in
+/// a map.
+pub struct EmitData {
+    /// The first handle of the overlay the notes are about.
+    priv lo: u32 = 0
+    priv links: Vec<EmitLink> = []
+    priv shared: Map<Node, u32>
+    /// Entry 0 of each is the empty record.
+    priv nodes: Vec<EmitNode>
+    priv extras: Vec<EmitExtra>
+    priv names: Vec<AutoGenerateInfo>
+    priv text_sources: Map<Node, Node>
+    priv displays: Map<Node, NodeList>
+    priv assigned_names: Map<Node, Node>
+    priv class_thises: Map<Node, Node>
+    priv next_auto_generate_id: u32 = 0
+}
+
+@derive(Copy)
+priv struct EmitLink { original: Node, emit: u32, name: u32 }
+
+const EmitNodeHasCommentRange: u32 = 1
+const EmitNodeHasSourceMapRange: u32 = 2
+
+@derive(Copy)
+pub struct EmitNode {
+    pub flags: u32 = 0
+    pub emit_flags: u32 = 0
+    pub comment_range: TextRange = NO_RANGE
+    pub source_map_range: TextRange = NO_RANGE
+    extra: u32 = 0
+}
+
+/// The parts of the reference's `emitNode` that few nodes have.
+pub struct EmitExtra {
+    pub token_source_map_ranges: Vec<(Kind, TextRange)> = []
+    pub helpers: Vec<EmitHelper> = []
+    pub external_helpers_module_name: Node = NIL
+    pub leading_comments: Vec<SynthesizedComment> = []
+    pub trailing_comments: Vec<SynthesizedComment> = []
+    /// The type a name had before it was erased; its position places comments.
+    pub type_node: Node = NIL
+}
+
+pub struct SynthesizedComment {
+    pub kind: Kind
+    pub text: str
+    pub has_leading_new_line: bool = false
+    pub has_trailing_new_line: bool = false
+}
+
+@derive(Copy)
+pub struct AutoGenerateInfo {
+    /// `GeneratedIdentifierFlags*`: how to make the text of the name.
+    pub flags: u32
+    /// Tells generated names apart, while clones of one name share it.
+    pub id: u32
+    pub prefix: Atom
+    pub suffix: Atom
+    /// For `GeneratedIdentifierFlagsNode`, the node to name.
+    pub node: Node
+}
+
+@derive(Copy)
+pub struct AutoGenerateOptions {
+    pub flags: u32 = 0
+    pub prefix: Atom = Atom { i: 0 }
+    pub suffix: Atom = Atom { i: 0 }
+}
+
+/// Notes about nodes of the overlay `a`.
+pub fn EmitData.new(a: Ast) -> EmitData {
+    EmitData {
+        lo: a.lo,
+        shared: Map.new(),
+        text_sources: Map.new(),
+        displays: Map.new(),
+        assigned_names: Map.new(),
+        class_thises: Map.new(),
+        nodes: [EmitNode {}],
+        extras: [EmitExtra {}],
+        names: [AutoGenerateInfo { flags: 0, id: 0, prefix: Atom { i: 0 }, suffix: Atom { i: 0 }, node: NIL }],
+    }
+}
+
+@inline
+priv fn EmitData.link(e: EmitData, n: Node) -> EmitLink {
+    if n.i >= e.lo && (n.i - e.lo).to_u64() < e.links.len() { return e.links[n.i - e.lo] }
+    EmitLink { original: NIL, emit: 0, name: 0 }
+}
+
+/// The place of an overlay node's link, which this makes if need be.
+priv fn EmitData.link_slot(mut e: EmitData, n: Node) -> u64 {
+    assert n.i >= e.lo
+    let at = (n.i - e.lo).to_u64()
+    while e.links.len() <= at { e.links.push(EmitLink { original: NIL, emit: 0, name: 0 }) }
+    at
+}
+
+@inline
+priv fn EmitData.emit_index(e: EmitData, n: Node) -> u32 {
+    if n.i >= e.lo { return e.link(n).emit }
+    if e.shared.len() == 0 { return 0 }
+    e.shared.get_cloned(n) ?? 0
+}
+
+/// The reference's `emitNodes.TryGet`; without a record it answers the empty one.
+@inline
+pub fn EmitData.emit_node(e: EmitData, n: Node) -> EmitNode { e.nodes[e.emit_index(n)] }
+
+/// The index of the node's record, which this makes if need be: the reference's `emitNodes.Get`.
+priv fn EmitData.ensure(mut e: EmitData, n: Node) -> u32 {
+    let at = e.emit_index(n)
+    if at != 0 { return at }
+    at = e.nodes.len().to_u32()
+    e.nodes.push(EmitNode {})
+    if n.i >= e.lo {
+        let slot = e.link_slot(n)
+        e.links[slot].emit = at
+    } else {
+        e.shared.insert(n, at)
+    }
+    at
+}
+
+priv fn EmitData.ensure_extra(mut e: EmitData, n: Node) -> u32 {
+    let at = e.ensure(n)
+    if e.nodes[at].extra == 0 {
+        let x = e.extras.len().to_u32()
+        e.extras.push(EmitExtra {})
+        e.nodes[at].extra = x
+    }
+    e.nodes[at].extra
+}
+
+@inline
+priv fn EmitData.extra(e: EmitData, n: Node) -> view EmitExtra { e.extras[e.emit_node(n).extra] }
+
+// ---- Original nodes
+
+/// Records that `node` replaces `original`, and copies the notes about the original.
+pub fn EmitData.set_original(mut e: EmitData, node: Node, original: Node) { e.set_original_ex(node, original, false) }
+
+pub fn EmitData.set_original_ex(mut e: EmitData, node: Node, original: Node, allow_overwrite: bool) {
+    assert original.some()
+    let slot = e.link_slot(node)
+    let existing = e.links[slot].original
+    if existing.nil() {
+        e.links[slot].original = original
+        let from = e.emit_index(original)
+        if from != 0 {
+            let to = e.ensure(node)
+            let r = e.nodes[from]
+            if r.extra != 0 {
+                let x = EmitExtra {
+                    token_source_map_ranges: e.extras[r.extra].token_source_map_ranges.clone(),
+                    helpers: e.extras[r.extra].helpers.clone(),
+                    external_helpers_module_name: e.extras[r.extra].external_helpers_module_name,
+                }
+                r.extra = e.extras.len().to_u32()
+                e.extras.push(move x)
+            }
+            e.nodes[to] = r
+        }
+        if e.displays.len() != 0 {
+            let shown = e.display_type_arguments(original)
+            if shown.some() { e.displays.insert(node, shown) }
+        }
+    } else if allow_overwrite {
+        e.links[slot].original = original
+    } else {
+        assert existing == original
+    }
+}
+
+pub fn EmitData.unset_original(mut e: EmitData, node: Node) {
+    let slot = e.link_slot(node)
+    e.links[slot].original = NIL
+}
+
+@inline
+pub fn EmitData.original(e: EmitData, n: Node) -> Node { e.link(n).original }
+
+/// The first node of the chain of originals: the node itself when it replaces nothing.
+@inline
+pub fn EmitData.most_original(e: EmitData, n: Node) -> Node {
+    let at = n
+    loop {
+        let o = e.original(at)
+        if o.nil() { return at }
+        at = o
+    }
+}
+
+/// The parsed node this one comes from, or nil.
+pub fn EmitData.parse_node(e: EmitData, n: Node) -> Node {
+    let o = e.most_original(n)
+    if o.i < e.lo { o } else { NIL }
+}
+
+// ---- Flags and ranges
+
+@inline
+pub fn EmitData.emit_flags(e: EmitData, n: Node) -> u32 { e.emit_node(n).emit_flags }
+
+pub fn EmitData.set_emit_flags(mut e: EmitData, n: Node, flags: u32) {
+    let at = e.ensure(n)
+    e.nodes[at].emit_flags = flags
+}
+
+pub fn EmitData.add_emit_flags(mut e: EmitData, n: Node, flags: u32) {
+    let at = e.ensure(n)
+    e.nodes[at].emit_flags |= flags
+}
+
+pub fn EmitData.set_comment_range(mut e: EmitData, n: Node, r: TextRange) {
+    let at = e.ensure(n)
+    e.nodes[at].comment_range = r
+    e.nodes[at].flags |= EmitNodeHasCommentRange
+}
+
+pub fn EmitData.set_source_map_range(mut e: EmitData, n: Node, r: TextRange) {
+    let at = e.ensure(n)
+    e.nodes[at].source_map_range = r
+    e.nodes[at].flags |= EmitNodeHasSourceMapRange
+}
+
+/// The range set for a token of the node, if any.
+pub fn EmitData.token_source_map_range(e: EmitData, n: Node, kind: Kind) -> Option<TextRange> {
+    for r in e.extra(n).token_source_map_ranges {
+        if r.0 == kind { return .Some(r.1) }
+    }
+    .None
+}
+
+pub fn EmitData.set_token_source_map_range(mut e: EmitData, n: Node, kind: Kind, range: TextRange) {
+    let x = e.ensure_extra(n)
+    for r in mut e.extras[x].token_source_map_ranges {
+        if r.0 == kind {
+            r.1 = range
+            return
+        }
+    }
+    e.extras[x].token_source_map_ranges.push((kind, range))
+}
+
+// ---- Names
+
+@inline
+pub fn EmitData.has_auto_generate_info(e: EmitData, n: Node) -> bool { e.link(n).name != 0 }
+
+/// How to generate this name; its `id` is 0 when the name is an ordinary one.
+@inline
+pub fn EmitData.get_auto_generate_info(e: EmitData, n: Node) -> AutoGenerateInfo { e.names[e.link(n).name] }
+
+pub fn EmitData.set_auto_generate_info(mut e: EmitData, n: Node, info: AutoGenerateInfo) {
+    let slot = e.link_slot(n)
+    e.links[slot].name = e.names.len().to_u32()
+    e.names.push(info)
+}
+
+pub fn EmitData.new_auto_generate_id(mut e: EmitData) -> u32 {
+    e.next_auto_generate_id += 1
+    e.next_auto_generate_id
+}
+
+pub fn EmitData.assigned_name(e: EmitData, n: Node) -> Node { e.assigned_names.get_cloned(n) ?? NIL }
+pub fn EmitData.set_assigned_name(mut e: EmitData, n: Node, name: Node) { e.assigned_names.insert(n, name) }
+pub fn EmitData.class_this(e: EmitData, n: Node) -> Node { e.class_thises.get_cloned(n) ?? NIL }
+pub fn EmitData.set_class_this(mut e: EmitData, n: Node, class_this: Node) { e.class_thises.insert(n, class_this) }
+
+/// The node whose source text a string literal shows.
+@inline
+pub fn EmitData.text_source(e: EmitData, n: Node) -> Node {
+    if e.text_sources.len() == 0 { NIL } else { e.text_sources.get_cloned(n) ?? NIL }
+}
+pub fn EmitData.set_text_source(mut e: EmitData, n: Node, source: Node) { e.text_sources.insert(n, source) }
+
+// ---- Type arguments shown where the grammar has no place for them
+
+/// Type arguments shown with a node: after an identifier of an entity name or property access, as in `C<string>.x`, or
+/// in place of a signature's type parameters, as in `<string>(value: string)`. They may include type parameter
+/// declarations, as in `C<out T extends string = "a">.prototype`.
+@inline
+pub fn EmitData.display_type_arguments(e: EmitData, n: Node) -> NodeList {
+    if e.displays.len() == 0 { NIL_LIST } else { e.displays.get_cloned(n) ?? NIL_LIST }
+}
+pub fn EmitData.set_display_type_arguments(mut e: EmitData, n: Node, type_arguments: NodeList) {
+    e.displays.insert(n, type_arguments)
+}
+pub fn EmitData.clear_display_type_arguments(mut e: EmitData) { e.displays.clear() }
+
+// ---- Helpers, comments and erased types
+
+pub fn EmitData.get_emit_helpers(e: EmitData, n: Node) -> [EmitHelper] { e.extra(n).helpers.view_of() }
+
+pub fn EmitData.add_emit_helper(mut e: EmitData, n: Node, helpers: [EmitHelper]) {
+    let x = e.ensure_extra(n)
+    for h in helpers {
+        if !e.extras[x].helpers.contains(h) { e.extras[x].helpers.push(h) }
+    }
+}
+
+/// Moves the helpers of `source` that `scoped` selects to `target`.
+pub fn EmitData.move_emit_helpers(mut e: EmitData, source: Node, target: Node, predicate: EmitHelper -> bool) {
+    let all = e.get_emit_helpers(source).to_vec()
+    if all.is_empty() { return }
+    let kept: Vec<EmitHelper> = []
+    let moved: Vec<EmitHelper> = []
+    for h in all {
+        if predicate(h) { moved.push(h) } else { kept.push(h) }
+    }
+    if moved.is_empty() { return }
+    e.add_emit_helper(target, moved)
+    let x = e.ensure_extra(source)
+    e.extras[x].helpers = move kept
+}
+
+pub fn EmitData.get_external_helpers_module_name(e: EmitData, n: Node) -> Node {
+    let p = e.parse_node(n)
+    if p.some() { e.extra(p).external_helpers_module_name } else { NIL }
+}
+
+pub fn EmitData.set_external_helpers_module_name(mut e: EmitData, n: Node, name: Node) {
+    let p = e.parse_node(n)
+    assert p.some()
+    let x = e.ensure_extra(p)
+    e.extras[x].external_helpers_module_name = name
+}
+
+pub fn EmitData.has_recorded_external_helpers(e: EmitData, n: Node) -> bool {
+    let p = e.parse_node(n)
+    p.some() && (e.extra(p).external_helpers_module_name.some() || e.emit_flags(p) & EFExternalHelpers != 0)
+}
+
+pub fn EmitData.get_synthetic_leading_comments(e: EmitData, n: Node) -> [SynthesizedComment] {
+    e.extra(n).leading_comments.view_of()
+}
+pub fn EmitData.get_synthetic_trailing_comments(e: EmitData, n: Node) -> [SynthesizedComment] {
+    e.extra(n).trailing_comments.view_of()
+}
+pub fn EmitData.set_synthetic_leading_comments(mut e: EmitData, n: Node, move comments: Vec<SynthesizedComment>) {
+    let x = e.ensure_extra(n)
+    e.extras[x].leading_comments = move comments
+}
+pub fn EmitData.set_synthetic_trailing_comments(mut e: EmitData, n: Node, move comments: Vec<SynthesizedComment>) {
+    let x = e.ensure_extra(n)
+    e.extras[x].trailing_comments = move comments
+}
+pub fn EmitData.add_synthetic_leading_comment(mut e: EmitData, n: Node, kind: Kind, move text: str, has_trailing_new_line: bool) {
+    let x = e.ensure_extra(n)
+    e.extras[x].leading_comments.push(SynthesizedComment { kind, text: move text, has_trailing_new_line })
+}
+pub fn EmitData.add_synthetic_trailing_comment(mut e: EmitData, n: Node, kind: Kind, move text: str, has_trailing_new_line: bool) {
+    let x = e.ensure_extra(n)
+    e.extras[x].trailing_comments.push(SynthesizedComment { kind, text: move text, has_trailing_new_line })
+}
+
+/// The type node a name had before it was erased, so the printer can place comments by it.
+@inline
+pub fn EmitData.get_type_node(e: EmitData, n: Node) -> Node { e.extra(n).type_node }
+pub fn EmitData.set_type_node(mut e: EmitData, n: Node, ty: Node) {
+    let x = e.ensure_extra(n)
+    e.extras[x].type_node = ty
+}
