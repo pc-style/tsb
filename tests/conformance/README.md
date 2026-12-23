@@ -1,12 +1,14 @@
 # Conformance tests
 
 `tsb-test` runs the reference's own compiler and conformance tests (13,213 files, 15,896 cases once option variations are
-expanded) and compares tsb's output with the reference's baselines. The runner is in `src/testrunner/`.
+expanded) and compares tsb's output with the reference's baselines. It also runs the 775 tests of whole command lines. The runner is in
+`src/testrunner/`.
 
 ```sh
 blood build tsb_test.main -o build/tsb-test --dev --opt 2   # --dev keeps the names that todo("...") prints
 build/tsb-test run --kind syntax                            # the parser alone, on every file
 build/tsb-test run --kind errors,types,symbols              # what the checker says; every kind takes 80 s on 4 cores
+build/tsb-test run --kind tsc,tsbuild --diff                # whole command lines, in 2 s
 build/tsb-test run conformance/jsx --diff                   # cases whose name contains the text; - expected, + actual
 build/tsb-test run --failed --diff                          # what did not pass in the last run
 build/tsb-test check                                        # exit 1 when a case in passing.txt stopped passing
@@ -24,6 +26,7 @@ processes: a trap, a stack overflow or a case over `--timeout` costs that case o
   `write-answers --kind syntax`. Options don't count here, and only `import` and `export` make a file a module.
 - `load.txt`: every error the binary reports before it checks types: config file, options, finding files, syntax and binding.
   Written by `write-answers --kind load`. Errors in JSON files have no position here.
+- `command_settings.txt`: what the baselines of command lines don't show, such as environment variables.
 - `oracle.mjs`: compiles cases with the 7.1.2 binary, for `--engine oracle`, `write-answers` and `reduce`.
 
 `reduce` keeps the codes that only one side reports. For a kind without codes, or with equal codes, it keeps the first missing
@@ -42,6 +45,18 @@ Some baselines depend on details of the reference's harness:
 - The harness makes a new node builder for every node whose type it shows. One that is reused repeats types that it cut short
   before.
 - The harness asks for the declaration errors after checking, also with `@checkOrder: isolated`, where nothing else touches that program.
+
+## Command lines
+
+The kinds `tsc`, `tsbuild`, `tscWatch` and `tsbuildWatch` are folders of baselines. The reference has these tests as Go code, so the runner
+reads the files, commands and edits back from the baseline, runs them on a file system in memory and writes the whole text again.
+`src/testrunner/command_case.blood` does that, and `scene.blood` is the machine: its files, its clock, and one short text for every lib
+file.
+
+- A case ends at its first wrong step, so a function that isn't ported doesn't hide a mistake before it.
+- After each edit the same command also runs where nothing was built before. If that comes out differently, the baseline must say so.
+- With `ts.cli.System.testing` the command marks the parts of its output that the baselines change or leave out, such as traces.
+- 22 baselines don't show all that the test does. `command_settings.txt` was written from the reference's tests.
 
 The corpus only has programs that somebody wrote. `tests/differential/mutate.py` compares tsb with tsc on test files with a few
 tokens changed at random.

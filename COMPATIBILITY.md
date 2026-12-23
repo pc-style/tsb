@@ -2,8 +2,9 @@
 # Compatibility with TypeScript 7.1.2
 
 `tsb` runs the reference's own compiler and conformance tests, 15896 cases once each test's option variations are
-expanded, and compares its output with the reference's baselines byte for byte. Two kinds of output have no baseline, so they are compared
-with what the TypeScript 7.1.2 binary reports: syntax errors, and all errors that come before type checking. **Share** is passing
+expanded, and 816 tests of whole command lines and of transpiling one file. It compares its output with the reference's baselines byte
+for byte. A test of command lines passes when every command gives the right output, exit status and files, one edit after another.
+Two kinds of output have no baseline, so they are compared with what the TypeScript 7.1.2 binary reports: syntax errors, and all errors that come before type checking. **Share** is passing
 cases divided by discovered ones.
 
 - Discovered: every case for the three kinds of errors, including the cases that aren't run. For the other kinds, the cases with a
@@ -26,6 +27,11 @@ cases divided by discovered ones.
 | Declarations | 1841 | 1831 | 1821 | 98.9% | 10 | 1 | 0 | 0 | 9 | 0 |
 | Source maps | 153 | 153 | 150 | 98.0% | 3 | 0 | 0 | 0 | 0 | 0 |
 | Module resolution traces | 157 | 157 | 156 | 99.3% | 1 | 0 | 0 | 0 | 0 | 0 |
+| Commands (`tsc`) | 367 | 321 | 164 | 44.6% | 157 | 46 | 0 | 0 | 0 | 0 |
+| Builds (`tsc -b`) | 301 | 280 | 53 | 17.6% | 227 | 21 | 0 | 0 | 0 | 0 |
+| Watching (`tsc -w`) | 42 | 3 | 3 | 7.1% | 0 | 39 | 0 | 0 | 0 | 0 |
+| Watching builds (`tsc -b -w`) | 65 | 0 | 0 | 0.0% | 0 | 65 | 0 | 0 | 0 | 0 |
+| Transpiling one file | 41 | 0 | 0 | 0.0% | 0 | 41 | 0 | 0 | 0 | 0 |
 
 ## Syntax errors by area
 
@@ -446,12 +452,104 @@ cases divided by discovered ones.
 | `conformance/references` | 15 | 15 | 15 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/typings` | 3 | 3 | 3 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 
+## Commands (`tsc`) by area
+
+| Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| `tsc/commandLine` | 56 | 56 | 55 | 98.2% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `tsc/compilerOptionChanges` | 105 | 105 | 0 | 0.0% | 105 | 0 | 0 | 0 | 0 | 0 |
+| `tsc/composite` | 7 | 7 | 4 | 57.1% | 3 | 0 | 0 | 0 | 0 | 0 |
+| `tsc/contentMapperEmit` | 1 | 1 | 0 | 0.0% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `tsc/contentMapperExplainFiles` | 1 | 1 | 0 | 0.0% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `tsc/contentMapperFailures` | 3 | 3 | 0 | 0.0% | 3 | 0 | 0 | 0 | 0 | 0 |
+| `tsc/contentMapperInclusion` | 2 | 2 | 0 | 0.0% | 2 | 0 | 0 | 0 | 0 | 0 |
+| `tsc/contentMapperOptionDiagnostics` | 2 | 2 | 0 | 0.0% | 2 | 0 | 0 | 0 | 0 | 0 |
+| `tsc/contentMapperProjectReferences` | 1 | 1 | 0 | 0.0% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `tsc/contentMapperSynthesized` | 1 | 1 | 0 | 0.0% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `tsc/declarationEmit` | 7 | 7 | 7 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tsc/extends` | 8 | 8 | 7 | 87.5% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `tsc/forceConsistentCasingInFileNames` | 5 | 5 | 5 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tsc/generateTrace` | 6 | 0 | 0 | 0.0% | 0 | 6 | 0 | 0 | 0 | 0 |
+| `tsc/ignoreConfig` | 16 | 16 | 16 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tsc/incremental` | 47 | 24 | 14 | 29.7% | 10 | 23 | 0 | 0 | 0 | 0 |
+| `tsc/libraryResolution` | 4 | 4 | 0 | 0.0% | 4 | 0 | 0 | 0 | 0 | 0 |
+| `tsc/listFilesOnly` | 2 | 2 | 2 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tsc/moduleResolution` | 3 | 2 | 1 | 33.3% | 1 | 1 | 0 | 0 | 0 | 0 |
+| `tsc/noCheck` | 6 | 6 | 3 | 50.0% | 3 | 0 | 0 | 0 | 0 | 0 |
+| `tsc/noEmit` | 20 | 10 | 5 | 25.0% | 5 | 10 | 0 | 0 | 0 | 0 |
+| `tsc/noEmitOnError` | 14 | 8 | 7 | 50.0% | 1 | 6 | 0 | 0 | 0 | 0 |
+| `tsc/projectReferences` | 24 | 24 | 12 | 50.0% | 12 | 0 | 0 | 0 | 0 | 0 |
+| `tsc/showConfig` | 25 | 25 | 25 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tsc/typeAcquisition` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+
+## Builds (`tsc -b`) by area
+
+| Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| `tsbuild/clean` | 2 | 2 | 2 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/commandLine` | 13 | 13 | 7 | 53.8% | 6 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/compilerOptionChanges` | 105 | 105 | 0 | 0.0% | 105 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/configFileErrors` | 4 | 4 | 3 | 75.0% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/contentMapperIdentity` | 1 | 1 | 0 | 0.0% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/contentMapperOptionDiagnostics` | 1 | 1 | 0 | 0.0% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/contentMapperProjectReferences` | 1 | 1 | 0 | 0.0% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/declarationEmit` | 6 | 6 | 2 | 33.3% | 4 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/declarationEmitForReferencedProjectTypesSubpath` | 1 | 1 | 0 | 0.0% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/demo` | 4 | 4 | 1 | 25.0% | 3 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/dependencyUpdate` | 7 | 7 | 0 | 0.0% | 7 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/emitDeclarationOnly` | 3 | 3 | 0 | 0.0% | 3 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/exactOptionalPropertyTypes` | 2 | 2 | 0 | 0.0% | 2 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/extends` | 4 | 4 | 1 | 25.0% | 3 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/fileDelete` | 2 | 2 | 1 | 50.0% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/incremental` | 1 | 1 | 0 | 0.0% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/inferredTypeFromMonorepoReference` | 1 | 1 | 0 | 0.0% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/inferredTypeFromTransitiveModule` | 3 | 3 | 0 | 0.0% | 3 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/javascriptProjectEmit` | 2 | 2 | 0 | 0.0% | 2 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/lateBoundSymbol` | 1 | 0 | 0 | 0.0% | 0 | 1 | 0 | 0 | 0 | 0 |
+| `tsbuild/libraryResolution` | 2 | 2 | 0 | 0.0% | 2 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/moduleResolution` | 7 | 7 | 1 | 14.2% | 6 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/moduleSpecifiers` | 2 | 2 | 0 | 0.0% | 2 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/noCheck` | 6 | 6 | 3 | 50.0% | 3 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/noEmit` | 22 | 11 | 5 | 22.7% | 6 | 11 | 0 | 0 | 0 | 0 |
+| `tsbuild/noEmitOnError` | 12 | 6 | 6 | 50.0% | 0 | 6 | 0 | 0 | 0 | 0 |
+| `tsbuild/outputPaths` | 5 | 5 | 3 | 60.0% | 2 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/programUpdates` | 3 | 2 | 0 | 0.0% | 2 | 1 | 0 | 0 | 0 | 0 |
+| `tsbuild/projectReferenceRedirect` | 1 | 1 | 0 | 0.0% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/projectReferenceWithRootDirInParent` | 6 | 4 | 0 | 0.0% | 4 | 2 | 0 | 0 | 0 | 0 |
+| `tsbuild/projectsBuilding` | 8 | 8 | 0 | 0.0% | 8 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/resolveJsonModule` | 21 | 21 | 10 | 47.6% | 11 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/roots` | 6 | 6 | 0 | 0.0% | 6 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/sample` | 30 | 30 | 7 | 23.3% | 23 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/solution` | 4 | 4 | 1 | 25.0% | 3 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/transitiveReferences` | 2 | 2 | 0 | 0.0% | 2 | 0 | 0 | 0 | 0 | 0 |
+
+## Watching (`tsc -w`) by area
+
+| Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| `tscWatch/commandLine` | 3 | 3 | 3 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tscWatch/commandLineWatch` | 35 | 0 | 0 | 0.0% | 0 | 35 | 0 | 0 | 0 | 0 |
+| `tscWatch/noEmit` | 4 | 0 | 0 | 0.0% | 0 | 4 | 0 | 0 | 0 | 0 |
+
+## Watching builds (`tsc -b -w`) by area
+
+No case has been attempted yet.
+
+## Transpiling one file by area
+
+No case has been attempted yet.
+
 ## What stops the cases without an answer
 
 | Cases | Reason | Example |
 |--:|---|---|
+| 65 | todo Orchestrator.Watch | `tsbuildWatch/configFileErrors/reports-syntax-errors-in-config-file.js` |
+| 61 | todo emitDeclarationFile | `tsbuild/lateBoundSymbol/interface-is-merged-and-contains-late-bound-member.js` |
 | 53 | content mappers, which the binary's API doesn't take | `compiler/contentMapperAliasDiagnostic.ts` |
+| 41 | todo transpileModule | `transpile/declarationAsyncAndGeneratorFunctions.d.ts` |
+| 39 | todo createWatcher | `tscWatch/commandLineWatch/watch-detects-at-types-package-installed-later.js` |
 | 18 | @checkOrder: editorfirst needs signature help, inlay hints and hover | `compiler/circularBaseTypesCheckOrder(checkorder=editorfirst).ts` |
+| 6 | todo StartTracing | `tsc/generateTrace/generateTrace-computes-display-text-only-for-anonymous-and-literal-types.js` |
 
 ## Known differences in parse trees
 

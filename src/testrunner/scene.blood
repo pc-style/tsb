@@ -1,0 +1,196 @@
+// The machine that a command-line test runs on, and what the baseline shows of its files after each command:
+// tsc/internal/execute/tsctests/sys.go and fs.go, and tsc/internal/testutil/fsbaselineutil/differ.go.
+namespace ts.testrunner
+
+/// A file system's content, kept beside `ts.vfs.Fs.Memory` because the baselines show more than a compiler can ask for. The layers
+/// `SceneFiles` and `SceneClock` share one.
+pub struct Scene {
+    /// Seconds. Every look at the clock takes one.
+    clock: i64 = 0
+    /// By path, as `realpath` spells it.
+    files: Map<str, SceneFile> = Map.new()
+    /// The lib files that nothing has read. They are left out of the baseline.
+    unread_libs: Set<str> = Set.new()
+    /// What the compiler wrote since the baseline last showed the files, by the path it used.
+    written: Set<str> = Set.new()
+    /// The files and the unread libs when the baseline last showed them.
+    shown: Map<str, SceneFile> = Map.new()
+    shown_unread_libs: Set<str> = Set.new()
+}
+
+pub struct SceneFile {
+    text: str
+    modified: i64
+    /// Where a link leads. Other files have "".
+    target: str = ""
+}
+
+/// The version that the baselines have in place of the real one, on disk too.
+const FAKE_VERSION: str = "FakeTSVersion"
+const BUILD_INFO: str = ".tsbuildinfo"
+const READABLE_BUILD_INFO: str = ".readable.baseline.txt"
+
+fn Scene.tick(mut s: Scene) -> i64 {
+    s.clock += 1
+    s.clock
+}
+
+/// Notes that a file has a new text, and returns when that happened.
+fn Scene.note_write(mut s: Scene, real_path: str, data: [u8]) -> i64 {
+    let modified = s.tick()
+    s.files.insert(real_path.clone(), SceneFile { text: without_symbol_ids(std.text.from_utf8_lossy(data)), modified })
+    modified
+}
+
+fn Scene.note_remove(mut s: Scene, path: str) {
+    let _ = s.unread_libs.remove(path)
+    let under = "$path/"
+    s.files.retain { p, _ => p != path && !p.starts_with(under) }
+}
+
+fn time_of(seconds: i64) -> std.time.Timestamp { std.time.Timestamp { ns: seconds * 1_000_000_000 } }
+
+/// Time passes only when something looks at the clock.
+pub layer SceneClock(scene: Shared<Mutex<Scene>>): std.sys.Clock {
+    fn now() -> u64 { Shared.with_mutex(scene, { mut s => s.tick() }).to_u64() * 1_000_000_000 }
+    fn wall() -> std.time.Timestamp { time_of(Shared.with_mutex(scene, { mut s => s.tick() })) }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+/// What the compiler sees of the files below, which are `scene`'s: `testFs`.
+pub layer SceneFiles(scene: Shared<Mutex<Scene>>): ts.vfs.Fs needs { ts.vfs.Fs } {
+    fn read_file(path: str) -> Option<str> {
+        Shared.with_mutex(scene) { mut s => let _ = s.unread_libs.remove(path) }
+        let text = ts.vfs.Fs.read_file(path) ?? return .None
+        .Some(if path.ends_with(BUILD_INFO) { with_version(text, FAKE_VERSION, ts.VERSION) } else { text })
+    }
+    fn write_file(path: str, data: [u8]) fails { ts.vfs.Error } {
+        if !path.ends_with(BUILD_INFO) { return store(scene, path, data, true)? }
+        let text = with_version(std.text.from_utf8_lossy(data), ts.VERSION, FAKE_VERSION)
+        let readable = readable_build_info(without_symbol_ids(text))
+        store(scene, "$path$READABLE_BUILD_INFO", readable, true)?
+        store(scene, path, text, true)?
+    }
+    fn append_file(path: str, data: [u8]) fails { ts.vfs.Error } {
+        let whole = std.bytes.Bytes.new()
+        whole.push_str(ts.vfs.Fs.read_file(path) ?? "")
+        whole.push_bytes(data)
+        store(scene, path, whole, true)?
+    }
+    fn remove(path: str) fails { ts.vfs.Error } {
+        ts.vfs.Fs.remove(path)?
+        Shared.with_mutex(scene) { mut s => s.note_remove(path) }
+    }
+    fn chtimes(path: str, modified: std.time.Timestamp) fails { ts.vfs.Error } {
+        ts.vfs.Fs.chtimes(path, modified)?
+        let real_path = ts.vfs.Fs.realpath(path)
+        Shared.with_mutex(scene) { mut s =>
+            if s.files.get_cloned(real_path) is .Some(f) {
+                f.modified = modified.ns / 1_000_000_000
+                s.files.insert(real_path, f)
+            }
+        }
+    }
+    ..
+}
+
+/// Writes to the file system in memory, and notes it in the scene. A test's own changes don't count as `by_compiler`.
+fn store(scene: Shared<Mutex<Scene>>, path: str, data: [u8], by_compiler: bool) needs { ts.vfs.Fs } fails { ts.vfs.Error } {
+    ts.vfs.Fs.write_file(path, data)?
+    let real_path = ts.vfs.Fs.realpath(path)
+    let modified = Shared.with_mutex(scene) { mut s =>
+        if by_compiler {
+            let _ = s.unread_libs.remove(path)
+            let _ = s.written.insert(path.clone())
+        }
+        s.note_write(real_path, data)
+    }
+    ts.vfs.Fs.chtimes(real_path, time_of(modified))?
+}
+
+/// `text`, a `.tsbuildinfo` file, with another version. The version is the first member, also in the files that a test wrote.
+fn with_version(text: str, from: str, to: str) -> str {
+    let at = text.find("\"$from\"") ?? return text.clone()
+    if !text[0..at].trim().ends_with("\"version\":") { return text.clone() }
+    "${text[0..at]}\"$to\"${text[at + from.len() + 2..text.len()]}"
+}
+
+/// Writes what changed since the last call, and remembers what there is now: `BaselineFSwithDiff`.
+pub fn Scene.push_changes(mut s: Scene, mut out: std.bytes.Bytes) {
+    let paths = s.files.keys()
+    for path in s.shown.keys_view() { if !s.files.contains(path) { paths.push(path.clone()) } }
+    paths.sort()
+    for path in paths {
+        let change = s.change_of(path)
+        if !change.is_empty() { out.push_str("//// [$path] $change\n") }
+    }
+    out.push_byte('\n')
+    s.shown = s.files.clone()
+    s.shown_unread_libs = s.unread_libs.clone()
+    s.written = Set.new()
+}
+
+/// What the baseline says after the path, or "" when there's nothing new.
+fn Scene.change_of(s: Scene, path: str) -> str {
+    let .Some(now) = s.files.get_view(path) else { return "*deleted*" }
+    let .Some(before) = s.shown.get_view(path) else {
+        if s.unread_libs.contains(path) { return "" }
+        return if now.target.is_empty() { "*new* \n${now.text}" } else { "-> ${now.target} *new*" }
+    }
+    if now.text != before.text { "*modified* \n${now.text}" }
+    else if s.written.contains(path) { "*rewrite with same content*" }
+    else if now.modified != before.modified { "*mTime changed*" }
+    else if s.shown_unread_libs.contains(path) && !s.unread_libs.contains(path) { "*Lib*\n${now.text}" }
+    else { "" }
+}
+
+/// Internal names of symbols hold the symbol's number, which can change between runs: `SanitizeInternalSymbolName`.
+fn without_symbol_ids(text: str) -> str {
+    let mark = "\u{fffd}@"
+    if !text.contains(mark) { return text.clone() }
+    let d: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        if std.bytes.starts_with(d[i..], mark) {
+            let name_end = i + mark.len()
+            while name_end < d.len() && d[name_end] != '@' { name_end += 1 }
+            let end = name_end + 1
+            while end < d.len() && d[end] >= '0' && d[end] <= '9' { end += 1 }
+            if name_end > i + mark.len() && end > name_end + 1 {
+                out.push_bytes(d[i..name_end])
+                out.push_str("@<symbolId>")
+                i = end
+                continue
+            }
+        }
+        out.push_byte(d[i])
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// The text of every lib file: the tests need little of the real ones.
+const LIB_TEXT: str = "/// <reference no-default-lib=\"true\"/>
+interface Boolean {}
+interface Function {}
+interface CallableFunction {}
+interface NewableFunction {}
+interface IArguments {}
+interface Number { toExponential: any; }
+interface Object {}
+interface RegExp {}
+interface String { charAt: any; }
+interface Array<T> { length: number; [n: number]: T; }
+interface ReadonlyArray<T> {}
+interface SymbolConstructor {
+    (desc?: string | number): symbol;
+    for(name: string): symbol;
+    readonly toStringTag: symbol;
+}
+declare var Symbol: SymbolConstructor;
+interface Symbol {
+    readonly [Symbol.toStringTag]: string;
+}
+declare const console: { log(msg: any): void; };"
