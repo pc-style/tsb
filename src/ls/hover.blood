@@ -1,0 +1,513 @@
+// What an editor shows for the thing under the pointer: internal/ls/hover.go.
+//
+// Left out: the colored text that only Visual Studio asks for (`VSSupportsVisualStudioExtensions`), which is displaypartswriter.go
+// and hovericon.go.
+namespace ts.ls
+
+pub struct Hover {
+    /// What the hover is about, in the file that was asked for.
+    pub pos: u32
+    pub end: u32
+    /// Markdown or plain text. Markdown lacks the targets of `links`.
+    pub contents: str
+    pub links: Vec<DocumentationLink>
+    /// Whether a higher verbosity level would show more.
+    pub can_increase_verbosity: bool
+}
+
+const DEFAULT_MAXIMUM_HOVER_LENGTH: u32 = 500
+
+const SYMBOL_FORMAT_FLAGS: u32 = ts.SymbolFormatFlagsWriteTypeParametersOrArguments | ts.SymbolFormatFlagsUseOnlyExternalAliasing
+    | ts.SymbolFormatFlagsAllowAnyNodeKind | ts.SymbolFormatFlagsUseAliasDefinedOutsideCurrentScope
+const TYPE_FORMAT_FLAGS: u32 = ts.TypeFormatFlagsUseAliasDefinedOutsideCurrentScope | ts.TypeFormatFlagsUseInstantiationExpressions
+
+/// `ProvideHover`. `max_length` is the user's `maximumHoverLength`, 0 for the default.
+pub fn get_hover(
+    p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, pos: u32, markdown: bool, verbosity_level: u32, max_length: u32,
+) -> Option<Hover> {
+    let program: view ts.Program = p.program
+    let source: view ts.SourceFile = program.files[file.i.to_u64()]
+    let touching = get_touching_property_name(mut c.a, source, pos)
+    if c.a.kind(touching) is .SourceFile { return .None }
+    // Between the names of a dotted name there may be a comment to show something for.
+    if c.a.is_property_access_or_qualified_name(touching) && is_in_comment(mut c.a, source, pos, touching) is .None { return .None }
+    let node = get_node_for_quick_info(c.a, touching)
+    let symbol = get_symbol_at_location_for_quick_info(mut c, node)
+    let verbosity = ts.VerbosityContext {
+        level: verbosity_level.to_i32(), max_truncation_length: if max_length == 0 { DEFAULT_MAXIMUM_HOVER_LENGTH } else { max_length },
+    }
+    let info = get_quick_info_at_location(mut c, source, symbol, node, verbosity)
+    if info.text.len() == 0 { return .None }
+    let contents = Documentation { text: if markdown { code_block("typescript", info.text) } else { info.text.clone() } }
+    contents.append(get_documentation_for_symbol(mut c, symbol, node, info.declaration, markdown, false))
+    let (start, end) = get_range_of_node(c.a, source, node)
+    .Some(Hover {
+        pos: start, end, contents: move contents.text, links: move contents.links,
+        can_increase_verbosity: info.verbosity.can_increase_verbosity && !info.verbosity.truncated,
+    })
+}
+
+/// The node to describe when the pointer is on `node`.
+fn get_node_for_quick_info(a: ts.Ast, node: ts.Node) -> ts.Node {
+    let parent = a.parent(node)
+    if parent.nil() { return node }
+    let kind = a.kind(parent)
+    let is_first = a.pos(node) == a.pos(parent)
+    if kind is .NewExpression && is_first { return a.expression(parent) }
+    if kind is .NamedTupleMember && is_first { return parent }
+    if a.is_import_meta(parent) && a.name(parent) == node { return parent }
+    if kind is .JsxNamespacedName { parent } else { node }
+}
+
+/// The symbol that `node` names. A property name in an object literal means the property that is expected there.
+fn get_symbol_at_location_for_quick_info(mut c: ts.Checker, node: ts.Node) -> ts.Symbol {
+    let element = get_containing_object_literal_element(c.a, node)
+    if element.some() {
+        let contextual_type = c.get_contextual_type(c.a.parent(element), ts.ContextFlagsNone)
+        if contextual_type.some() {
+            let properties = c.get_property_symbols_from_contextual_type(element, contextual_type, false)
+            if c.len(properties) == 1 { return c.at(properties, 0) }
+        }
+    }
+    let reparsed = c.get_reparsed_node_for_node(node)
+    c.get_symbol_at_location(reparsed, true)
+}
+
+fn should_get_type(a: ts.Ast, node: ts.Node) -> bool {
+    match a.kind(node) {
+        .Identifier => !(a.node_flags(node) & ts.NodeFlagsJSDoc != 0 && a.is_declaration_name(node)) && !a.is_label_name(node) && !a.is_tag_name(node)
+            && !a.is_const_type_reference(a.parent(node)),
+        .ThisKeyword | .ThisType | .SuperKeyword | .NamedTupleMember => true,
+        .MetaProperty => a.is_import_meta(node),
+        _ => false,
+    }
+}
+
+fn get_signatures_at_location(mut c: ts.Checker, symbol: ts.Symbol, kind: u32, node: ts.Node) -> ts.List<ts.Signature> {
+    let t = c.get_type_of_symbol(symbol)
+    t = c.remove_missing_or_undefined_type(t)
+    let signatures = c.get_signatures_of_type(t, kind)
+    if c.len(signatures) > 1 || c.len(signatures) == 1 && c.len(c.signature_type_parameters(c.at(signatures, 0))) != 0 {
+        let call = get_call_or_new_expression(c.a, node)
+        if call.some() {
+            let signature = c.get_resolved_signature(call, false, ts.CheckModeNormal)
+            return c.list([signature])
+        }
+    }
+    signatures
+}
+
+// ---- The description of a symbol
+
+/// The text being written, and what `getQuickInfoAndDeclarationAtLocation` keeps in variables.
+struct QuickInfo {
+    text: str = ""
+    /// The declaration whose documentation goes with the text.
+    declaration: ts.Node = ts.NIL
+    verbosity: ts.VerbosityContext
+    node: ts.Node
+    container: ts.Node
+    meaning: u32
+    alias_level: u32 = 0
+    visited_aliases: Vec<ts.Symbol> = []
+    was_expanded: bool = false
+}
+
+/// `getQuickInfoAndDeclarationAtLocation`. The text is empty when there is nothing to say.
+fn get_quick_info_at_location(mut c: ts.Checker, file: ts.SourceFile, symbol: ts.Symbol, node: ts.Node, verbosity: ts.VerbosityContext) -> QuickInfo {
+    let meaning = get_meaning_from_location(mut c, file, node)
+    let q = QuickInfo { verbosity, node, container: get_container_node(c.a, node), meaning }
+    let is_this = c.a.kind(node) is .ThisKeyword && c.a.is_in_expression_context(node) || c.a.is_this_in_type_query(node)
+    if is_this || symbol.nil() {
+        if is_this { q.text.push("this: ") }
+        if is_this || should_get_type(c.a, node) {
+            let t = c.get_type_at_location(node)
+            q.write_type(mut c, t, q.container, TYPE_FORMAT_FLAGS)
+        }
+        return q
+    }
+    q.write_symbol(mut c, symbol)
+    q
+}
+
+fn QuickInfo.write_type(mut q: QuickInfo, mut c: ts.Checker, t: ts.Type, enclosing: ts.Node, flags: u32) {
+    q.text.push(c.type_to_string_verbose(t, enclosing, flags | ts.TypeFormatFlagsMultilineObjectLiterals, mut q.verbosity))
+}
+fn QuickInfo.write_signature(mut q: QuickInfo, mut c: ts.Checker, signature: ts.Signature, flags: u32) {
+    q.text.push(c.signature_to_string_verbose(signature, q.container, flags | ts.TypeFormatFlagsMultilineObjectLiterals, mut q.verbosity))
+}
+fn QuickInfo.write_name(mut q: QuickInfo, mut c: ts.Checker, symbol: ts.Symbol) {
+    q.text.push(c.symbol_to_string_ex(symbol, q.container, ts.SymbolFlagsNone, SYMBOL_FORMAT_FLAGS))
+}
+
+/// Only the first declaration counts.
+fn QuickInfo.set_declaration(mut q: QuickInfo, declaration: ts.Node) { if q.declaration.nil() { q.declaration = declaration } }
+
+fn QuickInfo.new_line(mut q: QuickInfo) {
+    if q.text.len() != 0 { q.text.push("\n") }
+    if q.alias_level != 0 { q.text.push("(alias) ") }
+}
+
+fn QuickInfo.write_signatures(mut q: QuickInfo, mut c: ts.Checker, signatures: ts.List<ts.Signature>, prefix: str, symbol: ts.Symbol) {
+    let count = c.len(signatures)
+    for i in 0..count {
+        q.new_line()
+        if i == 3 && count >= 5 {
+            q.text.push("// +${count - 3} more overloads")
+            return
+        }
+        q.text.push(prefix)
+        q.write_name(mut c, symbol)
+        if c.a.sym_flags(symbol) & ts.SymbolFlagsOptional != 0 { q.text.push("?") }
+        q.write_signature(mut c, c.at(signatures, i), TYPE_FORMAT_FLAGS | ts.TypeFormatFlagsWriteCallStyleSignature | ts.TypeFormatFlagsWriteTypeArgumentsOfSignature)
+    }
+}
+
+fn QuickInfo.write_type_parameters(mut q: QuickInfo, mut c: ts.Checker, params: ts.List<ts.Type>) {
+    if c.len(params) == 0 { return }
+    q.text.push("<")
+    for i in 0..c.len(params) {
+        if i != 0 { q.text.push(", ") }
+        let t = c.at(params, i)
+        q.text.push(c.symbol_to_string_ex(c.type_symbol(t), ts.NIL, ts.SymbolFlagsNone, SYMBOL_FORMAT_FLAGS))
+        let constraint = c.get_constraint_of_type_parameter(t)
+        if constraint.some() {
+            q.text.push(" extends ")
+            q.write_type(mut c, constraint, ts.NIL, TYPE_FORMAT_FLAGS)
+        }
+        let default = c.get_default_from_type_parameter(t)
+        if default.some() {
+            q.text.push(" = ")
+            q.write_type(mut c, default, ts.NIL, TYPE_FORMAT_FLAGS)
+        }
+    }
+    q.text.push(">")
+}
+
+fn QuickInfo.can_expand_symbol(mut q: QuickInfo, mut c: ts.Checker, symbol: ts.Symbol) -> bool {
+    let flags = c.a.sym_flags(symbol)
+    if flags & (ts.SymbolFlagsClass | ts.SymbolFlagsInterface | ts.SymbolFlagsNamespace) == 0 { return false }
+    let t = if flags & (ts.SymbolFlagsClass | ts.SymbolFlagsInterface) != 0 { c.get_declared_type_of_symbol(symbol) } else { c.get_type_of_symbol_at_location(symbol, q.node) }
+    if t.nil() || c.is_lib_type(t) { return false }
+    if q.verbosity.level > 0 { return true }
+    q.verbosity.can_increase_verbosity = true
+    false
+}
+
+/// Writes the whole declaration instead of its name when the verbosity asks for it.
+fn QuickInfo.try_expand_symbol(mut q: QuickInfo, mut c: ts.Checker, symbol: ts.Symbol, meaning: u32) -> bool {
+    if q.was_expanded { return true }
+    if !q.can_expand_symbol(mut c, symbol) { return false }
+    let inner = q.verbosity_below()
+    let expanded = c.expand_symbol_for_hover(symbol, meaning, mut inner)
+    if expanded.len() == 0 { return false }
+    q.add_verbosity(inner)
+    q.text.push(expanded)
+    q.was_expanded = true
+    true
+}
+fn QuickInfo.verbosity_below(q: QuickInfo) -> ts.VerbosityContext {
+    ts.VerbosityContext { level: q.verbosity.level - 1, max_truncation_length: q.verbosity.max_truncation_length }
+}
+fn QuickInfo.add_verbosity(mut q: QuickInfo, inner: ts.VerbosityContext) {
+    if inner.can_increase_verbosity { q.verbosity.can_increase_verbosity = true }
+    if inner.truncated { q.verbosity.truncated = true }
+}
+
+const VALUE_FLAGS: u32 = ts.SymbolFlagsValue | ts.SymbolFlagsSignature
+
+fn QuickInfo.write_symbol(mut q: QuickInfo, mut c: ts.Checker, symbol: ts.Symbol) {
+    let all = c.a.sym_flags(symbol)
+    if all & ts.SymbolFlagsAlias != 0 {
+        let is_new = true
+        for s in q.visited_aliases { if s == symbol { is_new = false } }
+        if is_new {
+            q.visited_aliases.push(symbol)
+            let aliased = c.get_aliased_symbol(symbol)
+            if aliased != c.unknown_symbol {
+                q.alias_level += 1
+                q.write_symbol(mut c, aliased)
+                q.alias_level -= 1
+            }
+        }
+    }
+    let any_meaning = VALUE_FLAGS | ts.SymbolFlagsType | ts.SymbolFlagsNamespace
+    let wanted = if q.meaning == ts.SemanticMeaningValue {
+        VALUE_FLAGS
+    } else if q.meaning == ts.SemanticMeaningType {
+        ts.SymbolFlagsType
+    } else if q.meaning == ts.SemanticMeaningNamespace {
+        ts.SymbolFlagsNamespace
+    } else {
+        any_meaning
+    }
+    let flags = all & wanted
+    if flags == 0 {
+        if q.alias_level != 0 || q.text.len() != 0 { return }
+        flags = all & any_meaning
+        if flags == 0 { return }
+    }
+    let value_declaration = c.a.sym_value_declaration(symbol)
+    if flags & ts.SymbolFlagsProperty != 0 && value_declaration.some() && c.a.kind(value_declaration) is .MethodDeclaration { flags = ts.SymbolFlagsMethod }
+    if flags & (ts.SymbolFlagsVariable | ts.SymbolFlagsProperty | ts.SymbolFlagsAccessor) != 0 {
+        q.write_variable(mut c, symbol, flags)
+        q.set_declaration(first_or_value_declaration(c.a, symbol))
+    }
+    if flags & ts.SymbolFlagsEnumMember != 0 {
+        q.new_line()
+        q.text.push("(enum member) ")
+        let t = c.get_type_of_symbol(symbol)
+        q.write_type(mut c, t, q.container, TYPE_FORMAT_FLAGS)
+        if c.type_flags(t) & ts.TypeFlagsLiteral != 0 { q.text.push(" = ${c.value_to_string(c.literal_value(t))}") }
+        q.set_declaration(value_declaration)
+    }
+    if flags & (ts.SymbolFlagsFunction | ts.SymbolFlagsMethod) != 0 {
+        q.write_function(mut c, symbol, if flags & ts.SymbolFlagsMethod != 0 { "(method) " } else { "function " })
+        q.set_declaration(value_declaration)
+    }
+    if flags & (ts.SymbolFlagsClass | ts.SymbolFlagsInterface) != 0 {
+        q.write_class_or_interface(mut c, symbol, flags)
+        q.set_declaration(if flags & ts.SymbolFlagsClass != 0 { value_declaration } else { c.a.get_declaration_of_kind(symbol, .InterfaceDeclaration) })
+    }
+    if flags & ts.SymbolFlagsEnum != 0 {
+        q.new_line()
+        if !q.try_expand_symbol(mut c, symbol, flags) {
+            let declarations = c.a.sym_declarations(symbol)
+            for i in 0..c.a.len(declarations) {
+                let d = c.a.at(declarations, i)
+                if c.a.kind(d) is .EnumDeclaration && c.a.is_enum_const(d) {
+                    q.text.push("const ")
+                    break
+                }
+            }
+            q.text.push("enum ")
+            q.write_name(mut c, symbol)
+        }
+        q.set_declaration(c.a.get_declaration_of_kind(symbol, .EnumDeclaration))
+    }
+    if flags & ts.SymbolFlagsModule != 0 {
+        q.new_line()
+        if !q.try_expand_symbol(mut c, symbol, flags) {
+            let is_module = value_declaration.some() && (c.a.kind(value_declaration) is .SourceFile || c.a.is_ambient_module(value_declaration))
+            q.text.push(if is_module { "module " } else { "namespace " })
+            q.write_name(mut c, symbol)
+            q.write_module_attributes(mut c, symbol)
+        }
+        q.set_declaration(c.a.get_declaration_of_kind(symbol, .ModuleDeclaration))
+    }
+    if flags & ts.SymbolFlagsTypeParameter != 0 {
+        q.write_type_parameter(mut c, symbol)
+        q.set_declaration(c.a.get_declaration_of_kind(symbol, .TypeParameter))
+    }
+    if flags & ts.SymbolFlagsTypeAlias != 0 {
+        q.new_line()
+        q.text.push("type ")
+        q.write_name(mut c, symbol)
+        let params = c.get_type_alias_type_parameters(symbol)
+        q.write_type_parameters(mut c, params)
+        q.text.push(" = ")
+        let parent = c.a.parent(q.node)
+        let t = if parent.some() && c.a.is_const_type_reference(parent) { c.get_type_at_location(parent) } else { c.get_declared_type_of_symbol(symbol) }
+        q.write_type(mut c, t, q.container, TYPE_FORMAT_FLAGS | ts.TypeFormatFlagsInTypeAlias)
+        let declarations = c.a.sym_declarations(symbol)
+        for i in 0..c.a.len(declarations) { if c.a.is_type_or_js_type_alias_declaration(c.a.at(declarations, i)) { q.set_declaration(c.a.at(declarations, i)) } }
+    }
+    if flags & ts.SymbolFlagsSignature != 0 {
+        q.new_line()
+        let t = c.get_type_of_symbol(symbol)
+        q.write_type(mut c, t, q.container, TYPE_FORMAT_FLAGS)
+    }
+}
+
+fn QuickInfo.write_module_attributes(mut q: QuickInfo, mut c: ts.Checker, symbol: ts.Symbol) {
+    let declarations = c.a.sym_declarations(symbol)
+    for i in 0..c.a.len(declarations) {
+        let d = c.a.at(declarations, i)
+        if !(c.a.kind(d) is .ModuleDeclaration) || c.a.attributes(d).nil() { continue }
+        q.text.push(" with ${c.import_attributes_to_string(c.a.attributes(d))}")
+        return
+    }
+}
+
+/// The word before the name of a variable, a parameter or a property.
+fn word_for_variable(a: ts.Ast, symbol: ts.Symbol, flags: u32) -> str {
+    if flags & ts.SymbolFlagsProperty != 0 { return "(property) " }
+    if flags & ts.SymbolFlagsAccessor != 0 { return "(accessor) " }
+    let declaration = a.sym_value_declaration(symbol)
+    if declaration.nil() { return "" }
+    declaration = a.get_root_declaration(declaration)
+    if a.kind(declaration) is .Parameter { return "(parameter) " }
+    if a.is_var_let(declaration) { return "let " }
+    if a.is_var_const(declaration) { return "const " }
+    if a.is_var_using(declaration) { return "using " }
+    if a.is_var_await_using(declaration) { "await using " } else { "var " }
+}
+
+fn QuickInfo.write_variable(mut q: QuickInfo, mut c: ts.Checker, symbol: ts.Symbol, flags: u32) {
+    q.new_line()
+    let parent = c.a.sym_parent(symbol)
+    if c.a.sym_check_flags(symbol) & ts.CheckFlagsIndexSymbol != 0 {
+        q.text.push("(index) ")
+        if parent.some() { q.text.push(c.symbol_to_string_ex(parent, ts.NIL, ts.SymbolFlagsNone, SYMBOL_FORMAT_FLAGS)) }
+        q.text.push("[")
+        let siblings: Vec<ts.Symbol> = []
+        if parent.some() {
+            let members = c.get_members_of_symbol(parent)
+            siblings = c.table_symbols(members)
+        }
+        let sibling_list = c.list(siblings)
+        let infos = c.get_index_infos_of_index_symbol(symbol, sibling_list)
+        for i in 0..c.len(infos) {
+            if i != 0 { q.text.push(" | ") }
+            q.write_type(mut c, c.index_info_key_type(c.at(infos, i)), q.container, TYPE_FORMAT_FLAGS)
+        }
+        q.text.push("]: ")
+    } else {
+        q.text.push(word_for_variable(c.a, symbol, flags))
+        if c.a.sym_name(symbol) == ts.Atom.EXPORT_EQUALS && parent.some() && c.a.sym_flags(parent) & ts.SymbolFlagsModule != 0 {
+            q.text.push("exports")
+        } else {
+            q.write_name(mut c, symbol)
+        }
+        if c.a.sym_flags(symbol) & ts.SymbolFlagsOptional != 0 { q.text.push("?") }
+        q.text.push(": ")
+    }
+    let call = get_call_or_new_expression(c.a, q.node)
+    if call.some() {
+        let format = TYPE_FORMAT_FLAGS | ts.TypeFormatFlagsWriteTypeArgumentsOfSignature | ts.TypeFormatFlagsWriteArrowStyleSignature
+        if c.a.kind(call) is .CallExpression { format |= ts.TypeFormatFlagsWriteCallStyleSignature }
+        let signature = c.get_resolved_signature(call, false, ts.CheckModeNormal)
+        q.write_signature(mut c, signature, format)
+        return
+    }
+    let t = c.get_type_of_symbol_at_location(symbol, q.node)
+    let type_symbol = c.type_symbol(t)
+    let is_type_parameter = type_symbol.some() && c.a.sym_flags(type_symbol) & ts.SymbolFlagsTypeParameter != 0
+    let is_constrained = is_type_parameter && c.get_constraint_of_type_parameter(t).some()
+    if is_constrained && q.verbosity.level > 0 {
+        let inner = q.verbosity_below()
+        q.text.push(c.type_parameter_to_string(t, q.container, mut inner))
+        q.add_verbosity(inner)
+        return
+    }
+    q.write_type(mut c, t, q.container, TYPE_FORMAT_FLAGS)
+    if is_constrained { q.verbosity.can_increase_verbosity = true }
+}
+
+fn QuickInfo.write_function(mut q: QuickInfo, mut c: ts.Checker, symbol: ts.Symbol, prefix: str) {
+    let parent = c.a.parent(q.node)
+    let is_name_of_declaration = c.a.kind(q.node) is .Identifier && (c.a.is_function_like_declaration(parent) || c.a.kind(parent) is .MethodSignature)
+        && c.a.name(parent) == q.node && c.a.nodes(c.a.sym_declarations(symbol)).contains(parent)
+    if is_name_of_declaration {
+        q.set_declaration(parent)
+        let signature = c.get_signature_from_declaration(parent)
+        let signatures = c.list([signature])
+        q.write_signatures(mut c, signatures, prefix, symbol)
+        return
+    }
+    let signatures = get_signatures_at_location(mut c, symbol, ts.SignatureKindCall, q.node)
+    q.set_declaration_of_only(c, signatures)
+    q.write_signatures(mut c, signatures, prefix, symbol)
+}
+
+/// When there is one signature, its declaration has the documentation, unless it is made from JSDoc.
+fn QuickInfo.set_declaration_of_only(mut q: QuickInfo, c: ts.Checker, signatures: ts.List<ts.Signature>) {
+    if c.len(signatures) != 1 { return }
+    let d = c.signature_declaration(c.at(signatures, 0))
+    if d.some() && c.a.node_flags(d) & ts.NodeFlagsJSDoc == 0 { q.set_declaration(d) }
+}
+
+fn QuickInfo.write_class_or_interface(mut q: QuickInfo, mut c: ts.Checker, symbol: ts.Symbol, flags: u32) {
+    let parent = c.a.parent(q.node)
+    if c.a.kind(q.node) is .ThisKeyword || c.a.is_this_in_type_query(q.node) {
+        q.new_line()
+        q.text.push("this")
+        return
+    }
+    if c.a.kind(q.node) is .ConstructorKeyword && c.a.kind(parent) is .Constructor | .ConstructSignature {
+        q.set_declaration(parent)
+        let signature = c.get_signature_from_declaration(parent)
+        let signatures = c.list([signature])
+        q.write_signatures(mut c, signatures, "constructor ", symbol)
+        return
+    }
+    let is_class = flags & ts.SymbolFlagsClass != 0
+    if is_class && get_call_or_new_expression(c.a, q.node).some() {
+        let signatures = get_signatures_at_location(mut c, symbol, ts.SignatureKindConstruct, q.node)
+        if c.len(signatures) == 1 {
+            q.set_declaration_of_only(c, signatures)
+            q.write_signatures(mut c, signatures, "constructor ", symbol)
+            return
+        }
+    }
+    q.new_line()
+    let is_expression = is_class && c.a.get_declaration_of_kind(symbol, .ClassExpression).some()
+    if is_expression { q.text.push("(local class) ") }
+    if q.try_expand_symbol(mut c, symbol, flags) { return }
+    if !is_class {
+        q.text.push("interface ")
+    } else if !is_expression {
+        let declarations = c.a.sym_declarations(symbol)
+        for i in 0..c.a.len(declarations) {
+            let d = c.a.at(declarations, i)
+            if c.a.kind(d) is .ClassDeclaration && c.a.has_abstract_modifier(d) {
+                q.text.push("abstract ")
+                break
+            }
+        }
+        q.text.push("class ")
+    }
+    q.write_name(mut c, symbol)
+    let t = c.get_declared_type_of_symbol(symbol)
+    let params = c.interface_local_type_parameters(t)
+    q.write_type_parameters(mut c, params)
+}
+
+fn QuickInfo.write_type_parameter(mut q: QuickInfo, mut c: ts.Checker, symbol: ts.Symbol) {
+    q.new_line()
+    q.text.push("(type parameter) ")
+    let parent = c.a.parent(q.node)
+    if c.a.kind(q.node) is .Identifier && c.a.kind(parent) is .TypeReference {
+        let referenced = c.get_type_at_location(parent)
+        if c.is_distributed_type_parameter(referenced) { q.text.push("(distributed) ") }
+    }
+    let t = c.get_declared_type_of_symbol(symbol)
+    q.write_name(mut c, symbol)
+    let constraint = c.get_constraint_of_type_parameter(t)
+    if constraint.some() {
+        q.text.push(" extends ")
+        q.write_type(mut c, constraint, q.container, TYPE_FORMAT_FLAGS)
+    }
+    let owner = c.a.sym_parent(symbol)
+    if owner.some() {
+        q.text.push(" in ")
+        q.write_name(mut c, owner)
+        let owner_type = c.get_declared_type_of_symbol(owner)
+        if c.type_object_flags(owner_type) & ts.ObjectFlagsClassOrInterface != 0 {
+            let params = c.interface_local_type_parameters(owner_type)
+            q.write_type_parameters(mut c, params)
+        }
+        return
+    }
+    let own_declaration = c.a.get_declaration_of_kind(symbol, .TypeParameter)
+    let declaration = if own_declaration.some() { c.a.parent(own_declaration) } else { ts.NIL }
+    if declaration.nil() { return }
+    if c.a.is_function_like(declaration) {
+        q.text.push(" in ")
+        if c.a.kind(declaration) is .ConstructSignature {
+            q.text.push("new ")
+        } else if !(c.a.kind(declaration) is .CallSignature) && c.a.name(declaration).some() {
+            q.write_name(mut c, c.a.symbol(declaration))
+        }
+        let signature = c.get_signature_from_declaration(declaration)
+        if signature.some() { q.write_signature(mut c, signature, TYPE_FORMAT_FLAGS | ts.TypeFormatFlagsWriteTypeArgumentsOfSignature) }
+    } else if c.a.kind(declaration) is .TypeAliasDeclaration {
+        q.text.push(" in type ")
+        let alias = c.a.symbol(declaration)
+        q.write_name(mut c, alias)
+        if alias.some() {
+            let params = c.get_type_alias_type_parameters(alias)
+            q.write_type_parameters(mut c, params)
+        }
+    }
+}
