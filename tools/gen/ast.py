@@ -282,6 +282,9 @@ pub fn slot_class(k: Kind, slot: u32) -> u8 { SLOT_CLASS[SLOT_START[k.ix()].to_u
         if f == "text":
             o.write(f"/// `text` of a node known to be an identifier.\n@inline(always)\n"
                     f"pub fn Ast.identifier_text(a: Ast, n: Node) -> Atom {{ Atom {{ i: a.slot(n, {vals[kinds.index('Identifier')]}) }} }}\n\n")
+        if f == "flow_node":
+            o.write(f"/// `set_flow_node` for a node known to be an identifier.\n@inline(always)\n"
+                    f"pub fn Ast.set_identifier_flow_node(mut a: Ast, n: Node, v: FlowNode) {{ a.set_slot(n, {vals[kinds.index('Identifier')]}, v.i) }}\n\n")
         o.write(f"pub fn Ast.set_{f}(mut a: Ast, n: Node, v: {ty}) {{ a.set_slot(n, SLOT_{f}[a.kind(n).ix()], {enc.format('v')}) }}\n\n")
     for name, ks, params, needs_kind, mask in factories:
         if name in ("Token", "KeywordExpression", "KeywordTypeNode"):

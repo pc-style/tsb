@@ -235,6 +235,14 @@ priv fn Binder.report_duplicate(mut b: Binder, symbol: Symbol, node: Node, inclu
 
 /// The name a declaration's symbol gets. A computed name must be a literal.
 pub fn Binder.get_declaration_name(mut b: Binder, node: Node) -> Atom {
+    // Nearly every declaration has an identifier for a name.
+    let name = b.a.name(node)
+    let is_plain = b.a.is_identifier(name)
+        && !(b.a.kind(node) is .ModuleDeclaration | .ExportAssignment | .BinaryExpression | .CallExpression)
+    if is_plain { b.a.identifier_text(name) } else { b.get_unusual_declaration_name(node) }
+}
+
+priv fn Binder.get_unusual_declaration_name(mut b: Binder, node: Node) -> Atom {
     if b.a.is_export_assignment(node) {
         return if b.a.is_export_equals(node) { Atom.EXPORT_EQUALS } else { Atom.KW_DEFAULT }
     }
@@ -413,25 +421,54 @@ pub fn Binder.declare_symbol_and_add_to_symbol_table(
 // ---- The walk
 
 /// Declares what `node` declares, then binds its children.
-pub fn Binder.bind(mut b: Binder, node: Node) {
-    if node.nil() { return }
+pub fn Binder.bind(mut b: Binder, node: Node) { if node.some() { b.bind_child(node) } }
+
+/// `bind` for a node that isn't nil. A third of them are identifiers, and half of the rest are other tokens.
+@inline
+pub fn Binder.bind_child(mut b: Binder, node: Node) {
     let kind = b.a.kind(node)
-    // A declaration's symbol goes into the exports or members of the container's symbol, or into the container's locals.
-    // Anonymous symbols, such as a type literal's, go into no table.
+    if kind is .Identifier {
+        let text = b.a.identifier_text(node)
+        let has_error = b.a.node_flags(node) & NodeFlagsThisNodeHasError != 0
+        b.a.set_identifier_flow_node(node, b.current_flow)
+        if text.is_keyword() { b.check_contextual_identifier(node) }
+        if has_error { b.note_error(node) }
+    } else if kind.ix() <= KindLastToken {
+        b.bind_token(node, kind)
+    } else {
+        b.bind_parent(node, kind)
+    }
+}
+
+priv fn Binder.bind_token(mut b: Binder, node: Node, kind: Kind) {
     match kind {
-        .Identifier => {
-            b.a.set_flow_node(node, b.current_flow)
-            if b.a.text(node).is_keyword() { b.check_contextual_identifier(node) }
-        }
         .ThisKeyword => {
             b.seen_this_keyword = true
             b.a.set_flow_node(node, b.current_flow)
         }
-        .SuperKeyword | .MetaProperty => b.a.set_flow_node(node, b.current_flow),
+        .SuperKeyword => b.a.set_flow_node(node, b.current_flow),
+        .PrivateIdentifier => b.check_private_identifier(node),
+        _ => {}
+    }
+    if b.a.node_flags(node) & NodeFlagsThisNodeHasError != 0 { b.note_error(node) }
+}
+
+/// Marks `node` as having an error inside, and tells its parent.
+@cold
+priv fn Binder.note_error(mut b: Binder, node: Node) {
+    b.a.add_flags(node, NodeFlagsThisNodeOrAnySubNodesHasError)
+    b.seen_parse_error = true
+}
+
+/// Binds a node of a kind that has children.
+priv fn Binder.bind_parent(mut b: Binder, node: Node, kind: Kind) {
+    // A declaration's symbol goes into the exports or members of the container's symbol, or into the container's locals.
+    // Anonymous symbols, such as a type literal's, go into no table.
+    match kind {
+        .MetaProperty => b.a.set_flow_node(node, b.current_flow),
         .QualifiedName => {
             if b.current_flow.some() && b.a.is_part_of_type_query(node) { b.a.set_flow_node(node, b.current_flow) }
         }
-        .PrivateIdentifier => b.check_private_identifier(node),
         .PropertyAccessExpression | .ElementAccessExpression => {
             if b.current_flow.some() && b.a.is_narrowable_reference(node) { b.a.set_flow_node(node, b.current_flow) }
         }
@@ -518,20 +555,13 @@ pub fn Binder.bind(mut b: Binder, node: Node) {
         }
         _ => {}
     }
-    // Tokens have no children.
-    let has_error = b.a.node_flags(node) & NodeFlagsThisNodeHasError != 0
-    if kind.ix() > KindLastToken {
-        let save_seen_parse_error = b.seen_parse_error
-        b.seen_parse_error = false
-        let container_flags = b.a.get_container_flags(node)
-        if container_flags == 0 { b.bind_children(node) } else { b.bind_container(node, container_flags) }
-        if b.seen_parse_error { has_error = true }
-        b.seen_parse_error = save_seen_parse_error
-    }
-    if has_error {
-        b.a.add_flags(node, NodeFlagsThisNodeOrAnySubNodesHasError)
-        b.seen_parse_error = true
-    }
+    let save_seen_parse_error = b.seen_parse_error
+    b.seen_parse_error = false
+    let container_flags = b.a.get_container_flags(node, kind)
+    if container_flags == 0 { b.bind_children(node, kind) } else { b.bind_container(node, kind, container_flags) }
+    let has_error = b.seen_parse_error || b.a.node_flags(node) & NodeFlagsThisNodeHasError != 0
+    b.seen_parse_error = save_seen_parse_error
+    if has_error { b.note_error(node) }
 }
 
 // ---- Declarations
@@ -1044,7 +1074,7 @@ priv fn Ast.lookup_name(a: Ast, name: Atom, container: Node) -> Symbol {
 
 /// Saves the containers, makes `node` one of them, binds its children and restores what was saved. A container that
 /// starts a control flow also saves everything flow.blood keeps.
-pub fn Binder.bind_container(mut b: Binder, node: Node, container_flags: u32) {
+pub fn Binder.bind_container(mut b: Binder, node: Node, kind: Kind, container_flags: u32) {
     let save_container = b.container
     let save_this_container = b.this_container
     let save_block_scope_container = b.block_scope_container
@@ -1058,16 +1088,16 @@ pub fn Binder.bind_container(mut b: Binder, node: Node, container_flags: u32) {
     }
     if container_flags & ContainerFlagsIsThisContainer != 0 { b.this_container = node }
     if container_flags & ContainerFlagsIsControlFlowContainer != 0 {
-        b.bind_control_flow_container(node, container_flags)
+        b.bind_control_flow_container(node, kind, container_flags)
     } else if container_flags & ContainerFlagsIsInterface != 0 {
         let save_seen_this_keyword = b.seen_this_keyword
         b.seen_this_keyword = false
-        b.bind_children(node)
+        b.bind_children(node, kind)
         let flags = b.a.node_flags(node) & ~NodeFlagsContainsThis
         b.a.set_flags(node, if b.seen_this_keyword { flags | NodeFlagsContainsThis } else { flags })
         b.seen_this_keyword = save_seen_this_keyword
     } else {
-        b.bind_children(node)
+        b.bind_children(node, kind)
     }
     let is_file = node == b.root
     if is_file && b.a.is_in_js_file(node) {
@@ -1087,7 +1117,7 @@ pub fn Binder.bind_container(mut b: Binder, node: Node, container_flags: u32) {
             b.declare_commonjs_variable(Atom.EXPORTS)
         }
     }
-    if is_file && b.is_external_or_commonjs_module() || b.a.is_ambient_module(node) {
+    if is_file && b.is_external_or_commonjs_module() || kind is .ModuleDeclaration && b.a.is_ambient_module(node) {
         b.bind_commonjs_type_exports(b.a.symbol(node))
     }
     b.container = save_container
@@ -1125,8 +1155,41 @@ priv fn Binder.declare_commonjs_variable(mut b: Binder, name: Atom) {
 /// - `IsBlockScopedContainer` makes it the block scope container only.
 /// - `IsControlFlowContainer` gives it a control flow of its own.
 /// - `PropagatesThisKeyword` lets a `this` inside it count for what is around it.
-pub fn Ast.get_container_flags(a: Ast, node: Node) -> u32 {
-    match a.kind(node) {
+pub fn Ast.get_container_flags(a: Ast, node: Node, kind: Kind) -> u32 {
+    let flags = CONTAINER_FLAGS[kind.ix()]
+    if flags & DEPENDS_ON_NODE == 0 { return flags }
+    match kind {
+        .PropertyDeclaration => {
+            if a.initializer(node).some() { ContainerFlagsIsControlFlowContainer | ContainerFlagsIsThisContainer } else { 0 }
+        }
+        .Block => {
+            // A function and its body are one scope.
+            if a.is_function_like_or_class_static_block_declaration(a.parent(node)) { 0 }
+                else { ContainerFlagsIsBlockScopedContainer | ContainerFlagsHasLocals }
+        }
+        _ => {
+            let method = if a.is_object_literal_or_class_expression_method_or_accessor(node) {
+                ContainerFlagsIsObjectLiteralOrClassExpressionMethodOrAccessor
+            } else { 0 }
+            FUNCTION_CONTAINER | ContainerFlagsIsThisContainer | method
+        }
+    }
+}
+
+/// Stands in `CONTAINER_FLAGS` for the kinds whose flags depend on more than the kind.
+priv const DEPENDS_ON_NODE: u32 = 0x8000_0000
+
+priv const CONTAINER_FLAGS: Vec<u32> = container_flags_by_kind()
+
+priv fn container_flags_by_kind() -> Vec<u32> {
+    let flags: Vec<u32> = []
+    for i in 0..KIND_COUNT { flags.push(container_flags_of_kind(Kind.at(i))) }
+    flags
+}
+
+priv fn container_flags_of_kind(kind: Kind) -> u32 {
+    match kind {
+        .GetAccessor | .SetAccessor | .MethodDeclaration | .PropertyDeclaration | .Block => DEPENDS_ON_NODE,
         .ClassExpression | .ClassDeclaration | .EnumDeclaration | .ObjectLiteralExpression | .TypeLiteral | .JsxAttributes => {
             ContainerFlagsIsContainer
         }
@@ -1135,12 +1198,6 @@ pub fn Ast.get_container_flags(a: Ast, node: Node) -> u32 {
             ContainerFlagsIsContainer | ContainerFlagsHasLocals
         }
         .SourceFile => ContainerFlagsIsContainer | ContainerFlagsIsControlFlowContainer | ContainerFlagsHasLocals,
-        .GetAccessor | .SetAccessor | .MethodDeclaration => {
-            let method = if a.is_object_literal_or_class_expression_method_or_accessor(node) {
-                ContainerFlagsIsObjectLiteralOrClassExpressionMethodOrAccessor
-            } else { 0 }
-            FUNCTION_CONTAINER | ContainerFlagsIsThisContainer | method
-        }
         .Constructor | .FunctionDeclaration | .ClassStaticBlockDeclaration => FUNCTION_CONTAINER | ContainerFlagsIsThisContainer,
         .MethodSignature | .CallSignature | .FunctionType | .ConstructSignature | .ConstructorType => {
             FUNCTION_CONTAINER | ContainerFlagsPropagatesThisKeyword
@@ -1148,16 +1205,8 @@ pub fn Ast.get_container_flags(a: Ast, node: Node) -> u32 {
         .FunctionExpression => FUNCTION_CONTAINER | ContainerFlagsIsFunctionExpression | ContainerFlagsIsThisContainer,
         .ArrowFunction => FUNCTION_CONTAINER | ContainerFlagsIsFunctionExpression | ContainerFlagsPropagatesThisKeyword,
         .ModuleBlock => ContainerFlagsIsControlFlowContainer,
-        .PropertyDeclaration => {
-            if a.initializer(node).some() { ContainerFlagsIsControlFlowContainer | ContainerFlagsIsThisContainer } else { 0 }
-        }
         .CatchClause | .ForStatement | .ForInStatement | .ForOfStatement | .CaseBlock => {
             ContainerFlagsIsBlockScopedContainer | ContainerFlagsHasLocals
-        }
-        .Block => {
-            // A function and its body are one scope.
-            if a.is_function_like_or_class_static_block_declaration(a.parent(node)) { 0 }
-                else { ContainerFlagsIsBlockScopedContainer | ContainerFlagsHasLocals }
         }
         _ => 0,
     }
