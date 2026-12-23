@@ -37,6 +37,17 @@ fn Server.config_facts(mut s: Server, config_name: str) -> ConfigFacts needs { t
     facts
 }
 
+/// How a project has a file.
+@derive(Copy, Eq)
+enum Inclusion {
+    Missing
+    /// Only as a source of a project that it refers to.
+    Referenced
+    Direct
+}
+
+fn Inclusion.from_number(n: i64) -> Inclusion { if n == 2 { .Direct } else if n == 1 { .Referenced } else { .Missing } }
+
 /// The config file of the project that has the file, "" for the project without one, or `.None` when no project has it.
 fn Server.find_home(mut s: Server, file_name: str, libs: view ts.ParsedLibs) -> Option<str>
     needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs }
@@ -44,23 +55,53 @@ fn Server.find_home(mut s: Server, file_name: str, libs: view ts.ParsedLibs) -> 
     let path = ts.path_key(file_name, s.documents.case_sensitive)
     if s.homes.get_cloned(path) is .Some(known) { return .Some(known) }
     let is_open = s.documents.find(path).is_some()
-    if !is_open {
-        for i in 0..s.workers.len() {
-            if s.workers[i].alive && s.has_file(i, path, libs) { return .Some(s.workers[i].config_name.clone()) }
-        }
+    if !is_open && s.find_loaded_home(file_name, path, libs) is .Some(home) { return .Some(home) }
+    let found = s.search_upwards(file_name, path, false, libs)
+    if !is_open { return found }
+    let home = found ?? ""
+    s.homes.insert(path, home.clone())
+    .Some(home)
+}
+
+/// The project of a file that isn't open, among those that are loaded: `ProjectCollection.GetDefaultProject`.
+fn Server.find_loaded_home(mut s: Server, file_name: str, path: str, libs: view ts.ParsedLibs) -> Option<str>
+    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs }
+{
+    let names: Vec<str> = []
+    for w in s.workers { if w.alive && w.config_name != "" { names.push(w.config_name.clone()) } }
+    names.sort_by { a, b => a.cmp(b) }
+    let all: Vec<str> = []
+    let direct: Vec<str> = []
+    for name in names {
+        let i = s.worker_for(name, libs)
+        let inclusion = s.has_file(i, path, libs)
+        if inclusion != .Missing { all.push(name.clone()) }
+        if inclusion == .Direct { direct.push(name.clone()) }
     }
+    if direct.len() == 1 { return .Some(direct[0].clone()) }
+    if direct.len() > 1 && s.search_upwards(file_name, path, true, libs) is .Some(home) { return .Some(home) }
+    if !all.is_empty() { return .Some(all[0].clone()) }
+    for i in 0..s.workers.len() {
+        if s.workers[i].alive && s.workers[i].config_name == "" && s.has_file(i, path, libs) != .Missing { return .Some("") }
+    }
+    .None
+}
+
+/// Searches from the nearest config file, and then from those above it, which a workspace may have for all its projects. A project
+/// that has the file only through a reference counts when no other has it: `findOrCreateDefaultConfiguredProjectWorker`.
+fn Server.search_upwards(mut s: Server, file_name: str, path: str, only_loaded: bool, libs: view ts.ParsedLibs) -> Option<str>
+    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs }
+{
     let visited: Set<str> = Set.new()
+    let found: Option<str> = .None
     let config_name = if file_name.starts_with("^/") { "" } else { compute_config_file_name(file_name, false) }
     while config_name != "" {
-        if s.search_projects(config_name, path, mut visited, libs) is .Some(home) {
-            if is_open { s.homes.insert(path, home.clone()) }
-            return .Some(home)
-        }
+        let (home, inclusion) = s.search_projects(config_name, path, only_loaded, mut visited, libs)
+        if inclusion != .Missing { found = .Some(home) }
+        if inclusion == .Direct || found.is_some() && s.config_facts(config_name).disable_solution_searching { break }
         config_name = compute_config_file_name(config_name, true)
     }
-    if !is_open { return .None }
-    s.homes.insert(path, "")
-    .Some("")
+    found
 }
 
 /// Finds the project of each open document that has none yet.
@@ -71,29 +112,40 @@ fn Server.find_homes(mut s: Server, libs: view ts.ParsedLibs)
     s.update_roots()
 }
 
-/// Looks in a project, then in those it refers to, level by level.
-fn Server.search_projects(mut s: Server, config_name: str, path: str, mut visited: Set<str>, libs: view ts.ParsedLibs) -> Option<str>
+/// Looks in a project, then in those it refers to, level by level. The first that has the file directly wins, or else the first that
+/// has it at all.
+fn Server.search_projects(
+    mut s: Server, config_name: str, path: str, only_loaded: bool, mut visited: Set<str>, libs: view ts.ParsedLibs,
+) -> (str, Inclusion)
     needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs }
 {
-    let queue: Vec<str> = [config_name.clone()]
+    // Each with whether only a loaded project counts.
+    let queue: Vec<(str, bool)> = [(config_name.clone(), only_loaded)]
     let at: u64 = 0
+    let fallback = ""
     while at < queue.len() {
-        let name = queue[at].clone()
+        let (name, must_be_loaded) = queue[at].clone()
         at += 1
-        if !visited.insert(name.clone()) { continue }
+        if !visited.insert(if must_be_loaded { "loaded $name" } else { name.clone() }) { continue }
+        if must_be_loaded && !s.configs.contains(name) { continue }
         let facts = s.config_facts(name)
         let may_have = facts.has_files && (facts.only_files is .None || facts.only_files is .Some(only) && only.contains(path))
-        if may_have {
+        if may_have && (!must_be_loaded || s.is_loaded(name)) {
             let i = s.worker_for(name, libs)
-            if s.has_file(i, path, libs) { return .Some(name) }
+            let inclusion = s.has_file(i, path, libs)
+            if inclusion == .Direct { return (name, .Direct) }
+            if inclusion == .Referenced && fallback == "" { fallback = name.clone() }
         }
-        if !facts.disable_referenced_project_load { for r in facts.references { queue.push(r.clone()) } }
+        for r in facts.references { queue.push((r.clone(), must_be_loaded || facts.disable_referenced_project_load)) }
     }
-    .None
+    let inclusion: Inclusion = if fallback == "" { .Missing } else { .Referenced }
+    (fallback, inclusion)
 }
 
+fn Server.is_loaded(s: Server, config_name: str) -> bool { s.workers.any { w => w.alive && w.config_name == config_name } }
+
 /// Asks a project's process, and waits for the answer.
-fn Server.has_file(mut s: Server, i: u64, path: str, libs: view ts.ParsedLibs) -> bool
+fn Server.has_file(mut s: Server, i: u64, path: str, libs: view ts.ParsedLibs) -> Inclusion
     needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs }
 {
     let w = JsonWriter.new()
