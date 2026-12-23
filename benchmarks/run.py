@@ -30,7 +30,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import corpora  # noqa: E402
 
-TSRS = Path.home() / "ref/tsrs"
+TSRS = Path.home() / "ref/tsrs-npm"
 TSRS_VERSION = "7.1.0"
 COMPILERS = {
     "tsc": {"binary": corpora.TSC},
