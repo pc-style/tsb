@@ -153,8 +153,11 @@ and nothing is wrong with `map_by`. It passes when `other` doesn't call `ask`, o
 Nearly every checker function is in one recursion, so one `f<X: Trait>(mut x: X)` called with a `mut Checker` anywhere refuses
 `map_type` and its relatives.
 
-Write the generic function as a default method of the trait (`fn ask(mut h: Self, t: T) -> T { h.look(t) }` inside `Host`, called
-`c.ask(t)`). That passes, and each implementation still gets its own compiled copy.
+As a default method of the trait (`fn ask(mut h: Self, t: T) -> T { h.look(t) }` inside `Host`, called `c.ask(t)`) it passes, but
+is slow to check. With the name resolver written this way, 350 lines in seven default methods that the checker's recursion runs
+through, `blood check` from an empty store took 99 s, 93 of them in `access`. The same code as plain `Checker` methods took
+30 s, and 31 s without the resolver. So give the checker plain methods, generated if other hosts need the code too, as
+`tools/gen/checker_names.py` does.
 
 ## An incremental build of mutually recursive code is slower than a build from nothing
 
