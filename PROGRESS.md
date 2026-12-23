@@ -60,7 +60,8 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 23: what the profile of a release build gains in tsb and in tsrs. Expressions, statements, contextual types and calls are done (672bd86).
 - 24: 303 groups of repository sources, 49 of which had too few types at 57d3222, then why checking hono costs 1.58 times tsrs's instructions.
   Writing files is done (656c3db).
-- 25: the speed of inference and conditional types. Content mappers in the language server are done (db62362).
+- 25: free. Inference and conditional types are done (22c6cd2): together 289 million instructions on zod, 157 on trpc and 1,438 on
+  effect, where tsrs takes 314, 162 and 1,448. Content mappers in the language server are done (db62362).
 - 26: the speed of sorting and comparing, and the tables that compare tsb with tsrs by parts.
 - 27: the speed of relations.
 - 28: the speed of making unions and intersections. Member resolution is done (a1cfe43).
