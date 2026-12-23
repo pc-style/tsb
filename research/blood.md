@@ -54,24 +54,41 @@ directories in parallel are not measured.
 |---|---|---|
 | Fill a side table from `u32` to `u32` | `PagedMap` 3.3 to 3.6 ns | 16 to 18 ns |
 | Read it, half the keys present | `PagedMap` 2.0 to 2.1 ns | 5.4 to 5.7 ns |
-| Intern lists of 1 to 8 handles, 4 requests per list | `ListPool` 30 to 31 ns | `Map<Vec<u32>, u32>` 32 to 34 ns |
+| Intern lists of 1 to 8 handles, 4 requests per list | `ListPool` 30 to 31 ns | `Map<Vec<u32>, u32>` 28 to 34 ns |
 
-`ListPool` gains with size and threads: with 500,000 distinct lists per worker, 49 to 53 ns against 63 to 68 with one worker, and
-95 to 98 against 140 to 142 with four.
+`ListPool` gains with size and threads. With 500,000 distinct lists per worker, and its earlier slots of 8 bytes that were half full, it
+took 49 to 53 ns against 63 to 68 with one worker, and 95 to 98 against 140 to 142 with four.
 
-`U64Map` is `std.Map` underneath. Nanoseconds per operation, half the reads present; the first two tables ran three times and the
-last once:
+`U64Map` against `std.Map`, and what was tried before it. Nanoseconds per operation, fill and then read, with half the reads present:
 
-| Entries | Two arrays, three quarters full: fill, read | `std.Map`: fill, read | One array, half full, growing by 4: fill, read |
-|---|---|---|---|
-| 1,000 | 14 to 16, 5.0 | 8.0 to 8.4, 7.4 to 8.2 | 8.4, 6.1 |
-| 10,000 | 35 to 37, 23 to 24 | 9.5 to 11, 9.7 to 10 | 24, 8.0 |
-| 50,000 | 52 to 53, 18 to 20 | 10 to 11, 15 to 18 | 29, 15 |
-| 200,000 | 53 to 56, 21 to 23 | 14 to 15, 21 to 24 | 35, 19 |
+| Entries | `U64Map` | `std.Map`, same day | Two arrays, three quarters full | One array, half full, growing by 4 | `std.Map`, that day |
+|---|---|---|---|---|---|
+| 1,000 | 11, 5.3 | 8.6 to 9.9, 5.0 to 5.3 | 14 to 16, 5.0 | 8.4, 6.1 | 8.0 to 8.4, 7.4 to 8.2 |
+| 10,000 | 9.4, 7.0 | 10 to 11, 6.3 to 9.4 | 35 to 37, 23 to 24 | 24, 8.0 | 9.5 to 11, 9.7 to 10 |
+| 50,000 | 12, 7.4 | 11 to 13, 7.8 to 8.9 | 52 to 53, 18 to 20 | 29, 15 | 10 to 11, 15 to 18 |
+| 200,000 | 18, 13 | 13 to 14, 17 to 21 | 53 to 56, 21 to 23 | 35, 19 | 14 to 15, 21 to 24 |
 
-The last one makes up for its slower fill after 4 to 8 reads per entry, but takes 32 to 128 bytes per entry. That gain doesn't show in
-the checker. With four checkers on 16 CPUs (9 runs, nothing else running), the single array took 1.24 s on zod against 1.17 s with
-`std.Map`, and 0.95 against 0.94 s on trpc, although it ran about 1.5% fewer instructions on zod. An earlier run showed the same.
+`U64Map` and the single array ran once, the others three times or more.
+
+Entries stay in the order they came, so only the 4-byte slots are written all over the place. Eight slots are compared at once, because the
+end of a search slot by slot is a branch that the processor guesses wrong. With 16 slots at once, reads took up to 1.7 times as long, and
+placing keys with `mix64` instead of `spread` made them up to twice as long again, in one run each. The single array read about as fast,
+but with four checkers on 16 CPUs it took 1.24 s on zod against 1.17 with `std.Map`.
+
+An entry takes 12 bytes and 5 to 11 bytes of slots, in `std.Map` 16 and 6 to 11, without the spare room of growing vectors. `KeyTable` and `ListPool` file their entries in the same
+kind of slots, which took 16 to 32 bytes per entry before.
+
+What the three together changed in a check, at bf0e2bf on 4 CPUs with huge pages, plain release builds, alternating runs (15 with four
+checkers, 9 with one). Medians, best runs in brackets:
+
+| | wall time, seconds | peak memory, MB |
+|---|---|---|
+| zod, four checkers | 0.539 to 0.513 (0.475 to 0.489) | 380 to 366 |
+| trpc, four checkers | 0.546 to 0.527 (0.491 to 0.480) | 381 to 353 |
+| effect, four checkers | 1.966 to 1.949 (1.746 to 1.710) | 721 to 665 |
+| zod, one checker | 1.390 to 1.282 (1.294 to 1.219) | 292 to 279 |
+| trpc, one checker | 1.252 to 1.156 (1.143 to 1.079) | 304 to 284 |
+| effect, one checker | 4.748 to 4.600 (4.508 to 4.329) | 703 to 661 |
 
 ### Page size of `PagedMap`
 

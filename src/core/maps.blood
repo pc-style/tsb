@@ -110,24 +110,86 @@ priv fn Links.add<T: Default>(mut l: Links<T>, k: u32) -> u32 {
 @inline
 pub fn Links.peek<T>(l: Links<T>, k: u32) -> u32 { l.index.get(k) }
 
-/// A map from a `u64` key to a nonzero `u32`. `std.Map` does the work: none of the open-addressed tables we wrote filled
-/// as fast from 10,000 entries up (research/blood.md).
-pub struct U64Map { priv map: Map<u64, u32> = Map.new() }
+/// A map from a `u64` key to a nonzero `u32`. Entries stay in the order they came in, so filling the map writes forward, and what
+/// was made together lies together. research/blood.md compares it with `std.Map`.
+pub struct U64Map {
+    priv entries: Vec<MapEntry> = []
+    /// Slots as described at `GROUP`, for the indices of the entries.
+    priv slots: Vec<u32> = []
+}
+
+/// The key is in halves, so that an entry takes 12 bytes.
+@derive(Copy)
+struct MapEntry { low: u32, high: u32, value: u32 }
+
+/// Multiples of the golden ratio lie far apart, so keys that count up fill the groups evenly.
+@inline(always)
+@overflow(wrap)
+priv fn spread(k: u64) -> u64 { k * 0x9E37_79B9_7F4A_7C15 >> 32 }
 
 /// The value at `k`, or 0.
 @inline
-pub fn U64Map.get(m: U64Map, k: u64) -> u32 { m.map.get(k) ?? 0 }
+pub fn U64Map.get(m: U64Map, k: u64) -> u32 {
+    if m.slots.is_empty() { return 0 }
+    let hash = spread(k)
+    let mask = m.slots.len() - 1
+    let number_bits = mask.to_u32()
+    let tag = slot_tag(hash, number_bits)
+    let at = hash & mask & ~(GROUP - 1)
+    while true {
+        let hits = find_slots(m.slots, at, ~number_bits, tag)
+        while hits != 0 {
+            let e = m.entries[(m.slots[at + hits.trailing_zeros().to_u64()] & number_bits).to_u64()]
+            if pair(e.high, e.low) == k { return e.value }
+            hits &= hits - 1
+        }
+        if find_slots(m.slots, at, ALL_BITS, 0) != 0 { return 0 }
+        at = (at + GROUP) & mask
+    }
+    0
+}
+
+pub fn U64Map.set(mut m: U64Map, k: u64, v: u32) {
+    if m.slots.is_empty() { m.slots = Vec.filled(GROUP, 0) }
+    let hash = spread(k)
+    let mask = m.slots.len() - 1
+    let number_bits = mask.to_u32()
+    let tag = slot_tag(hash, number_bits)
+    let at = hash & mask & ~(GROUP - 1)
+    while true {
+        let hits = find_slots(m.slots, at, ~number_bits, tag)
+        while hits != 0 {
+            let i = (m.slots[at + hits.trailing_zeros().to_u64()] & number_bits).to_u64()
+            let e = m.entries[i]
+            if pair(e.high, e.low) == k {
+                m.entries[i].value = v
+                return
+            }
+            hits &= hits - 1
+        }
+        let free = find_slots(m.slots, at, ALL_BITS, 0)
+        if free != 0 {
+            let i = m.entries.len()
+            m.entries.push(MapEntry { low: (k & 0xffff_ffff).to_u32(), high: (k >> 32).to_u32(), value: v })
+            if is_full(m.slots, i) { m.grow() } else { m.slots[at + free.trailing_zeros().to_u64()] = tag | i.to_u32() }
+            return
+        }
+        at = (at + GROUP) & mask
+    }
+}
+
+@inline(never)
+priv fn U64Map.grow(mut m: U64Map) {
+    let slots = free_slots(m.slots.len() * 2, 0u32, 1u32)
+    for i in 0..m.entries.len() {
+        let hash = spread(pair(m.entries[i].high, m.entries[i].low))
+        take_slot(mut slots, hash, slot_tag(hash, (slots.len() - 1).to_u32()) | i.to_u32())
+    }
+    m.slots = slots
+}
 
 @inline
-pub fn U64Map.set(mut m: U64Map, k: u64, v: u32) { m.map.insert(k, v) }
-
-@inline
-pub fn U64Map.len(m: U64Map) -> u64 { m.map.len() }
-/// Forgets `k`.
-@inline
-pub fn U64Map.remove(mut m: U64Map, k: u64) { let _ = m.map.remove(k) }
-/// Empties the map and keeps its memory.
-pub fn U64Map.clear(mut m: U64Map) { if m.map.len() != 0 { m.map.clear() } }
+pub fn U64Map.len(m: U64Map) -> u64 { m.entries.len() }
 
 const SMALL_MAP_MAX: u64 = 16
 
@@ -261,26 +323,63 @@ priv fn mix64(k: u64) -> u64 {
     h ^ (h >> 32)
 }
 
-/// Zeros for a hash table to grow into. Large blocks come from the system untouched. A table reads a slot before it takes it, and for
-/// a page that is read first, the kernel maps shared zeros, then a copy, and interrupts every other thread in between.
-fn free_slots(size: u64) -> Vec<u64> {
-    let slots: Vec<u64> = Vec.filled(size, 0)
+/// Free slots for a hash table to grow into. Large blocks come from the system untouched. A table reads a slot before it takes it,
+/// and for a page that is read first, the kernel maps shared zeros, then a copy, and interrupts every other thread in between.
+fn free_slots<T: Clone>(size: u64, free: T, taken: T) -> Vec<T> {
+    let slots: Vec<T> = Vec.filled(size, free.clone())
     let at: u64 = 0
     while at < size {
-        slots[at] = 1
-        slots[at] = 0
-        at += PAGE_SLOTS
+        slots[at] = taken.clone()
+        slots[at] = free.clone()
+        at += 4096 / std.mem.size_of<T>()
     }
     slots
 }
-priv const PAGE_SLOTS: u64 = 512
+
+// The slots of `U64Map`, `KeyTable` and `ListPool`. A slot holds the number of an entry, above it as many bits of the entry's hash
+// as fit, which settle most comparisons without loading the entry, and `TAKEN`; 0 is a free slot. A search starts at the group of 8
+// slots that the hash gives and ends at a group with a free one, so the processor hardly ever guesses its end wrong. Groups fill from
+// the left.
+const GROUP: u64 = 8
+const TAKEN: u32 = 0x8000_0000
+const ALL_BITS: u32 = 0xffff_ffff
+
+/// What a slot holds beside the number, in a table whose numbers have these bits.
+@inline(always)
+fn slot_tag(hash: u64, number_bits: u32) -> u32 { (hash.to_u32() | TAKEN) & ~number_bits }
+
+/// Which slots of the group at `at` have `wanted` in `bits`, one bit each.
+@inline(always)
+fn find_slots(slots: Vec<u32>, at: u64, bits: u32, wanted: u32) -> u32 {
+    let group = std.simd.u32x8.load_slice(slots, at)
+    std.simd.boolx8.bitmask((group & std.simd.u32x8.splat(bits)) == std.simd.u32x8.splat(wanted))
+}
+
+/// Whether a table that has `count` entries needs more slots for one more: a quarter stays free.
+@inline(always)
+fn is_full(slots: Vec<u32>, count: u64) -> bool { count * 4 >= slots.len() * 3 }
+
+/// Files an entry that isn't in the table yet, while it grows.
+@inline
+fn take_slot(mut slots: Vec<u32>, hash: u64, slot: u32) {
+    let mask = slots.len() - 1
+    // A number and `TAKEN` share a slot.
+    assert mask < TAKEN.to_u64()
+    let at = hash & mask & ~(GROUP - 1)
+    let free = find_slots(slots, at, ALL_BITS, 0)
+    while free == 0 {
+        at = (at + GROUP) & mask
+        free = find_slots(slots, at, ALL_BITS, 0)
+    }
+    slots[at + free.trailing_zeros().to_u64()] = slot
+}
 
 /// Gives equal `u32` sequences equal ids, starting at 1. The reference hashes such keys to 128 bits; these are exact.
 pub struct KeyTable {
     priv words: Vec<u32> = []
     priv offs: Vec<u32> = [0, 0]
-    /// `hash << 32 | id`; 0 is a free slot. The hash bits settle most comparisons without loading a sequence.
-    priv slots: Vec<u64> = []
+    /// Slots as described at `GROUP`, for the ids.
+    priv slots: Vec<u32> = []
 }
 
 /// The id of a sequence that `KeyTable.intern` has seen.
@@ -295,42 +394,43 @@ priv fn hash_words(xs: [u32]) -> u64 {
 }
 
 pub fn KeyTable.intern(mut t: KeyTable, xs: [u32]) -> Key {
-    let count = t.offs.len() - 2
-    if (count + 1) * 2 > t.slots.len() { t.grow() }
-    let hash = hash_words(xs) & 0xffff_ffff_0000_0000
+    if t.slots.is_empty() { t.slots = Vec.filled(GROUP, 0) }
+    let hash = hash_words(xs) >> 32
     let mask = t.slots.len() - 1
-    let at = (hash >> 32) & mask
-    while t.slots[at] != 0 {
-        let slot = t.slots[at]
-        if (slot ^ hash) < 0x1_0000_0000 {
-            let id = slot & 0xffff_ffff
+    let number_bits = mask.to_u32()
+    let tag = slot_tag(hash, number_bits)
+    let at = hash & mask & ~(GROUP - 1)
+    let free: u32 = 0
+    while free == 0 {
+        let hits = find_slots(t.slots, at, ~number_bits, tag)
+        while hits != 0 {
+            let id = t.slots[at + hits.trailing_zeros().to_u64()] & number_bits
             let off = t.offs[id].to_u64()
             if t.offs[id + 1].to_u64() - off == xs.len() {
                 let i: u64 = 0
                 while i < xs.len() && t.words[off + i] == xs[i] { i += 1 }
-                if i == xs.len() { return Key { i: id.to_u32() } }
+                if i == xs.len() { return Key { i: id } }
             }
+            hits &= hits - 1
         }
-        at = (at + 1) & mask
+        free = find_slots(t.slots, at, ALL_BITS, 0)
+        if free == 0 { at = (at + GROUP) & mask }
     }
     let id = t.offs.len() - 1
     // Without this, two sequences could get one key: callers use the two bits above an id for other kinds of keys.
     assert id <= LIST_ONE_MAX.to_u64() && t.words.len() + xs.len() <= 0xffff_ffff
     for x in xs { t.words.push(x) }
     t.offs.push(t.words.len().to_u32())
-    t.slots[at] = hash | id
+    if is_full(t.slots, id) { t.grow() } else { t.slots[at + free.trailing_zeros().to_u64()] = tag | id.to_u32() }
     Key { i: id.to_u32() }
 }
 
 @cold
 priv fn KeyTable.grow(mut t: KeyTable) {
-    let size: u64 = if t.slots.len() == 0 { 64 } else { t.slots.len() * 2 }
-    let slots = free_slots(size)
-    for slot in t.slots {
-        if slot == 0 { continue }
-        let at = (slot >> 32) & (size - 1)
-        while slots[at] != 0 { at = (at + 1) & (size - 1) }
-        slots[at] = slot
+    let slots = free_slots(t.slots.len() * 2, 0u32, 1u32)
+    for id in 1..t.offs.len() - 1 {
+        let hash = hash_words(t.words[t.offs[id].to_u64()..t.offs[id + 1].to_u64()]) >> 32
+        take_slot(mut slots, hash, slot_tag(hash, (slots.len() - 1).to_u32()) | id.to_u32())
     }
     t.slots = slots
 }
@@ -382,5 +482,11 @@ test "handle maps keep what they are given" {
     assert p.get(37 * 4999) == 4999 && p.get(38) == 0 && p.get(4_000_000) == 0
     assert b.get(37 * 254) == 255 && b.get(37 * 255) == 1 && b.get(37 * 4999) == 155 && b.get(38) == 0 && b.get(4_000_000) == 0
     assert m.get(pair(77, 231)) == 77 && m.get(pair(77, 232)) == 0 && m.len() == 4999
+    // Every key again, after the tables have grown.
+    for i in 1u32..5000 {
+        assert m.get(pair(i, i * 3)) == i && k.intern([i, i + 1]).i == i
+        m.set(pair(i, i * 3), i + 1)
+    }
+    assert m.len() == 4999 && m.get(pair(4999, 14997)) == 5000
     assert k.intern([12, 13]).i == 12 && k.intern([]).i == 5000 && k.intern([12]).i == 5001 && k.intern([]).i == 5000
 }
