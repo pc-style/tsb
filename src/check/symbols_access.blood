@@ -1,0 +1,740 @@
+// Whether a symbol can be named from a place in the program, and the chain of names that reaches it
+// (symbolaccessibility.go).
+namespace ts
+
+/// The answer for one symbol. The names and the node describe the error when it isn't accessible.
+@derive(Default)
+pub struct SymbolAccessibilityResult {
+    /// A `SymbolAccessibility*` value.
+    pub accessibility: u32 = 0
+    /// Aliases that declaration emit must keep for the symbol to be visible.
+    pub aliases_to_make_visible: List<Node> = List { i: 0 }
+    pub error_symbol_name: str = ""
+    pub error_node: Node = NIL
+    pub error_module_name: str = ""
+}
+
+pub fn Checker.is_type_symbol_accessible(mut c: Checker, type_symbol: Symbol, enclosing_declaration: Node) -> bool {
+    let access = c.is_symbol_accessible_worker(type_symbol, enclosing_declaration, SymbolFlagsType, false, true)
+    access.accessibility == SymbolAccessibilityAccessible
+}
+
+pub fn Checker.is_value_symbol_accessible(mut c: Checker, symbol: Symbol, enclosing_declaration: Node) -> bool {
+    let access = c.is_symbol_accessible_worker(symbol, enclosing_declaration, SymbolFlagsValue, false, true)
+    access.accessibility == SymbolAccessibilityAccessible
+}
+
+pub fn Checker.is_symbol_accessible_by_flags(mut c: Checker, symbol: Symbol, enclosing_declaration: Node, flags: u32) -> bool {
+    let access = c.is_symbol_accessible_worker(symbol, enclosing_declaration, flags, false, false)
+    access.accessibility == SymbolAccessibilityAccessible
+}
+
+pub fn Checker.is_any_symbol_accessible(mut c: Checker, symbols: List<Symbol>, enclosing_declaration: Node, initial_symbol: Symbol, meaning: u32, should_compute_aliases_to_make_visible: bool, allow_modules: bool) -> Option<SymbolAccessibilityResult> {
+    let had_accessible_chain = NIL_SYMBOL
+    let early_module_bail = false
+    for i in 0..c.len(symbols) {
+        let symbol = c.at(symbols, i)
+        // Symbol is accessible if it by itself is accessible
+        let accessible_symbol_chain = c.get_accessible_symbol_chain(symbol, enclosing_declaration, meaning, false)
+        if c.len(accessible_symbol_chain) > 0 {
+            had_accessible_chain = symbol
+            let first = c.at(accessible_symbol_chain, 0)
+            let has_accessible_declarations = c.has_visible_declarations(first, should_compute_aliases_to_make_visible)
+            if has_accessible_declarations.is_some() { return has_accessible_declarations }
+        }
+        if allow_modules && c.any_declaration_is_external_module(symbol) {
+            // Generally speaking, we want to use the aliases that already exist to refer to a module, if present.
+            // In order to do so, we need to find those aliases in order to retain them in declaration emit; so
+            // if we are in declaration emit, we cannot use the fast path for module visibility until we've exhausted
+            // all other visibility options (in order to capture the possible aliases used to reference the module).
+            if should_compute_aliases_to_make_visible {
+                early_module_bail = true
+                continue
+            }
+            // Any meaning of a module symbol is always accessible via an `import` type
+            return .Some(SymbolAccessibilityResult { accessibility: SymbolAccessibilityAccessible })
+        }
+        // If we haven't got the accessible symbol, it doesn't mean the symbol is actually inaccessible.
+        // It could be a qualified symbol, as in `typeof m.c` where `c` is an export of the namespace `m`: `c` can't be
+        // accessed in scope directly, but it is accessible if its parent `m` is, through qualification.
+        let containers = c.get_containers_of_symbol(symbol, enclosing_declaration, meaning)
+        let next_meaning = if initial_symbol == symbol { get_qualified_left_meaning(meaning) } else { meaning }
+        let parent_result = c.is_any_symbol_accessible(containers, enclosing_declaration, initial_symbol, next_meaning, should_compute_aliases_to_make_visible, allow_modules)
+        if parent_result.is_some() { return parent_result }
+    }
+    if early_module_bail {
+        return .Some(SymbolAccessibilityResult { accessibility: SymbolAccessibilityAccessible })
+    }
+    if had_accessible_chain.some() {
+        let error_module_name = if had_accessible_chain != initial_symbol {
+            c.symbol_to_string_ex(had_accessible_chain, enclosing_declaration, SymbolFlagsNamespace, SymbolFormatFlagsAllowAnyNodeKind)
+        } else { "" }
+        let error_symbol_name = c.symbol_to_string_ex(initial_symbol, enclosing_declaration, meaning, SymbolFormatFlagsAllowAnyNodeKind)
+        return .Some(SymbolAccessibilityResult { accessibility: SymbolAccessibilityNotAccessible, error_symbol_name, error_module_name })
+    }
+    .None
+}
+
+pub fn Checker.has_non_global_augmentation_external_module_symbol(c: Checker, declaration: Node) -> bool {
+    c.a.is_module_with_string_literal_name(declaration) || c.a.is_source_file(declaration) && c.a.is_external_or_commonjs_module(declaration)
+}
+priv fn Checker.any_declaration_is_external_module(c: Checker, symbol: Symbol) -> bool {
+    c.find_declaration(symbol, { d => c.has_non_global_augmentation_external_module_symbol(d) }).some()
+}
+
+/// If we are looking in value space, the parent meaning is value, otherwise it is namespace.
+pub fn get_qualified_left_meaning(right_meaning: u32) -> u32 {
+    if right_meaning == SymbolFlagsValue { SymbolFlagsValue } else { SymbolFlagsNamespace }
+}
+
+// ---- Containers
+
+pub fn Checker.get_with_alternative_containers(mut c: Checker, container: Symbol, symbol: Symbol, enclosing_declaration: Node, meaning: u32) -> List<Symbol> {
+    let additional_containers: Vec<Symbol> = []
+    let declarations = c.a.sym_declarations(container)
+    for i in 0..c.a.len(declarations) {
+        let d = c.a.at(declarations, i)
+        let found = c.get_file_symbol_if_file_symbol_export_equals_container(d, container)
+        if found.some() { additional_containers.push(found) }
+    }
+    let reexport_containers: List<Symbol> = if enclosing_declaration.some() { c.get_alternative_containing_modules(symbol, enclosing_declaration) } else { List { i: 0 } }
+    let object_literal_container = c.get_variable_declaration_of_object_literal(container, meaning)
+    let left_meaning = get_qualified_left_meaning(meaning)
+    let res: Vec<Symbol> = []
+    if enclosing_declaration.some() && c.a.sym_flags(container) & left_meaning != 0 {
+        let chain = c.get_accessible_symbol_chain(container, enclosing_declaration, SymbolFlagsNamespace, false)
+        if c.len(chain) > 0 {
+            // This order expresses a preference for the real container if it is in scope
+            res.push(container)
+            for s in additional_containers { res.push(s) }
+            for i in 0..c.len(reexport_containers) { res.push(c.at(reexport_containers, i)) }
+            if object_literal_container.some() { res.push(object_literal_container) }
+            return c.list(res)
+        }
+    }
+    // we potentially have a symbol which is a member of the instance side of something - look for a variable in scope with
+    // the container's type which may be acting like a namespace (eg, `Symbol` acts like a namespace when looking up
+    // `Symbol.toStringTag`)
+    if meaning == SymbolFlagsValue && c.a.sym_flags(container) & left_meaning == 0 && c.a.sym_flags(container) & SymbolFlagsType != 0 {
+        let declared = c.get_declared_type_of_symbol(container)
+        if c.type_flags(declared) & TypeFlagsObject != 0 {
+            let walk = ScopeWalk { location: enclosing_declaration }
+            while res.is_empty() && c.next_table_in_scope(mut walk) {
+                for i in 0..c.a.table_len(walk.table) {
+                    let s = c.a.table_symbol_at(walk.table, i)
+                    if c.a.sym_flags(s) & left_meaning != 0 && c.get_type_of_symbol(s) == declared { res.push(s) }
+                }
+            }
+            c.sort_symbols(mut res)
+        }
+    }
+    for s in additional_containers { res.push(s) }
+    res.push(container)
+    if object_literal_container.some() { res.push(object_literal_container) }
+    for i in 0..c.len(reexport_containers) { res.push(c.at(reexport_containers, i)) }
+    c.list(res)
+}
+
+pub fn Checker.get_alternative_containing_modules(mut c: Checker, symbol: Symbol, enclosing_declaration: Node) -> List<Symbol> {
+    if enclosing_declaration.nil() { return List { i: 0 } }
+    let containing_file = c.a.get_source_file_of_node(enclosing_declaration)
+    let key = pair(symbol.i, containing_file.i)
+    let existing = c.extended_containers_by_file.get(key)
+    if existing != 0 { return List { i: existing } }
+    let file = c.p.file_of(containing_file).i
+    // Try to make an import using an import already in the enclosing file, if possible
+    let results: Vec<Symbol> = []
+    for i in 0..c.p.files[file].imports.len() {
+        let import_ref = c.p.files[file].imports[i]
+        // Synthetic names can't be resolved by `resolve_external_module_name`
+        if c.a.node_is_synthesized(import_ref) { continue }
+        let attributes = c.get_import_attributes_type_for_module_specifier(import_ref)
+        let resolved_module = c.resolve_external_module_name(enclosing_declaration, import_ref, true, attributes)
+        if resolved_module.nil() || c.get_alias_for_symbol_in_container(resolved_module, symbol).nil() { continue }
+        results.push(resolved_module)
+    }
+    if !results.is_empty() {
+        let list = c.list(results)
+        c.extended_containers_by_file.set(key, list.i)
+        return list
+    }
+    // No results from files already being imported by this file - expand search (not location-specific, so cached)
+    let cached = c.extended_containers.get(symbol.i)
+    if cached != 0 { return List { i: cached - 1 } }
+    let list = c.get_external_module_containers(symbol)
+    c.extended_containers.set(symbol.i, list.i + 1)
+    list
+}
+
+/// The external modules that export each symbol.
+pub struct ModuleContainerIndex {
+    pub built: bool = false
+    pub complete: bool = false
+    /// By resolved target, the last of its `rows`. Each row leads to the one before it, so a chain runs backwards through
+    /// the modules in program order.
+    pub last_row: PagedMap = PagedMap {}
+    pub rows: Vec<ModuleContainerRow> = [ModuleContainerRow { container: NIL_SYMBOL, previous: 0 }]
+    /// By module symbol, its place in the program plus 1.
+    pub module_order: PagedMap = PagedMap {}
+    pub module_count: u32 = 0
+}
+@derive(Copy)
+pub struct ModuleContainerRow { pub container: Symbol, pub previous: u32 }
+
+priv fn ModuleContainerIndex.add(mut index: ModuleContainerIndex, target: Symbol, container: Symbol) {
+    // Modules are indexed one at a time, so a repeat of this container is always the last entry.
+    let previous = index.last_row.get(target.i)
+    if previous != 0 && index.rows[previous].container == container { return }
+    index.last_row.set(target.i, index.rows.len().to_u32())
+    index.rows.push(ModuleContainerRow { container, previous })
+}
+
+pub fn Checker.get_external_module_containers(mut c: Checker, symbol: Symbol) -> List<Symbol> {
+    if !c.external_module_containers.built { c.build_external_module_container_index() }
+    // Re-entered from an alias resolved while building the index; answer this query without it.
+    if !c.external_module_containers.complete { return c.scan_external_module_containers(symbol) }
+    let target = c.get_resolved_target(symbol)
+    let parent = c.get_parent_of_symbol(symbol)
+    // The parent module contains the symbol even when the symbol is absent from its exports.
+    let parent_order = c.external_module_containers.module_order.get(parent.i)
+    let missing = parent_order != 0
+    let containers: Vec<Symbol> = []
+    let row = c.external_module_containers.last_row.get(target.i)
+    while row != 0 {
+        let r = c.external_module_containers.rows[row]
+        let order = c.external_module_containers.module_order.get(r.container.i)
+        if missing && order <= parent_order {
+            if order != parent_order { containers.push(parent) }
+            missing = false
+        }
+        containers.push(r.container)
+        row = r.previous
+    }
+    if missing { containers.push(parent) }
+    containers.reverse()
+    c.list(containers)
+}
+
+pub fn Checker.build_external_module_container_index(mut c: Checker) {
+    c.external_module_containers.built = true
+    for f in 0..c.p.files.len() {
+        let file = c.p.files[f].node
+        if !c.a.is_external_module(file) { continue }
+        let container = c.get_symbol_of_declaration(file)
+        c.external_module_containers.module_count += 1
+        let order = c.external_module_containers.module_count
+        c.external_module_containers.module_order.set(container.i, order)
+        let exports = c.get_exports_of_symbol(container)
+        for i in 0..c.a.table_len(exports) {
+            if !c.is_identifier_export_name(c.a.table_name_at(exports, i)) { continue }
+            let exported = c.a.table_symbol_at(exports, i)
+            let target = c.get_resolved_target(exported)
+            c.external_module_containers.add(target, container)
+        }
+        let export_equals = c.a.get(c.a.sym_exports(container), Atom.EXPORT_EQUALS)
+        if export_equals.some() {
+            let target = c.get_resolved_target(export_equals)
+            c.external_module_containers.add(target, container)
+        }
+    }
+    c.external_module_containers.complete = true
+}
+
+pub fn Checker.scan_external_module_containers(mut c: Checker, symbol: Symbol) -> List<Symbol> {
+    let containers: Vec<Symbol> = []
+    for f in 0..c.p.files.len() {
+        let file = c.p.files[f].node
+        if !c.a.is_external_module(file) { continue }
+        let container = c.get_symbol_of_declaration(file)
+        if c.get_alias_for_symbol_in_container(container, symbol).some() { containers.push(container) }
+    }
+    c.list(containers)
+}
+
+/// If we're trying to reference some object literal in, eg `var a = { x: 1 }`, the symbol for the literal, `__object`, is
+/// distinct from the symbol of the declaration it is being assigned to. Since we can use the declaration to refer to the
+/// literal, however, we'd like to make that connection here - potentially causing us to paint the declaration's visibility,
+/// and therefore the literal.
+pub fn Checker.get_variable_declaration_of_object_literal(mut c: Checker, symbol: Symbol, meaning: u32) -> Symbol {
+    if meaning & SymbolFlagsValue == 0 || c.a.len(c.a.sym_declarations(symbol)) == 0 { return NIL_SYMBOL }
+    let first_decl = c.a.at(c.a.sym_declarations(symbol), 0)
+    let parent = c.a.parent(first_decl)
+    if parent.nil() || !c.a.is_variable_declaration(parent) { return NIL_SYMBOL }
+    if c.a.is_object_literal_expression(first_decl) && first_decl == c.a.initializer(parent) || c.a.is_type_literal_node(first_decl) && first_decl == c.a.ty(parent) {
+        return c.get_symbol_of_declaration(parent)
+    }
+    NIL_SYMBOL
+}
+
+pub fn Checker.has_external_module_symbol(c: Checker, declaration: Node) -> bool {
+    c.a.is_ambient_module(declaration) || c.a.is_source_file(declaration) && c.a.is_external_or_commonjs_module(declaration)
+}
+
+pub fn Checker.get_external_module_container(mut c: Checker, declaration: Node) -> Symbol {
+    let node = c.a.find_ancestor(declaration, { n => c.has_external_module_symbol(n) })
+    if node.nil() { NIL_SYMBOL } else { c.get_symbol_of_declaration(node) }
+}
+
+pub fn Checker.get_file_symbol_if_file_symbol_export_equals_container(mut c: Checker, d: Node, container: Symbol) -> Symbol {
+    let file_symbol = c.get_external_module_container(d)
+    if file_symbol.nil() { return NIL_SYMBOL }
+    let exported = c.a.get(c.a.sym_exports(file_symbol), Atom.EXPORT_EQUALS)
+    if exported.some() && c.get_symbol_if_same_reference(exported, container).some() { file_symbol } else { NIL_SYMBOL }
+}
+
+/// Attempts to find the symbol corresponding to the container a symbol is in - usually this is just its parent, but for
+/// locals, there is none.
+pub fn Checker.get_containers_of_symbol(mut c: Checker, symbol: Symbol, enclosing_declaration: Node, meaning: u32) -> List<Symbol> {
+    let container = c.get_parent_of_symbol(symbol)
+    // Type parameters end up in the `members` lists but are not externally visible
+    if container.some() && c.a.sym_flags(symbol) & SymbolFlagsTypeParameter == 0 {
+        return c.get_with_alternative_containers(container, symbol, enclosing_declaration, meaning)
+    }
+    let candidates: Vec<Symbol> = []
+    let declarations = c.a.sym_declarations(symbol)
+    for i in 0..c.a.len(declarations) {
+        let d = c.a.at(declarations, i)
+        let candidate = c.get_container_of_declaration(d, symbol)
+        if candidate.some() && !candidates.contains(candidate) { candidates.push(candidate) }
+    }
+    let best_containers: Vec<Symbol> = []
+    let alternative_containers: Vec<Symbol> = []
+    for container in candidates {
+        if c.get_alias_for_symbol_in_container(container, symbol).nil() { continue }
+        let all_alts = c.get_with_alternative_containers(container, symbol, enclosing_declaration, meaning)
+        for i in 0..c.len(all_alts) {
+            if i == 0 { best_containers.push(c.at(all_alts, i)) } else { alternative_containers.push(c.at(all_alts, i)) }
+        }
+    }
+    for s in alternative_containers { best_containers.push(s) }
+    c.list(best_containers)
+}
+
+/// The module, or the assigned object, that a declaration of a symbol without a parent stands in.
+priv fn Checker.get_container_of_declaration(mut c: Checker, d: Node, symbol: Symbol) -> Symbol {
+    let parent = c.a.parent(d)
+    if !c.a.is_ambient_module(d) && parent.some() {
+        // direct children of a module
+        if c.has_non_global_augmentation_external_module_symbol(parent) { return c.get_symbol_of_declaration(parent) }
+        // export ='d member of an ambient module
+        if c.a.is_module_block(parent) && c.a.parent(parent).some() {
+            let module = c.get_symbol_of_declaration(c.a.parent(parent))
+            if c.resolve_external_module_symbol(module, false) == symbol { return module }
+        }
+    }
+    if !c.a.is_class_expression(d) || !c.a.is_binary_expression(parent) || c.a.kind(c.a.operator_token(parent)) != .EqualsToken { return NIL_SYMBOL }
+    let left = c.a.left(parent)
+    if !c.a.is_access_expression(left) || !c.a.is_entity_name_expression(c.a.expression(left)) { return NIL_SYMBOL }
+    let object = c.a.expression(left)
+    if c.a.is_module_exports_access_expression(left) || c.a.is_exports_identifier(object) {
+        return c.get_symbol_of_declaration(c.a.get_source_file_of_node(d))
+    }
+    let _ = c.check_expression_cached(object)
+    Symbol { i: c.symbol_node_links.get(object.i) }
+}
+
+pub fn Checker.is_identifier_export_name(c: Checker, name: Atom) -> bool { is_identifier_text(c.a.atoms.bytes(name), false) }
+
+pub fn Checker.get_alias_for_symbol_in_container(mut c: Checker, container: Symbol, symbol: Symbol) -> Symbol {
+    // fast path, `symbol` is either already the alias or isn't aliased
+    if container == c.get_parent_of_symbol(symbol) { return symbol }
+    // Check if container is a thing with an `export=` which points directly at `symbol`, and if so, return
+    // the container itself as the alias for the symbol
+    let export_equals = c.a.get(c.a.sym_exports(container), Atom.EXPORT_EQUALS)
+    if export_equals.some() && c.get_symbol_if_same_reference(export_equals, symbol).some() { return container }
+    let exports = c.get_exports_of_symbol(container)
+    let quick = c.a.get(exports, c.a.sym_name(symbol))
+    if quick.some() && c.is_identifier_export_name(c.a.sym_name(quick)) && c.get_symbol_if_same_reference(quick, symbol).some() {
+        return quick
+    }
+    let candidates: Vec<Symbol> = []
+    for i in 0..c.a.table_len(exports) {
+        if !c.is_identifier_export_name(c.a.table_name_at(exports, i)) { continue }
+        let exported = c.a.table_symbol_at(exports, i)
+        if c.get_symbol_if_same_reference(exported, symbol).some() { candidates.push(exported) }
+    }
+    if candidates.is_empty() { return NIL_SYMBOL }
+    c.sort_symbols(mut candidates)
+    candidates[0]
+}
+
+// ---- Chains
+
+@derive(Copy)
+priv struct ChainContext {
+    symbol: Symbol
+    enclosing_declaration: Node
+    meaning: u32
+    use_only_external_aliasing: bool
+    /// Where this query's entries in `c.chain_visits` start. A query made while another runs doesn't see the other's.
+    visits_from: u64
+}
+
+/// The names to write one after another, with dots between, to reach a symbol from a node, or nil when it can't be reached.
+pub fn Checker.get_accessible_symbol_chain(mut c: Checker, symbol: Symbol, enclosing_declaration: Node, meaning: u32, use_only_external_aliasing: bool) -> List<Symbol> {
+    let visits_from = c.chain_visits.len()
+    c.get_accessible_symbol_chain_ex(ChainContext { symbol, enclosing_declaration, meaning, use_only_external_aliasing, visits_from })
+}
+
+// A symbol table's identity: `pair` of one of these and the node or symbol it hangs on.
+priv const TABLE_LOCALS: u32 = 0
+priv const TABLE_EXPORTS: u32 = 1
+priv const TABLE_MEMBERS: u32 = 2
+priv const TABLE_GLOBALS: u32 = 3
+priv const TABLE_RESOLVED_EXPORTS: u32 = 4 // what `get_exports_of_symbol` returns, distinct from the symbol's own exports
+
+priv fn Checker.get_accessible_symbol_chain_ex(mut c: Checker, ctx: ChainContext) -> List<Symbol> {
+    if ctx.symbol.nil() || c.is_property_or_method_declaration_symbol(ctx.symbol) { return List { i: 0 } }
+    // Go from enclosing_declaration to the first scope we check, so the cache is keyed off the scope and thus shared more
+    let first = ScopeWalk { location: ctx.enclosing_declaration }
+    let _ = c.next_table_in_scope(mut first)
+    let external = if ctx.use_only_external_aliasing { 1 } else { 0 }
+    let key = c.key([ctx.symbol.i, first.node.i, ctx.meaning, external])
+    let existing = c.accessible_chains.get(key)
+    if existing != 0 { return List { i: existing - 1 } }
+    let result: List<Symbol> = List { i: 0 }
+    let walk = ScopeWalk { location: ctx.enclosing_declaration }
+    while c.len(result) == 0 && c.next_table_in_scope(mut walk) {
+        result = c.get_accessible_symbol_chain_from_symbol_table(ctx, walk.table, walk.id, false, walk.is_local_name_lookup)
+    }
+    c.accessible_chains.set(key, result.i + 1)
+    result
+}
+
+/// `ignore_qualification` is set when a symbol is being looked for through the exports of another symbol (meaning we have
+/// a route to qualify it already).
+priv fn Checker.get_accessible_symbol_chain_from_symbol_table(mut c: Checker, ctx: ChainContext, t: SymbolTable, table_id: u64, ignore_qualification: bool, is_local_name_lookup: bool) -> List<Symbol> {
+    for i in ctx.visits_from..c.chain_visits.len() {
+        if c.chain_visits[i].0 == ctx.symbol && c.chain_visits[i].1 == table_id { return List { i: 0 } }
+    }
+    let depth = c.chain_visits.len()
+    c.chain_visits.push((ctx.symbol, table_id))
+    let res = c.try_symbol_table(ctx, t, table_id, ignore_qualification, is_local_name_lookup)
+    c.chain_visits.truncate(depth)
+    res
+}
+
+/// Only the alias symbols of a table. Those of globals and exports, which are large and visited often, are cached.
+priv fn Checker.get_symbol_table_aliases(mut c: Checker, symbols: SymbolTable, table_id: u64) -> List<Symbol> {
+    let kind = (table_id >> 32).to_u32()
+    // Members tables never contain alias symbols; skip entirely.
+    if kind == TABLE_MEMBERS { return List { i: 0 } }
+    if kind != TABLE_LOCALS {
+        let cached = c.symbol_table_aliases.get(table_id)
+        if cached != 0 { return List { i: cached - 1 } }
+    }
+    let found: Vec<Symbol> = []
+    for i in 0..c.a.table_len(symbols) {
+        let sym = c.a.table_symbol_at(symbols, i)
+        if c.a.sym_flags(sym) & SymbolFlagsAlias != 0 { found.push(sym) }
+    }
+    let aliases = c.list(found)
+    if kind != TABLE_LOCALS { c.symbol_table_aliases.set(table_id, aliases.i + 1) }
+    aliases
+}
+
+priv fn Checker.try_symbol_table(mut c: Checker, ctx: ChainContext, symbols: SymbolTable, table_id: u64, ignore_qualification: bool, is_local_name_lookup: bool) -> List<Symbol> {
+    // If symbol is directly available by its name in the symbol table
+    let res = c.a.get(symbols, c.a.sym_name(ctx.symbol))
+    if res.some() && c.is_accessible(ctx, res, NIL_SYMBOL, ignore_qualification) { return c.list([ctx.symbol]) }
+    // The first of the shortest chains, where chains of the same length go by the order of their symbols.
+    let best: List<Symbol> = List { i: 0 }
+    // Check for the export symbol by direct name lookup rather than discovering it during the alias iteration below (where
+    // it would never match, since only alias-flagged symbols are iterated).
+    if res.some() && c.a.sym_export_symbol(res).some() {
+        let exported = c.get_merged_symbol(c.a.sym_export_symbol(res))
+        if c.is_accessible(ctx, exported, NIL_SYMBOL, ignore_qualification) { best = c.list([ctx.symbol]) }
+    }
+    let aliases = c.get_symbol_table_aliases(symbols, table_id)
+    for i in 0..c.len(aliases) {
+        let alias = c.at(aliases, i)
+        if !c.may_name_through(ctx, alias, ignore_qualification, is_local_name_lookup) { continue }
+        let resolved = c.resolve_alias(alias)
+        let candidate = c.get_candidate_list_for_symbol(ctx, alias, resolved, ignore_qualification)
+        if c.len(candidate) > 0 && (c.len(best) == 0 || c.compare_symbol_chains_worker(candidate, best) < 0) { best = candidate }
+    }
+    if c.len(best) > 0 { return best }
+    // If there's no result and we're looking at the global symbol table, treat `globalThis` like an alias and try to lookup thru that
+    if (table_id >> 32).to_u32() == TABLE_GLOBALS {
+        let global_this = c.global_this_symbol
+        return c.get_candidate_list_for_symbol(ctx, global_this, global_this, ignore_qualification)
+    }
+    List { i: 0 }
+}
+
+/// Whether an alias in a table may start a chain: any but `default` and `export=`, if it refers to or can chain to the
+/// target symbol.
+priv fn Checker.may_name_through(c: Checker, ctx: ChainContext, alias: Symbol, ignore_qualification: bool, is_local_name_lookup: bool) -> bool {
+    let name = c.a.sym_name(alias)
+    if name == Atom.EXPORT_EQUALS || name == Atom.KW_DEFAULT { return false }
+    if c.is_umd_export_symbol(alias) && ctx.enclosing_declaration.some() && c.a.is_external_module(c.a.get_source_file_of_node(ctx.enclosing_declaration)) { return false }
+    // If `!use_only_external_aliasing`, we can use any type of alias to get the name
+    if ctx.use_only_external_aliasing && c.find_declaration(alias, { d => c.a.is_external_module_import_equals_declaration(d) }).nil() { return false }
+    // If we're looking up a local name to reference directly, omit namespace reexports, otherwise when we're trawling
+    // through an export list to make a dotted name, we can keep it
+    if is_local_name_lookup && c.find_declaration(alias, { d => c.is_namespace_reexport_declaration(d) }).some() { return false }
+    // While exports are generally considered to be in scope, export-specifier declared symbols are _not_
+    // See similar comment in the name resolver for details
+    if !ignore_qualification { return c.a.get_declaration_of_kind(alias, .ExportSpecifier).nil() }
+    // A qualified type name can only reference exports with identifier names;
+    // values can use element access, as in `ns["a b"]`
+    ctx.meaning & SymbolFlagsValue == SymbolFlagsValue || c.is_identifier_export_name(name)
+}
+
+pub fn Checker.compare_symbol_chains_worker(c: Checker, a: List<Symbol>, b: List<Symbol>) -> i32 {
+    let chain_len = c.len(a).to_i32() - c.len(b).to_i32()
+    if chain_len != 0 { return chain_len }
+    for i in 0..c.len(a) {
+        let comparison = c.compare_symbols(c.at(a, i), c.at(b, i))
+        if comparison != 0 { return comparison }
+    }
+    0
+}
+
+pub fn Checker.is_umd_export_symbol(c: Checker, symbol: Symbol) -> bool {
+    if symbol.nil() { return false }
+    let declarations = c.a.sym_declarations(symbol)
+    c.a.len(declarations) > 0 && c.a.is_namespace_export_declaration(c.a.at(declarations, 0))
+}
+
+pub fn Checker.is_namespace_reexport_declaration(c: Checker, node: Node) -> bool {
+    c.a.is_namespace_export(node) && c.a.module_specifier(c.a.parent(node)).some()
+}
+
+priv fn Checker.get_candidate_list_for_symbol(mut c: Checker, ctx: ChainContext, symbol_from_symbol_table: Symbol, resolved_imported_symbol: Symbol, ignore_qualification: bool) -> List<Symbol> {
+    if c.is_accessible(ctx, symbol_from_symbol_table, resolved_imported_symbol, ignore_qualification) {
+        return c.list([symbol_from_symbol_table])
+    }
+    // Look in the exported members, if we can find an accessible chain, symbol is accessible using this chain
+    // but only if the symbol from the table can be qualified
+    let candidate_table = c.get_exports_of_symbol(resolved_imported_symbol)
+    if candidate_table.nil() { return List { i: 0 } }
+    let accessible_symbols_from_exports = c.get_accessible_symbol_chain_from_symbol_table(ctx, candidate_table, pair(TABLE_RESOLVED_EXPORTS, resolved_imported_symbol.i), true, false)
+    if c.len(accessible_symbols_from_exports) == 0 { return List { i: 0 } }
+    if !c.can_qualify_symbol(ctx, symbol_from_symbol_table, get_qualified_left_meaning(ctx.meaning)) { return List { i: 0 } }
+    let head = c.list([symbol_from_symbol_table])
+    c.concat(head, accessible_symbols_from_exports)
+}
+
+priv fn Checker.is_accessible(mut c: Checker, ctx: ChainContext, symbol_from_symbol_table: Symbol, resolved_alias_symbol: Symbol, ignore_qualification: bool) -> bool {
+    let symbol = c.get_merged_symbol(ctx.symbol)
+    let merged_from_table = c.get_merged_symbol(symbol_from_symbol_table)
+    let like_symbols = ctx.symbol == resolved_alias_symbol || ctx.symbol == symbol_from_symbol_table || symbol == merged_from_table || symbol == c.get_merged_symbol(resolved_alias_symbol)
+    if !like_symbols && resolved_alias_symbol.some() {
+        let target = resolved_alias_symbol
+        let seen_aliases: Vec<Symbol> = []
+        while c.a.sym_flags(target) & SymbolFlagsAlias != 0 && !seen_aliases.contains(target) {
+            seen_aliases.push(target)
+            let next = c.resolve_alias(target)
+            target = c.get_merged_symbol(next)
+            if symbol == target {
+                like_symbols = true
+                break
+            }
+        }
+    }
+    // if the symbol from the table is not an external module (it could be if it was determined as ambient external module
+    // and would be in globals table) and if it or its alias resolution matches the symbol,
+    // check the symbol can be qualified, it is only then this symbol is accessible
+    if !like_symbols || c.any_declaration_is_external_module(symbol_from_symbol_table) { return false }
+    ignore_qualification || c.can_qualify_symbol(ctx, merged_from_table, ctx.meaning)
+}
+
+priv fn Checker.can_qualify_symbol(mut c: Checker, ctx: ChainContext, symbol_from_symbol_table: Symbol, meaning: u32) -> bool {
+    // If the symbol is equivalent and doesn't need further qualification, this symbol is accessible
+    if !c.needs_qualification(symbol_from_symbol_table, ctx.enclosing_declaration, meaning) { return true }
+    // If the symbol needs qualification, check if its parent is accessible: the qualifier
+    let parent = ChainContext { symbol: c.a.sym_parent(symbol_from_symbol_table), meaning: get_qualified_left_meaning(meaning), ..ctx }
+    let chain = c.get_accessible_symbol_chain_ex(parent)
+    c.len(chain) > 0
+}
+
+pub fn Checker.needs_qualification(mut c: Checker, symbol: Symbol, enclosing_declaration: Node, meaning: u32) -> bool {
+    let walk = ScopeWalk { location: enclosing_declaration }
+    while c.next_table_in_scope(mut walk) {
+        // If symbol of this name is not available in the symbol table we are ok
+        let res = c.a.get(walk.table, c.a.sym_name(symbol))
+        if res.nil() { continue }
+        let found = c.get_merged_symbol(res)
+        // If the symbol with this name is present it should refer to the symbol: no need to qualify
+        if found == symbol { return false }
+        // Qualify if the symbol from symbol table has same meaning as expected
+        let should_resolve_alias = c.a.sym_flags(found) & SymbolFlagsAlias != 0 && c.a.get_declaration_of_kind(found, .ExportSpecifier).nil()
+        let flags = if should_resolve_alias {
+            let target = c.resolve_alias(found)
+            c.get_symbol_flags(target)
+        } else { c.a.sym_flags(found) }
+        if flags & meaning != 0 { return true }
+    }
+    false
+}
+
+pub fn Checker.is_property_or_method_declaration_symbol(c: Checker, symbol: Symbol) -> bool {
+    let declarations = c.a.sym_declarations(symbol)
+    for i in 0..c.a.len(declarations) {
+        if !(c.a.kind(c.a.at(declarations, i)) is .PropertyDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor) { return false }
+    }
+    c.a.len(declarations) > 0
+}
+
+// ---- Scopes
+
+/// A walk over the symbol tables in scope at a node, from the innermost scope to the globals: `someSymbolTableInScope` with
+/// the callback turned inside out.
+@derive(Copy)
+priv struct ScopeWalk {
+    location: Node
+    /// What to look at next in `location`: 0 its locals, 1 its exports or type parameters, 2 a class expression's own name.
+    /// After the globals, 3.
+    step: u32 = 0
+    /// What the last step found: a table, its identity, and the node it belongs to.
+    table: SymbolTable = NIL_TABLE
+    id: u64 = 0
+    is_local_name_lookup: bool = false
+    node: Node = NIL
+}
+
+/// Moves to the next table and returns whether there was one.
+priv fn Checker.next_table_in_scope(mut c: Checker, mut walk: ScopeWalk) -> bool {
+    while walk.location.some() {
+        let location = walk.location
+        let step = walk.step
+        walk.node = location
+        walk.is_local_name_lookup = true
+        walk.step += 1
+        if step == 0 {
+            // Locals of a source file are not in scope (because they get merged into the global symbol table)
+            walk.table = c.a.locals(location)
+            walk.id = pair(TABLE_LOCALS, location.i)
+            if walk.table.some() && !c.a.is_global_source_file(location) { return true }
+        } else if step == 1 {
+            if c.a.is_module_declaration(location) || c.a.is_source_file(location) && c.a.is_external_or_commonjs_module(location) {
+                let sym = c.get_symbol_of_declaration(c.get_reparsed_node_for_node(location))
+                walk.table = c.a.sym_exports(sym)
+                walk.id = pair(TABLE_EXPORTS, sym.i)
+                return true
+            }
+            if c.a.kind(location) is .ClassDeclaration | .ClassExpression | .InterfaceDeclaration {
+                let sym = c.get_symbol_of_declaration(location)
+                walk.table = c.get_type_member_table(sym)
+                walk.id = pair(TABLE_MEMBERS, sym.i)
+                walk.is_local_name_lookup = false
+                if walk.table.some() { return true }
+            }
+        } else {
+            walk.location = c.a.parent(location)
+            walk.step = 0
+            if c.a.is_class_expression(location) && c.a.name(location).some() {
+                walk.table = c.get_class_expression_name_table(location)
+                walk.id = pair(TABLE_LOCALS, location.i)
+                if walk.table.some() { return true }
+            }
+        }
+    }
+    if walk.step == 3 { return false }
+    walk.step = 3
+    walk.table = c.globals
+    walk.id = pair(TABLE_GLOBALS, 0)
+    walk.is_local_name_lookup = true
+    walk.node = NIL
+    true
+}
+
+/// The type parameters of a class or interface, which are bound into its members so they can merge across declarations.
+/// In all other respects they behave like locals. They can never be late-bound, so the symbol's raw members are
+/// sufficient. `get_members_of_symbol` cannot be used, as it would trigger resolving late-bound names, which we may
+/// already be in the process of doing.
+priv fn Checker.get_type_member_table(mut c: Checker, sym: Symbol) -> SymbolTable {
+    let cached = c.type_member_tables.get(sym.i)
+    if cached != 0 { return SymbolTable { i: cached - 1 } }
+    let table = NIL_TABLE
+    let members = c.a.sym_members(sym)
+    for i in 0..c.a.table_len(members) {
+        let member = c.a.table_symbol_at(members, i)
+        if c.a.sym_flags(member) & (SymbolFlagsType & ~SymbolFlagsAssignment) == 0 { continue }
+        if table.nil() { table = c.a.new_table() }
+        c.a.set(table, c.a.table_name_at(members, i), member)
+    }
+    c.type_member_tables.set(sym.i, table.i + 1)
+    table
+}
+
+/// The name of a class expression (`B` in `class B {}`), which no scope's table holds: the binder makes the class
+/// anonymous. The name resolver has the same special case.
+pub fn Checker.get_class_expression_name_table(mut c: Checker, location: Node) -> SymbolTable {
+    let cached = c.class_expression_name_tables.get(location.i)
+    if cached != 0 { return SymbolTable { i: cached } }
+    let class_symbol = c.get_symbol_of_declaration(location)
+    let name = c.a.text(c.a.name(location))
+    if name.i == 0 || c.a.str(name) == "" || class_symbol.nil() { return NIL_TABLE }
+    let table = c.a.new_table()
+    c.a.set(table, name, class_symbol)
+    c.class_expression_name_tables.set(location.i, table.i)
+    table
+}
+
+/// The clone of a JSDoc node in the syntax tree proper, or the node itself.
+pub fn Checker.get_reparsed_node_for_node(c: Checker, node: Node) -> Node {
+    if node.nil() || c.a.node_flags(node) & NodeFlagsJSDoc == 0 || c.a.node_flags(node) & NodeFlagsReparsed != 0 { return node }
+    let file = c.p.file_of(node).i
+    let count = c.p.files[file].reparsed_clones.len()
+    if count == 0 { return node }
+    // The clones are in source order: find the last that doesn't start after the node, or that has the node's very range.
+    let at: u64 = 0
+    while at < count {
+        let clone = c.p.files[file].reparsed_clones[at]
+        let after = c.a.pos(clone) > c.a.pos(node) || c.a.pos(clone) == c.a.pos(node) && c.a.end(clone) >= c.a.end(node)
+        if after { break }
+        at += 1
+    }
+    let found = at < count && c.has_range_of(c.p.files[file].reparsed_clones[at], node)
+    if !found && at > 0 { at -= 1 }
+    let candidate = c.p.files[file].reparsed_clones[at]
+    while c.a.pos(candidate) <= c.a.pos(node) && c.a.end(node) <= c.a.end(candidate) {
+        if c.a.kind(candidate) == c.a.kind(node) && c.has_range_of(candidate, node) { return candidate }
+        let children = c.a.child_cursor(candidate)
+        candidate = NIL
+        while candidate.nil() {
+            let child = c.a.next_child(mut children)
+            if child.nil() { return node }
+            if c.a.pos(child) <= c.a.pos(node) && c.a.end(node) <= c.a.end(child) { candidate = child }
+        }
+    }
+    node
+}
+priv fn Checker.has_range_of(c: Checker, a: Node, b: Node) -> bool { c.a.pos(a) == c.a.pos(b) && c.a.end(a) == c.a.end(b) }
+
+// ---- One symbol
+
+/// Checks if the given symbol in the given enclosing declaration is accessible, and lists the aliases to make visible if
+/// requested.
+pub fn Checker.is_symbol_accessible(mut c: Checker, symbol: Symbol, enclosing_declaration: Node, meaning: u32, should_compute_aliases_to_make_visible: bool) -> SymbolAccessibilityResult {
+    c.is_symbol_accessible_worker(symbol, enclosing_declaration, meaning, should_compute_aliases_to_make_visible, true)
+}
+
+priv fn Checker.is_symbol_accessible_worker(mut c: Checker, symbol: Symbol, enclosing_declaration: Node, meaning: u32, should_compute_aliases_to_make_visible: bool, allow_modules: bool) -> SymbolAccessibilityResult {
+    if symbol.nil() || enclosing_declaration.nil() {
+        return SymbolAccessibilityResult { accessibility: SymbolAccessibilityAccessible }
+    }
+    let symbols = c.list([symbol])
+    let result = c.is_any_symbol_accessible(symbols, enclosing_declaration, symbol, meaning, should_compute_aliases_to_make_visible, allow_modules)
+    if result is .Some(r) { return r }
+    // This could be a symbol that is not exported in the external module
+    // or it could be a symbol from different external module that is not aliased and hence cannot be named
+    let symbol_external_module = NIL_SYMBOL
+    let declarations = c.a.sym_declarations(symbol)
+    for i in 0..c.a.len(declarations) {
+        symbol_external_module = c.get_external_module_container(c.a.at(declarations, i))
+        if symbol_external_module.some() { break }
+    }
+    if symbol_external_module.some() && symbol_external_module != c.get_external_module_container(enclosing_declaration) {
+        // name from different external module that is not visible
+        let error_symbol_name = c.symbol_to_string_ex(symbol, enclosing_declaration, meaning, SymbolFormatFlagsAllowAnyNodeKind)
+        let error_module_name = c.symbol_to_string(symbol_external_module)
+        let error_node = if c.a.is_in_js_file(enclosing_declaration) { enclosing_declaration } else { NIL }
+        return SymbolAccessibilityResult { accessibility: SymbolAccessibilityCannotBeNamed, error_symbol_name, error_module_name, error_node }
+    }
+    // Just a local name that is not accessible
+    let error_symbol_name = c.symbol_to_string_ex(symbol, enclosing_declaration, meaning, SymbolFormatFlagsAllowAnyNodeKind)
+    SymbolAccessibilityResult { accessibility: SymbolAccessibilityNotAccessible, error_symbol_name }
+}
