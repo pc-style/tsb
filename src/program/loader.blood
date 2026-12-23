@@ -134,8 +134,14 @@ pub struct LoadProblem {
     pub args: Vec<str> = []
 }
 
-/// `specifier` is the node whose text was resolved. Its atom is the name, so nobody has to look the text up again.
-pub struct ModuleResolution { pub specifier: Node, pub mode: ModuleKind, pub resolved: ts.module.ResolvedModule }
+/// `specifier` is the node whose text was resolved. Its atom is the name, so nobody has to look the text up again. A program that has
+/// the file replaces it with `name`, an atom of the program's store, which stays when the tree goes.
+pub struct ModuleResolution {
+    pub specifier: Node
+    pub name: Atom = Atom.NONE
+    pub mode: ModuleKind
+    pub resolved: ts.module.ResolvedModule
+}
 pub struct TypeReferenceResolution { pub name: str, pub mode: ModuleKind, pub resolved: ts.module.ResolvedTypeReferenceDirective }
 
 /// The lookup of a package to use in place of a lib file, reported as if `resolve_from` had imported it.
@@ -171,6 +177,17 @@ pub struct LoadedFile {
     /// The files that a content mapper made besides this one.
     pub supplemental: Vec<MappedSource> = []
     pub times: LoadTimes = LoadTimes {}
+    pub module_options: ExternalModuleIndicatorOptions = ExternalModuleIndicatorOptions {}
+
+    // For a language server, which keeps these from one program to the next (kept_program.blood).
+    /// The tree is in the program's store already.
+    pub is_in_store: bool = false
+    /// Loading the file again gave the same tree. `file` is missing then.
+    pub has_same_tree: bool = false
+    /// The store has an older tree of the file.
+    pub replaces_tree: bool = false
+    /// Where the file's `modules` begin in `Program.resolved_modules`, which has what they led to.
+    pub first_module: u64 = 0
 }
 
 /// When a file began to be read, and when it was parsed and bound and its references were resolved, by `std.perf.now_ns`. All 0 for
@@ -181,7 +198,10 @@ pub struct LoadTimes { pub started: u64 = 0, pub parsed: u64 = 0, pub bound: u64
 pub fn FileLoader.to_path(l: FileLoader, file_name: str) -> str { path_key(file_name, l.case_sensitive) }
 
 /// Loads one file. On a worker thread it stops at a file whose tree is too deep for the thread's stack, and says so in `too_deep`.
-pub fn FileLoader.load(l: FileLoader, job: LoadJob, on_worker: bool) -> LoadedFile needs { ts.vfs.Fs, ts.module.Cache } {
+/// `before` is what loading the file for the last program found out, with its tree in `store`.
+pub fn FileLoader.load(l: FileLoader, job: LoadJob, on_worker: bool, store: Ast, before: Option<view Box<LoadedFile>>) -> LoadedFile
+    needs { ts.vfs.Fs, ts.module.Cache }
+{
     let out = LoadedFile {}
     if job.is_for_automatic_type_directive {
         l.resolve_automatic_type_directives(job.file_name, mut out)
@@ -210,6 +230,11 @@ pub fn FileLoader.load(l: FileLoader, job: LoadJob, on_worker: bool) -> LoadedFi
         else { l.load_source_file_meta_data(job.file_name) }
     out.project_file = l.find_project_file(job.file_name, job.path)
     if l.libs is .Some(libs) && libs.find(job.file_name) is .Some(lib) {
+        if before is .Some(b) && b.view().is_in_store && b.view().file is .Some(f) {
+            l.resolve_references(f, mut out)
+            out.has_same_tree = true
+            return out
+        }
         let file = lib.file.clone()
         file.implied_node_format = out.meta.implied_node_format.value().to_u32()
         l.resolve_references(file, mut out)
@@ -223,14 +248,30 @@ pub fn FileLoader.load(l: FileLoader, job: LoadJob, on_worker: bool) -> LoadedFi
     } else {
         let .Some(text) = ts.vfs.Fs.read_file(job.file_name) else { return out }
         let module_options = get_external_module_indicator_options(job.file_name, l.options_for(out.project_file), out.meta)
-        l.parse(job, move text, ensure_script_kind_from_file_name(job.file_name), module_options, on_worker, mut out)
+        let script_kind = ensure_script_kind_from_file_name(job.file_name)
+        out.module_options = module_options
+        if before is .Some(b) && b.view().is_in_store && b.view().file is .Some(f) && f.text == text && f.script_kind == script_kind
+            && b.view().module_options == module_options && f.implied_node_format == out.meta.implied_node_format.value().to_u32()
+        {
+            out.import_helpers_specifier = b.view().import_helpers_specifier
+            out.jsx_runtime_specifier = b.view().jsx_runtime_specifier
+            l.resolve_references(f, mut out)
+            l.resolve_imports_and_module_augmentations(store, f, mut out)
+            out.times.resolved = std.perf.now_ns()
+            out.has_same_tree = true
+            return out
+        }
+        l.parse(job, move text, script_kind, module_options, on_worker, mut out)
     }
     if out.times.bound == started { out.times = LoadTimes { started, parsed: std.perf.now_ns(), bound: std.perf.now_ns() } }
     if on_worker && parsed.file.nests_deeply { return LoadedFile { too_deep: true } }
     let ParsedFile { ast, file } = move parsed
     file.implied_node_format = out.meta.implied_node_format.value().to_u32()
     l.resolve_references(file, mut out)
-    l.resolve_imports_and_module_augmentations(mut ast, file, mut out)
+    let (helpers, jsx) = add_synthetic_imports(mut ast, file, l.options_for(out.project_file))
+    out.import_helpers_specifier = helpers
+    out.jsx_runtime_specifier = jsx
+    l.resolve_imports_and_module_augmentations(ast, file, mut out)
     out.times.resolved = std.perf.now_ns()
     file.node_hi = ast.kinds.len().to_u32()
     ast.atoms.pack()
@@ -514,17 +555,14 @@ pub fn FileLoader.path_for_lib_file(l: FileLoader, name: str, mut libs: Vec<LibR
 
 // ---- Imports
 
-fn FileLoader.resolve_imports_and_module_augmentations(l: FileLoader, mut a: Ast, file: SourceFile, mut out: LoadedFile)
+fn FileLoader.resolve_imports_and_module_augmentations(l: FileLoader, a: Ast, file: SourceFile, mut out: LoadedFile)
     needs { ts.vfs.Fs, ts.module.Cache }
 {
     let names: Vec<Node> = []
     let options = l.options_for(out.project_file)
     let project = l.resolver_project(out.project_file)
     let containing_file = l.name_for_resolution(file.file_name, out.project_file)
-    let (helpers, jsx) = add_synthetic_imports(mut a, file, options)
-    out.import_helpers_specifier = helpers
-    out.jsx_runtime_specifier = jsx
-    for n in [helpers, jsx] { if n.some() { names.push(n) } }
+    for n in [out.import_helpers_specifier, out.jsx_runtime_specifier] { if n.some() { names.push(n) } }
     let imports_start = names.len()
     for n in file.imports { names.push(n) }
     // An identifier is `declare global`, which there is nothing to resolve for.

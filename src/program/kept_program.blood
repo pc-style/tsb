@@ -1,0 +1,172 @@
+// What a language server keeps of a program for the next one: the store with all trees, and what loading each file found out.
+//
+// An edit that changes the imports of a file changes which files the program has and their order, so `new_program` goes through all
+// of them again. But it only loads the files that aren't current. Their trees go to the end of the store, and trees that nothing
+// needs any more stay where they are until they take up too much of it. So the store isn't in the order of the files, which
+// `Program.tree_starts` makes up for.
+namespace ts
+
+@derive(Default)
+pub struct KeptProgram {
+    /// Whether to keep anything. Only a language server does.
+    pub is_wanted: bool = false
+    /// Missing while a program has it.
+    store: Option<AstParts> = .None
+    loaded: LoadedFiles = LoadedFiles {}
+    /// Whether what is known of the files holds, but for a few. Otherwise all are read again, and only the trees of those with the
+    /// same text are of use.
+    is_current: bool = false
+    /// The row of `loaded` for each file of the program.
+    rows: Vec<u64> = []
+    lib_end: Option<LibEnd> = .None
+    last_tree: Option<LastTree> = .None
+}
+
+/// Where the lib files end in the store. They come first and are most of a small program.
+struct LibEnd { size: StoreSize, atoms: AtomsParts }
+
+/// The last tree in the store, by its row in `KeptProgram.loaded`, and the store before it. A new tree of the same file can take
+/// its place, so the store doesn't grow while someone types.
+@derive(Copy)
+struct LastTree { row: u64, size: StoreSize }
+
+/// Takes a program apart. `edited` are the files whose text may have changed.
+pub fn LoadedProgram.into_kept(move p: LoadedProgram, edited: [FileId]) -> KeptProgram {
+    // A copy of a package isn't among the files of the program, so `edited` names the file that stands for it.
+    let is_current = !edited.any({ id => p.is_copy_of_package(id) })
+    // Only its content mapper can say whether a file is the same.
+    let is_useless = p.is_wasteful() || !p.program.content_mappers.is_empty()
+    let LoadedProgram { program, kept, .. } = move p
+    let Program { ast, files, facts, resolved_modules, .. } = move program
+    // Nobody says when a file changes that isn't in the program, or when one is there that was missing. The trees of the program's
+    // files are in `files`, so a row has one only when its file isn't among them.
+    let is_in_program: Vec<bool> = Vec.filled(kept.loaded.files.len(), false)
+    for r in kept.rows { is_in_program[r] = true }
+    for r in 0..kept.loaded.files.len() {
+        if !is_in_program[r] && kept.loaded.files[r] is .Some(loaded) && loaded.view().redirect.is_none() { kept.loaded.are_current[r] = false }
+    }
+    let i: u64 = 0
+    for file in move files {
+        let row = kept.rows[i]
+        let .Some(loaded) = std.mem.take(mut kept.loaded.files[row]) else { return unreachable("a file that was not kept") }
+        loaded.slot[0].file = .Some(move file)
+        loaded.slot[0].meta = std.mem.take(mut facts[i].meta)
+        loaded.slot[0].types = std.mem.take(mut facts[i].type_references)
+        loaded.slot[0].import_helpers_specifier = facts[i].import_helpers_specifier
+        loaded.slot[0].jsx_runtime_specifier = facts[i].jsx_runtime_specifier
+        let first = loaded.view().first_module
+        for m in 0..loaded.view().modules.len() {
+            loaded.slot[0].modules[m].resolved = std.mem.take(mut resolved_modules[first + m])
+        }
+        if edited.any({ id => id.i.to_u64() == i }) { kept.loaded.are_current[row] = false }
+        kept.loaded.files[row] = .Some(move loaded)
+        i += 1
+    }
+    kept.store = .Some(Ast.into_parts(move ast))
+    kept.is_current = true
+    if is_useless { kept.keep_only_libs() } else if !is_current { kept.look_again(true) }
+    kept
+}
+
+/// Whether trees that nothing needs any more take up a third of the store.
+fn LoadedProgram.is_wasteful(p: LoadedProgram) -> bool {
+    let used: u64 = 0
+    for f in p.program.files { used += (f.node_hi - f.node_lo).to_u64() }
+    p.program.ast.kinds.len() > used + used / 2
+}
+
+/// Other files may be there than before, so every import must be resolved again. With other options the trees are of no use either.
+pub fn KeptProgram.look_again(mut k: KeptProgram, has_same_options: bool) {
+    if !has_same_options { return k.keep_only_libs() }
+    k.is_current = false
+    for r in 0..k.loaded.files.len() { k.loaded.are_current[r] = false }
+}
+
+fn KeptProgram.keep_only_libs(mut k: KeptProgram) {
+    let known = std.mem.take(mut k.loaded)
+    k.is_current = false
+    k.last_tree = .None
+    let .Some(parts) = std.mem.take(mut k.store) else { return }
+    let .Some(end) = k.lib_end else { return }
+    let a = Ast.from_parts(move parts)
+    a.cut_back(end.size)
+    a.atoms = Atoms.from_parts(end.atoms.clone())
+    k.store = .Some(Ast.into_parts(move a))
+    let node_end = end.size.node_count()
+    for (key, row) in known.rows.entries() {
+        let .Some(loaded) = std.mem.take(mut known.files[row]) else { continue }
+        let is_lib = if loaded.view().file is .Some(f) { loaded.view().is_in_store && f.node_hi.to_u64() <= node_end } else { false }
+        if !is_lib { continue }
+        k.loaded.rows.insert(key.clone(), k.loaded.files.len())
+        k.loaded.are_current.push(false)
+        k.loaded.files.push(.Some(move loaded))
+    }
+}
+
+/// Files what loading a file found out where the next program looks for it, and returns the row.
+fn FilesParser.keep(mut w: FilesParser, job: LoadJob, move loaded: Box<LoadedFile>) -> u32 {
+    let key = job.key()
+    let .Some(row) = w.loaded.rows.lookup(key) else {
+        let row = w.loaded.files.len()
+        w.loaded.rows.insert(key, row)
+        w.loaded.files.push(.Some(move loaded))
+        w.loaded.are_current.push(true)
+        return row.to_u32()
+    }
+    if std.mem.take(mut w.loaded.files[row]) is .Some(old) {
+        if loaded.view().has_same_tree {
+            loaded.slot[0].has_same_tree = false
+            loaded.slot[0].is_in_store = true
+            loaded.slot[0].file = std.mem.take(mut old.slot[0].file)
+        } else {
+            loaded.slot[0].replaces_tree = old.view().is_in_store
+        }
+    }
+    w.loaded.files[row] = .Some(move loaded)
+    w.loaded.are_current[row] = true
+    row.to_u32()
+}
+
+/// Adds the trees that the store doesn't have yet, and says where they went. Those that replace another tree come last, because
+/// their files are the most likely to change again.
+fn FilesParser.add_new_trees(mut w: FilesParser, l: FileLoader, mut a: Ast, tasks: [u32], lib_count: u64) -> Vec<Option<Shift>> {
+    let order: Vec<u64> = []
+    let replacing: Vec<u64> = []
+    for i in 0..tasks.len() {
+        let .Some(loaded) = w.loaded.files[w.tasks[tasks[i]].result] else { continue }
+        if loaded.view().is_in_store { continue }
+        if loaded.view().replaces_tree { replacing.push(i) } else { order.push(i) }
+    }
+    order.append_copy(replacing)
+    if w.kept.last_tree is .Some(last) && w.loaded.files[last.row] is .Some(loaded) && loaded.view().replaces_tree {
+        a.cut_back(last.size)
+        w.kept.last_tree = .None
+    }
+    let stores: Vec<AstParts> = []
+    let size = StoreSize {}
+    for i in order {
+        let store = w.take_store(l, tasks[i])
+        size.add(store)
+        stores.push(move store)
+    }
+    let is_new = w.kept.lib_end.is_none()
+    // The columns of a store with room at the end needn't move when a tree is added.
+    if is_new { a.reserve_stores(size.with_room()) }
+    let moves: Vec<Option<Shift>> = []
+    for _ in tasks { moves.push(.None) }
+    let n: u64 = 0
+    for store in move stores {
+        if is_new && n == lib_count { w.kept.lib_end = .Some(LibEnd { size: a.size(), atoms: a.atoms.copy_parts() }) }
+        let row = w.tasks[tasks[order[n]]].result.to_u64()
+        w.kept.last_tree = .Some(LastTree { row, size: a.size() })
+        moves[order[n]] = .Some(a.absorb(move store))
+        if std.mem.take(mut w.loaded.files[row]) is .Some(loaded) {
+            loaded.slot[0].is_in_store = true
+            loaded.slot[0].replaces_tree = false
+            w.loaded.files[row] = .Some(move loaded)
+        }
+        n += 1
+    }
+    if is_new && n == lib_count { w.kept.lib_end = .Some(LibEnd { size: a.size(), atoms: a.atoms.copy_parts() }) }
+    moves
+}

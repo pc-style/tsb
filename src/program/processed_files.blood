@@ -21,10 +21,9 @@ struct Walk {
     redirects: Vec<RedirectsFile> = []
     /// `ProjectReferences.included_outputs`
     included_outputs: Map<str, str> = Map.new()
-    lib_end: Option<LibEnd> = .None
 }
 
-fn FilesParser.get_processed_files(mut w: FilesParser, l: FileLoader, move config: ParsedCommandLine) -> LoadedProgram
+fn FilesParser.get_processed_files(mut w: FilesParser, l: FileLoader, move config: ParsedCommandLine, move store: AstParts) -> LoadedProgram
     needs { std.tasks.Tasks }
 {
     let k = Walk { walked_as: Vec.filled(w.data.len(), NO_TASK), lookups: ts.module.PackageJsonLookups.new(l.case_sensitive) }
@@ -42,7 +41,8 @@ fn FilesParser.get_processed_files(mut w: FilesParser, l: FileLoader, move confi
             .Leave(t) => w.leave(mut k, t),
         }
     }
-    let program = w.build_program(l, mut k)
+    let program = w.build_program(l, mut k, move store)
+    if w.kept.is_wanted { w.kept.loaded = std.mem.take(mut w.loaded) }
     LoadedProgram {
         program: move program,
         config,
@@ -51,7 +51,7 @@ fn FilesParser.get_processed_files(mut w: FilesParser, l: FileLoader, move confi
         missing_files: std.mem.take(mut k.missing_files),
         redirect_files: std.mem.take(mut k.redirects),
         parsed: std.mem.take(mut w.parsed),
-        lib_end: std.mem.take(mut k.lib_end),
+        kept: std.mem.take(mut w.kept),
     }
 }
 
@@ -97,7 +97,7 @@ fn FilesParser.enter(mut w: FilesParser, l: FileLoader, mut k: Walk, request: u3
     let has_file = false
     let r = w.tasks[t].result
     if r != NO_TASK {
-        if w.results[r] is .Some(loaded) { has_file = loaded.view().file.is_some() }
+        if w.loaded.files[r] is .Some(loaded) { has_file = loaded.view().file.is_some() }
         if l.options.trace_resolution.is_true() { w.take_traces(t, r, mut k) }
     }
     if w.data[d].package_id.name != "" && !l.options.deduplicate_packages.is_false() {
@@ -120,20 +120,20 @@ fn FilesParser.settle_early_traces(mut w: FilesParser, mut k: Walk) {
     for t in 0..w.root_tasks {
         let r = w.tasks[t].result
         if !w.tasks[t].is_for_automatic_type_directive || r == NO_TASK { continue }
-        let .Some(loaded) = std.mem.take(mut w.results[r]) else { continue }
+        let .Some(loaded) = std.mem.take(mut w.loaded.files[r]) else { continue }
         k.lookups.settle(mut loaded.slot[0].traces)
-        w.results[r] = .Some(move loaded)
+        w.loaded.files[r] = .Some(move loaded)
     }
 }
 
 fn FilesParser.take_traces(mut w: FilesParser, t: u32, r: u32, mut k: Walk) {
-    let .Some(loaded) = std.mem.take(mut w.results[r]) else { return }
+    let .Some(loaded) = std.mem.take(mut w.loaded.files[r]) else { return }
     if loaded.view().file.is_some() && w.tasks[t].lib_file.is_none() {
         k.lookups.add_scope(w.tasks[t].file_name, loaded.view().meta.package_json_directory)
     }
     if !w.tasks[t].is_for_automatic_type_directive { k.lookups.settle(mut loaded.slot[0].traces) }
     k.traces.append_move(std.mem.take(mut loaded.slot[0].traces))
-    w.results[r] = .Some(move loaded)
+    w.loaded.files[r] = .Some(move loaded)
 }
 
 /// Gives a file its place, once everything it needs has one.
@@ -148,7 +148,7 @@ fn FilesParser.leave(mut w: FilesParser, mut k: Walk, t: u32) {
     let has_file = false
     let r = w.tasks[t].result
     if r != NO_TASK {
-        if w.results[r] is .Some(loaded) { has_file = loaded.view().file.is_some() }
+        if w.loaded.files[r] is .Some(loaded) { has_file = loaded.view().file.is_some() }
     }
     if !has_file {
         k.missing_files.push(w.tasks[t].path.clone())
@@ -159,10 +159,10 @@ fn FilesParser.leave(mut w: FilesParser, mut k: Walk, t: u32) {
     }
 }
 
-/// Moves the files into one store, libs first.
-fn FilesParser.build_program(mut w: FilesParser, l: FileLoader, mut k: Walk) -> Program needs { std.tasks.Tasks } {
+/// Moves the files into one store, libs first. `store` has those that a language server kept.
+fn FilesParser.build_program(mut w: FilesParser, l: FileLoader, mut k: Walk, move store: AstParts) -> Program needs { std.tasks.Tasks } {
     let p = Program {
-        ast: Ast.new(), files: [], options: l.options.clone(),
+        ast: Ast.from_parts(move store), files: [], options: l.options.clone(),
         base_directory: l.base_directory.clone(), case_sensitive: l.case_sensitive,
     }
     // The priority above the position keeps the walk's order among equals.
@@ -175,32 +175,19 @@ fn FilesParser.build_program(mut w: FilesParser, l: FileLoader, mut k: Walk) -> 
     let tasks: Vec<u32> = []
     for x in libs { tasks.push(k.lib_files[x & 0xffff_ffff]) }
     let lib_count = tasks.len()
-    // Only a language server puts together one program after another. It keeps the store of the lib files for the next one.
-    let are_kept = l.earlier.is_some() && tasks.all({ t => w.is_known_lib(t) })
-    if are_kept && std.mem.take(mut w.lib_store) is .Some(store) && w.has_files(store, tasks) {
-        let LibStore { parts, files } = move store
-        p.ast = Ast.from_parts(move parts)
-        p.files = move files
-    }
     tasks.append_copy(k.files)
-    let moves: Vec<Shift> = Vec.filled(p.files.len(), Shift { node: 0, list: 0, sym: 0, table: 0, flow: 0 })
-    let stores: Vec<AstParts> = []
-    for t in tasks[moves.len()..] { stores.push(w.take_store(l, t)) }
-    if are_kept {
-        let size = StoreSize {}
-        for s in stores { size.add(s) }
-        p.ast.reserve_stores(size)
-        for s in move stores {
-            if moves.len() == lib_count { k.lib_end = .Some(LibEnd.of(p.ast, lib_count)) }
-            moves.push(p.ast.absorb(move s))
-        }
-        if moves.len() == lib_count { k.lib_end = .Some(LibEnd.of(p.ast, lib_count)) }
+    let moves: Vec<Option<Shift>> = []
+    if w.kept.is_wanted {
+        moves = w.add_new_trees(l, mut p.ast, tasks, lib_count)
     } else {
+        let stores: Vec<AstParts> = []
+        for t in tasks { stores.push(w.take_store(l, t)) }
         let (ast, by_file) = Ast.merged(move stores)
         p.ast = move ast
-        moves = move by_file
+        for by in by_file { moves.push(.Some(by)) }
     }
     for i in 0..tasks.len() { w.add_file(mut p, tasks[i], moves[i]) }
+    if w.kept.is_wanted { p.find_tree_starts() }
 
     for r in mut k.redirects {
         r.index += k.lib_files.len().to_u32()
@@ -212,21 +199,10 @@ fn FilesParser.build_program(mut w: FilesParser, l: FileLoader, mut k: Walk) -> 
     p
 }
 
-/// Whether a lib file comes from `ParsedLibs`, so that it's the same in each program.
-fn FilesParser.is_known_lib(w: FilesParser, t: u32) -> bool {
-    if w.results[w.tasks[t].result] is .Some(loaded) { loaded.view().parts.is_none() } else { false }
-}
-
-fn FilesParser.has_files(w: FilesParser, store: LibStore, tasks: [u32]) -> bool {
-    if store.files.len() != tasks.len() { return false }
-    for i in 0..tasks.len() { if store.files[i].file_name != w.tasks[tasks[i]].file_name { return false } }
-    true
-}
-
 /// The store of a file that `leave` gave a place.
 fn FilesParser.take_store(mut w: FilesParser, l: FileLoader, t: u32) -> AstParts {
     let r = w.tasks[t].result
-    let .Some(loaded) = std.mem.take(mut w.results[r]) else { return unreachable("a file without a result") }
+    let .Some(loaded) = std.mem.take(mut w.loaded.files[r]) else { return unreachable("a file without a result") }
     let own = std.mem.take(mut loaded.slot[0].parts)
     let store = match move own {
         .Some(own) => own,
@@ -237,43 +213,53 @@ fn FilesParser.take_store(mut w: FilesParser, l: FileLoader, t: u32) -> AstParts
             lib.parts.clone()
         }
     }
-    w.results[r] = .Some(move loaded)
+    w.loaded.files[r] = .Some(move loaded)
     store
 }
 
-/// Adds what is known about a file, and the file unless it came with the store of an earlier program.
-fn FilesParser.add_file(mut w: FilesParser, mut p: Program, t: u32, by: Shift) {
-    let .Some(loaded) = std.mem.take(mut w.results[w.tasks[t].result]) else { return }
-    let LoadedFile { file, meta, modules, types, import_helpers_specifier, jsx_runtime_specifier, project_file, .. } = loaded.take()
-    let .Some(f) = move file else { return }
+/// Adds a file and what is known about it. `by` is missing for a tree that the store had before.
+fn FilesParser.add_file(mut w: FilesParser, mut p: Program, t: u32, by: Option<Shift>) {
+    let row = w.tasks[t].result
+    let .Some(box) = std.mem.take(mut w.loaded.files[row]) else { return }
+    let loaded = box.take()
+    let .Some(f) = std.mem.take(mut loaded.file) else { return }
     let id = FileId { i: p.facts.len().to_u32() }
     let path = f.path.clone()
-    if p.files.len() == p.facts.len() {
-        f.move_to(id, by)
-        p.files.push(move f)
+    if by is .Some(shift) {
+        f.shift(shift)
+        loaded.import_helpers_specifier = shift_node(loaded.import_helpers_specifier, shift.node)
+        loaded.jsx_runtime_specifier = shift_node(loaded.jsx_runtime_specifier, shift.node)
     }
-    for m in move modules {
-        let ModuleResolution { specifier, mode, resolved } = move m
-        let name = p.ast.text(shift_node(specifier, by.node))
-        p.resolved_module_rows.insert(resolution_key(id, name, mode), p.resolved_modules.len().to_u32())
-        p.resolved_modules.push(move resolved)
+    f.set_id(id)
+    p.files.push(move f)
+    loaded.first_module = p.resolved_modules.len()
+    for m in mut loaded.modules {
+        if m.specifier.some() {
+            m.name = p.ast.text(if by is .Some(shift) { shift_node(m.specifier, shift.node) } else { m.specifier })
+            m.specifier = NIL
+        }
+        p.resolved_module_rows.insert(resolution_key(id, m.name, m.mode), p.resolved_modules.len().to_u32())
+        p.resolved_modules.push(std.mem.take(mut m.resolved))
     }
     p.facts.push(FileFacts {
-        meta,
+        meta: std.mem.take(mut loaded.meta),
         is_default_library: w.tasks[t].lib_file.is_some(),
         is_replaced_library: if w.tasks[t].lib_file is .Some(lib) { lib.replaced } else { false },
         is_from_external_library: w.data[w.data_by_path.lookup(path) ?? NO_TASK].lowest_depth > 0,
-        import_helpers_specifier: shift_node(import_helpers_specifier, by.node),
-        jsx_runtime_specifier: shift_node(jsx_runtime_specifier, by.node),
-        project_file,
-        type_references: types,
+        import_helpers_specifier: loaded.import_helpers_specifier,
+        jsx_runtime_specifier: loaded.jsx_runtime_specifier,
+        project_file: loaded.project_file,
+        type_references: std.mem.take(mut loaded.types),
     })
     p.files_by_path.insert(path, id)
+    if w.kept.is_wanted {
+        w.kept.rows.push(row.to_u64())
+        w.loaded.files[row] = .Some(Box.new(move loaded))
+    }
 }
 
-/// Follows the file's tree to its place in the program's store.
-fn SourceFile.move_to(mut f: SourceFile, id: FileId, by: Shift) {
-    f.shift(by)
+/// Tells the diagnostics of the file which file they are about.
+fn SourceFile.set_id(mut f: SourceFile, id: FileId) {
     set_diagnostics_file(mut f.diagnostics, id)
     set_diagnostics_file(mut f.js_diagnostics, id)
     set_diagnostics_file(mut f.jsdoc_diagnostics, id)
