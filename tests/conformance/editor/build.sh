@@ -13,3 +13,5 @@ cd "$ts"
 export GOWORK=off GOTOOLCHAIN=local
 "$HOME/ref/go/bin/go" build -overlay "$patched/overlay.json" -o "$HOME/ref/editor-reference" ./cmd/editor_reference
 "$HOME/ref/go/bin/go" test -c -overlay "$patched/overlay.json" -o "$HOME/ref/editor-tests" ./internal/fourslash/tests
+# tsb-test compares this with the files here, to notice a build that is out of date.
+cat "$here"/{patch.py,external.go,baselines.go,reference/main.go} > "$HOME/ref/editor-tests.source"

@@ -30,7 +30,8 @@ first thing it asks the server for, and its Go code is in `~/ref/ts/tsc/internal
 
 `build.sh` needs the reference checkout that `tools/swarm/setup.sh` makes, `python3`, `curl` and the network. It downloads Go to `~/ref/go` if that
 is missing, and the reference's Go modules to `~/go`. The first build takes 4 to 5 minutes on 4 cores and 3 GB, of which 2.5 GB are Go's cache
-in `~/.cache/go-build` and can go afterwards. The reference checkout stays as it is. Run it again only when a file in this folder changes.
+in `~/.cache/go-build` and can go afterwards. The reference checkout stays as it is. Run it again when a file in this folder changes;
+`tsb-test` refuses to run with an older build.
 
 ## The files here
 
@@ -39,12 +40,12 @@ in `~/.cache/go-build` and can go afterwards. The reference checkout stays as it
 - `external.go` starts the server and notes what each test asked, for `src/testrunner/editor_case.blood`. `baselines.go` notes which baselines a
   test compares.
 - `reference/main.go` is the reference's own server behind the same command, `~/ref/editor-reference`. With it no test fails, which shows that the
-  harness is right: `build/tsb-test run --kind fourslash --engine oracle`.
+  harness is right: `build/tsb-test run --kind fourslash --engine oracle`. With `--mapper NAME` it is one of the content mappers that 66 tests
+  use, which are Go code too. `src/testrunner/editor_server.blood` makes tsb start it in place of the command that the test names.
 - `../fourslash.txt` lists the tests, and says why the reference skips some. `tsb-test write-answers --kind fourslash` writes it.
 - `failing.py` writes `failing.txt` from the last run of all tests. Thread 18 does that when it refreshes `passing.txt`.
 
 ## What this can't run
 
-- 66 tests use content mappers that are Go functions inside the test.
-- 64 tests have a `fourslash/state` baseline: the list of projects, programs and files that the reference's server holds in memory after each
-  request. No request of the protocol asks for that, and it describes how that server is built, so another server can't match it.
+64 tests have a `fourslash/state` baseline: the list of projects, programs and files that the reference's server holds in memory after each
+request. No request of the protocol asks for that, and it describes how that server is built, so another server can't match it.

@@ -43,8 +43,6 @@ patch(
     ("\tclient, closeClient := lsptestutil.NewLSPClient(t, serverOpts, f.handleServerRequest)\n",
      "\tif lsptestutil.IsExternal() && testData.isStateBaseliningEnabled() {\n"
      "\t\tlsptestutil.Unsupported(t, \"the baseline lists the reference server's own projects, which no request asks for\")\n\t}\n"
-     "\tif lsptestutil.IsExternal() && options.ContentMapperSpawner != nil {\n"
-     "\t\tlsptestutil.Unsupported(t, \"content mappers that run inside the test\")\n\t}\n"
      "\tclient, closeClient := lsptestutil.NewClientFor(\n"
      "\t\tt, serverOpts, f.handleServerRequest, testfs, testData.GlobalOptions, harnessOptions.CaseSensitivity == tspath.CaseSensitive,\n\t)\n"),
     ("\t<-f.client.Server.InitComplete()\n", "\tf.client.WaitForInit(t)\n"),

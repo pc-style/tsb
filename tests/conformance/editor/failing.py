@@ -53,15 +53,20 @@ def request_group(method, name, code):
 
 
 def unsupported_group(note, name, code):
-    if "content mappers" in note:
+    if re.search("contentmapper", code, re.I):
         return "content mappers"
     if "own projects" in note:
         return "the reference server's projects"
-    return request_group(note.rsplit(" ", 1)[-1], name, code) or "other"
+    if "doesn't answer" in note:
+        return request_group(note.rsplit(" ", 1)[-1], name, code) or "other"
+    # It stops in a function that isn't ported.
+    return failing_group(name, code)
 
 
 def failing_group(name, code):
     area, short = name.split("/", 1)
+    if re.search("contentmapper", code, re.I):
+        return "content mappers"
     if re.search(r"VS\b", short):
         return "Visual Studio text"
     if area == "willRenameFiles":
