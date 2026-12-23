@@ -678,29 +678,30 @@ pub fn Ast.table_append(mut a: Ast, t: SymbolTable, name: Atom, s: Symbol) {
     a.entries[r.off + r.len] = TableEntry { name, symbol: s }
     a.tables[ti].len = r.len + 1
     if r.index_len != 0 && (r.len + 1) * 4 <= r.index_len * 3 {
-        a.index_entry(ti, r.len)
+        index_entry(r, a.entries, mut a.table_index, r.len)
     } else if r.len + 1 > TABLE_LINEAR_MAX {
-        a.index_table(ti)
+        a.tables[ti] = index_table(a.tables[ti], a.entries, mut a.table_index)
     }
 }
 
-priv fn Ast.index_entry(mut a: Ast, ti: u32, i: u32) {
-    let r = a.tables[ti]
+priv fn index_entry(r: TableRec, entries: Vec<TableEntry>, mut index: Vec<u32>, i: u32) {
     let mask = r.index_len - 1
-    let hash = table_hash(a.entries[r.off + i].name)
+    let hash = table_hash(entries[r.off + i].name)
     let at = hash & mask
-    while a.table_index[r.index + at] != 0 { at = (at + 1) & mask }
-    a.table_index[r.index + at] = hash & index_tags(r.index_len) | (i + 1)
+    while index[r.index + at] != 0 { at = (at + 1) & mask }
+    index[r.index + at] = hash & index_tags(r.index_len) | (i + 1)
 }
 
-priv fn Ast.index_table(mut a: Ast, ti: u32) {
-    let r = a.tables[ti]
+/// The table with an index, which goes at the end of `index`.
+priv fn index_table(table: TableRec, entries: Vec<TableEntry>, mut index: Vec<u32>) -> TableRec {
+    let r = table
     let size: u32 = 16
     while size * 3 < std.num.max(r.len * 6, r.cap * 4) { size *= 2 }
-    a.tables[ti].index = a.table_index.len().to_u32()
-    a.tables[ti].index_len = size
-    for _ in 0..size { a.table_index.push(0) }
-    for i in 0..r.len { a.index_entry(ti, i) }
+    r.index = index.len().to_u32()
+    r.index_len = size
+    for _ in 0..size { index.push(0) }
+    for i in 0..r.len { index_entry(r, entries, mut index, i) }
+    r
 }
 
 /// Removes a name, keeping the others in order.
@@ -715,7 +716,7 @@ pub fn Ast.table_remove(mut a: Ast, t: SymbolTable, name: Atom) {
     }
     a.tables[ti].len = r.len - 1
     a.tables[ti].index_len = 0
-    if r.len - 1 > TABLE_LINEAR_MAX { a.index_table(ti) }
+    if r.len - 1 > TABLE_LINEAR_MAX { a.tables[ti] = index_table(a.tables[ti], a.entries, mut a.table_index) }
 }
 
 /// A new table in this store with the same entries.
@@ -906,8 +907,8 @@ pub fn Ast.reserve_stores(mut a: Ast, s: StoreSize) {
     a.flow_cells.reserve(s.cells)
 }
 
-// The columns of a file are copied whole and then corrected in place, which LLVM turns into vector code where it can. That
-// needs `@overflow(wrap)`: a check at each element rules it out, so `absorb` checks the totals.
+// Handles are moved after a plain copy, which LLVM turns into vector code where it can. That needs `@overflow(wrap)`: a check at
+// each element rules it out, so `starts_of` checks the totals.
 
 @overflow(wrap)
 priv fn shift_words(mut column: [u32], by: u32) { for i in 0..column.len() { column[i] += by } }
@@ -915,24 +916,6 @@ priv fn shift_words(mut column: [u32], by: u32) { for i in 0..column.len() { col
 @overflow(wrap)
 priv fn shift_nodes(mut column: [Node], by: u32) {
     for i in 0..column.len() { column[i].i += if column[i].i == 0 { 0 } else { by } }
-}
-
-/// The slots of a file's nodes follow each other in the order of the nodes.
-@overflow(wrap)
-priv fn shift_slots(mut slots: [u32], kinds: [Kind], shifts: [u32; 6], atoms: [u32]) {
-    let at: u64 = 0
-    for k in kinds {
-        let first = first_slot(k)
-        for s in 0..slot_count(k) {
-            let v = slots[at]
-            if v != 0 {
-                let by = slot_shift(first + s)
-                slots[at] = if by == 6 { atoms[v] } else { v + shifts[by] }
-            }
-            at += 1
-        }
-    }
-    assert at == slots.len()
 }
 
 @overflow(wrap)
@@ -945,83 +928,303 @@ priv fn shift_lists(mut lists: [u32], by: u32) {
         at = end
     }
 }
+
 /// The name is what the user sees when it traps.
 fn assert_program_fits(nodes: u64) { assert nodes <= MAX_PROGRAM_NODES.to_u64() }
 
-/// Appends a file's root store to a program's root store. Returns the shift and the atom remap table.
-/// Loop over stores by index: Blood builds `for k in 0..v.len() { a.absorb(v[k]) }` and refuses `for f in v`.
-pub fn Ast.absorb(mut a: Ast, f: Ast) -> (Shift, Vec<u32>) {
-    assert_program_fits(a.kinds.len() + f.kinds.len())
-    let atoms = a.atoms.absorb(f.atoms)
-    // Whole columns are appended, nil records included, so handle h becomes h + (length before).
-    let node = a.kinds.len().to_u32()
-    let list = a.lists.len().to_u32()
-    let sym = a.syms.len().to_u32()
-    let sdata = a.sym_data.len().to_u32()
-    let table = a.tables.len().to_u32()
-    let flow = a.flows.len().to_u32()
-    let cell = a.flow_cells.len().to_u32()
-    let extra = a.extra.len().to_u32()
-    let entry = a.entries.len().to_u32()
+priv fn SymbolData.moved(d: SymbolData, by: Shift, atoms: [u32]) -> SymbolData {
+    SymbolData {
+        name: Atom { i: atoms[d.name.i] },
+        declarations: NodeList { i: moved(d.declarations.i, by.list) },
+        value_declaration: Node { i: moved(d.value_declaration.i, by.node) },
+        parent: Symbol { i: moved(d.parent.i, by.sym) },
+        members: SymbolTable { i: moved(d.members.i, by.table) },
+        exports: SymbolTable { i: moved(d.exports.i, by.table) },
+        export_symbol: Symbol { i: moved(d.export_symbol.i, by.sym) },
+    }
+}
 
+priv fn TableRec.moved(r: TableRec, entry: u32, index: u32) -> TableRec {
+    TableRec { off: r.off + entry, index: if r.index_len == 0 { r.index } else { r.index + index }, ..r }
+}
+
+priv fn FlowRec.moved(r: FlowRec, by: Shift, cell: u32) -> FlowRec {
+    let q = FlowRec {
+        node: Node { i: moved(r.node.i, by.node) }, antecedent: FlowNode { i: moved(r.antecedent.i, by.flow) }, ..r
+    }
+    if r.flags & FlowFlagsReduceLabel != 0 {
+        q.x = moved(r.x, by.flow)
+        q.y = moved(r.y, cell)
+    } else if r.flags & FlowFlagsLabel != 0 {
+        q.x = moved(r.x, cell)
+    }
+    q
+}
+
+priv fn FlowCell.moved(c: FlowCell, by: Shift, cell: u32) -> FlowCell {
+    FlowCell { flow: FlowNode { i: moved(c.flow.i, by.flow) }, next: FlowList { i: moved(c.next.i, cell) } }
+}
+
+/// Appends a file's root store to a program's root store. `Ast.merged` puts many together at once.
+pub fn Ast.absorb(mut a: Ast, move f: AstParts) -> Shift {
+    assert_program_fits(a.kinds.len() + f.kinds.len())
+    // Whole columns are appended, nil records included, so handle h becomes h + (length before).
+    let by = Shift {
+        node: a.kinds.len().to_u32(), list: a.lists.len().to_u32(), sym: a.syms.len().to_u32(), table: a.tables.len().to_u32(),
+        flow: a.flows.len().to_u32(),
+    }
+    let extra = a.extra.len()
+    // No handle can overflow below when the number after the last one fits.
+    for total in [
+        extra + f.extra.len(), a.lists.len() + f.lists.len(), a.syms.len() + f.syms.len(), a.tables.len() + f.tables.len(),
+        a.flows.len() + f.flows.len(),
+    ] { assert total <= 0xffff_ffff }
+    let atoms = a.atoms.absorb(Atoms.from_parts(std.mem.take(mut f.atoms)))
+    f.move_lists_and_tables(by, atoms)
+
+    a.extra.append_copy(f.extra)
+    f.copy_slots(0, mut a.extra[extra..], by, atoms)
     a.kinds.append_copy(f.kinds)
     a.flags.append_copy(f.flags)
     a.starts.append_copy(f.starts)
     a.ends.append_copy(f.ends)
-    // No handle can overflow below when the number after the last one fits.
-    for total in [
-        node.to_u64() + f.kinds.len(), extra.to_u64() + f.extra.len(), list.to_u64() + f.lists.len(),
-        sym.to_u64() + f.syms.len(), table.to_u64() + f.tables.len(), flow.to_u64() + f.flows.len(),
-    ] { assert total <= 0xffff_ffff }
     a.parents.append_copy(f.parents)
-    shift_nodes(mut a.parents[node.to_u64()..], node)
+    shift_nodes(mut a.parents[by.node.to_u64()..], by.node)
     a.data.append_copy(f.data)
-    shift_words(mut a.data[node.to_u64()..], extra)
-    a.extra.append_copy(f.extra)
-    shift_slots(mut a.extra[extra.to_u64()..], f.kinds, [0, node, list, sym, table, flow], atoms)
+    shift_words(mut a.data[by.node.to_u64()..], extra.to_u32())
     a.lists.append_copy(f.lists)
-    shift_lists(mut a.lists[list.to_u64()..], node)
     for i in 0..f.jsdoc_hosts.len() {
-        a.jsdoc_hosts.push(Node { i: moved(f.jsdoc_hosts[i].i, node) })
-        a.jsdoc_lists.push(NodeList { i: moved(f.jsdoc_lists[i].i, list) })
+        a.jsdoc_hosts.push(Node { i: moved(f.jsdoc_hosts[i].i, by.node) })
+        a.jsdoc_lists.push(NodeList { i: moved(f.jsdoc_lists[i].i, by.list) })
     }
+    let data = a.sym_data.len().to_u32()
     for i in 0..f.syms.len() {
         let r = f.syms[i]
-        a.syms.push(SymbolRec { data: r.data + sdata, ..r })
+        a.syms.push(SymbolRec { data: r.data + data, ..r })
     }
-    for i in 0..f.sym_data.len() {
-        let d = f.sym_data[i]
-        a.sym_data.push(SymbolData {
-            name: Atom { i: atoms[d.name.i] },
-            declarations: NodeList { i: moved(d.declarations.i, list) },
-            value_declaration: Node { i: moved(d.value_declaration.i, node) },
-            parent: Symbol { i: moved(d.parent.i, sym) },
-            members: SymbolTable { i: moved(d.members.i, table) },
-            exports: SymbolTable { i: moved(d.exports.i, table) },
-            export_symbol: Symbol { i: moved(d.export_symbol.i, sym) },
+    for i in 0..f.sym_data.len() { a.sym_data.push(f.sym_data[i].moved(by, atoms)) }
+    let (entry, index) = (a.entries.len().to_u32(), a.table_index.len().to_u32())
+    for i in 0..f.tables.len() { a.tables.push(f.tables[i].moved(entry, index)) }
+    a.entries.append_copy(f.entries)
+    a.table_index.append_copy(f.table_index)
+    let cell = a.flow_cells.len().to_u32()
+    for i in 0..f.flows.len() { a.flows.push(f.flows[i].moved(by, cell)) }
+    for i in 0..f.flow_cells.len() { a.flow_cells.push(f.flow_cells[i].moved(by, cell)) }
+    by
+}
+
+/// How many records of a column of the merged store one task writes. A page of memory is touched by one thread, and even the
+/// largest file is spread over all of them.
+priv const MERGE_CHUNK: u64 = 0x4000
+
+/// Writes one task's part of a column in which the records of file `k` go from `starts[k]` to `starts[k + 1]`: `fill(k, from,
+/// out)` writes some of a file's records, starting with its record `from`. Blood lets a worker call no closure that comes from
+/// outside, so each column has its own `par_for_chunks_mut`.
+priv fn each_file<T>(starts: [u64], chunk: u64, mut part: [T], fill: |u64, u64, mut [T]| -> ()) {
+    let lo = chunk * MERGE_CHUNK
+    let k = starts.partition_point({ at => at <= lo }) - 1
+    let done: u64 = 0
+    while done < part.len() {
+        let from = lo + done - starts[k]
+        let count = std.num.min(starts[k + 1] - starts[k] - from, part.len() - done)
+        fill(k, from, mut part[done..done + count])
+        done += count
+        k += 1
+    }
+}
+
+/// Where the records of each file start in a column of the merged store, and where the last file ends.
+priv fn starts_of(files: [AstParts], count: |AstParts| -> u64) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for i in 0..files.len() { out.push(out[i] + count(files[i])) }
+    // Handles are 32 bits wide.
+    assert out[files.len()] <= 0xffff_ffff
+    out
+}
+
+/// The root store that holds the files' root stores one after another, and by how much each file's handles moved. Nothing
+/// depends on the number of threads: atoms are numbered in the order in which the files, taken in turn, first show them.
+pub fn Ast.merged(move stores: Vec<AstParts>) -> (Ast, Vec<Shift>) needs { std.tasks.Tasks } {
+    // Whole columns are kept, nil records included, so handle h of a file becomes h + (the length of the files before).
+    let files: Vec<AstParts> = [Ast.into_parts(Ast.new())]
+    files.append_move(move stores)
+    let nodes = starts_of(files) { f => f.kinds.len() }
+    let extras = starts_of(files) { f => f.extra.len() }
+    let lists = starts_of(files) { f => f.lists.len() }
+    let docs = starts_of(files) { f => f.jsdoc_hosts.len() }
+    let syms = starts_of(files) { f => f.syms.len() }
+    let sym_data = starts_of(files) { f => f.sym_data.len() }
+    let tables = starts_of(files) { f => f.tables.len() }
+    let entries = starts_of(files) { f => f.entries.len() }
+    let flows = starts_of(files) { f => f.flows.len() }
+    let cells = starts_of(files) { f => f.flow_cells.len() }
+
+    let by: Vec<Shift> = []
+    for k in 0..files.len() {
+        by.push(Shift {
+            node: nodes[k].to_u32(), list: lists[k].to_u32(), sym: syms[k].to_u32(), table: tables[k].to_u32(),
+            flow: flows[k].to_u32(),
         })
     }
-    for e in f.entries { a.entries.push(TableEntry { name: Atom { i: atoms[e.name.i] }, symbol: Symbol { i: moved(e.symbol.i, sym) } }) }
-    for i in 0..f.tables.len() {
-        let r = f.tables[i]
-        a.tables.push(TableRec { off: r.off + entry, index: 0, index_len: 0, ..r })
-        if r.len > TABLE_LINEAR_MAX { a.index_table(a.tables.len().to_u32() - 1) }
+
+    let all = Atoms.new()
+    let atoms: Vec<Vec<u32>> = []
+    for k in 0..files.len() { atoms.push(all.absorb(Atoms.from_parts(std.mem.take(mut files[k].atoms)))) }
+
+    // Lists and table indexes can't be written from the middle, so each is moved in its file first.
+    std.tasks.par_for_chunks_mut(mut files, 1) { k, one => one[0].move_lists_and_tables(by[k], atoms[k]) }
+    let indexes = starts_of(files) { f => f.table_index.len() }
+
+    let last = files.len()
+    assert_program_fits(nodes[last])
+    let a = Ast {
+        up: .None, atoms: move all,
+        kinds: Vec.filled(nodes[last], Kind.Unknown),
+        flags: Vec.filled(nodes[last], 0u32),
+        starts: Vec.filled(nodes[last], 0u32),
+        ends: Vec.filled(nodes[last], 0u32),
+        parents: Vec.filled(nodes[last], NIL),
+        data: Vec.filled(nodes[last], 0u32),
+        extra: Vec.filled(extras[last], 0u32),
+        lists: Vec.filled(lists[last], 0u32),
+        jsdoc_hosts: Vec.filled(docs[last], NIL),
+        jsdoc_lists: Vec.filled(docs[last], NIL_LIST),
+        syms: Vec.filled(syms[last], SymbolRec { flags: 0, check_flags: 0, data: 0 }),
+        sym_data: Vec.filled(sym_data[last], SymbolData.empty()),
+        tables: Vec.filled(tables[last], TableRec { off: 0, len: 0, cap: 0, index: 0, index_len: 0 }),
+        entries: Vec.filled(entries[last], NO_ENTRY),
+        table_index: Vec.filled(indexes[last], 0u32),
+        flows: Vec.filled(flows[last], FlowRec { flags: 0, node: NIL, antecedent: NIL_FLOW, x: 0, y: 0 }),
+        flow_cells: Vec.filled(cells[last], FlowCell { flow: NIL_FLOW, next: FlowList { i: 0 } }),
     }
-    for i in 0..f.flows.len() {
-        let r = f.flows[i]
-        let q = FlowRec { node: Node { i: moved(r.node.i, node) }, antecedent: FlowNode { i: moved(r.antecedent.i, flow) }, ..r }
-        if r.flags & FlowFlagsLabel != 0 { q.x = moved(r.x, cell) }
-        if r.flags & FlowFlagsReduceLabel != 0 {
-            q.x = moved(r.x, flow)
-            q.y = moved(r.y, cell)
+    std.tasks.par_for_chunks_mut(mut a.kinds, MERGE_CHUNK) { chunk, part =>
+        each_file(nodes, chunk, mut part) { k, from, out => copy_part(mut out, files[k].kinds, from) }
+    }
+    std.tasks.par_for_chunks_mut(mut a.flags, MERGE_CHUNK) { chunk, part =>
+        each_file(nodes, chunk, mut part) { k, from, out => copy_part(mut out, files[k].flags, from) }
+    }
+    std.tasks.par_for_chunks_mut(mut a.starts, MERGE_CHUNK) { chunk, part =>
+        each_file(nodes, chunk, mut part) { k, from, out => copy_part(mut out, files[k].starts, from) }
+    }
+    std.tasks.par_for_chunks_mut(mut a.ends, MERGE_CHUNK) { chunk, part =>
+        each_file(nodes, chunk, mut part) { k, from, out => copy_part(mut out, files[k].ends, from) }
+    }
+    std.tasks.par_for_chunks_mut(mut a.parents, MERGE_CHUNK) { chunk, part =>
+        each_file(nodes, chunk, mut part) { k, from, out =>
+            copy_part(mut out, files[k].parents, from)
+            shift_nodes(mut out, by[k].node)
         }
-        a.flows.push(q)
     }
-    for i in 0..f.flow_cells.len() {
-        let c = f.flow_cells[i]
-        a.flow_cells.push(FlowCell { flow: FlowNode { i: moved(c.flow.i, flow) }, next: FlowList { i: moved(c.next.i, cell) } })
+    std.tasks.par_for_chunks_mut(mut a.data, MERGE_CHUNK) { chunk, part =>
+        each_file(nodes, chunk, mut part) { k, from, out =>
+            copy_part(mut out, files[k].data, from)
+            shift_words(mut out, extras[k].to_u32())
+        }
     }
-    (Shift { node, list, sym, table, flow }, atoms)
+    std.tasks.par_for_chunks_mut(mut a.extra, MERGE_CHUNK) { chunk, part =>
+        each_file(extras, chunk, mut part) { k, from, out => files[k].copy_slots(from, mut out, by[k], atoms[k]) }
+    }
+    std.tasks.par_for_chunks_mut(mut a.lists, MERGE_CHUNK) { chunk, part =>
+        each_file(lists, chunk, mut part) { k, from, out => copy_part(mut out, files[k].lists, from) }
+    }
+    std.tasks.par_for_chunks_mut(mut a.jsdoc_hosts, MERGE_CHUNK) { chunk, part =>
+        each_file(docs, chunk, mut part) { k, from, out =>
+            copy_part(mut out, files[k].jsdoc_hosts, from)
+            shift_nodes(mut out, by[k].node)
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut a.jsdoc_lists, MERGE_CHUNK) { chunk, part =>
+        each_file(docs, chunk, mut part) { k, from, out =>
+            for i in 0..out.len() { out[i] = NodeList { i: moved(files[k].jsdoc_lists[from + i].i, by[k].list) } }
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut a.syms, MERGE_CHUNK) { chunk, part =>
+        each_file(syms, chunk, mut part) { k, from, out =>
+            for i in 0..out.len() {
+                let r = files[k].syms[from + i]
+                out[i] = SymbolRec { data: r.data + sym_data[k].to_u32(), ..r }
+            }
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut a.sym_data, MERGE_CHUNK) { chunk, part =>
+        each_file(sym_data, chunk, mut part) { k, from, out =>
+            let to = by[k]
+            for i in 0..out.len() {
+                out[i] = files[k].sym_data[from + i].moved(to, atoms[k])
+            }
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut a.tables, MERGE_CHUNK) { chunk, part =>
+        each_file(tables, chunk, mut part) { k, from, out =>
+            for i in 0..out.len() {
+                out[i] = files[k].tables[from + i].moved(entries[k].to_u32(), indexes[k].to_u32())
+            }
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut a.entries, MERGE_CHUNK) { chunk, part =>
+        each_file(entries, chunk, mut part) { k, from, out => copy_part(mut out, files[k].entries, from) }
+    }
+    std.tasks.par_for_chunks_mut(mut a.table_index, MERGE_CHUNK) { chunk, part =>
+        each_file(indexes, chunk, mut part) { k, from, out => copy_part(mut out, files[k].table_index, from) }
+    }
+    std.tasks.par_for_chunks_mut(mut a.flows, MERGE_CHUNK) { chunk, part =>
+        each_file(flows, chunk, mut part) { k, from, out =>
+            let cell = cells[k].to_u32()
+            for i in 0..out.len() {
+                out[i] = files[k].flows[from + i].moved(by[k], cell)
+            }
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut a.flow_cells, MERGE_CHUNK) { chunk, part =>
+        each_file(cells, chunk, mut part) { k, from, out =>
+            for i in 0..out.len() {
+                out[i] = files[k].flow_cells[from + i].moved(by[k], cells[k].to_u32())
+            }
+        }
+    }
+    (a, by[1..].to_vec())
+}
+
+@inline
+priv fn copy_part<T: Copy>(mut out: [T], own: [T], from: u64) { let _ = out.copy_from(own[from..from + out.len()]) }
+
+/// Copies the field slots from the store's slot `from` on, moving each handle by what its class calls for.
+@overflow(wrap)
+priv fn AstParts.copy_slots(f: AstParts, from: u64, mut out: [u32], by: Shift, atoms: [u32]) {
+    // By `slot_shift`; names have the number after them.
+    let shifts: [u32; 6] = [0, by.node, by.list, by.sym, by.table, by.flow]
+    let end = from + out.len()
+    // `Ast.new_node` gives out slots in node order, so `data` never falls. A chunk can start among the slots of a node.
+    let n = f.data[..].partition_point({ at => at.to_u64() <= from }) - 1
+    let at = from
+    while at < end {
+        let k = f.kinds[n]
+        let first = f.data[n].to_u64()
+        let slot = first_slot(k)
+        for s in at - first..std.num.min(slot_count(k).to_u64(), end - first) {
+            let v = f.extra[first + s]
+            let shift = slot_shift(slot + s.to_u32())
+            out[first + s - from] = if v == 0 { 0 } else if shift == 6 { atoms[v] } else { v + shifts[shift] }
+        }
+        n += 1
+        if n == f.kinds.len() { break }
+        at = f.data[n].to_u64()
+    }
+}
+
+/// Moves what the store's node lists and symbol tables hold, but not where they are, and builds the indexes of the tables
+/// again: they depend on the numbers of the atoms.
+priv fn AstParts.move_lists_and_tables(mut f: AstParts, by: Shift, atoms: [u32]) {
+    shift_lists(mut f.lists, by.node)
+    for i in 0..f.entries.len() {
+        let e = f.entries[i]
+        f.entries[i] = TableEntry { name: Atom { i: atoms[e.name.i] }, symbol: Symbol { i: moved(e.symbol.i, by.sym) } }
+    }
+    f.table_index.clear()
+    for i in 0..f.tables.len() {
+        let r = TableRec { index: 0, index_len: 0, ..f.tables[i] }
+        f.tables[i] = if r.len > TABLE_LINEAR_MAX { index_table(r, f.entries, mut f.table_index) } else { r }
+    }
 }
 
 test "a node reads back through its accessors, in its own store and through an overlay" {
@@ -1049,13 +1252,23 @@ test "a node reads back through its accessors, in its own store and through an o
 }
 
 test "absorbing a file moves every handle" {
-    let file = fn_file("alpha")
     let p = Ast.new()
-    let (first, _) = p.absorb(fn_file("beta"))
-    let (second, _) = p.absorb(file)
-    for name in ["beta", "alpha"] {
-        let by = if name == "beta" { first } else { second }
-        let s = Symbol { i: 1 + by.sym }
+    let first = p.absorb(Ast.into_parts(fn_file("beta")))
+    let second = p.absorb(Ast.into_parts(fn_file("alpha")))
+    p.assert_has_fn_files(["beta", "alpha"], [first, second])
+}
+
+test "merging files moves every handle" {
+    let (p, by) = provide { std.tasks.PoolTasks } {
+        Ast.merged([Ast.into_parts(fn_file("beta")), Ast.into_parts(fn_file("alpha"))])
+    }
+    p.assert_has_fn_files(["beta", "alpha"], by)
+}
+
+priv fn Ast.assert_has_fn_files(p: Ast, names: [str], by: [Shift]) {
+    for k in 0..names.len() {
+        let name = names[k]
+        let s = Symbol { i: 1 + by[k].sym }
         let d = p.at(p.sym_declarations(s), 0)
         assert p.str(p.sym_name(s)) == name && p.str(p.text(d)) == name
         assert p.symbol(p.parent(d)) == s
@@ -1066,20 +1279,17 @@ test "absorbing a file moves every handle" {
     }
 }
 
-test "stores filled by parallel workers are absorbed in order" {
+test "stores filled by parallel workers are merged in order" {
     let names: Vec<str> = ["alpha", "beta", "gamma", "delta"]
-    let done = provide { std.tasks.PoolTasks } { std.tasks.par_map(names) { name => Ast.into_parts(fn_file(name)) } }
-    let p = Ast.new()
-    let k: u64 = 0
-    for parts in move done {
-        let file = Ast.from_parts(move parts)
-        let (by, _) = p.absorb(file)
-        let s = Symbol { i: 1 + by.sym }
+    let (p, by_file) = provide { std.tasks.PoolTasks } {
+        Ast.merged(std.tasks.par_map(names) { name => Ast.into_parts(fn_file(name)) })
+    }
+    for k in 0..names.len() {
+        let s = Symbol { i: 1 + by_file[k].sym }
         assert p.str(p.sym_name(s)) == names[k] && p.str(p.text(p.at(p.sym_declarations(s), 0))) == names[k]
         assert p.get(p.sym_members(s), p.atoms.find("${names[k]}_31")) == s
-        k += 1
     }
-    assert k == 4 && p.syms.len() == 1 + 4 * 2
+    assert by_file.len() == 4 && p.syms.len() == 1 + 4 * 2
 }
 
 priv fn fn_file(name: str) -> Ast {
