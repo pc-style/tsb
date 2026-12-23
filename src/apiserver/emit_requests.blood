@@ -1,0 +1,93 @@
+// The requests that compile a project's files: `handleEmit` to `emitProgram` in session.go of internal/api.
+namespace ts.apiserver
+
+fn is_emit_method(method: str) -> bool { method is "emit" | "emitToString" | "getJavaScriptEmit" | "getDeclarationEmit" }
+
+/// `emit` writes the output, the others send it. The last two are for some files and don't care what the options or errors say.
+fn Origins.answer_emit(o: Origins, mut c: ts.EmitContext, method: str, params: [u8]) -> std.bytes.Bytes
+    needs { std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs } fails { RequestError }
+{
+    let program: view ts.Program = o.loaded.program
+    let reported = ts.ReportedFiles { program, others: o.config_files }
+    let result = ts.EmitResult {}
+    let outputs: Vec<Option<ts.FileOutput>> = []
+    if method is "getJavaScriptEmit" | "getDeclarationEmit" {
+        let only: ts.EmitOnly = if method == "getDeclarationEmit" { .Dts } else { .Js }
+        let .Some(names) = ts.lsp.field(params, "files") else { fail client_error("files is required") }
+        let wanted: Vec<bool> = [false for _ in 0..program.files.len()]
+        for name in ts.lsp.elements(names) { wanted[file_named(program, name)?.i] = true }
+        c.check.start()
+        for i in 0..wanted.len() {
+            let file = ts.FileId { i: i.to_u32() }
+            let prints = wanted[i] && program.source_file_may_be_emitted_worker(file, only == .Dts, only == .Js)
+            outputs.push(if prints { .Some(program.print_file(file, only, mut c, true)) } else { .None })
+        }
+    } else {
+        let only: ts.EmitOnly = match ts.lsp.number_at(params, "emitOnly") ?? 0 {
+            0 => .All
+            1 => .Js
+            2 => .Dts
+            n => fail client_error("invalid emitOnly value: $n")
+        }
+        let prints = !program.options.no_emit.is_true()
+        if prints && program.options.no_emit_on_error.is_true() {
+            result.diagnostics = o.loaded.get_diagnostics_of_any_program(reported, mut c.check)
+            if !result.diagnostics.is_empty() {
+                result.emit_skipped = true
+                prints = false
+            }
+        }
+        if prints {
+            let work = ts.FileWork.new(program)
+            c.check.start()
+            o.loaded.work_on_files([], [], [(file, only) for file in program.get_source_files_to_emit(false, false)], mut c, mut work)
+            outputs = std.mem.take(mut work.outputs)
+        }
+    }
+    let w = ts.lsp.JsonWriter.new()
+    if method == "emit" {
+        if !outputs.is_empty() { result = ts.write_outputs(program, move outputs, mut ts.TraceLog {}) }
+        push_emit_result(mut w, result, reported)
+        w.key("emittedFiles")
+        w.open('[')
+        for name in result.emitted_files { w.string(name) }
+        w.close(']')
+        w.raw_field("emittedFilesContents", "[]")
+        w.close('}')
+        return move w.out
+    }
+    // Each output with its source.
+    let files: Vec<(ts.OutputFile, u64)> = []
+    let source: u64 = 0
+    for output in move outputs {
+        source += 1
+        let .Some(one) = move output else { continue }
+        let ts.FileOutput { skipped, diagnostics, files: own } = move one
+        if skipped { result.emit_skipped = true }
+        result.diagnostics.append_move(move diagnostics)
+        for f in move own { files.push((move f, source - 1)) }
+    }
+    files.sort_by { a, b => a.0.path.cmp(b.0.path) }
+    push_emit_result(mut w, result, reported)
+    w.key("outputFiles")
+    w.open('[')
+    for (f, source) in files {
+        w.open('{')
+        w.string_field("fileName", f.path)
+        w.string_field("text", f.text)
+        w.string_field("sourceFileName", program.files[source].file_name)
+        w.close('}')
+    }
+    w.close(']')
+    w.close('}')
+    move w.out
+}
+
+/// Opens an object with what both kinds of answers have.
+fn push_emit_result<F: ts.DiagFiles>(mut w: ts.lsp.JsonWriter, r: ts.EmitResult, files: F) {
+    w.open('{')
+    w.key("emitSkipped")
+    w.bool(r.emit_skipped)
+    w.key("diagnostics")
+    push_diagnostics(mut w, r.diagnostics, files)
+}

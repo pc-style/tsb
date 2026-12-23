@@ -20,14 +20,17 @@ struct SnapshotProject {
     json: str
 }
 
-/// A project's process.
+/// A process that answers for a project, or that transpiles.
 struct Worker {
     pid: i32
     connection: Connection
     alive: bool = true
-    /// How many snapshots have it.
-    snapshots: u32 = 1
+    /// How many snapshots have the project. None have the transpiler.
+    snapshots: u32
 }
+
+/// What a new process does.
+enum WorkerTask { Project(ProjectSetup), Transpile }
 
 /// The changes that a snapshot can be made with and that aren't supported.
 const UNSUPPORTED_CHANGES: [str; 12] = [
@@ -36,7 +39,7 @@ const UNSUPPORTED_CHANGES: [str; 12] = [
 ]
 
 fn Session.create_snapshot(mut s: Session, params: [u8]) -> std.bytes.Bytes
-    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
 {
     for name in UNSUPPORTED_CHANGES {
         if ts.lsp.field(params, name) is .Some(_) { fail RequestError { message: "tsb doesn't support $name in createSnapshot yet" } }
@@ -68,7 +71,7 @@ fn Session.create_snapshot(mut s: Session, params: [u8]) -> std.bytes.Bytes
 
 /// Reads a config file and starts the process of its project. Nothing when the file can't be read.
 fn Session.open_project(mut s: Session, id: str, config_name: str) -> Option<SnapshotProject>
-    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
     s.last_project += 1
     let config_files = ts.DiagFileList {}
@@ -88,39 +91,46 @@ fn Session.open_project(mut s: Session, id: str, config_name: str) -> Option<Sna
     push_command_line(mut w, config, config_files)
     w.close('}')
     let setup = ProjectSetup { handle, config: move config, config_files: move config_files, current_directory: s.current_directory.clone(), case_sensitive: s.case_sensitive }
-    let worker = s.start_worker(move setup)
+    let worker = s.start_worker(.Project(move setup))
     .Some(SnapshotProject { id: id.clone(), handle, worker, json: w.out.into_str_lossy() })
 }
 
-/// Forks the process of a project, and returns its row.
-fn Session.start_worker(mut s: Session, move setup: ProjectSetup) -> u64
-    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+/// Forks a process, and returns its row.
+fn Session.start_worker(mut s: Session, move task: WorkerTask) -> u64
+    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
     let down = std.sys.PipePair { read: -1, write: -1 }
     let up = std.sys.PipePair { read: -1, write: -1 }
     std.test.TrapChild.pipe(mut down) ?? 0
     std.test.TrapChild.pipe(mut up) ?? 0
+    let snapshots: u32 = if task is .Project(_) { 1 } else { 0 }
     let pid = std.test.TrapChild.fork() ?? -1
     if pid == 0 {
         // Other projects end when nobody can write to them any more.
         for w in s.workers { if w.alive { ts.lsp.close_fd(w.connection.output) } }
         ts.lsp.close_fd(down.write)
         ts.lsp.close_fd(up.read)
-        if s.libs is .Some(libs) { run_project(move setup, libs, mut Connection.new(false, down.read, up.write)) }
+        let connection = Connection.new(false, down.read, up.write)
+        match move task {
+            .Project(setup) => if s.libs is .Some(libs) { run_project(move setup, libs, mut connection) }
+            .Transpile => run_transpiler(s.current_directory, mut connection)
+        }
         std.sys.Process.exit(0)
     }
     ts.lsp.close_fd(down.read)
     ts.lsp.close_fd(up.write)
-    s.workers.push(Worker { pid, connection: Connection.new(false, up.read, down.write) })
+    s.workers.push(Worker { pid, connection: Connection.new(false, up.read, down.write), snapshots })
     s.workers.len() - 1
 }
 
-/// Waits for a project's answer.
+const STOPPED: str = "tsb: the process that answers this stopped"
+
+/// Waits for a process's answer.
 fn Session.hear(mut s: Session, i: u64) -> std.bytes.Bytes needs { std.os.Libc } fails { RequestError } {
     let read = s.workers[i].connection.read_from_worker() ?? .None
     let .Some(m) = read else {
         s.workers[i].alive = false
-        fail RequestError { message: "tsb: the process of this project stopped" }
+        fail RequestError { message: STOPPED }
     }
     if m.kind == .ErrorResponse { fail RequestError { message: m.payload.into_str_lossy() } }
     m.payload
@@ -129,7 +139,7 @@ fn Session.hear(mut s: Session, i: u64) -> std.bytes.Bytes needs { std.os.Libc }
 /// Has the project that `params` names answer a request.
 fn Session.ask_project(mut s: Session, method: str, params: [u8]) -> std.bytes.Bytes needs { std.os.Libc } fails { RequestError } {
     let i = s.worker_of(params)?
-    if !s.workers[i].alive { fail RequestError { message: "tsb: the process of this project stopped" } }
+    if !s.workers[i].alive { fail RequestError { message: STOPPED } }
     let _ = s.workers[i].connection.write_request(method, params)
     s.hear(i)?
 }
@@ -137,7 +147,7 @@ fn Session.ask_project(mut s: Session, method: str, params: [u8]) -> std.bytes.B
 /// Has the first project that has a file answer a question about it.
 fn Session.ask_owner(mut s: Session, question: str, params: [u8]) -> std.bytes.Bytes needs { std.os.Libc } fails { RequestError } {
     for i in 0..s.workers.len() {
-        if !s.workers[i].alive || !s.workers[i].connection.write_request(question, params) { continue }
+        if !s.workers[i].alive || s.workers[i].snapshots == 0 || !s.workers[i].connection.write_request(question, params) { continue }
         let answer = try s.hear(i)
         if answer is .Ok(bytes) { return copy_of(bytes) }
     }
@@ -196,7 +206,8 @@ fn push_command_line(mut w: ts.lsp.JsonWriter, config: ts.ParsedCommandLine, fil
             w.open('{')
             w.string_field("path", r.path)
             if !r.original_path.is_empty() { w.string_field("originalPath", r.original_path) }
-            if r.circular { w.raw_field("circular", "true") }
+            w.key("circular")
+            w.bool(r.circular)
             w.close('}')
         }
         w.close(']')

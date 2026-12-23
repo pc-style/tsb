@@ -1,0 +1,63 @@
+// `transpileModule`, `transpileDeclaration` and their forms for a file on disk: `transpileOutput` in internal/api/session.go.
+//
+// These need no project, but loading a program starts tasks, and a process that has done that can't be forked any more. So they
+// have a process of their own, which starts with the first of them.
+namespace ts.apiserver
+
+fn is_transpile_method(method: str) -> bool {
+    method is "transpileModule" | "transpileDeclaration" | "transpileModuleFromFile" | "transpileDeclarationFromFile"
+}
+
+/// Has the transpiler's process answer a request, and starts that process for the first one.
+fn Session.ask_transpiler(mut s: Session, method: str, params: [u8]) -> std.bytes.Bytes
+    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
+    let running = if s.transpiler is .Some(i) { s.workers[i].alive } else { false }
+    if !running { s.transpiler = .Some(s.start_worker(.Transpile)) }
+    let i = s.transpiler ?? 0
+    let _ = s.workers[i].connection.write_request(method, params)
+    s.hear(i)?
+}
+
+/// Answers requests from `connection` until it ends.
+fn run_transpiler(current_directory: str, mut connection: Connection) needs { std.os.Libc, std.tasks.Tasks, ts.vfs.Fs } {
+    loop {
+        let m = (connection.read() ?? return) ?? return
+        let result = try transpile_answer(m.method, m.payload, current_directory)
+        let gone = match result {
+            .Ok(result) => !connection.answer(m.id, result)
+            .Err(e) => !connection.answer_error(m.id, e.message)
+        }
+        if gone { return }
+    }
+}
+
+/// A `TranspileOutputResponse`.
+fn transpile_answer(method: str, params: [u8], current_directory: str) -> std.bytes.Bytes needs { std.tasks.Tasks, ts.vfs.Fs } fails { RequestError } {
+    let options = ts.CompilerOptions {}
+    if config_value_of(ts.lsp.field(params, "options.compilerOptions") ?? b"null") is .Object(given) {
+        options = ts.finalize_raw_compiler_options(given, current_directory)
+    }
+    let name = ts.lsp.string_at(params, "options.fileName") ?? ""
+    let text = ts.lsp.string_at(params, "input") ?? ""
+    if method.ends_with("FromFile") {
+        name = ts.to_rooted_path(ts.lsp.string_at(params, "fileName") ?? "", current_directory)
+        let .Some(read) = ts.vfs.Fs.read_file(name) else { fail client_error("could not read file ${quoted(name)}") }
+        text = read
+    } else if name.is_empty() {
+        name = if options.jsx is .None { "module.ts" } else { "module.tsx" }
+    }
+    let made = ts.transpile(text, name, options, ts.lsp.true_at(params, "options.reportDiagnostics"), method.starts_with("transpileDeclaration")) catch {
+        ts.vfs.Error { message } => fail RequestError { message }
+    }
+    let w = ts.lsp.JsonWriter.new()
+    w.open('{')
+    w.string_field("outputText", made.text)
+    if !made.diagnostics.is_empty() {
+        w.key("diagnostics")
+        push_diagnostics(mut w, made.diagnostics, made.loaded.program)
+    }
+    if !made.source_map.is_empty() { w.string_field("sourceMapText", made.source_map) }
+    w.close('}')
+    move w.out
+}

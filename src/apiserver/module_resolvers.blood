@@ -1,0 +1,123 @@
+// Module resolvers that the client makes, which resolve names without a project: module_resolution.go of internal/api.
+namespace ts.apiserver
+
+fn is_resolver_method(method: str) -> bool {
+    method is "createModuleResolver" | "releaseModuleResolver" | "resolveModuleName" | "resolveTypeReferenceDirective"
+}
+
+fn Session.answer_resolver_method(mut s: Session, method: str, params: [u8]) -> std.bytes.Bytes needs { ts.vfs.Fs } fails { RequestError } {
+    if method == "createModuleResolver" { return s.create_module_resolver(params)? }
+    let number = (ts.lsp.number_at(params, "resolver") ?? 0).to_u64()
+    if method == "releaseModuleResolver" {
+        if s.resolvers.remove(number).is_none() { fail client_error("module resolver $number not found") }
+        return bytes_of("null")
+    }
+    let names_module = method == "resolveModuleName"
+    let name_field = if names_module { "moduleName" } else { "typeReferenceDirectiveName" }
+    let name = ts.lsp.string_at(params, name_field) ?? ""
+    if name.is_empty() { fail client_error("$name_field is empty") }
+    if !names_module && ts.lsp.field(params, "containingFile").is_none() { fail client_error("containingFile is empty") }
+    let mode = resolution_mode_in(params, "invalid resolutionMode")? ?? .None
+    let .Some(resolver) = s.resolvers.get_view(number) else { fail client_error("module resolver $number not found") }
+    let snapshot = (ts.lsp.number_at(params, "snapshot") ?? 0).to_u64()
+    if ts.lsp.number_at(params, "inProgressSnapshot").is_some() {
+        if snapshot != 0 { fail client_error("snapshot and inProgressSnapshot are mutually exclusive") }
+        fail RequestError { message: "tsb doesn't support inProgressSnapshot in $method yet" }
+    }
+    if snapshot != 0 && !s.snapshots.contains(snapshot) { fail client_error("snapshot $snapshot not found") }
+    let from = if ts.lsp.field(params, if names_module { "containingDirectory" } else { "containingFile" }) is .Some(json) {
+        document_name(json, s.current_directory)?
+    } else {
+        s.current_directory.clone()
+    }
+    let w = ts.lsp.JsonWriter.new()
+    w.open('{')
+    // The files may have changed since the last request, so nothing is kept.
+    let traces = provide { ts.module.Cache.Live } {
+        if names_module {
+            let (found, traces) = resolver.resolve_module_name_from_directory(name, from, mode)
+            if !found.resolved_file_name.is_empty() {
+                w.key("resolvedModule")
+                push_resolved_module(mut w, found)
+            }
+            traces
+        } else {
+            let (found, traces) = resolver.resolve_type_reference_directive(name, from, mode, .None)
+            if found.is_resolved() {
+                w.key("resolvedTypeReferenceDirective")
+                push_resolved_type_reference(mut w, found)
+            }
+            traces
+        }
+    }
+    if !traces.is_empty() {
+        w.key("trace")
+        w.open('[')
+        for t in traces {
+            let line = std.bytes.Bytes.new()
+            t.push_text(ts.Translation {}, mut line)
+            w.string(line.into_str_lossy())
+        }
+        w.close(']')
+    }
+    w.close('}')
+    move w.out
+}
+
+fn Session.create_module_resolver(mut s: Session, params: [u8]) -> std.bytes.Bytes needs { ts.vfs.Fs } fails { RequestError } {
+    if !(ts.lsp.string_at(params, "resolveModuleNameCallback") ?? "").is_empty() {
+        fail RequestError { message: "tsb doesn't support resolveModuleNameCallback in createModuleResolver yet" }
+    }
+    let resolver = ts.module.Resolver.new(options_of(ts.lsp.field(params, "compilerOptions") ?? b"{}"), s.current_directory.clone())
+    if ts.lsp.field(params, "moduleResolutions") is .Some(given) { resolver.static_resolutions = .Some(static_resolutions_of(given, s.current_directory, s.case_sensitive)?) }
+    s.last_resolver += 1
+    s.resolvers.insert(s.last_resolver, move resolver)
+    bytes_of("${s.last_resolver}")
+}
+
+/// `compileModuleResolutionSpec`: where the client says that names lead.
+fn static_resolutions_of(json: [u8], directory: str, case_sensitive: bool) -> ts.module.StaticResolutions fails { RequestError } {
+    let fallback = ts.lsp.string_at(json, "fallback") ?? ""
+    if !(fallback is "resolve" | "unresolved") { fail client_error("invalid module resolution fallback ${quoted(fallback)}") }
+    let entries: Vec<ts.module.StaticResolutionEntry> = []
+    let given = ts.lsp.elements(ts.lsp.field(json, "entries") ?? b"[]")
+    for i in 0..given.len() {
+        let e: view str = given[i]
+        if !e.starts_with("{") { fail client_error("module resolution entry $i is null") }
+        let name = ts.lsp.string_at(e, "moduleName") ?? ""
+        if name.is_empty() { fail client_error("module resolution entry $i has an empty moduleName") }
+        let .Some(result) = ts.lsp.field(e, "result") else { fail client_error("module resolution entry $i has no result") }
+        let entry = ts.module.StaticResolutionEntry { module_name: name }
+        if ts.lsp.field(e, "containingDirectory") is .Some(from) { entry.containing_directory = document_name(from, directory)? }
+        entry.mode = resolution_mode_in(e, "module resolution entry $i has invalid resolutionMode")?
+        if ts.lsp.field(result, "resolvedFileName") is .Some(to) { entry.result = static_result_of(result, document_name(to, directory)?, directory)? }
+        entries.push(move entry)
+    }
+    let made = ts.module.StaticResolutions.new(move entries, fallback == "resolve", case_sensitive)
+    match move made {
+        .Ok(made) => made
+        .Err(what) => fail client_error(what)
+    }
+}
+
+fn static_result_of(json: [u8], file_name: str, directory: str) -> ts.module.ResolvedModule fails { RequestError } {
+    let r = ts.module.ResolvedModule { resolved_file_name: file_name.clone(), extension: ts.try_get_extension_from_path(file_name).to_owned() }
+    if ts.lsp.field(json, "originalPath") is .Some(from) { r.original_path = document_name(from, directory)? }
+    if ts.lsp.field(json, "packageId") is .Some(id) {
+        r.package_id = ts.module.PackageId {
+            name: ts.lsp.string_at(id, "name") ?? "", sub_module_name: ts.lsp.string_at(id, "subModuleName") ?? "",
+            version: ts.lsp.string_at(id, "version") ?? "", peer_dependencies: ts.lsp.string_at(id, "peerDependencies") ?? "",
+        }
+    }
+    let place = if r.original_path.is_empty() { file_name } else { r.original_path }
+    r.is_external_library_import = place.contains("/node_modules/")
+    r
+}
+
+/// The parameter `resolutionMode`, which only has three of the module kinds. `what` begins the error for the others.
+fn resolution_mode_in(json: [u8], what: str) -> Option<ts.ModuleKind> fails { RequestError } {
+    let .Some(number) = ts.lsp.number_at(json, "resolutionMode") else { return .None }
+    let .Some(mode) = ts.ModuleKind.from_value(number) else { fail client_error("$what ModuleKind($number)") }
+    if !(mode is .None | .CommonJS | .ESNext) { fail client_error("$what ${mode.name()}") }
+    .Some(mode)
+}
