@@ -306,7 +306,8 @@ the time for 3 to 30% more memory, but a program can't set that for itself.
 Such an arena keeps what was freed. A `Vec` that doubles inside it leaves each earlier size behind, however low `M_MMAP_THRESHOLD`
 is, because glibc looks at the threshold only when the arena's free end is too small. With four checkers, 89 of the 289 MB in the
 arenas for `zod` were such holes. `Vec` has no way to ask for a mapping of its own. So tsb lowers `M_TOP_PAD`, `M_TRIM_THRESHOLD` and
-`M_MMAP_THRESHOLD` once loading is over: 367 to 314 MB for `zod`, 752 to 673 for `effect`.
+`M_MMAP_THRESHOLD` once loading is over: 367 to 314 MB for `zod`, 752 to 673 for `effect`. With huge pages it keeps the holes,
+because many of the mappings are smaller than 2 MiB and hardly any starts at a multiple of that: of 73 MB in them, 6 were in huge pages.
 
 ## The runtime overwrites a program's `mallopt` settings
 
