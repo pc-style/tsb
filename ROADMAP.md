@@ -71,7 +71,7 @@ row says otherwise:
       solutions that set the option gain**, and only projects without a usable `.tsbuildinfo` file. Check: `tests/model/run.sh early`.
 - [ ] Less memory and CPU time for `-b`. Check: the first build of the TypeScript 5.9 solution on 16 CPUs takes less than the 416 MiB of `tsc`. At d2f8caf
       it takes 614 MiB, 722 ms and 4.9 s of CPU time, where tsrs takes 167 MiB, 1,094 ms and 3.3 s. Without the early start it takes 423 MiB,
-      1,175 ms and 4.1 s.
+      1,175 ms and 4.1 s. Projects start early only while fewer than three run since then, which takes about 554 MiB and no more time.
 - [ ] Less memory with several checkers. Check: on 16 CPUs at 976fde0, no project over what `tsc` takes (8 of 17 are, all of them small), and
       effect at 954 MiB where tsrs takes 622.
 
