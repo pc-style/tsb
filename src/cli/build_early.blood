@@ -1,0 +1,111 @@
+// Building a project while those that it refers to are still being checked.
+//
+// The reference waits for a project's references (`waitOnUpstream` in internal/execute/build/buildtask.go), but all it needs from them
+// is their declaration files. With `isolatedDeclarations` those can be printed before the check. So such a project tells their text
+// as soon as it is loaded, and the projects that refer to it start. They find the text through `Fs.Held`, which also holds back what
+// they write. When everything they refer to is done, and nothing they looked at has changed, their files are written with the time of
+// that moment. Otherwise the project is built again, as if it had waited. So the disk always looks as if each had waited.
+namespace ts.cli
+
+/// About a project that is built ahead of others.
+@derive(Default)
+struct EarlyBuild {
+    /// The projects that it refers to, directly or not, and that weren't built when it started. It isn't built ahead without any.
+    ahead_of: Vec<u32> = []
+    /// Its row in `Builder.tasks` before it was started.
+    before: Option<Box<BuildTask>> = .None
+    /// What it looked at, and what it would have written.
+    work: Option<ts.vfs.HeldWork> = .None
+    /// It has to wait for its references after all. Nothing else is set then, but `before`.
+    has_to_wait: bool = false
+    /// One of `ahead_of` wrote something else than it had told.
+    was_misled: bool = false
+}
+
+/// What a builder tells the main thread.
+enum BuildReport {
+    /// What the project will write is in `SharedState.early`.
+    Told(u32)
+    /// The builder has nothing more to do for this one.
+    Finished(BuildJob)
+}
+
+/// Whether projects may start before those that they refer to are done.
+fn Builder.starts_early(b: Builder) -> bool {
+    let o: view ts.BuildOptions = b.command.build_options
+    !b.is_watching() && !o.stop_build_on_errors.is_true() && !o.dry.is_true() && b.builder_count() > 1
+}
+
+/// Whether the project is built without looking at an earlier build, whatever became of those it refers to.
+fn Builder.starts_from_nothing(b: Builder, j: BuildJob) -> bool {
+    let project: view ts.ProjectConfig = b.projects.configs[j.project.to_u64()]
+    if project.is_missing || project.config.file_names.is_empty() || !project.config.content_mappers.is_empty() { return false }
+    if b.command.build_options.force.is_true() { return true }
+    let .Some(entry) = j.task.build_info else { return false }
+    if entry.build_info is .Some(info) { !info.is_valid_version() } else { true }
+}
+
+/// Prints the declaration files of a project that is being checked, and tells the main thread, unless they can't be known yet.
+fn Builder.tell_declarations(
+    b: Builder, project: u32, loaded: ts.LoadedProgram, shared: view std.sync.Mutex<SharedState>, reports: view std.sync.Channel<BuildReport>,
+) needs { std.tasks.Tasks } {
+    // It was built before, and has told already.
+    if shared.with({ mut s => s.early.contains(project) }) { return }
+    let made = loaded.print_declarations_early(ts.ReportedFiles { program: loaded.program, others: b.files })
+    let .Some(outputs) = move made else { return }
+    let build_info = ts.get_build_info_file_name(b.config(project).options, b.case_sensitive)
+    if !build_info.is_empty() { outputs.others.push(build_info) }
+    shared.with { mut s => s.early.insert(project, outputs) }
+    let _ = reports.send(.Told(project))
+}
+
+/// Builds a project ahead of those in `ahead_of`, up to the writing.
+fn Builder.build_ahead(
+    b: Builder, mut j: BuildJob, shared: view std.sync.Mutex<SharedState>, parsed: [std.sync.Mutex<ts.SharedFiles>],
+    reports: view std.sync.Channel<BuildReport>,
+) needs { std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } {
+    let before = j.task.clone()
+    let coming = ts.vfs.ComingFiles {}
+    for project in j.early.ahead_of {
+        let told = shared.with({ mut s => s.early.get_cloned(project) }) ?? continue
+        for d in told.declarations { coming.add(d.path, d.text) }
+        for path in told.others { coming.add_unknown(path) }
+    }
+    let work: Shared<Mutex<ts.vfs.HeldWork>> = Shared.new_mutex(ts.vfs.HeldWork.new(move coming))
+    provide { ts.vfs.Fs.Held(work.share()) } { b.build_project(mut j, shared, parsed, .Some(reports)) }
+    let done = Shared.with_mutex(work) { mut w => std.mem.take(mut w) }
+    Shared.release_mutex(move work)
+    j.early.before = .Some(Box.new(move before))
+    if j.early.has_to_wait || done.has_to_wait || j.is_too_deep || !j.is_compiled {
+        j.early.has_to_wait = true
+        return
+    }
+    j.early.work = .Some(move done)
+}
+
+/// Writes what a project has made ahead of the others, now that they are done, or builds it again.
+fn Builder.finish_early_build(
+    b: Builder, mut j: BuildJob, shared: view std.sync.Mutex<SharedState>, parsed: [std.sync.Mutex<ts.SharedFiles>],
+    reports: view std.sync.Channel<BuildReport>,
+) needs { std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } {
+    let now = std.sys.Clock.wall()
+    if !j.early.was_misled && std.mem.take(mut j.early.work) is .Some(work) && work.still_holds() {
+        j.task.since = now
+        let time = b.time_of_build(j)
+        if work.write(time) {
+            if std.mem.take(mut j.task.build_info) is .Some(entry) {
+                entry.time = time
+                if entry.dts_time.is_some() { entry.dts_time = .Some(std.sys.Clock.wall()) }
+                j.task.build_info = .Some(move entry)
+            }
+            if std.mem.take(mut j.statistics) is .Some(s) {
+                s.finished = std.sys.Clock.now()
+                j.statistics = .Some(move s)
+            }
+            return
+        }
+    }
+    let .Some(before) = std.mem.take(mut j.early.before) else { return ts.unreachable("a project that was built early was something before") }
+    j = BuildJob { project: j.project, task: before.view().to_owned(), up_stream: j.up_stream.clone() }
+    b.build_project(mut j, shared, parsed, .Some(reports))
+}

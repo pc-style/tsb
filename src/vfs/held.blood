@@ -1,0 +1,262 @@
+// Building a project before those that it refers to are written. It finds their declaration files as if they were there, and what it
+// writes itself waits in memory, so that files reach the disk in the same order as when each project waits for the others.
+namespace ts.vfs
+
+/// What projects are about to write. The keys are path keys of paths without links.
+@derive(Default)
+pub struct ComingFiles {
+    /// The files whose text is known, with their paths.
+    texts: Map<str, ComingFile> = Map.new()
+    /// The others.
+    unknown: Set<str> = Set.new()
+    /// The directories that will be made for them, by path.
+    directories: Map<str, str> = Map.new()
+    /// The directories that are there and will list something new.
+    growing: Set<str> = Set.new()
+}
+
+struct ComingFile { path: str, text: str }
+
+/// Adds a file whose text will be written as it's given here.
+pub fn ComingFiles.add(mut c: ComingFiles, path: str, text: str) needs { Fs } {
+    let real = c.add_directories(path)
+    // Whoever reads the file won't see its byte order mark.
+    let read = text[ts.get_byte_order_mark_length(text)..].clone()
+    c.texts.insert(ts.path_key(real, Fs.use_case_sensitive_file_names()), ComingFile { path: real, text: read })
+}
+
+/// Adds a file whose text isn't known. Whoever looks at it has to wait until it's written.
+pub fn ComingFiles.add_unknown(mut c: ComingFiles, path: str) needs { Fs } {
+    let real = c.add_directories(path)
+    let _ = c.unknown.insert(ts.path_key(real, Fs.use_case_sensitive_file_names()))
+}
+
+/// Notes what the file will change in directories, and answers its path without links.
+priv fn ComingFiles.add_directories(mut c: ComingFiles, path: str) -> str from {} needs { Fs } {
+    let case_sensitive = Fs.use_case_sensitive_file_names()
+    let real = without_links(path)
+    if !Fs.file_exists(path) {
+        let at = ts.get_directory_path(real)
+        while !Fs.directory_exists(at) && !c.directories.contains(ts.path_key(at, case_sensitive)) {
+            c.directories.insert(ts.path_key(at, case_sensitive), at.clone())
+            at = ts.get_directory_path(at)
+        }
+        if Fs.directory_exists(at) { c.growing.insert(ts.path_key(at, case_sensitive)) }
+    }
+    real
+}
+
+/// The path with the links on the way to it followed. What is at the path doesn't have to be there, nor its directory.
+priv fn without_links(path: str) -> str needs { Fs } {
+    let at = ts.get_directory_path(path)
+    while !Fs.directory_exists(at) {
+        let above = ts.get_directory_path(at)
+        if above == at { return path.clone() }
+        at = above
+    }
+    if at.ends_with("/") { return path.clone() }
+    "${Fs.realpath(at)}${path[at.len()..]}"
+}
+
+/// What a project did while others were still being built.
+@derive(Default)
+pub struct HeldWork {
+    coming: ComingFiles = ComingFiles {}
+    writes: Vec<HeldWrite> = []
+    /// The paths in `writes`.
+    written: Set<str> = Set.new()
+    /// What it was told about each path that it asked the disk about.
+    looks: Map<str, Look> = Map.new()
+    /// It asked for something that isn't known yet, so what it made can be wrong.
+    pub has_to_wait: bool = false
+}
+
+/// Without `data`, the file only gets another time.
+struct HeldWrite { path: str, data: Option<std.bytes.Bytes> }
+
+@derive(Copy)
+struct Look {
+    /// `LOOK_` bits
+    found: u32
+    /// With `LOOK_INSIDE`, the time of what is there.
+    modified: i64
+}
+
+/// The time of what isn't there.
+priv const NEVER: i64 = -0x7fff_ffff_ffff_ffff
+
+priv const LOOK_IS_FILE: u32 = 1
+priv const LOOK_IS_NO_FILE: u32 = 2
+priv const LOOK_IS_DIRECTORY: u32 = 4
+priv const LOOK_IS_NO_DIRECTORY: u32 = 8
+/// It depends on what the file or directory contained.
+priv const LOOK_INSIDE: u32 = 16
+
+pub fn HeldWork.new(move coming: ComingFiles) -> HeldWork { HeldWork { coming } }
+
+/// What is known of a path that a project will write.
+enum Coming { No, Unknown, File(ComingFile), Directory(str) }
+
+priv fn HeldWork.find(w: HeldWork, path: str, real: str, case_sensitive: bool) -> Coming {
+    let key = ts.path_key(real, case_sensitive)
+    if w.coming.texts.get_view(key) is .Some(f) { return .File(ComingFile { path: f.path.clone(), text: f.text.clone() }) }
+    if w.coming.unknown.contains(key) || w.written.contains(path) { return .Unknown }
+    if w.coming.directories.get_view(key) is .Some(d) { return .Directory(d.to_owned()) }
+    .No
+}
+
+priv fn HeldWork.note(mut w: HeldWork, path: str, found: u32, modified: i64) {
+    let look = Look { found, modified }
+    if w.looks.lookup(path) is .Some(last) {
+        look.found |= last.found
+        // Whatever it read first has to be there still.
+        if last.found & LOOK_INSIDE != 0 { look.modified = last.modified }
+    }
+    w.looks.insert(path.clone(), look)
+}
+
+/// The files as they will be when the projects in `work` are done. Everything written goes into `work`.
+pub layer Fs.Held(move work: Shared<Mutex<HeldWork>>): Fs needs { Fs } {
+    let held: Shared<Mutex<HeldWork>> = keep_work(move work);
+    defer release_work(move held);
+
+    fn file_exists(path: str) -> bool {
+        match find_coming(held, path) {
+            .File(_) => true,
+            .No | .Directory(_) => {
+                let found = Fs.file_exists(path)
+                note_look(held, path, if found { LOOK_IS_FILE } else { LOOK_IS_NO_FILE })
+                found
+            }
+            .Unknown => wait_for_others(held),
+        }
+    }
+    fn directory_exists(path: str) -> bool {
+        if find_coming(held, path) is .Directory(_) { return true }
+        let found = Fs.directory_exists(path)
+        note_look(held, path, if found { LOOK_IS_DIRECTORY } else { LOOK_IS_NO_DIRECTORY })
+        found
+    }
+    fn read_file(path: str) -> Option<str> {
+        match find_coming(held, path) {
+            .File(f) => .Some(f.text.clone()),
+            .No | .Directory(_) => {
+                let modified = time_of(path)
+                let text = Fs.read_file(path)
+                note_look(held, path, if text.is_some() { LOOK_IS_FILE | LOOK_INSIDE } else { LOOK_IS_NO_FILE }, modified)
+                text
+            }
+            .Unknown => {
+                let _ = wait_for_others(held)
+                .None
+            }
+        }
+    }
+    fn get_accessible_entries(path: str) -> Entries {
+        if will_list_more(held, path) { let _ = wait_for_others(held) }
+        let modified = time_of(path)
+        let found = Fs.get_accessible_entries(path)
+        note_look(held, path, if Fs.directory_exists(path) { LOOK_IS_DIRECTORY | LOOK_INSIDE } else { LOOK_IS_NO_DIRECTORY }, modified)
+        found
+    }
+    fn stat(path: str) -> Option<FileInfo> {
+        if !(find_coming(held, path) is .No) { let _ = wait_for_others(held) }
+        let found = Fs.stat(path)
+        note_look(held, path, match found {
+            .Some(info) => if info.is_dir { LOOK_IS_DIRECTORY } else { LOOK_IS_FILE },
+            .None => LOOK_IS_NO_DIRECTORY | LOOK_IS_NO_FILE,
+        })
+        found
+    }
+    fn stat_now(path: str) -> Option<FileInfo> {
+        let _ = wait_for_others(held)
+        Fs.stat_now(path)
+    }
+    fn realpath(path: str) -> str {
+        match find_coming(held, path) {
+            .File(f) => f.path.clone(),
+            .Directory(d) => d.clone(),
+            .No | .Unknown => Fs.realpath(path),
+        }
+    }
+    fn write_file(path: str, data: [u8]) fails { Error } {
+        let copy = std.bytes.Bytes.with_capacity(data.len())
+        copy.push_bytes(data)
+        Shared.with_mutex(held) { mut w => w.add_write(path, .Some(copy)) }
+    }
+    fn chtimes(path: str, _modified: std.time.Timestamp) fails { Error } { Shared.with_mutex(held) { mut w => w.add_write(path, .None) } }
+    fn append_file(path: str, data: [u8]) fails { Error } { let _ = wait_for_others(held) }
+    fn remove(path: str) fails { Error } { let _ = wait_for_others(held) }
+    ..
+}
+
+priv fn keep_work(move work: Shared<Mutex<HeldWork>>) -> Shared<Mutex<HeldWork>> { work }
+
+priv fn release_work(move work: Shared<Mutex<HeldWork>>) { Shared.release_mutex(move work) }
+
+priv fn find_coming(held: view Shared<Mutex<HeldWork>>, path: str) -> Coming needs { Fs } {
+    if is_bundled(path) { return .No }
+    let real = without_links(path)
+    let case_sensitive = Fs.use_case_sensitive_file_names()
+    Shared.with_mutex(held) { mut w => w.find(path, real, case_sensitive) }
+}
+
+priv fn will_list_more(held: view Shared<Mutex<HeldWork>>, path: str) -> bool needs { Fs } {
+    let key = ts.path_key(Fs.realpath(path), Fs.use_case_sensitive_file_names())
+    let is_coming = find_coming(held, path) is .Directory(_)
+    is_coming || Shared.with_mutex(held) { mut w => w.coming.growing.contains(key) }
+}
+
+priv fn note_look(held: view Shared<Mutex<HeldWork>>, path: str, found: u32, modified: i64 = NEVER) {
+    if !is_bundled(path) { Shared.with_mutex(held) { mut w => w.note(path, found, modified) } }
+}
+
+priv fn time_of(path: str) -> i64 needs { Fs } { if Fs.stat_now(path) is .Some(info) { info.modified.ns } else { NEVER } }
+
+priv fn wait_for_others(held: view Shared<Mutex<HeldWork>>) -> bool {
+    Shared.with_mutex(held) { mut w => w.has_to_wait = true }
+    false
+}
+
+fn HeldWork.add_write(mut w: HeldWork, path: str, move data: Option<std.bytes.Bytes>) {
+    w.written.insert(path.clone())
+    w.writes.push(HeldWrite { path: path.clone(), data })
+}
+
+/// Whether a new look at everything would find the same.
+pub fn HeldWork.still_holds(w: HeldWork) -> bool needs { Fs } {
+    // A directory gets another time when a name in it comes or goes, but not when it changed a moment before: the times on a disk are
+    // milliseconds apart. So every name is looked up again.
+    for (path, look) in w.looks.entries() {
+        let found = look.found
+        let (is_file, is_directory, modified) = match Fs.stat_now(path) {
+            .Some(info) => (!info.is_dir, info.is_dir, info.modified.ns),
+            .None => (false, false, NEVER),
+        }
+        let wrong = (if is_file { LOOK_IS_NO_FILE } else { LOOK_IS_FILE }) | (if is_directory { LOOK_IS_NO_DIRECTORY } else { LOOK_IS_DIRECTORY })
+        if found & wrong != 0 || found & LOOK_INSIDE != 0 && modified != look.modified { return false }
+    }
+    true
+}
+
+/// Writes everything, in the order that it came in but for files between which that means nothing. The files that only got another time
+/// get `time`. Answers whether all could be written.
+pub fn HeldWork.write(w: HeldWork, time: std.time.Timestamp) -> bool needs { Fs, std.tasks.Tasks } {
+    let next: u64 = 0
+    while next < w.writes.len() {
+        let first = next
+        while next < w.writes.len() && w.writes[next].data.is_some() && !w.writes[next].path.ends_with(".tsbuildinfo") { next += 1 }
+        if next == first { next += 1 }
+        let rows: Vec<u64> = [i for i in first..next]
+        let written = std.tasks.par_map_dynamic(rows, 4) { i => w.writes[i].write(time) }
+        if written.contains(false) { return false }
+    }
+    true
+}
+
+fn HeldWrite.write(w: HeldWrite, time: std.time.Timestamp) -> bool needs { Fs } {
+    try {
+        if w.data is .Some(data) { Fs.write_file(w.path, data)? } else { Fs.chtimes(w.path, time)? }
+        true
+    } catch { _ => false }
+}

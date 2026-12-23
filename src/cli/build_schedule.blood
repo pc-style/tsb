@@ -11,8 +11,18 @@ struct BuildOutcome { status: ExitStatus = .Success, errors: Vec<ts.Diagnostic> 
 
 struct Schedule {
     tasks: Vec<BuildTask>
-    /// For each project, how many of its references aren't done, or `STARTED`.
+    /// For each project, those that it refers to, directly or not.
+    up_stream: Vec<Vec<u32>>
+    /// For each project, how many of its references aren't done.
     waits_for: Vec<u64>
+    progress: Vec<Progress>
+    /// The projects whose declaration files are known before they are done, and those that can't start before their references are.
+    has_told: Vec<bool>
+    has_to_wait: Vec<bool>
+    /// The projects that wrote something else than they had told.
+    has_misled: Vec<bool>
+    /// Those built ahead of others that aren't done yet.
+    ahead: Vec<BuildJob> = []
     /// For each project, how many projects that refer to it, directly or not, aren't done.
     users: Vec<u64>
     /// Each project's place in `Builder.order`.
@@ -25,7 +35,8 @@ struct Schedule {
     outcome: BuildOutcome = BuildOutcome {}
 }
 
-priv const STARTED: u64 = 0xffff_ffff_ffff_ffff
+@derive(Copy, Eq)
+enum Progress { Waiting, Started, Done }
 
 fn Schedule.new(order: Vec<u32>, move tasks: Vec<BuildTask>) -> Schedule {
     let places: Vec<u64> = Vec.filled(tasks.len(), 0u64)
@@ -33,8 +44,17 @@ fn Schedule.new(order: Vec<u32>, move tasks: Vec<BuildTask>) -> Schedule {
     let finished: Vec<Option<BuildJob>> = []
     for _ in 0..order.len() { finished.push(.None) }
     let users: Vec<u64> = Vec.filled(tasks.len(), 0u64)
-    for project in order { for other in all_up_stream(tasks, project) { users[other.to_u64()] += 1 } }
-    Schedule { waits_for: [t.up_stream.len() for t in tasks], tasks, users, places, finished }
+    let up_stream: Vec<Vec<u32>> = Vec.from_fn(tasks.len()) { _ => [] }
+    for project in order {
+        let all = all_up_stream(tasks, project)
+        for other in all { users[other.to_u64()] += 1 }
+        up_stream[project.to_u64()] = move all
+    }
+    let n = tasks.len()
+    Schedule {
+        waits_for: [t.up_stream.len() for t in tasks], progress: Vec.filled(n, Progress.Waiting), has_told: Vec.filled(n, false),
+        has_to_wait: Vec.filled(n, false), has_misled: Vec.filled(n, false), tasks, up_stream, users, places, finished,
+    }
 }
 
 /// The projects that this one refers to, directly or not.
@@ -57,24 +77,53 @@ fn all_up_stream(tasks: Vec<BuildTask>, project: u32) -> Vec<u32> {
 
 /// Drops the parsed outputs that no project needs once this one is done.
 fn Schedule.forget_outputs(mut s: Schedule, project: u32, parsed: [std.sync.Mutex<ts.SharedFiles>]) {
-    for other in all_up_stream(s.tasks, project) {
+    for other in s.up_stream[project.to_u64()].clone() {
         s.users[other.to_u64()] -= 1
         if s.users[other.to_u64()] == 0 { ts.forget_shared_outputs(parsed, s.tasks[other.to_u64()].config) }
     }
 }
 
-/// The first project that can be built now, with everything a builder needs.
+/// The first project that can be built now, with everything a builder needs. What was built ahead of others comes before that.
 fn Schedule.start_next(mut s: Schedule, b: Builder) -> Option<BuildJob> {
-    while s.first_waiting < b.order.len() && s.waits_for[b.order[s.first_waiting].to_u64()] == STARTED { s.first_waiting += 1 }
+    for i in 0..s.ahead.len() {
+        if s.waits_for[s.ahead[i].project.to_u64()] != 0 { continue }
+        let job = s.ahead.swap_remove(i) ?? continue
+        job.up_stream = [s.describe(b, u) for u in job.task.up_stream]
+        job.early.was_misled = job.early.ahead_of.any({ other => s.has_misled[other.to_u64()] })
+        return .Some(job)
+    }
+    while s.first_waiting < b.order.len() && s.progress[b.order[s.first_waiting].to_u64()] != .Waiting { s.first_waiting += 1 }
+    let starts_early = b.starts_early()
     for i in s.first_waiting..b.order.len() {
         let project = b.order[i]
-        if s.waits_for[project.to_u64()] != 0 { continue }
-        s.waits_for[project.to_u64()] = STARTED
-        let up_stream = [s.describe(b, u) for u in s.tasks[project.to_u64()].up_stream]
-        let task = std.mem.replace(mut s.tasks[project.to_u64()], BuildTask { config: "" })
-        return .Some(BuildJob { project, task, up_stream })
+        let at = project.to_u64()
+        if s.progress[at] != .Waiting { continue }
+        let is_ready = s.waits_for[at] == 0
+        if !is_ready && !(starts_early && s.can_start_early(project)) { continue }
+        s.progress[at] = .Started
+        let up_stream = if is_ready { [s.describe(b, u) for u in s.tasks[at].up_stream] } else { [] }
+        let ahead_of = if is_ready { [] } else { [other for other in s.up_stream[at] if s.progress[other.to_u64()] != .Done] }
+        let task = std.mem.replace(mut s.tasks[at], BuildTask { config: "" })
+        return .Some(BuildJob { project, task, up_stream, early: EarlyBuild { ahead_of } })
     }
     .None
+}
+
+/// Whether the declaration files of all that the project refers to are there or known.
+fn Schedule.can_start_early(s: Schedule, project: u32) -> bool {
+    if s.has_to_wait[project.to_u64()] || !s.tasks[project.to_u64()].is_first { return false }
+    for other in s.up_stream[project.to_u64()] { if s.progress[other.to_u64()] != .Done && !s.has_told[other.to_u64()] { return false } }
+    true
+}
+
+/// Takes back a project that was built ahead of others. It's finished when they are done.
+fn Schedule.keep_ahead(mut s: Schedule, move j: BuildJob) {
+    if !j.early.has_to_wait { return s.ahead.push(move j) }
+    let at = j.project.to_u64()
+    if std.mem.take(mut j.early.before) is .Some(before) { s.tasks[at] = before.view().to_owned() }
+    s.has_to_wait[at] = true
+    s.progress[at] = .Waiting
+    s.first_waiting = std.num.min(s.first_waiting, s.places[at])
 }
 
 fn Schedule.describe(s: Schedule, b: Builder, u: UpstreamTask) -> Upstream {
@@ -98,6 +147,8 @@ fn Schedule.describe(s: Schedule, b: Builder, u: UpstreamTask) -> Upstream {
 /// Takes back a project, and prints all that nothing before it holds up any more.
 fn Schedule.finish(mut s: Schedule, b: Builder, move j: BuildJob, mut out: std.bytes.Bytes) needs { std.sys.Stdio } {
     let project = j.project.to_u64()
+    s.progress[project] = .Done
+    s.has_misled[project] = j.has_other_declarations
     s.tasks[project] = std.mem.replace(mut j.task, BuildTask { config: "" })
     if j.is_compiled { b.update_down_stream(mut s.tasks, j.project, j.has_changed_dts_file) }
     if s.tasks[project].is_pending {
@@ -141,14 +192,14 @@ fn Builder.build_projects_in_order(mut b: Builder, mut out: std.bytes.Bytes) -> 
         loop {
             let next = schedule.start_next(b)
             let .Some(job) = move next else { break }
-            b.build_project(mut job, shared, parsed, false)
+            b.build_project(mut job, shared, parsed, .None)
             let project = job.project
             schedule.finish(b, move job, mut out)
             schedule.forget_outputs(project, parsed)
         }
     }
     ts.release_shared_files(move parsed)
-    let SharedState { times, files } = std.sync.Mutex.into_inner(move shared)
+    let SharedState { times, files, .. } = std.sync.Mutex.into_inner(move shared)
     b.times = move times
     b.files = move files
     let Schedule { tasks, outcome, .. } = move schedule
@@ -168,10 +219,10 @@ fn Builder.build_in_parallel(
     mut out: std.bytes.Bytes,
 ) needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } {
     let ready: std.sync.Channel<BuildJob> = std.sync.Channel.unbounded()
-    let done: std.sync.Channel<BuildJob> = std.sync.Channel.unbounded()
+    let reports: std.sync.Channel<BuildReport> = std.sync.Channel.unbounded()
     scope {
         let threads = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..builders { threads.push_linear(fork { b.build_from_channel(ready, done, shared, parsed) }) }
+        for _ in 0..builders { threads.push_linear(fork { b.build_from_channel(ready, reports, shared, parsed) }) }
         let running: u64 = 0
         loop {
             while running < builders {
@@ -181,28 +232,45 @@ fn Builder.build_in_parallel(
                 running += 1
             }
             if running == 0 { break }
-            let job = try { done.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+            let report = try { reports.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+            let job = match move report {
+                .Told(project) => {
+                    schedule.has_told[project.to_u64()] = true
+                    continue
+                }
+                .Finished(job) => move job,
+            }
             running -= 1
-            if job.is_too_deep { b.compile_program(mut job, shared, parsed, false) }
+            if !job.early.ahead_of.is_empty() {
+                schedule.keep_ahead(move job)
+                continue
+            }
+            if job.is_too_deep { b.compile_program(mut job, shared, parsed, .None) }
             let project = job.project
             schedule.finish(b, move job, mut out)
+            shared.with { mut s => let _ = s.early.remove(project) }
             schedule.forget_outputs(project, parsed)
         }
         ready.close()
         threads.drain_with { move t => std.tasks.Task.join_ok(move t) }
     }
     std.sync.Channel.release(move ready)
-    std.sync.Channel.release(move done)
+    std.sync.Channel.release(move reports)
 }
 
 /// What a builder does until there are no more projects.
 fn Builder.build_from_channel(
-    b: Builder, ready: view std.sync.Channel<BuildJob>, done: view std.sync.Channel<BuildJob>, shared: view std.sync.Mutex<SharedState>,
+    b: Builder, ready: view std.sync.Channel<BuildJob>, reports: view std.sync.Channel<BuildReport>, shared: view std.sync.Mutex<SharedState>,
     parsed: [std.sync.Mutex<ts.SharedFiles>],
 ) needs { std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } {
     loop {
         let job = try { ready.recv()? } catch { std.sync.ChannelClosed { .. } => return }
-        b.build_project(mut job, shared, parsed, true)
-        let _ = done.send(move job)
+        if job.early.ahead_of.is_empty() { b.build_project(mut job, shared, parsed, .Some(reports)) }
+        else if job.early.work.is_none() { b.build_ahead(mut job, shared, parsed, reports) }
+        else {
+            job.early.ahead_of = []
+            b.finish_early_build(mut job, shared, parsed, reports)
+        }
+        let _ = reports.send(.Finished(move job))
     }
 }

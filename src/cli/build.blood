@@ -256,6 +256,10 @@ struct BuildJob {
     has_changed_dts_file: bool = false
     /// The program can't be compiled on a worker thread. All that is left to do is `compile_program`.
     is_too_deep: bool = false
+    /// For a project that is built ahead of others (build_early.blood).
+    early: EarlyBuild = EarlyBuild {}
+    /// Not all of its declaration files are what `SharedState.early` says.
+    has_other_declarations: bool = false
 }
 
 /// What a project that refers to another has to know about that one.
@@ -279,6 +283,8 @@ struct SharedState {
     times: FileTimes = FileTimes {}
     /// The texts that errors point into, those of the configs first.
     files: ts.DiagFileList = ts.DiagFileList {}
+    /// What projects that aren't built yet will write.
+    early: Map<u32, ts.EarlyOutputs> = Map.new()
 }
 
 fn Builder.report_diagnostic(b: Builder, mut j: BuildJob, move d: ts.Diagnostic) {
@@ -287,7 +293,8 @@ fn Builder.report_diagnostic(b: Builder, mut j: BuildJob, move d: ts.Diagnostic)
 }
 
 fn Builder.build_project(
-    b: Builder, mut j: BuildJob, shared: view std.sync.Mutex<SharedState>, parsed: [std.sync.Mutex<ts.SharedFiles>], on_worker: bool,
+    b: Builder, mut j: BuildJob, shared: view std.sync.Mutex<SharedState>, parsed: [std.sync.Mutex<ts.SharedFiles>],
+    reports: Option<view std.sync.Channel<BuildReport>>,
 )
     needs { std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
@@ -303,6 +310,10 @@ fn Builder.build_project(
     // With `--watch`, a project that this one refers to may have set it already.
     if j.task.status.is_none() {
         b.load_build_info(mut j, shared)
+        if !j.early.ahead_of.is_empty() && !b.starts_from_nothing(j) {
+            j.early.has_to_wait = true
+            return
+        }
         let mappers = ts.ContentMapperInputs {}
         let status = b.check_up_to_date(j, shared, mut mappers)
         j.task.status = .Some(status)
@@ -310,7 +321,7 @@ fn Builder.build_project(
         j.mappers = move mappers
     }
     b.report_up_to_date_status(mut j)
-    if !b.handle_status_that_doesnt_require_build(mut j) { return b.compile_and_emit(mut j, shared, parsed, on_worker) }
+    if !b.handle_status_that_doesnt_require_build(mut j) { return b.compile_and_emit(mut j, shared, parsed, reports) }
     if !b.projects.configs[j.project.to_u64()].is_missing {
         for d in b.config(j.project).get_config_file_parsing_diagnostics() { b.report_diagnostic(mut j, d.clone()) }
     }
@@ -413,7 +424,8 @@ fn BuildTask.set_build_info_time(mut t: BuildTask, time: std.time.Timestamp) {
 
 /// Builds nothing if the content mappers were asked in vain.
 fn Builder.compile_and_emit(
-    b: Builder, mut j: BuildJob, shared: view std.sync.Mutex<SharedState>, parsed: [std.sync.Mutex<ts.SharedFiles>], on_worker: bool,
+    b: Builder, mut j: BuildJob, shared: view std.sync.Mutex<SharedState>, parsed: [std.sync.Mutex<ts.SharedFiles>],
+    reports: Option<view std.sync.Channel<BuildReport>>,
 )
     needs { std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
@@ -428,12 +440,13 @@ fn Builder.compile_and_emit(
         j.status = .DiagnosticsPresent_OutputsSkipped
         return
     }
-    b.compile_program(mut j, shared, parsed, on_worker)
+    b.compile_program(mut j, shared, parsed, reports)
 }
 
 /// Does nothing but set `is_too_deep` when a worker can't compile the program.
 fn Builder.compile_program(
-    b: Builder, mut j: BuildJob, shared: view std.sync.Mutex<SharedState>, parsed: [std.sync.Mutex<ts.SharedFiles>], on_worker: bool,
+    b: Builder, mut j: BuildJob, shared: view std.sync.Mutex<SharedState>, parsed: [std.sync.Mutex<ts.SharedFiles>],
+    reports: Option<view std.sync.Channel<BuildReport>>,
 )
     needs { std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
@@ -446,7 +459,7 @@ fn Builder.compile_program(
     }
     let package_jsons: Vec<str> = []
     let compiled = provide { ts.module.Cache.Live } {
-        let compiled = b.compile_config(mut j, shared, parsed, on_worker)
+        let compiled = b.compile_config(mut j, shared, parsed, reports)
         if b.is_watching() { package_jsons = package_json_lookup_paths() }
         compiled
     }
@@ -486,7 +499,8 @@ fn Builder.compile_program(
 
 /// Loads the project's program and compiles it, starting from what the last build left.
 fn Builder.compile_config(
-    b: Builder, mut j: BuildJob, shared: view std.sync.Mutex<SharedState>, parsed: [std.sync.Mutex<ts.SharedFiles>], on_worker: bool,
+    b: Builder, mut j: BuildJob, shared: view std.sync.Mutex<SharedState>, parsed: [std.sync.Mutex<ts.SharedFiles>],
+    reports: Option<view std.sync.Channel<BuildReport>>,
 ) -> Option<(ts.LoadedProgram, Compiled)>
     needs { std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools }
 {
@@ -505,7 +519,7 @@ fn Builder.compile_config(
     let start = std.sys.Clock.now()
     // Every config that this one refers to is among `b.projects`, so there is none to add to a list of files.
     let others = ts.DiagFileList {}
-    let loaded = if on_worker {
+    let loaded = if reports.is_some() {
         ts.new_program_on_worker(move config, mut others, b.sys.default_library_path, .Some(b.projects), .Some(parsed))?
     } else {
         ts.new_program(
@@ -513,7 +527,19 @@ fn Builder.compile_config(
         )
     }
     times.parse = std.sys.Clock.now() - start
-    let c = emit_and_report(loaded, b.files, old, b.sys, b.reporter, .None, times, mut ts.Tracing {}, mut j.out)
+    let c = if reports is .Some(to) && old.is_none() && !j.task.down_stream.is_empty() && b.starts_early() {
+        let project = j.project
+        scope {
+            let printing = fork { b.tell_declarations(project, loaded, shared, to) }
+            let c = emit_and_report(loaded, b.files, .None, b.sys, b.reporter, .None, times, mut ts.Tracing {}, mut j.out)
+            std.tasks.Task.join_ok(move printing)
+            c
+        }
+    } else { emit_and_report(loaded, b.files, old, b.sys, b.reporter, .None, times, mut ts.Tracing {}, mut j.out) }
+    let snapshot: view Option<ts.incremental.Snapshot> = c.snapshot
+    j.has_other_declarations = shared.with { mut s =>
+        if s.early.get_view(j.project) is .Some(told) { if snapshot is .Some(made) { !made.has_written(told) } else { true } } else { false }
+    }
     .Some((loaded, c))
 }
 
