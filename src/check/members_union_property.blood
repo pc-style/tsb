@@ -26,6 +26,10 @@ pub fn Checker.get_property_of_union_or_intersection_type(mut c: Checker, t: Typ
 /// and do not appear to be present in the union type.
 pub fn Checker.get_union_or_intersection_property(mut c: Checker, t: Type, name: Atom, skip_object_function_property_augment: bool) -> Symbol {
     let unaugmented = c.a.get(c.union_property_cache_without_function_property_augment(t), name)
+    if unaugmented.nil() && c.union_has_unkept_properties(t) {
+        c.keep_listed_properties(t)
+        unaugmented = c.a.get(c.union_property_cache_without_function_property_augment(t), name)
+    }
     if skip_object_function_property_augment {
         if unaugmented.some() { return unaugmented }
     } else {
@@ -61,6 +65,80 @@ priv fn Checker.keep_unaugmented_property(mut c: Checker, t: Type, name: Atom, p
         c.set_union_property_cache_without_function_property_augment(t, table)
     }
     c.a.set(c.union_property_cache_without_function_property_augment(t), name, prop)
+}
+
+/// Puts what `list_properties_of_resolved_types` found into the cache, where the reference has it from the start. Many lists are only
+/// read as a whole.
+@inline(never)
+priv fn Checker.keep_listed_properties(mut c: Checker, t: Type) {
+    c.set_union_has_unkept_properties(t, false)
+    let listed = c.union_resolved_properties(t)
+    let table = c.union_property_cache_without_function_property_augment(t)
+    let is_new = table.i == 0
+    if is_new {
+        table = c.a.new_table_with_capacity(c.len(listed))
+        c.set_union_property_cache_without_function_property_augment(t, table)
+    }
+    for i in 0..c.len(listed) {
+        let prop = c.at(listed, i)
+        let name = c.a.sym_name(prop)
+        if is_new { c.a.table_append(table, name, prop) } else { c.a.set(table, name, prop) }
+    }
+}
+
+/// `get_properties_of_union_or_intersection_type` for an intersection of types that are object types with resolved members or have no
+/// properties, or false for any other type. The property is the symbol of the types that have the name when they all have the same one, so most names need no lookup.
+pub fn Checker.list_properties_of_resolved_types(mut c: Checker, t: Type) -> bool {
+    if c.type_flags(t) & TypeFlagsIntersection == 0 { return false }
+    let types = c.union_types(t)
+    let width = c.len(types).to_u64()
+    let holders: Vec<Type> = Vec.with_capacity(width)
+    let lists: Vec<List<Symbol>> = Vec.with_capacity(width)
+    for i in 0..c.len(types) {
+        let holder = c.get_property_holder(c.at(types, i))
+        if holder.nil() || c.type_flags(holder) & TypeFlagsIntersection != 0 { return false }
+        holders.push(holder)
+        let list = c.get_layout_properties_of_type(c.at(types, i))
+        lists.push(list)
+    }
+    let repeated = c.get_repeated_names(lists)
+    // For each item of the lists, in order, which of the repeated names it has, from 1 on.
+    let starts: Vec<u64> = Vec.with_capacity(width)
+    let total: u64 = 0
+    for list in lists {
+        starts.push(total)
+        total += c.len(list).to_u64()
+    }
+    let marks: Vec<u32> = if repeated.names.is_empty() { [] } else { Vec.filled(total, 0) }
+    for k in 0..repeated.names.len() {
+        for i in 0..width {
+            let place = repeated.places[k * width + i]
+            if place != 0 { marks[starts[i] + place.to_u64() - 1] = k.to_u32() + 1 }
+        }
+    }
+    let props: Vec<Symbol> = Vec.with_capacity(total)
+    let seen: Vec<bool> = Vec.filled(repeated.names.len(), false)
+    for i in 0..width {
+        let of_current = c.get_properties_of_type(c.at(types, i.to_u32()))
+        for j in 0..c.len(of_current) {
+            let prop = c.at(of_current, j)
+            let mark = if marks.is_empty() { 0 } else { marks[starts[i] + j.to_u64()] }
+            if mark != 0 {
+                let k = (mark - 1).to_u64()
+                if seen[k] { continue }
+                seen[k] = true
+                prop = c.get_same_property(holders, repeated.places[k * width..(k + 1) * width])
+            } else if prop.some() && c.a.sym_flags(prop) & SymbolFlagsValue == 0 {
+                prop = NIL_SYMBOL
+            }
+            if prop.nil() { prop = c.get_property_of_union_or_intersection_type(t, c.a.sym_name(c.at(of_current, j)), true) }
+            if prop.some() { props.push(prop) }
+        }
+    }
+    let listed = c.list(props)
+    c.set_union_resolved_properties(t, listed)
+    c.set_union_has_unkept_properties(t, true)
+    true
 }
 
 /// The property of one of the types of a union or an intersection, and that type's apparent type when the property had to be looked
@@ -108,18 +186,54 @@ priv fn Checker.has_type_parameter_declarations(c: Checker, symbol: Symbol) -> b
 }
 
 /// The type whose properties `get_layout_properties_of_type` lists for a type of an intersection, when each can be taken from there
-/// by its place in the list. Otherwise nil.
+/// by its place in the list with `get_property_at`. Otherwise nil.
 pub fn Checker.get_property_holder(mut c: Checker, t: Type) -> Type {
     let holder = c.get_reduced_apparent_type(t)
-    if c.type_flags(holder) != TypeFlagsObject || c.type_object_flags(holder) & ObjectFlagsMembersResolved == 0 { return NIL_TYPE }
+    // A lookup by name takes the apparent type once more, and so does the list.
+    if c.type_flags(holder) & TypeFlagsObject == 0 || c.type_object_flags(holder) & ObjectFlagsMapped != 0 { holder = c.get_reduced_apparent_type(holder) }
+    let flags = c.type_flags(holder)
+    if flags & TypeFlagsIntersection != 0 { return if c.union_resolved_properties(holder).some() { holder } else { NIL_TYPE } }
+    // `unknown`, for one, has no properties, and that's what an indexed access into a type parameter often comes to.
+    if flags & (TypeFlagsObject | TypeFlagsUnion) == 0 { return holder }
+    if flags != TypeFlagsObject || c.type_object_flags(holder) & ObjectFlagsMembersResolved == 0 { return NIL_TYPE }
     let symbol = c.type_symbol(holder)
     if symbol.some() && c.a.sym_flags(symbol) & SymbolFlagsValueModule != 0 { return NIL_TYPE }
-    if c.type_object_flags(holder) & ObjectFlagsMapped != 0 {
-        // A lookup by name takes the apparent type once more.
-        let apparent = c.get_reduced_apparent_type(holder)
-        if apparent != holder { return NIL_TYPE }
-    }
     holder
+}
+
+/// The property at a place, from 1 on, in the list of a type from `get_property_holder`. Nil when only a lookup by name can tell:
+/// an intersection may have a property that it doesn't list, when one of its types is a union.
+priv fn Checker.get_property_at(mut c: Checker, holder: Type, place: u32) -> Symbol {
+    let prop = NIL_SYMBOL
+    if place != 0 {
+        prop = if c.type_flags(holder) & TypeFlagsObject != 0 { c.structured_property_at(holder, place - 1) } else { c.at(c.union_resolved_properties(holder), place - 1) }
+    }
+    if prop.some() && c.a.sym_flags(prop) & SymbolFlagsValue != 0 { prop } else { NIL_SYMBOL }
+}
+
+/// Whether a type from `get_property_holder` lacks a name, given its place in the list.
+@inline
+priv fn Checker.is_known_to_lack(c: Checker, holder: Type, place: u32) -> bool { place == 0 && c.type_flags(holder) & TypeFlagsIntersection == 0 }
+
+/// Whether a symbol is a value and can't be what `is_never_reduced_property` looks for.
+@inline
+priv fn Checker.is_plain_property(c: Checker, prop: Symbol) -> bool {
+    c.a.sym_flags(prop) & SymbolFlagsValue != 0 && c.a.sym_check_flags(prop) & (CheckFlagsNonUniformAndLiteral | CheckFlagsContainsPrivate) == 0
+}
+
+/// The one symbol that all types of an intersection have by a name, of those that have the name. Nil when there are several, or when
+/// it takes a lookup by name. `places` has the name's place in the property list of each type, from 1 on, and `holders` the types to
+/// take it from, or nil.
+priv fn Checker.get_same_property(mut c: Checker, holders: [Type], places: [u32]) -> Symbol {
+    let same = NIL_SYMBOL
+    for i in 0..holders.len() {
+        if holders[i].nil() { return NIL_SYMBOL }
+        if c.is_known_to_lack(holders[i], places[i]) { continue }
+        let prop = c.get_property_at(holders[i], places[i])
+        if prop.nil() || same.some() && prop != same { return NIL_SYMBOL }
+        same = prop
+    }
+    same
 }
 
 /// Names that several types of an intersection have.
@@ -184,25 +298,36 @@ priv fn Checker.get_repeated_names(mut c: Checker, lists: [List<Symbol>]) -> Rep
     RepeatedNames { names, places }
 }
 
-/// The property that the cache without augmented properties has by a name. `kept` counts the names among those seen so far that are
-/// in the cache: when it has no others, there is nothing to look up.
+/// Whether the cache without augmented properties has others than the `kept` ones, which came from the names seen so far.
 @inline
-priv fn Checker.get_unexpected_property(c: Checker, t: Type, name: Atom, kept: u32) -> Symbol {
+priv fn Checker.has_unexpected_property(c: Checker, t: Type, kept: u32) -> bool {
     let cache = c.union_property_cache_without_function_property_augment(t)
-    if cache.i == 0 || c.a.table_len(cache) == kept { NIL_SYMBOL } else { c.a.get(cache, name) }
+    cache.i != 0 && c.a.table_len(cache) != kept
 }
 
 /// Whether one of the names in several lists makes a property that reduces the intersection to `never`. `holders` and `lists` have an
 /// item for each type.
-pub fn Checker.some_repeated_property_reduces_to_never(mut c: Checker, t: Type, holders: [Type], lists: [List<Symbol>], mut left_out: Vec<Atom>) -> bool {
+pub fn Checker.some_repeated_property_reduces_to_never(mut c: Checker, t: Type, holders: [Type], lists: [List<Symbol>]) -> bool {
     let repeated = c.get_repeated_names(lists)
+    if repeated.names.is_empty() { return false }
     let width = lists.len()
+    let left_out: Vec<Atom> = Vec.with_capacity(repeated.names.len())
+    let is_never = false
     let kept: u32 = 0
     for k in 0..repeated.names.len() {
+        let name = repeated.names[k]
         let places = repeated.places[k * width..(k + 1) * width]
-        if c.property_reduces_to_never(t, repeated.names[k], holders, places, mut left_out, mut kept) { return true }
+        let same = if c.has_unexpected_property(t, kept) { NIL_SYMBOL } else { c.get_same_property(holders, places) }
+        if same.some() {
+            left_out.push(name)
+            is_never = !c.is_plain_property(same) && c.is_never_reduced_property(same)
+        } else {
+            is_never = c.property_reduces_to_never(t, name, holders, places, mut left_out, mut kept)
+        }
+        if is_never { break }
     }
-    false
+    if !left_out.is_empty() { c.set_union_reduced_names(t, c.list(left_out)) }
+    is_never
 }
 
 /// `isNeverReducedProperty` for the property that an intersection has by a name which several of its types have. Hardly any of these
@@ -212,10 +337,12 @@ pub fn Checker.some_repeated_property_reduces_to_never(mut c: Checker, t: Type, 
 priv fn Checker.property_reduces_to_never(
     mut c: Checker, t: Type, name: Atom, holders: [Type], places: [u32], mut left_out: Vec<Atom>, mut kept: u32,
 ) -> bool {
-    let known = c.get_unexpected_property(t, name, kept)
-    if known.some() {
-        kept += 1
-        return c.is_never_reduced_property(known)
+    if c.has_unexpected_property(t, kept) {
+        let known = c.a.get(c.union_property_cache_without_function_property_augment(t), name)
+        if known.some() {
+            kept += 1
+            return c.is_never_reduced_property(known)
+        }
     }
     let types = c.union_types(t)
     let first = NIL_SYMBOL
@@ -226,10 +353,10 @@ priv fn Checker.property_reduces_to_never(
     for i in 0..c.len(types) {
         let prop = NIL_SYMBOL
         if holders[i].some() {
-            if places[i] == 0 { continue }
-            prop = c.structured_property_at(holders[i], places[i] - 1)
+            if c.is_known_to_lack(holders[i], places[i]) { continue }
+            prop = c.get_property_at(holders[i], places[i])
         }
-        if prop.nil() || c.a.sym_flags(prop) & SymbolFlagsValue == 0 {
+        if prop.nil() {
             let (found, _) = c.get_property_of_constituent(c.at(types, i), name, true)
             if found.nil() { continue }
             prop = found
@@ -264,9 +391,9 @@ priv fn Checker.property_reduces_to_never(
 @derive(Copy)
 pub struct SharedMember { pub name: Atom, pub first_slot: u32, pub second_slot: u32, pub traits: u32 }
 
-/// The members that two layouts share: `Checker.shared_members[start..end]`. Of these, `merged` have `SHARED_GENERIC`.
+/// The members that two layouts share: `Checker.shared_members[start..end]`, and their names. Of these, `merged` have `SHARED_GENERIC`.
 @derive(Copy)
-pub struct SharedLayouts { pub start: u32, pub end: u32, pub merged: u32 }
+pub struct SharedLayouts { pub start: u32, pub end: u32, pub merged: u32, pub names: List<Atom> }
 
 /// Every type with these layouts has the declared symbols as members, or instances of them. The other traits need this one.
 priv const SHARED_DECLARED: u32 = 1
@@ -279,11 +406,9 @@ priv const SHARED_OPTIONAL: u32 = 8
 /// `is_private_in_some`
 priv const SHARED_PRIVATE: u32 = 16
 
-/// Whether these are two types with member layouts.
-pub fn Checker.have_layouts(c: Checker, holders: [Type]) -> bool {
-    holders.len() == 2 && holders[0].some() && holders[1].some()
-        && c.structured_lazy_state(holders[0]).some() && c.structured_lazy_state(holders[1]).some()
-}
+/// Whether a type from `get_property_holder` has a member layout.
+@inline
+pub fn Checker.has_layout(c: Checker, holder: Type) -> bool { c.type_flags(holder) & TypeFlagsObject != 0 && c.structured_lazy_state(holder).some() }
 
 /// What two layouts share. Many intersections have the same two.
 priv fn Checker.get_shared_layouts(mut c: Checker, first: MemberLayout, second: MemberLayout) -> SharedLayouts {
@@ -311,7 +436,8 @@ priv fn Checker.compare_layouts(mut c: Checker, first: MemberLayout, second: Mem
         if traits & SHARED_GENERIC != 0 { merged += 1 }
         c.shared_members.push(SharedMember { name: repeated.names[k], first_slot, second_slot, traits })
     }
-    SharedLayouts { start, end: c.shared_members.len().to_u32(), merged }
+    let names = c.list(repeated.names)
+    SharedLayouts { start, end: c.shared_members.len().to_u32(), merged, names }
 }
 
 /// For the symbols that two layouts have by one name.
@@ -339,42 +465,79 @@ priv fn Checker.get_shared_traits(mut c: Checker, first: Symbol, second: Symbol)
 }
 
 /// `some_repeated_property_reduces_to_never` for two types with member layouts, which tell in advance most of what it looks at.
-pub fn Checker.some_shared_member_reduces_to_never(mut c: Checker, t: Type, first_type: Type, second_type: Type, mut left_out: Vec<Atom>) -> bool {
+pub fn Checker.some_shared_member_reduces_to_never(mut c: Checker, t: Type, first_type: Type, second_type: Type) -> bool {
     let first_lazy = c.object_lazy(first_type)
     let second_lazy = c.object_lazy(second_type)
     let first_layout = c.lazy_layout(first_lazy)
     let second_layout = c.lazy_layout(second_lazy)
     let shared = c.get_shared_layouts(first_layout, second_layout)
+    if shared.start == shared.end { return false }
+    let first_slots = c.lazy_slots(first_lazy)
+    let second_slots = c.lazy_slots(second_lazy)
+    // Mostly every name is left out. Then `left_out` stays empty, and `shared` has the list.
+    let left_out: Vec<Atom> = []
+    let is_every_name_left_out = true
+    let is_never = false
     let kept: u32 = 0
-    for k in shared.start..shared.end {
-        let member = c.shared_members[k]
+    let has_unexpected = c.has_unexpected_property(t, kept)
+    let next = shared.start
+    while next < shared.end && !is_never {
+        let member = c.shared_members[next]
         let traits = member.traits
-        let known = c.get_unexpected_property(t, member.name, kept)
-        if traits & SHARED_DECLARED == 0 || known.some() {
-            if c.property_reduces_to_never(t, member.name, [first_type, second_type], [member.first_slot + 1, member.second_slot + 1], mut left_out, mut kept) {
-                return true
+        next += 1
+        let is_known = has_unexpected && c.a.get(c.union_property_cache_without_function_property_augment(t), member.name).some()
+        let first = NIL_SYMBOL
+        let second = NIL_SYMBOL
+        if !is_known {
+            first = c.lazy_members[first_slots + member.first_slot]
+            second = c.lazy_members[second_slots + member.second_slot]
+            if first.nil() || second.nil() {
+                first = c.lazy_member_at(first_lazy, member.first_slot)
+                second = c.lazy_member_at(second_lazy, member.second_slot)
+                has_unexpected = c.has_unexpected_property(t, kept)
             }
-            continue
+            if first == second && (traits & SHARED_DECLARED != 0 || c.is_plain_property(first)) {
+                if !is_every_name_left_out { left_out.push(member.name) }
+                continue
+            }
         }
-        let first = c.lazy_member_at(first_lazy, member.first_slot)
-        let second = c.lazy_member_at(second_lazy, member.second_slot)
-        let is_merged = first == second
-        if traits & SHARED_SYMBOL != 0 && !is_merged {
-            is_merged = c.have_same_non_missing_type(first, second)
-            if is_merged && traits & SHARED_GENERIC != 0 {
+        let is_kept = false
+        if traits & SHARED_DECLARED != 0 && !is_known {
+            let is_merged = false
+            if traits & SHARED_SYMBOL != 0 {
+                is_merged = c.have_same_non_missing_type(first, second)
+                is_kept = is_merged && traits & SHARED_GENERIC != 0
+            }
+            if is_kept {
                 // Most of these are asked for.
                 let clone = c.clone_merged_property(first, t)
                 c.keep_merged_property(t, member.name, clone, shared.merged)
                 kept += 1
-                continue
+            } else {
+                if !is_every_name_left_out { left_out.push(member.name) }
+                if !is_merged {
+                    is_never = c.two_reduce_to_never(first, second, traits & SHARED_OPTIONAL != 0)
+                    if traits & SHARED_PRIVATE != 0 { is_never = true }
+                }
             }
         }
-        left_out.push(member.name)
-        if is_merged { continue }
-        let is_never = c.two_reduce_to_never(first, second, traits & SHARED_OPTIONAL != 0)
-        if is_never || traits & SHARED_PRIVATE != 0 { return true }
+        if is_every_name_left_out && (is_kept || is_known || traits & SHARED_DECLARED == 0) {
+            is_every_name_left_out = false
+            for k in shared.start..next - 1 { left_out.push(c.shared_members[k].name) }
+        }
+        if is_known || traits & SHARED_DECLARED == 0 {
+            is_never = c.property_reduces_to_never(t, member.name, [first_type, second_type], [member.first_slot + 1, member.second_slot + 1], mut left_out, mut kept)
+        }
+        has_unexpected = c.has_unexpected_property(t, kept)
     }
-    false
+    let names = shared.names
+    if !is_every_name_left_out {
+        names = c.list(left_out)
+    } else if next != shared.end {
+        names = c.slice(names, 0, next - shared.start)
+    }
+    if c.len(names) != 0 { c.set_union_reduced_names(t, names) }
+    is_never
 }
 
 /// `keep_unaugmented_property` for one of about `count` properties.
