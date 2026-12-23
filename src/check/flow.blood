@@ -21,6 +21,11 @@ pub struct FlowState {
     pub shared_flow_start: u64
     /// The reduce labels in force, innermost last.
     pub reduce_labels: Vec<FlowNode> = []
+    /// Which flow nodes can concern the reference; see `Checker.look_at_reference`. Zero until a flow node asks.
+    pub first_name: u32 = 0
+    pub first_name_bit: u32 = 0
+    pub names: u32 = 0
+    pub property_names: u64 = 0
 }
 
 priv fn flow_type_of(t: Type) -> FlowType { FlowType { t, incomplete: false } }
@@ -46,12 +51,14 @@ pub fn Checker.get_flow_type_of_reference_ex(mut c: Checker, reference: Node, de
     c.flow_invocation_count += 1
     let evolved_type = c.get_type_at_flow_node(mut f, flow_node).t
     c.shared_flows.truncate(start)
-    // When the reference is 'x' in an 'x.length', 'x.push(value)', 'x.unshift(value)' or x[n] = value' operation,
-    // we give type 'any[]' to 'x' instead of using the type determined by control flow analysis such that operations
-    // on empty arrays are possible without implicit any errors and new element types can be inferred without
-    // type mismatch errors.
-    let evolving = c.type_object_flags(evolved_type) & ObjectFlagsEvolvingArray != 0 && c.is_evolving_array_operation_target(reference)
-    let result_type = if evolving { c.auto_array_type } else { c.finalize_evolving_array_type(evolved_type) }
+    let result_type = evolved_type
+    if c.type_object_flags(evolved_type) & ObjectFlagsEvolvingArray != 0 {
+        // When the reference is 'x' in an 'x.length', 'x.push(value)', 'x.unshift(value)' or x[n] = value' operation,
+        // we give type 'any[]' to 'x' instead of using the type determined by control flow analysis such that operations
+        // on empty arrays are possible without implicit any errors and new element types can be inferred without
+        // type mismatch errors.
+        result_type = if c.is_evolving_array_operation_target(reference) { c.auto_array_type } else { c.get_final_array_type(evolved_type) }
+    }
     if result_type == c.unreachable_never_type { return declared_type }
     let parent = c.a.parent(reference)
     if parent.some() && c.a.is_non_null_expression(parent) && c.type_flags(result_type) & TypeFlagsNever == 0 {
@@ -63,14 +70,8 @@ pub fn Checker.get_flow_type_of_reference_ex(mut c: Checker, reference: Node, de
 
 pub fn Checker.get_type_at_flow_node(mut c: Checker, mut f: FlowState, flow: FlowNode) -> FlowType {
     let flow = flow
-    if f.depth == 2000 {
-        // We have made 2000 recursive invocations. To avoid overflowing the call stack we report an error
-        // and disable further control flow analysis in the containing function or module body.
-        c.trace_limit("getTypeAtFlowNode_DepthLimit", [("depth", f.depth)])
-        c.flow_analysis_disabled = true
-        c.report_flow_control_error(f.reference)
-        return flow_type_of(c.error_type)
-    }
+    let depth = f.depth
+    if depth == MAX_FLOW_DEPTH { return c.flow_is_too_deep(f) }
     f.depth += 1
     let shared_flow = NIL_FLOW
     loop {
@@ -82,11 +83,30 @@ pub fn Checker.get_type_at_flow_node(mut c: Checker, mut f: FlowState, flow: Flo
             // antecedent of more than one node.
             for i in f.shared_flow_start..c.shared_flows.len() {
                 if c.shared_flows[i].flow == flow {
-                    f.depth -= 1
+                    f.depth = depth
                     return c.shared_flows[i].flow_type
                 }
             }
             shared_flow = flow
+        }
+        if flags & (FlowFlagsAssignment | FlowFlagsCall | FlowFlagsCondition | FlowFlagsSwitchClause) != 0 {
+            // Most of these nodes are about other names than the reference's. The type is then the antecedent's.
+            if f.first_name == 0 { c.look_at_reference(mut f) }
+            if flags & FlowFlagsAssignment != 0 {
+                let other = if r.y == 0 { r.x != f.first_name && f.first_name != ANY_NAME } else { f.property_names >> (r.x & 63) & 1 == 0 }
+                if other && r.x != 0 { flow = r.antecedent; continue }
+            } else if f.is_unconcerned(c.names_at_flow_node(flow, r)) {
+                if flags & FlowFlagsCall == 0 {
+                    // The reference makes a recursive call here, which counts towards its limit.
+                    if f.depth == MAX_FLOW_DEPTH {
+                        f.depth = depth
+                        return c.flow_is_too_deep(f)
+                    }
+                    f.depth += 1
+                }
+                flow = r.antecedent
+                continue
+            }
         }
         let t = FlowType { t: NIL_TYPE, incomplete: false }
         if flags & FlowFlagsAssignment != 0 {
@@ -100,7 +120,7 @@ pub fn Checker.get_type_at_flow_node(mut c: Checker, mut f: FlowState, flow: Flo
         } else if flags & FlowFlagsSwitchClause != 0 {
             t = c.get_type_at_switch_clause(mut f, flow)
         } else if flags & FlowFlagsBranchLabel != 0 {
-            let antecedents = c.get_branch_label_antecedents(flow, f.reduce_labels)
+            let antecedents = if f.reduce_labels.is_empty() { FlowList { i: r.x } } else { c.get_branch_label_antecedents(flow, f.reduce_labels) }
             let cell = c.a.flow_cell(antecedents)
             if cell.next.i == 0 { flow = cell.flow; continue }
             t = c.get_type_at_flow_branch_label(mut f, antecedents)
@@ -135,8 +155,217 @@ pub fn Checker.get_type_at_flow_node(mut c: Checker, mut f: FlowState, flow: Flo
             // Record visited node and the associated type in the cache.
             c.shared_flows.push(SharedFlow { flow: shared_flow, flow_type: t })
         }
-        f.depth -= 1
+        f.depth = depth
         return t
+    }
+}
+
+priv const MAX_FLOW_DEPTH: u32 = 2000
+
+/// We have made 2000 recursive invocations. To avoid overflowing the call stack we report an error
+/// and disable further control flow analysis in the containing function or module body.
+@cold
+priv fn Checker.flow_is_too_deep(mut c: Checker, f: FlowState) -> FlowType {
+    c.trace_limit("getTypeAtFlowNode_DepthLimit", [("depth", MAX_FLOW_DEPTH)])
+    c.flow_analysis_disabled = true
+    c.report_flow_control_error(f.reference)
+    flow_type_of(c.error_type)
+}
+
+// ---- Which flow nodes concern a reference
+//
+// An assignment, a condition or a switch only changes the type of a reference it mentions. In a long function almost none
+// do, so the walk first compares names. Different names never mean the same variable or property; equal ones may, and then
+// the walk looks at the nodes.
+//
+// An assignment to `x` concerns the references that begin with `x`. One to `a.x` concerns those with a property `x`. The
+// binder keeps the name in the flow node.
+//
+// A condition on `a.b.c` concerns `a.b.c`, and `a.b` when `c` tells the members of a union apart. After an `a?.b?.c` it
+// also concerns `a`. So the condition has all names of the reference. A call or an `in` can concern longer references too, but
+// has the first name. `flow_node_names` keeps the names in a condition as a set of bits, one for each remainder.
+
+/// `FlowState.first_name` of a reference that doesn't begin with a variable: no assignment to one concerns it.
+priv const NO_NAME: u32 = 0xffff_ffff
+/// `FlowState.first_name` of a reference that every assignment can concern.
+priv const ANY_NAME: u32 = 0xffff_fffe
+
+/// Set in what `flow_node_names` keeps, so that 0 means unknown. No reference has it.
+priv const NAMES_KNOWN: u32 = 1
+/// Set for conditions and switches, but not for calls.
+priv const NAMES_OF_CONDITION: u32 = 2
+/// Set when the node can concern references that begin with one of its names and go on with others.
+priv const NAMES_OF_CALL: u32 = 4
+/// For a node that can concern any reference, and for a reference that any node can concern.
+priv const ALL_NAMES: u32 = 0xffff_fffe
+
+@inline
+priv fn name_bit(name: Atom) -> u32 { 8 << (name.i % 29) }
+
+/// Whether the call, condition or switch clause with these names leaves the reference's type as it is.
+@inline
+priv fn FlowState.is_unconcerned(f: FlowState, names: u32) -> bool {
+    names & f.first_name_bit == 0 || names & NAMES_OF_CALL == 0 && f.names & ~names != 0
+}
+
+/// Fills in the fields of `f` that say which flow nodes can concern the reference.
+priv fn Checker.look_at_reference(mut c: Checker, mut f: FlowState) {
+    // Conditions make array types of the evolving ones that they see.
+    let any_condition = f.declared_type == c.auto_type || f.declared_type == c.auto_array_type
+    let at = f.reference
+    loop {
+        match c.a.kind(at) {
+            .Identifier => {
+                let name = c.a.identifier_text(at)
+                // Names that don't resolve match each other, and `this` in a `typeof` isn't a name.
+                let known = Symbol { i: c.symbol_node_links.get(at.i) }
+                if name == Atom.KW_THIS || (if known.some() { known } else { c.get_resolved_symbol(at) }) == c.unknown_symbol { break }
+                f.first_name = name.i
+                f.first_name_bit = name_bit(name)
+            }
+            .ThisKeyword => {
+                f.first_name = NO_NAME
+                f.first_name_bit = name_bit(Atom.KW_THIS)
+            }
+            .SuperKeyword => {
+                f.first_name = NO_NAME
+                f.first_name_bit = name_bit(Atom.KW_SUPER)
+            }
+            .PropertyAccessExpression => {
+                f.add_property_name(c.a.text(c.a.name(at)))
+                at = c.a.expression(at)
+                continue
+            }
+            .QualifiedName => {
+                f.add_property_name(c.a.text(c.a.right(at)))
+                at = c.a.left(at)
+                continue
+            }
+            .ElementAccessExpression => {
+                let argument = c.a.argument_expression(at)
+                // Finding the name in `a[k]` can take types, so the walk does it whenever the reference would.
+                if !c.a.is_string_or_numeric_literal_like(argument) {
+                    f.property_names = 0xffff_ffff_ffff_ffff
+                    any_condition = true
+                } else {
+                    f.add_property_name(c.a.text(argument))
+                }
+                at = c.a.expression(at)
+                continue
+            }
+            .NonNullExpression | .ParenthesizedExpression => {
+                at = c.a.expression(at)
+                continue
+            }
+            // These stand for the parameters or variables they declare. No assignment names them.
+            .ObjectBindingPattern | .ArrayBindingPattern | .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration => {
+                f.first_name = NO_NAME
+                any_condition = true
+            }
+            _ => { break }
+        }
+        f.names |= f.first_name_bit
+        if any_condition {
+            f.first_name_bit = ALL_NAMES
+            f.names = 0
+        }
+        return
+    }
+    f.first_name = ANY_NAME
+    f.first_name_bit = ALL_NAMES
+    f.names = 0
+    f.property_names = 0xffff_ffff_ffff_ffff
+}
+
+priv fn FlowState.add_property_name(mut f: FlowState, name: Atom) {
+    f.property_names |= 1u64 << (name.i & 63)
+    f.names |= name_bit(name)
+}
+
+/// The names in the call, condition or switch clause at `flow`, as `FlowState.is_unconcerned` takes them.
+@inline(always)
+priv fn Checker.names_at_flow_node(mut c: Checker, flow: FlowNode, r: FlowRec) -> u32 {
+    let known = c.flow_node_names.get(flow.i)
+    if known != 0 { known } else { c.find_names_at_flow_node(flow, r) }
+}
+
+priv fn Checker.find_names_at_flow_node(mut c: Checker, flow: FlowNode, r: FlowRec) -> u32 {
+    let names = NAMES_KNOWN
+    if r.flags & FlowFlagsCall != 0 {
+        if c.get_effects_signature(r.node).some() { names |= ALL_NAMES }
+    } else if r.flags & FlowFlagsSwitchClause != 0 {
+        let expr = c.a.skip_parentheses(c.a.expression(r.node))
+        names |= NAMES_OF_CONDITION | if c.a.kind(expr) is .TrueKeyword { ALL_NAMES } else { c.names_in_condition(expr, 0) }
+    } else {
+        names |= NAMES_OF_CONDITION | c.names_in_condition(r.node, 0)
+    }
+    c.flow_node_names.set(flow.i, names)
+    names
+}
+
+/// The names in the references that `narrow_type` compares with its own for the condition `expr`. A const stands for its
+/// initializer too: after `const ok = typeof x === "string"`, the condition `ok` narrows `x`.
+priv fn Checker.names_in_condition(mut c: Checker, expr: Node, level: u32) -> u32 {
+    let expr = expr
+    loop {
+        match c.a.kind(expr) {
+            .Identifier => {
+                let names = name_bit(c.a.text(expr))
+                let symbol = c.get_resolved_symbol(expr)
+                if !c.is_constant_variable(symbol) { return names }
+                if level == 5 { return ALL_NAMES }
+                let declaration = c.a.sym_value_declaration(symbol)
+                if c.a.is_binding_element(declaration) { declaration = c.a.parent(c.a.parent(declaration)) }
+                if !c.a.is_variable_declaration(declaration) || c.a.initializer(declaration).nil() { return names }
+                return names | c.names_in_condition(c.a.initializer(declaration), level + 1)
+            }
+            .ParenthesizedExpression | .NonNullExpression | .SatisfiesExpression | .TypeOfExpression => { expr = c.a.expression(expr) }
+            .PrefixUnaryExpression => { expr = c.a.operand(expr) }
+            .CallExpression => {
+                let names = NAMES_OF_CALL | c.names_in_reference(expr)
+                let arguments = c.a.arguments(expr)
+                for i in 0..c.a.len(arguments) { names |= c.names_in_reference(c.a.at(arguments, i)) }
+                return names
+            }
+            .BinaryExpression => {
+                let names = c.names_in_condition(c.a.left(expr), level) | c.names_in_condition(c.a.right(expr), level)
+                return match c.a.kind(c.a.operator_token(expr)) {
+                    // Both sides of these can give a union of what they were given.
+                    .AmpersandAmpersandToken | .BarBarToken => ALL_NAMES,
+                    // `"b" in a` narrows `a.b` too.
+                    .InKeyword => names | NAMES_OF_CALL,
+                    _ => names,
+                }
+            }
+            _ => { return c.names_in_reference(expr) }
+        }
+    }
+}
+
+/// The names in a reference or a chain of calls: those of `a`, `b` and `c` for `a.b?.c()`. None for other expressions.
+priv fn Checker.names_in_reference(mut c: Checker, node: Node) -> u32 {
+    let node = node
+    let names = 0u32
+    loop {
+        match c.a.kind(node) {
+            .Identifier => { return names | name_bit(c.a.text(node)) }
+            .ThisKeyword => { return names | name_bit(Atom.KW_THIS) }
+            .SuperKeyword => { return names | name_bit(Atom.KW_SUPER) }
+            .PropertyAccessExpression => {
+                names |= name_bit(c.a.text(c.a.name(node)))
+                node = c.a.expression(node)
+            }
+            .ElementAccessExpression => {
+                let argument = c.a.argument_expression(node)
+                if !c.a.is_string_or_numeric_literal_like(argument) { return ALL_NAMES }
+                names |= name_bit(c.a.text(argument))
+                node = c.a.expression(node)
+            }
+            .CallExpression | .NonNullExpression | .ParenthesizedExpression | .SatisfiesExpression => { node = c.a.expression(node) }
+            .BinaryExpression => { return names | c.names_in_reference(c.a.left(node)) | c.names_in_reference(c.a.right(node)) }
+            .MetaProperty => { return ALL_NAMES }
+            _ => { return names }
+        }
     }
 }
 
@@ -470,8 +699,8 @@ pub fn Checker.is_reachable_flow_node_worker(mut c: Checker, mut reduce_labels: 
         if flags & (FlowFlagsAssignment | FlowFlagsCondition | FlowFlagsArrayMutation) != 0 {
             flow = r.antecedent
         } else if flags & FlowFlagsCall != 0 {
-            let signature = c.get_effects_signature(r.node)
-            if signature.some() {
+            if c.names_at_flow_node(flow, r) != NAMES_KNOWN {
+                let signature = c.get_effects_signature(r.node)
                 let predicate = c.get_type_predicate_of_signature(signature)
                 if predicate.some() && c.predicate_kind(predicate) == TypePredicateKindAssertsIdentifier && c.predicate_ty(predicate).nil() {
                     let args = c.a.arguments(r.node)
@@ -483,7 +712,7 @@ pub fn Checker.is_reachable_flow_node_worker(mut c: Checker, mut reduce_labels: 
             flow = r.antecedent
         } else if flags & FlowFlagsBranchLabel != 0 {
             // A branching point is reachable if any branch is reachable.
-            let list = c.get_branch_label_antecedents(flow, reduce_labels)
+            let list = if reduce_labels.is_empty() { FlowList { i: r.x } } else { c.get_branch_label_antecedents(flow, reduce_labels) }
             while list.i != 0 {
                 let cell = c.a.flow_cell(list)
                 if c.is_reachable_flow_node_worker(mut reduce_labels, cell.flow, false) { return true }
@@ -599,9 +828,17 @@ pub fn Checker.is_evolving_array_type_list(c: Checker, types: List<Type>) -> boo
 pub fn Checker.is_evolving_array_operation_target(mut c: Checker, node: Node) -> bool {
     let root = c.get_reference_root(node)
     let parent = c.a.parent(root)
-    let is_length_push_or_unshift = c.a.is_property_access_expression(parent) && (c.a.text(c.a.name(parent)) == Atom.LENGTH || c.a.is_call_expression(c.a.parent(parent)) && c.a.is_identifier(c.a.name(parent)) && c.a.is_push_or_unshift_identifier(c.a.name(parent)))
-    let is_element_assignment = c.a.is_element_access_expression(parent) && c.a.expression(parent) == root && c.a.is_binary_expression(c.a.parent(parent)) && c.a.kind(c.a.operator_token(c.a.parent(parent))) is .EqualsToken && c.a.left(c.a.parent(parent)) == parent && !c.a.is_assignment_target(c.a.parent(parent)) && c.is_type_assignable_to_kind(c.get_type_of_expression(c.a.argument_expression(parent)), TypeFlagsNumberLike)
-    is_length_push_or_unshift || is_element_assignment
+    let kind = c.a.kind(parent)
+    if kind is .PropertyAccessExpression {
+        let name = c.a.name(parent)
+        return c.a.text(name) == Atom.LENGTH
+            || c.a.is_call_expression(c.a.parent(parent)) && c.a.is_identifier(name) && c.a.is_push_or_unshift_identifier(name)
+    }
+    if !(kind is .ElementAccessExpression) || c.a.expression(parent) != root { return false }
+    let assignment = c.a.parent(parent)
+    c.a.is_binary_expression(assignment) && c.a.kind(c.a.operator_token(assignment)) is .EqualsToken && c.a.left(assignment) == parent
+        && !c.a.is_assignment_target(assignment)
+        && c.is_type_assignable_to_kind(c.get_type_of_expression(c.a.argument_expression(parent)), TypeFlagsNumberLike)
 }
 
 /// When adding evolving array element types we do not perform subtype reduction. Instead,
@@ -614,6 +851,7 @@ pub fn Checker.add_evolving_array_element_type(mut c: Checker, evolving_array_ty
     c.get_evolving_array_type(c.get_union_type(c.list([element_type, new_element_type])))
 }
 
+@inline
 pub fn Checker.finalize_evolving_array_type(mut c: Checker, t: Type) -> Type {
     if c.type_object_flags(t) & ObjectFlagsEvolvingArray != 0 { return c.get_final_array_type(t) }
     t

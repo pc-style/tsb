@@ -279,6 +279,9 @@ pub fn slot_class(k: Kind, slot: u32) -> u8 { SLOT_CLASS[SLOT_START[k.ix()].to_u
         if f == "full_signature":
             o.write("/// The slot of the type that a JSDoc comment gives the whole function, or 255. The encoder of trees shows it without\n"
                     f"/// naming it, as the schema's `noTS` says.\n@inline\npub fn full_signature_slot(k: Kind) -> u8 {{ SLOT_{f}[k.ix()] }}\n\n")
+        if f == "text":
+            o.write(f"/// `text` of a node known to be an identifier.\n@inline(always)\n"
+                    f"pub fn Ast.identifier_text(a: Ast, n: Node) -> Atom {{ Atom {{ i: a.slot(n, {vals[kinds.index('Identifier')]}) }} }}\n\n")
         o.write(f"pub fn Ast.set_{f}(mut a: Ast, n: Node, v: {ty}) {{ a.set_slot(n, SLOT_{f}[a.kind(n).ix()], {enc.format('v')}) }}\n\n")
     for name, ks, params, needs_kind, mask in factories:
         if name in ("Token", "KeywordExpression", "KeywordTypeNode"):
