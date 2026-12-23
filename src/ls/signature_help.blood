@@ -1,0 +1,687 @@
+// What the call at the cursor expects: internal/ls/signaturehelp.go.
+//
+// The colored labels that only Visual Studio asks for are left out.
+namespace ts.ls
+
+/// Why the editor asks.
+pub enum SignatureHelpTrigger {
+    /// Nobody typed or pressed anything.
+    None
+    Invoked
+    /// A character was typed, and no signature help was showing.
+    CharacterTyped
+    Retriggered
+}
+
+pub struct SignatureHelpParameter {
+    pub label: str
+    /// Empty when there is none.
+    pub documentation: str = ""
+    pub is_rest: bool = false
+    pub is_optional: bool = false
+}
+
+pub struct SignatureHelpItem {
+    pub label: str
+    /// Empty when there is none.
+    pub documentation: str = ""
+    pub parameters: Vec<SignatureHelpParameter>
+    pub is_variadic: bool = false
+}
+
+pub struct SignatureHelp {
+    pub signatures: Vec<SignatureHelpItem>
+    pub active_signature: u32
+    /// The argument at the cursor. `SignatureHelpItem.active_parameter` says which parameter takes it.
+    pub argument_index: u32
+}
+
+@derive(Copy)
+pub enum ActiveParameter {
+    /// The signature has no parameters.
+    Omitted
+    /// The cursor is at no parameter that could be told: `null` for editors that support it, and otherwise an index past the end.
+    Unknown
+    At(u32)
+}
+
+/// `computeActiveParameter`.
+pub fn SignatureHelpItem.active_parameter(item: SignatureHelpItem, argument_index: u32) -> ActiveParameter {
+    let count = item.parameters.len().to_u32()
+    if count == 0 { return .Omitted }
+    if !item.is_variadic { return .At(argument_index) }
+    for i in 0..item.parameters.len() {
+        if item.parameters[i].is_rest {
+            // Arguments after a rest parameter in the middle can't be told from its own.
+            if i.to_u32() < count - 1 { return .Unknown }
+            break
+        }
+    }
+    .At(if argument_index > count - 1 { count - 1 } else { argument_index })
+}
+
+/// What the cursor is in the arguments of.
+@derive(Copy)
+enum Invocation {
+    Call(ts.Node)
+    /// The name before `<` where nothing says yet that a call follows.
+    TypeArguments(ts.Node)
+    /// The parameters of a function that a context gives a type. `node` is where types are printed for.
+    Contextual { signature: ts.Signature, node: ts.Node, symbol: ts.Symbol }
+}
+
+@derive(Copy)
+struct ArgumentListInfo {
+    is_type_parameter_list: bool
+    invocation: Invocation
+    span: (u32, u32)
+    argument_index: u32
+    /// How many arguments there seem to be.
+    argument_count: u32
+}
+
+@derive(Copy)
+struct ArgumentOrParameterListInfo { list: ts.NodeList, argument_index: u32, argument_count: u32, span: (u32, u32) }
+
+const SIGNATURE_HELP_FLAGS: u32 =
+    ts.NodeBuilderFlagsOmitParameterModifiers | ts.NodeBuilderFlagsIgnoreErrors | ts.NodeBuilderFlagsUseAliasDefinedOutsideCurrentScope
+
+/// The signatures that fit the call around `position`: `GetSignatureHelpItems`.
+pub fn get_signature_help(p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, position: u32, trigger: SignatureHelpTrigger) -> Option<SignatureHelp> {
+    c.start()
+    let program: view ts.Program = p.program
+    let source: view ts.SourceFile = program.files[file.i.to_u64()]
+    // Decide whether to show signature help
+    let starting_token = find_preceding_token(mut c.a, source, position)
+    // We are at the beginning of the file
+    if starting_token.nil() { return .None }
+    // Only need to be careful if the user typed a character and signature help wasn't showing.
+    let only_use_syntactic_owners = trigger is .CharacterTyped
+    // Bail out quickly in the middle of a string or comment, don't provide signature help unless the user explicitly requested it.
+    if only_use_syntactic_owners && (is_in_string(c.a, source, position, starting_token) || is_in_comment(mut c.a, source, position, starting_token).is_some()) {
+        return .None
+    }
+    let info = get_containing_argument_info(mut c, source, starting_token, trigger is .Invoked, position)?
+    let candidates: Vec<ts.Signature> = []
+    let resolved = ts.NIL_SIGNATURE
+    // Extra syntactic and semantic filtering of signature help
+    match info.invocation {
+        .Call(node) => {
+            if !only_use_syntactic_owners || is_syntactic_owner(mut c.a, source, starting_token, node) {
+                resolved = c.get_resolved_signature_for_signature_help(node, info.argument_count.to_i32())
+                candidates = c.candidates_out.clone()
+            }
+        }
+        .TypeArguments(called) => {
+            let container = if c.a.is_identifier(called) { c.a.parent(called) } else { called }
+            if !only_use_syntactic_owners || contains_preceding_token(mut c.a, source, starting_token, container) {
+                candidates = get_possible_generic_signatures(mut c, called, info.argument_count)
+                if candidates.is_empty() {
+                    let symbol = c.get_symbol_at_location(called, true)
+                    if symbol.some() { return create_type_help(mut c, file, symbol, info) }
+                } else {
+                    resolved = candidates[0]
+                }
+            }
+        }
+        .Contextual { signature, .. } => {
+            candidates.push(signature)
+            resolved = signature
+        }
+    }
+    if !candidates.is_empty() { return create_signature_help(mut c, file, candidates, resolved, info, only_use_syntactic_owners) }
+    // For JS files, try a fallback that searches all source files for declarations
+    // with matching names that have call signatures. This is a heuristic for untyped JS code.
+    if c.a.is_source_file_js(source.node) { return create_js_signature_help(program, mut c, info) }
+    .None
+}
+
+fn create_type_help(mut c: ts.Checker, file: ts.FileId, symbol: ts.Symbol, info: ArgumentListInfo) -> Option<SignatureHelp> {
+    let type_parameters = c.get_local_type_parameters_of_class_or_interface_or_type_alias(symbol)
+    if c.len(type_parameters) == 0 { return .None }
+    let parameters = type_parameter_items(mut c, file, type_parameters, enclosing_declaration_of(info.invocation))
+    let label = "${c.symbol_to_string(symbol)}${type_parameter_list(parameters)}"
+    .Some(SignatureHelp { signatures: [SignatureHelpItem { label, parameters }], active_signature: 0, argument_index: info.argument_index })
+}
+
+/// The signatures of anything in the program with the name of the property that is called.
+fn create_js_signature_help(program: ts.Program, mut c: ts.Checker, info: ArgumentListInfo) -> Option<SignatureHelp> {
+    if info.invocation is .Contextual { .. } { return .None }
+    // See if we can find some symbol with the call expression name that has call signatures.
+    let expression = expression_of(c.a, info.invocation)
+    if !c.a.is_property_access_expression(expression) { return .None }
+    let name = c.a.text(c.a.name(expression))
+    if name == ts.Atom.EMPTY { return .None }
+    for i in 0..program.files.len() {
+        let declarations: Vec<ts.Node> = []
+        add_declarations_named(program.ast, program.files[i].node, name, mut declarations)
+        for declaration in declarations {
+            let symbol = c.a.symbol(declaration)
+            if symbol.nil() { continue }
+            let t = c.get_type_of_symbol_at_location(symbol, declaration)
+            if t.nil() { continue }
+            let signatures = c.get_signatures_of_type(t, ts.SignatureKindCall)
+            if c.len(signatures) == 0 { continue }
+            let first = c.at(signatures, 0)
+            let help = create_signature_help(mut c, ts.FileId { i: i.to_u32() }, c.vec(signatures), first, info, true)
+            if help.is_some() { return help }
+        }
+    }
+    .None
+}
+
+fn add_declarations_named(a: ts.Ast, node: ts.Node, name: ts.Atom, mut out: Vec<ts.Node>) {
+    if a.get_declaration_name(node) == name { out.push(node) }
+    let _ = a.for_each_child(node, { child =>
+        add_declarations_named(a, child, name, mut out)
+        false
+    })
+}
+
+fn create_signature_help(
+    mut c: ts.Checker, file: ts.FileId, candidates: Vec<ts.Signature>, resolved: ts.Signature, info: ArgumentListInfo, use_full_prefix: bool,
+) -> Option<SignatureHelp> {
+    let enclosing = enclosing_declaration_of(info.invocation)
+    let target = match info.invocation {
+        .Contextual { symbol, .. } => symbol,
+        _ => {
+            let expression = expression_of(c.a, info.invocation)
+            let symbol = c.get_symbol_at_location(expression, true)
+            if symbol.nil() && use_full_prefix && c.signature_declaration(resolved).some() { c.a.symbol(c.signature_declaration(resolved)) } else { symbol }
+        }
+    }
+    // An inline function type has an internal name, which isn't worth showing.
+    let prefix = if target.nil() || c.a.is_internal_symbol_name(c.a.sym_name(target)) {
+        ""
+    } else if use_full_prefix {
+        let source_file = c.p.files[file.i.to_u64()].node
+        c.symbol_to_string_ex(target, source_file, ts.SymbolFlagsNone, ts.SymbolFormatFlagsUseAliasDefinedOutsideCurrentScope)
+    } else {
+        c.symbol_to_string(target)
+    }
+    let signatures: Vec<SignatureHelpItem> = []
+    let active_signature = 0u64
+    for candidate in candidates {
+        let start = signatures.len()
+        add_signature_items(mut c, file, candidate, info.is_type_parameter_list, prefix, enclosing, mut signatures)
+        if candidate != resolved { continue }
+        active_signature = start
+        // Of the ways to spread out a rest parameter, take the first with room for the arguments.
+        for i in start..signatures.len() {
+            if signatures[i].is_variadic || signatures[i].parameters.len().to_u32() >= info.argument_count {
+                active_signature = i
+                break
+            }
+        }
+    }
+    if signatures.is_empty() { return .None }
+    .Some(SignatureHelp { signatures, active_signature: active_signature.to_u32(), argument_index: info.argument_index })
+}
+
+/// Adds an item for each way to spread out the rest parameter of `candidate`: `getSignatureHelpItem`, `itemInfoForParameters`
+/// and `itemInfoForTypeParameters`.
+fn add_signature_items(
+    mut c: ts.Checker, file: ts.FileId, candidate: ts.Signature, is_type_parameter_list: bool, prefix: str, enclosing: ts.Node, mut out: Vec<SignatureHelpItem>,
+) {
+    let generic = if is_type_parameter_list && c.signature_target(candidate).some() { c.signature_target(candidate) } else { candidate }
+    let type_parameters = type_parameter_items(mut c, file, c.signature_type_parameters(generic), enclosing)
+    // The reference makes this label too and drops it, which can still create types.
+    if is_type_parameter_list && c.signature_this_parameter(candidate).some() {
+        let _ = parameter_label(mut c, file, c.signature_this_parameter(candidate), enclosing)
+    }
+    let head = if is_type_parameter_list && type_parameters.is_empty() { "$prefix<>" } else { "$prefix${type_parameter_list(type_parameters)}" }
+    let lists = c.get_expanded_parameters(candidate, false)
+    let first = out.len()
+    for i in 0..lists.len() {
+        let parameters: Vec<SignatureHelpParameter> = []
+        let label = "$head("
+        for j in 0..c.len(lists[i]) {
+            let parameter = c.at(lists[i], j)
+            let text = parameter_label(mut c, file, parameter, enclosing)
+            if j > 0 { label.push(", ") }
+            label.push(text)
+            let check_flags = c.a.sym_check_flags(parameter)
+            parameters.push(SignatureHelpParameter {
+                label: text,
+                documentation: documentation_of(mut c, c.a.sym_value_declaration(parameter)),
+                is_rest: check_flags & ts.CheckFlagsRestParameter != 0,
+                is_optional: check_flags & ts.CheckFlagsOptionalParameter != 0,
+            })
+        }
+        label.push(")")
+        let is_variadic = !is_type_parameter_list && c.has_effective_rest_parameter(candidate) &&
+            (lists.len() == 1 || !parameters.is_empty() && parameters[parameters.len() - 1].is_rest)
+        if is_type_parameter_list { parameters = type_parameters.clone() }
+        out.push(SignatureHelpItem { label, parameters, is_variadic })
+    }
+    let suffix = return_type_label(mut c, file, candidate, enclosing)
+    let documentation = documentation_of(mut c, c.signature_declaration(candidate))
+    for i in first..out.len() {
+        out[i].label.push(suffix)
+        out[i].documentation = documentation.clone()
+    }
+}
+
+/// The doc comment of a declaration, or an empty string.
+fn documentation_of(mut c: ts.Checker, declaration: ts.Node) -> str {
+    if declaration.nil() { return "" }
+    if c.a.len(c.a.jsdoc(declaration)) != 0 { return ts.todo("get_documentation_from_declaration") }
+    ""
+}
+
+fn return_type_label(mut c: ts.Checker, file: ts.FileId, signature: ts.Signature, enclosing: ts.Node) -> str {
+    let predicate = c.get_type_predicate_of_signature(signature)
+    if predicate.some() { return ": ${c.type_predicate_to_string(predicate)}" }
+    let t = c.get_return_type_of_signature(signature)
+    let nb = c.get_node_builder()
+    let node = nb.type_to_type_node(mut c, t, enclosing, SIGNATURE_HELP_FLAGS, ts.NodeBuilderInternalFlagsNone, .None)
+    let text = if node.some() { print_in_file(c, node, file, ts.TextWriter.new_single_line()) } else { c.type_to_string(t) }
+    c.release_node_builder(move nb)
+    ": $text"
+}
+
+fn parameter_label(mut c: ts.Checker, file: ts.FileId, parameter: ts.Symbol, enclosing: ts.Node) -> str {
+    let nb = c.get_node_builder()
+    let node = nb.symbol_to_parameter_declaration(mut c, parameter, enclosing, SIGNATURE_HELP_FLAGS, ts.NodeBuilderInternalFlagsNone, .None)
+    let text = print_in_file(c, node, file, ts.TextWriter.new_single_line())
+    c.release_node_builder(move nb)
+    move text
+}
+
+fn type_parameter_items(mut c: ts.Checker, file: ts.FileId, type_parameters: ts.List<ts.Type>, enclosing: ts.Node) -> Vec<SignatureHelpParameter> {
+    let out: Vec<SignatureHelpParameter> = []
+    for i in 0..c.len(type_parameters) {
+        let nb = c.get_node_builder()
+        let node = nb.type_parameter_to_declaration(mut c, c.at(type_parameters, i), enclosing, SIGNATURE_HELP_FLAGS, ts.NodeBuilderInternalFlagsNone, .None)
+        out.push(SignatureHelpParameter { label: print_in_file(c, node, file, ts.TextWriter.new(false)) })
+        c.release_node_builder(move nb)
+    }
+    out
+}
+
+/// `<A, B>`, or nothing without type parameters.
+fn type_parameter_list(parameters: Vec<SignatureHelpParameter>) -> str {
+    if parameters.is_empty() { return "" }
+    let out = "<"
+    for i in 0..parameters.len() {
+        if i > 0 { out.push(", ") }
+        out.push(parameters[i].label)
+    }
+    out.push(">")
+    out
+}
+
+/// Prints what a node builder made, with the text of `file` at hand.
+fn print_in_file(c: ts.Checker, node: ts.Node, file: ts.FileId, move w: ts.TextWriter) -> str {
+    let writer = move w
+    ts.print_node(ts.PrintContext { a: c.a, e: c.e, p: c.p }, node, file, ts.PrinterOptions {}, mut writer)
+    writer.take()
+}
+
+fn enclosing_declaration_of(invocation: Invocation) -> ts.Node {
+    match invocation {
+        .Call(node) => node,
+        .TypeArguments(called) => called,
+        .Contextual { node, .. } => node,
+    }
+}
+
+fn expression_of(a: ts.Ast, invocation: Invocation) -> ts.Node {
+    match invocation {
+        .Call(node) => a.get_invoked_expression(node),
+        .TypeArguments(called) => called,
+        .Contextual { .. } => ts.NIL,
+    }
+}
+
+fn is_syntactic_owner(mut a: ts.Ast, source: ts.SourceFile, starting_token: ts.Node, node: ts.Node) -> bool {
+    if !a.is_call_or_new_expression(node) { return false }
+    match a.kind(starting_token) {
+        .OpenParenToken | .CommaToken => get_children_from_non_jsdoc_node(mut a, source, node).contains(starting_token),
+        .LessThanToken => contains_preceding_token(mut a, source, starting_token, a.expression(node)),
+        _ => false,
+    }
+}
+
+fn contains_preceding_token(mut a: ts.Ast, source: ts.SourceFile, starting_token: ts.Node, container: ts.Node) -> bool {
+    let pos = a.pos(starting_token)
+    // There's a possibility that `startingToken.parent` contains only `startingToken` and
+    // missing nodes, none of which are valid to be returned by `findPrecedingToken`. In that
+    // case, the preceding token we want is actually higher up the tree—almost definitely the
+    // next parent, but theoretically the situation with missing nodes might be happening on
+    // multiple nested levels.
+    let parent = a.parent(starting_token)
+    while parent.some() {
+        let token = find_preceding_token_ex(mut a, source, pos, parent, true)
+        if token.some() { return range_contains_range((a.pos(container), a.end(container)), (a.pos(token), a.end(token))) }
+        parent = a.parent(parent)
+    }
+    false
+}
+
+fn get_containing_argument_info(mut c: ts.Checker, source: ts.SourceFile, node: ts.Node, is_manually_invoked: bool, position: u32) -> Option<ArgumentListInfo> {
+    let first: Option<ArgumentListInfo> = .None
+    let n = node
+    while !c.a.is_source_file(n) && (is_manually_invoked || !c.a.is_block(n)) {
+        let found = try_get_parameter_info(mut c, source, n)
+        if found.is_none() { found = get_immediately_containing_argument_info(mut c, source, n, position) }
+        if found is .Some(info) {
+            // For contextual invocations (e.g., arrow functions with contextual types),
+            // always return immediately without checking the position.
+            // This ensures that when inside a callback's parameter list, we show the callback's
+            // signature, not the outer call's signature.
+            if info.invocation is .Contextual { .. } { return found }
+            // Remember the first (innermost) argument info we find
+            if first.is_none() { first = found }
+            // If the position is at the end boundary of an argument list, keep the
+            // innermost call. This covers cases like foo(bar("x"|)) where the cursor is
+            // still inside the inner invocation, just before its closing paren.
+            //
+            // If any call's span contains the position, return it.
+            // We walk from inner to outer, so this naturally prefers the innermost call
+            // when multiple calls contain the position.
+            if info.span.1 == position || info.span.0 <= position && position < info.span.1 { return found }
+        }
+        n = c.a.parent(n)
+    }
+    // No call's span contains the position. Fall back to the innermost call we found.
+    // This covers boundary positions that are still syntactically associated with that
+    // invocation, such as being at the end of the argument list or on the close paren.
+    first
+}
+
+/// Returns relevant information for the argument list and the current argument if we are
+/// in the argument of an invocation; returns undefined otherwise.
+fn get_immediately_containing_argument_info(mut c: ts.Checker, source: ts.SourceFile, node: ts.Node, position: u32) -> Option<ArgumentListInfo> {
+    let parent = c.a.parent(node)
+    if c.a.is_call_or_new_expression(parent) {
+        // There are 3 cases to handle:
+        //   1. The token introduces a list, and should begin a signature help session
+        //   2. The token is either not associated with a list, or ends a list, so the session should end
+        //   3. The token is buried inside a list, and should give signature help
+        //
+        // The following are examples of each:
+        //
+        //    Case 1:
+        //          foo<#T, U>(#a, b)    -> The token introduces a list, and should begin a signature help session
+        //    Case 2:
+        //          fo#o<T, U>#(a, b)#   -> The token is either not associated with a list, or ends a list, so the session should end
+        //    Case 3:
+        //          foo<T#, U#>(a#, #b#) -> The token is buried inside a list, and should give signature help
+        // Find out if 'node' is an argument, a type argument, or neither
+        let info = get_argument_or_parameter_list_info(mut c, source, node)?
+        let type_arguments = c.a.type_arguments(parent)
+        return .Some(ArgumentListInfo {
+            is_type_parameter_list: type_arguments.some() && c.a.list_pos(type_arguments) == c.a.list_pos(info.list),
+            invocation: .Call(parent),
+            span: info.span,
+            argument_index: info.argument_index,
+            argument_count: info.argument_count,
+        })
+    }
+    if c.a.is_no_substitution_template_literal(node) && c.a.is_tagged_template_expression(parent) {
+        // Check if we're actually inside the template;
+        // otherwise we'll fall out and return undefined.
+        if !is_inside_template_literal(c.a, source, node, position) { return .None }
+        return .Some(get_argument_list_info_for_template(c.a, source, parent, 0))
+    }
+    if c.a.is_template_head(node) && c.a.is_tagged_template_expression(c.a.parent(parent)) {
+        let index = if is_inside_template_literal(c.a, source, node, position) { 0u32 } else { 1 }
+        return .Some(get_argument_list_info_for_template(c.a, source, c.a.parent(parent), index))
+    }
+    if c.a.is_template_span(parent) && c.a.is_tagged_template_expression(c.a.parent(c.a.parent(parent))) {
+        let template = c.a.parent(parent)
+        // If we're just after a template tail, don't show signature help.
+        if c.a.is_template_tail(node) && !is_inside_template_literal(c.a, source, node, position) { return .None }
+        let span_index = 0u32
+        while c.a.at(c.a.template_spans(template), span_index) != parent { span_index += 1 }
+        let index = get_argument_index_for_template_piece(c.a, source, span_index, node, position)
+        return .Some(get_argument_list_info_for_template(c.a, source, c.a.parent(template), index))
+    }
+    if c.a.is_jsx_opening_like_element(parent) {
+        // Provide a signature help for JSX opening element or JSX self-closing element.
+        // This is not guarantee that JSX tag-name is resolved into stateless function component. (that is done in "getSignatureHelpItems")
+        // i.e
+        //      export function MainButton(props: ButtonProps, context: any): JSX.Element { ... }
+        //      <MainButton /*signatureHelp*/
+        let attributes = c.a.attributes(parent)
+        let start = c.a.pos(attributes)
+        let end = ts.skip_trivia(source.text, c.a.end(attributes))
+        // The reference passes the length of the span as its end. Here and for templates, that decides whether an outer call wins.
+        return .Some(ArgumentListInfo {
+            is_type_parameter_list: false, invocation: .Call(parent), span: (start, end - start), argument_index: 0, argument_count: 1,
+        })
+    }
+    let info = get_possible_type_arguments_info(mut c.a, source, node)?
+    .Some(ArgumentListInfo {
+        is_type_parameter_list: true,
+        invocation: .TypeArguments(info.called),
+        span: (c.a.pos(info.called), c.a.end(node)),
+        argument_index: info.n_type_arguments,
+        argument_count: info.n_type_arguments + 1,
+    })
+}
+
+/// spanIndex is either the index for a given template span.
+/// This does not give appropriate results for a NoSubstitutionTemplateLiteral
+fn get_argument_index_for_template_piece(a: ts.Ast, source: ts.SourceFile, span_index: u32, node: ts.Node, position: u32) -> u32 {
+    // Because the TemplateStringsArray is the first argument, we have to offset each substitution expression by 1.
+    // There are three cases we can encounter:
+    //      1. We are precisely in the template literal (argIndex = 0).
+    //      2. We are in or to the right of the substitution expression (argIndex = spanIndex + 1).
+    //      3. We are directly to the right of the template literal, but because we look for the token on the left,
+    //          not enough to put us in the substitution expression; we should consider ourselves part of
+    //          the *next* span's expression by offsetting the index (argIndex = (spanIndex + 1) + 1).
+    //
+    // Example: f  `# abcd $#{#  1 + 1#  }# efghi ${ #"#hello"#  }  #  `
+    //              ^       ^ ^       ^   ^          ^ ^      ^     ^
+    // Case:        1       1 3       2   1          3 2      2     1
+    if !a.is_template_literal_token(node) { return span_index + 1 }
+    if is_inside_template_literal(a, source, node, position) { 0 } else { span_index + 2 }
+}
+
+fn get_spread_element_count(mut c: ts.Checker, node: ts.Node) -> u32 {
+    let t = c.get_type_at_location(c.a.expression(node))
+    if !c.is_tuple_type(t) { return 0 }
+    let target = c.object_target(t)
+    let fixed_length = c.tuple_fixed_length(target)
+    let infos = c.tuple_element_infos(target)
+    for i in 0..fixed_length {
+        if c.at(infos, i).flags() & ts.ElementFlagsRequired == 0 { return i }
+    }
+    fixed_length
+}
+
+/// The index of the argument that `node` is or, for a nil `node`, how many arguments there are. `arguments` has the commas too.
+fn get_argument_index_or_count(mut c: ts.Checker, arguments: Vec<ts.Node>, node: ts.Node) -> u32 {
+    let index = 0u32
+    let skip_comma = false
+    for argument in arguments {
+        let is_comma = c.a.kind(argument) is .CommaToken
+        if node.some() && argument == node { return if !skip_comma && is_comma { index + 1 } else { index } }
+        if c.a.is_spread_element(argument) {
+            index += get_spread_element_count(mut c, argument)
+            skip_comma = true
+        } else if !is_comma {
+            index += 1
+            skip_comma = true
+        } else if skip_comma {
+            skip_comma = false
+        } else {
+            index += 1
+        }
+    }
+    if node.some() { return index }
+    // The argument count for a list is normally the number of non-comma children it has.
+    // For example, if you have "Foo(a,b)" then there will be three children of the arg
+    // list 'a' '<comma>' 'b'. So, in this case the arg count will be 2. However, there
+    // is a small subtlety. If you have "Foo(a,)", then the child list will just have
+    // 'a' '<comma>'. So, in the case where the last child is a comma, we increase the
+    // arg count by one to compensate.
+    if !arguments.is_empty() && c.a.kind(arguments[arguments.len() - 1]) is .CommaToken { index + 1 } else { index }
+}
+
+fn get_argument_or_parameter_list_info(mut c: ts.Checker, source: ts.SourceFile, node: ts.Node) -> Option<ArgumentOrParameterListInfo> {
+    let parent = c.a.parent(node)
+    let is_opener = c.a.kind(node) is .LessThanToken | .OpenParenToken
+    let list = if is_opener {
+        // Find the list that starts right *after* the < or ( token.
+        // If the user has just opened a list, consider this item 0.
+        if !c.a.is_call_or_new_expression(parent) {
+            ts.NodeList { i: 0 }
+        } else if c.a.kind(node) is .LessThanToken {
+            c.a.type_arguments(parent)
+        } else {
+            c.a.arguments(parent)
+        }
+    } else {
+        // findListItemInfo can return undefined if we are not in parent's argument list
+        // or type argument list. This includes cases where the cursor is:
+        //   - To the right of the closing parenthesis, non-substitution template, or template tail.
+        //   - Between the type arguments and the arguments (greater than token)
+        //   - On the target of the call (parent.func)
+        //   - On the 'new' keyword in a 'new' expression
+        find_containing_list(c.a, node)
+    }
+    if list.nil() && !is_opener { return .None }
+    let tokens = get_tokens_from_node_list(mut c.a, source, list, parent)
+    let argument_index = if is_opener { 0 } else { get_argument_index_or_count(mut c, tokens, node) }
+    let argument_count = get_argument_index_or_count(mut c, tokens, ts.NIL)
+    .Some(ArgumentOrParameterListInfo { list, argument_index, argument_count, span: get_applicable_span_for_arguments(c.a, source, list, node) })
+}
+
+fn get_applicable_span_for_arguments(a: ts.Ast, source: ts.SourceFile, list: ts.NodeList, node: ts.Node) -> (u32, u32) {
+    // We use full start and skip trivia on the end because we want to include trivia on
+    // both sides. For example,
+    //
+    //    foo(   /*comment */     a, b, c      /*comment*/     )
+    //        |                                               |
+    //
+    // The applicable span is from the first bar to the second bar (inclusive,
+    // but not including parentheses).
+    //
+    // If the user has just opened a list, and there are no arguments.
+    // For example, foo(    )
+    //                  |  |
+    // The span should include positions inside the parentheses.
+    let start = if list.nil() { a.end(node) } else { a.list_pos(list) }
+    let end = ts.skip_trivia(source.text, if list.nil() { a.end(node) } else { a.list_end(list) })
+    // Hold at least one position, so that foo(|) counts as inside.
+    (start, if end <= start { start + 1 } else { end })
+}
+
+fn try_get_parameter_info(mut c: ts.Checker, source: ts.SourceFile, starting_token: ts.Node) -> Option<ArgumentListInfo> {
+    let node = if c.a.kind(starting_token) is .OpenParenToken | .CommaToken {
+        starting_token
+    } else {
+        c.a.find_ancestor_kind(c.a.parent(starting_token), .Parameter)
+    }
+    if node.nil() { return .None }
+    let parent = c.a.parent(node)
+    let argument_index = 0u32
+    let argument_count = 0u32
+    let span = (c.a.pos(parent), c.a.end(parent))
+    let contextual_type = ts.NIL_TYPE
+    match c.a.kind(parent) {
+        .ParenthesizedExpression | .MethodDeclaration | .FunctionExpression | .ArrowFunction => {
+            let info = get_argument_or_parameter_list_info(mut c, source, node)?
+            argument_index = info.argument_index
+            argument_count = info.argument_count
+            span = info.span
+            contextual_type = if c.a.is_method_declaration(parent) {
+                c.get_contextual_type_for_object_literal_element(parent, ts.ContextFlagsNone)
+            } else {
+                c.get_contextual_type(parent, ts.ContextFlagsNone)
+            }
+        }
+        .BinaryExpression => {
+            let highest = parent
+            while c.a.is_binary_expression(c.a.parent(highest)) { highest = c.a.parent(highest) }
+            contextual_type = c.get_contextual_type(highest, ts.ContextFlagsNone)
+            if c.a.kind(node) is .OpenParenToken { return .None }
+            argument_index = count_binary_expression_parameters(c.a, parent) - 1
+            argument_count = count_binary_expression_parameters(c.a, highest)
+        }
+        _ => {}
+    }
+    if contextual_type.nil() { return .None }
+    // for optional function condition
+    let t = c.get_non_nullable_type(contextual_type)
+    if t.nil() { return .None }
+    let symbol = c.type_symbol(t)
+    if symbol.nil() { return .None }
+    let signatures = c.get_signatures_of_type(t, ts.SignatureKindCall)
+    if c.len(signatures) == 0 { return .None }
+    .Some(ArgumentListInfo {
+        is_type_parameter_list: false,
+        invocation: .Contextual { signature: c.last(signatures), node: starting_token, symbol: choose_better_symbol(c.a, symbol) },
+        span,
+        argument_index,
+        argument_count,
+    })
+}
+
+/// For a function type, the symbol of what it is the type of.
+fn choose_better_symbol(a: ts.Ast, symbol: ts.Symbol) -> ts.Symbol {
+    if a.sym_name(symbol) != ts.Atom.INTERNAL_TYPE { return symbol }
+    let declarations = a.sym_declarations(symbol)
+    for i in 0..a.len(declarations) {
+        let declaration = a.at(declarations, i)
+        if a.is_function_type_node(declaration) && a.can_have_symbol(a.parent(declaration)) { return a.symbol(a.parent(declaration)) }
+    }
+    symbol
+}
+
+fn count_binary_expression_parameters(a: ts.Ast, node: ts.Node) -> u32 {
+    let count = 2u32
+    let left = a.left(node)
+    while a.is_binary_expression(left) {
+        count += 1
+        left = a.left(left)
+    }
+    count
+}
+
+/// The elements of a list with the tokens between them: `getTokenFromNodeList`.
+fn get_tokens_from_node_list(mut a: ts.Ast, source: ts.SourceFile, list: ts.NodeList, parent: ts.Node) -> Vec<ts.Node> {
+    let tokens: Vec<ts.Node> = []
+    if list.nil() { return tokens }
+    let left = a.list_pos(list)
+    let index = 0u32
+    while left < a.list_end(list) {
+        if index < a.len(list) && left == a.pos(a.at(list, index)) {
+            let element = a.at(list, index)
+            tokens.push(element)
+            left = a.end(element)
+            index += 1
+        } else {
+            let scanner = ts.get_scanner_for_source_file(source, left)
+            let end = scanner.token_end()
+            tokens.push(get_or_create_token(mut a, source, scanner.token(), scanner.token_full_start(), end, parent, scanner.token_flags()))
+            left = end
+        }
+    }
+    tokens
+}
+
+fn get_argument_list_info_for_template(a: ts.Ast, source: ts.SourceFile, tagged_template: ts.Node, argument_index: u32) -> ArgumentListInfo {
+    let template = a.template(tagged_template)
+    // argumentCount is either 1 or (numSpans + 1) to account for the template strings array argument.
+    let argument_count = if a.is_no_substitution_template_literal(template) { 1 } else { a.len(a.template_spans(template)) + 1 }
+    let start = a.get_token_pos_of_node(source, template, false)
+    let end = a.end(template)
+    // We need to adjust the end position for the case where the template does not have a tail.
+    // Otherwise, we will not show signature help past the expression.
+    // For example,
+    //
+    //      ` ${ 1 + 1 foo(10)
+    //       |       |
+    // This is because a Missing node has no width. However, what we actually want is to include trivia
+    // leading up to the next token in case the user is about to type in a TemplateMiddle or TemplateTail.
+    if a.is_template_expression(template) {
+        let spans = a.template_spans(template)
+        let literal = a.literal(a.at(spans, a.len(spans) - 1))
+        if a.end(literal) == a.pos(literal) { end = ts.skip_trivia(source.text, end) }
+    }
+    ArgumentListInfo { is_type_parameter_list: false, invocation: .Call(tagged_template), span: (start, end - start), argument_index, argument_count }
+}
