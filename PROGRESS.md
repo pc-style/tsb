@@ -56,17 +56,17 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 23: the speed of expressions, statements, contextual types and calls.
 - 24: a run of the whole suite after landings, then the speed of writing files.
 - 31: four checkers: page faults and memory.
-- 18: the pass list of the editor tests. Random edits and requests found 13 bugs that are still open: 26 has 8, 20 has 5.
+- 18: the pass list of the editor tests. Of the 13 bugs that random edits and requests found, 26 has fixed its eight (b030011), and 20 has five.
+- 26: the speed of indexed and property access. Its open list for the language server is done (b030011).
 - 20: edits that change imports. Left: a file created after its import, and closing one.
 - 21: the `--api` server: symbols, types and signatures next. Then code that nothing calls in `src/ls`, once the editor threads are done.
 - 25: the speed of inference and conditional types. Content mappers in the language server are done (db62362).
-- 32: a model of what an edit makes stale, and a review of `--watch` and content mappers.
+- 32: why many requests at the same time can get different answers, then a model of what an edit makes stale.
 - The groups of failing editor tests:
   - 08: formatting in content-mapped files (5 tests), after its speed work. Formatting and organizing imports are done;
     `src/ls/format*.blood` and `src/ls/organize_imports.blood` stay with 08.
   - 15: import fixes in code actions.
   - 22: the import adder, which 29 lands together with the registry.
-  - 26: declaration maps, project references, file renames; also stopping requests, `locale`, and `src/lsp/server.blood`.
   - 27: the change tracker, and code actions other than import fixes and organizing imports.
   - 29: the registry of what can be imported, completions that import a name, ignored preferences.
 
@@ -160,16 +160,18 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 ## Missing
 
 - The editor: of the code actions, `tsb --lsp` leaves out import fixes and implementing an interface whose members need an import,
-  with a line on standard error. Content-mapped files can't be formatted, and a new import loads the whole program again.
+  with a line on standard error. Content-mapped files can't be formatted, and a new import loads the whole program again. Titles of code
+  actions are always in English.
 - Completions in the editor don't import names. A class member that needs an import gets `import("./a").T`, and such `case` clauses stay out.
 - The language server doesn't download type packages for JavaScript files (`js/ts.tsserver.automaticTypeAcquisition.enabled`, on by
   default). `tsc` runs `npm` for them, so names of an untyped package get types there and stay `any` in `tsb`.
 - Most requests of `--api`, the server that the npm package `typescript` talks to. It opens projects and sends their command lines,
   file names and syntax trees, over both protocols. It refuses all other requests, by name, and the options `--pipe`,
   `--callbacks` and `--runExternalCode`. `ts.api` is a library for Blood programs and doesn't replace it.
-- The language server ignores the language that the editor gives a document, so an unsaved JavaScript file is read as TypeScript. It
-  doesn't hear that a folder was deleted or renamed. `tests/lsp/findings/` has the steps for these and other differences from
-  `tsc --lsp`.
+- New import paths in the editor ignore `importModuleSpecifierEnding` and `autoImportSpecifierExcludeRegexes`. After a change of settings,
+  inlay hints and code lenses stay old until the editor asks again. `tsb` doesn't notice a package that is installed outside the
+  workspace, where it looked for a name before and didn't find it. `tests/lsp/findings/` has the steps for other differences from `tsc --lsp`.
+- Many requests at the same time gave 3 or 4 different answers for one file of a test solution (tsb 26). 32 looks for the cause.
 - `--watch` works on Linux only. Nothing has run on macOS or Windows.
 - `ts.api` never starts a content mapper.
 - Limits that stop `tsb` with a message: a program with 2^28 syntax nodes, about 100 times effect. Files over 4 GiB are untested.
