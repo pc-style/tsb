@@ -1,0 +1,846 @@
+// Narrowing a type by a condition, a switch clause or a type predicate (flow.go).
+namespace ts
+
+pub fn Checker.narrow_type_by_type_predicate(mut c: Checker, f: FlowState, t: Type, predicate: TypePredicate, call_expression: Node, assume_true: bool) -> Type {
+    let t = t
+    let predicate_type = c.predicate_ty(predicate)
+    // Don't narrow from 'any' if the predicate type is exactly 'Object' or 'Function'
+    if predicate_type.some() && !(c.is_type_any(t) && (predicate_type == c.global_object_type || predicate_type == c.global_function_type)) {
+        let predicate_argument = c.get_type_predicate_argument(predicate, call_expression)
+        if predicate_argument.some() {
+            if c.is_matching_reference(f.reference, predicate_argument) { return c.get_narrowed_type(t, predicate_type, assume_true, false) }
+            if c.strict_null_checks && c.optional_chain_contains_reference(predicate_argument, f.reference)
+                && (assume_true && !c.has_type_facts(predicate_type, TypeFactsEQUndefined)
+                    || !assume_true && c.every_type(predicate_type, { mut c, t => c.is_nullable_type(t) })) {
+                t = c.get_adjusted_type_with_facts(t, TypeFactsNEUndefinedOrNull)
+            }
+            let access = c.get_discriminant_property_access(f, predicate_argument, t)
+            if access.some() { return c.narrow_type_by_discriminant(t, access, .Predicate { ty: predicate_type, assume_true }) }
+        }
+    }
+    t
+}
+
+pub fn Checker.narrow_type_by_assertion(mut c: Checker, f: FlowState, t: Type, expr: Node) -> Type {
+    let node = c.a.skip_parentheses(expr)
+    if c.a.kind(node) is .FalseKeyword { return c.unreachable_never_type }
+    if c.a.kind(node) is .BinaryExpression {
+        if c.a.kind(c.a.operator_token(node)) is .AmpersandAmpersandToken { return c.narrow_type_by_assertion(f, c.narrow_type_by_assertion(f, t, c.a.left(node)), c.a.right(node)) }
+        if c.a.kind(c.a.operator_token(node)) is .BarBarToken { return c.get_union_type(c.list([c.narrow_type_by_assertion(f, t, c.a.left(node)), c.narrow_type_by_assertion(f, t, c.a.right(node))])) }
+    }
+    c.narrow_type(f, t, node, true)
+}
+
+/// Narrow the given type based on the given expression having the assumed boolean value. The returned type
+/// will be a subtype or the same type as the argument.
+pub fn Checker.narrow_type(mut c: Checker, f: FlowState, t: Type, expr: Node, assume_true: bool) -> Type {
+    // for `a?.b`, we emulate a synthetic `a !== null && a !== undefined` condition for `a`
+    if c.a.is_expression_of_optional_chain_root(expr) || c.a.is_binary_expression(c.a.parent(expr)) && (c.a.kind(c.a.operator_token(c.a.parent(expr))) is .QuestionQuestionToken || c.a.kind(c.a.operator_token(c.a.parent(expr))) is .QuestionQuestionEqualsToken) && c.a.left(c.a.parent(expr)) == expr { return c.narrow_type_by_optionality(f, t, expr, assume_true) }
+    match c.a.kind(expr) {
+        .Identifier => {
+            // When narrowing a reference to a const variable, non-assigned parameter, or readonly property, we inline
+            // up to five levels of aliased conditional expressions that are themselves declared as const variables.
+            if !c.is_matching_reference(f.reference, expr) && c.inline_level < 5 {
+                let symbol = c.get_resolved_symbol(expr)
+                if c.is_constant_variable(symbol) {
+                    let declaration = c.a.sym_value_declaration(symbol)
+                    if declaration.some() && c.a.is_variable_declaration(declaration) && c.a.ty(declaration).nil() && c.a.initializer(declaration).some() && c.is_constant_reference(f.reference) {
+                        c.inline_level += 1
+                        let result = c.narrow_type(f, t, c.a.initializer(declaration), assume_true)
+                        c.inline_level -= 1
+                        return result
+                    }
+                }
+            }
+            // TODO fallthrough
+        }
+        .ThisKeyword | .SuperKeyword | .PropertyAccessExpression | .ElementAccessExpression => { return c.narrow_type_by_truthiness(f, t, expr, assume_true) }
+        .CallExpression => { return c.narrow_type_by_call_expression(f, t, expr, assume_true) }
+        .ParenthesizedExpression | .NonNullExpression | .SatisfiesExpression => { return c.narrow_type(f, t, c.a.expression(expr), assume_true) }
+        .BinaryExpression => { return c.narrow_type_by_binary_expression(f, t, expr, assume_true) }
+        .PrefixUnaryExpression => {
+            if c.a.operator(expr) is .ExclamationToken { return c.narrow_type(f, t, c.a.operand(expr), !assume_true) }
+        }
+        _ => {}
+    }
+    t
+}
+
+pub fn Checker.narrow_type_by_optionality(mut c: Checker, f: FlowState, t: Type, expr: Node, assume_present: bool) -> Type {
+    let facts = if assume_present { TypeFactsNEUndefinedOrNull } else { TypeFactsEQUndefinedOrNull }
+    if c.is_matching_reference(f.reference, expr) { return c.get_adjusted_type_with_facts(t, facts) }
+    let access = c.get_discriminant_property_access(f, expr, t)
+    if access.some() { return c.narrow_type_by_discriminant(t, access, .Facts(facts)) }
+    t
+}
+
+pub fn Checker.narrow_type_by_truthiness(mut c: Checker, f: FlowState, t: Type, expr: Node, assume_true: bool) -> Type {
+    let t = t
+    let facts = if assume_true { TypeFactsTruthy } else { TypeFactsFalsy }
+    if c.is_matching_reference(f.reference, expr) { return c.get_adjusted_type_with_facts(t, facts) }
+    if c.strict_null_checks && assume_true && c.optional_chain_contains_reference(expr, f.reference) {
+        t = c.get_adjusted_type_with_facts(t, TypeFactsNEUndefinedOrNull)
+    }
+    let access = c.get_discriminant_property_access(f, expr, t)
+    if access.some() { return c.narrow_type_by_discriminant(t, access, .Facts(facts)) }
+    t
+}
+
+pub fn Checker.narrow_type_by_call_expression(mut c: Checker, f: FlowState, t: Type, call_expression: Node, assume_true: bool) -> Type {
+    if c.has_matching_argument(call_expression, f.reference) {
+        let predicate = NIL_PREDICATE
+        if assume_true || !c.is_call_chain(call_expression) {
+            let signature = c.get_effects_signature(call_expression)
+            if signature.some() {
+                predicate = c.get_type_predicate_of_signature(signature)
+            }
+        }
+        if predicate.some() && (c.predicate_kind(predicate) == TypePredicateKindThis || c.predicate_kind(predicate) == TypePredicateKindIdentifier) { return c.narrow_type_by_type_predicate(f, t, predicate, call_expression, assume_true) }
+    }
+    if c.contains_missing_type(t) && c.a.is_access_expression(f.reference) && c.a.is_property_access_expression(c.a.expression(call_expression)) {
+        let call_access = c.a.expression(call_expression)
+        if c.is_matching_reference(c.a.expression(f.reference), c.get_reference_candidate(c.a.expression(call_access))) && c.a.is_identifier(c.a.name(call_access)) && c.a.text(c.a.name(call_access)) == Atom.HAS_OWN_PROPERTY && c.a.len(c.a.arguments(call_expression)) == 1 {
+            let argument = c.a.at(c.a.arguments(call_expression), 0)
+            let (accessed_name, ok) = c.get_accessed_property_name(f.reference)
+            if ok && c.a.is_string_literal_like(argument) && accessed_name == c.a.text(argument) {
+                return c.get_type_with_facts(t, if assume_true { TypeFactsNEUndefined } else { TypeFactsEQUndefined })
+            }
+        }
+    }
+    t
+}
+
+pub fn Checker.narrow_type_by_binary_expression(mut c: Checker, f: FlowState, t: Type, expr: Node, assume_true: bool) -> Type {
+    let t = t
+    match c.a.kind(c.a.operator_token(expr)) {
+        .EqualsToken | .BarBarEqualsToken | .AmpersandAmpersandEqualsToken | .QuestionQuestionEqualsToken => { return c.narrow_type_by_truthiness(f, c.narrow_type(f, t, c.a.right(expr), assume_true), c.a.left(expr), assume_true) }
+        .EqualsEqualsToken | .ExclamationEqualsToken | .EqualsEqualsEqualsToken | .ExclamationEqualsEqualsToken => {
+            let operator = c.a.kind(c.a.operator_token(expr))
+            let left = c.get_reference_candidate(c.a.left(expr))
+            let right = c.get_reference_candidate(c.a.right(expr))
+            if c.a.kind(left) is .TypeOfExpression && c.a.is_string_literal_like(right) { return c.narrow_type_by_typeof(f, t, left, operator, right, assume_true) }
+            if c.a.kind(right) is .TypeOfExpression && c.a.is_string_literal_like(left) { return c.narrow_type_by_typeof(f, t, right, operator, left, assume_true) }
+            if c.is_matching_reference(f.reference, left) { return c.narrow_type_by_equality(t, operator, right, assume_true) }
+            if c.is_matching_reference(f.reference, right) { return c.narrow_type_by_equality(t, operator, left, assume_true) }
+            if c.strict_null_checks {
+                if c.optional_chain_contains_reference(left, f.reference) {
+                    t = c.narrow_type_by_optional_chain_containment(f, t, operator, right, assume_true)
+                } else if c.optional_chain_contains_reference(right, f.reference) {
+                    t = c.narrow_type_by_optional_chain_containment(f, t, operator, left, assume_true)
+                }
+            }
+            let left_access = c.get_discriminant_property_access(f, left, t)
+            if left_access.some() { return c.narrow_type_by_discriminant_property(t, left_access, operator, right, assume_true) }
+            let right_access = c.get_discriminant_property_access(f, right, t)
+            if right_access.some() { return c.narrow_type_by_discriminant_property(t, right_access, operator, left, assume_true) }
+            if c.is_matching_constructor_reference(f, left) { return c.narrow_type_by_constructor(t, operator, right, assume_true) }
+            if c.is_matching_constructor_reference(f, right) { return c.narrow_type_by_constructor(t, operator, left, assume_true) }
+            if c.a.is_boolean_literal(right) && !c.a.is_access_expression(left) { return c.narrow_type_by_boolean_comparison(f, t, left, right, operator, assume_true) }
+            if c.a.is_boolean_literal(left) && !c.a.is_access_expression(right) { return c.narrow_type_by_boolean_comparison(f, t, right, left, operator, assume_true) }
+        }
+        .InstanceOfKeyword => { return c.narrow_type_by_instanceof(f, t, expr, assume_true) }
+        .InKeyword => {
+            if c.a.is_private_identifier(c.a.left(expr)) { return c.narrow_type_by_private_identifier_in_in_expression(f, t, expr, assume_true) }
+            let target = c.get_reference_candidate(c.a.right(expr))
+            if c.contains_missing_type(t) && c.a.is_access_expression(f.reference) && c.is_matching_reference(c.a.expression(f.reference), target) {
+                let left_type = c.get_type_of_expression(c.a.left(expr))
+                if c.is_type_usable_as_property_name(left_type) {
+                    let (accessed_name, ok) = c.get_accessed_property_name(f.reference)
+                    if ok && accessed_name == c.get_property_name_from_type(left_type) {
+                        return c.get_type_with_facts(t, if assume_true { TypeFactsNEUndefined } else { TypeFactsEQUndefined })
+                    }
+                }
+            }
+            if c.is_matching_reference(f.reference, target) {
+                let left_type = c.get_type_of_expression(c.a.left(expr))
+                if c.is_type_usable_as_property_name(left_type) { return c.narrow_type_by_in_keyword(f, t, left_type, assume_true) }
+            }
+        }
+        .CommaToken => { return c.narrow_type(f, t, c.a.right(expr), assume_true) }
+        .AmpersandAmpersandToken => {
+            // Ordinarily we won't see && and || expressions in control flow analysis because the Binder breaks those
+            // expressions down to individual conditional control flows. However, we may encounter them when analyzing
+            // aliased conditional expressions.
+            if assume_true { return c.narrow_type(f, c.narrow_type(f, t, c.a.left(expr), true), c.a.right(expr), true) }
+            return c.get_union_type(c.list([c.narrow_type(f, t, c.a.left(expr), false), c.narrow_type(f, t, c.a.right(expr), false)]))
+        }
+        .BarBarToken => {
+            if assume_true { return c.get_union_type(c.list([c.narrow_type(f, t, c.a.left(expr), true), c.narrow_type(f, t, c.a.right(expr), true)])) }
+            return c.narrow_type(f, c.narrow_type(f, t, c.a.left(expr), false), c.a.right(expr), false)
+        }
+        _ => {}
+    }
+    t
+}
+
+pub fn Checker.narrow_type_by_equality(mut c: Checker, t: Type, operator: Kind, value: Node, assume_true: bool) -> Type {
+    let assume_true = assume_true
+    if c.type_flags(t) & TypeFlagsAny != 0 { return t }
+    if operator is .ExclamationEqualsToken || operator is .ExclamationEqualsEqualsToken {
+        assume_true = !assume_true
+    }
+    let value_type = c.get_type_of_expression(value)
+    let double_equals = operator is .EqualsEqualsToken || operator is .ExclamationEqualsToken
+    if c.type_flags(value_type) & TypeFlagsNullable != 0 {
+        if !c.strict_null_checks { return t }
+        let facts: u32 = 0
+        if double_equals {
+            facts = (if assume_true { TypeFactsEQUndefinedOrNull } else { TypeFactsNEUndefinedOrNull })
+        } else if c.type_flags(value_type) & TypeFlagsNull != 0 {
+            facts = (if assume_true { TypeFactsEQNull } else { TypeFactsNENull })
+        } else {
+            facts = (if assume_true { TypeFactsEQUndefined } else { TypeFactsNEUndefined })
+        }
+        return c.get_adjusted_type_with_facts(t, facts)
+    }
+    if assume_true {
+        if !double_equals && (c.type_flags(t) & TypeFlagsUnknown != 0 || c.some_type(t, { mut c, t => c.is_empty_anonymous_object_type(t) })) {
+            if c.type_flags(value_type) & (TypeFlagsPrimitive | TypeFlagsNonPrimitive) != 0 || c.is_empty_anonymous_object_type(value_type) { return value_type }
+            if c.type_flags(value_type) & TypeFlagsObject != 0 { return c.non_primitive_type }
+        }
+        if !double_equals && c.type_flags(value_type) & TypeFlagsPrimitive != 0 && c.is_uniform_union_type(t) {
+            let regular_type = c.get_regular_type_of_literal_type(value_type)
+            if c.union_contains_type(t, regular_type, false) { return regular_type }
+        }
+        let filtered_type = c.filter_type(t, { mut c, t => c.are_types_comparable(t, value_type) || double_equals && c.is_coercible_under_double_equals(t, value_type) })
+        return c.replace_primitives_with_literals(filtered_type, value_type)
+    }
+    if c.is_unit_type(value_type) {
+        if c.is_uniform_union_type(t) {
+            let filtered_type = c.remove_type(t, c.get_regular_type_of_literal_type(value_type))
+            if filtered_type != t { return filtered_type }
+        }
+        return c.filter_type(t, { mut c, t => !(c.is_unit_like_type(t) && c.are_types_comparable(t, value_type)) })
+    }
+    t
+}
+
+pub fn Checker.narrow_type_by_typeof(mut c: Checker, f: FlowState, t: Type, type_of_expr: Node, operator: Kind, literal: Node, assume_true: bool) -> Type {
+    let assume_true = assume_true
+    let t = t
+    // We have '==', '!=', '===', or !==' operator with 'typeof xxx' and string literal operands
+    if operator is .ExclamationEqualsToken || operator is .ExclamationEqualsEqualsToken {
+        assume_true = !assume_true
+    }
+    let target = c.get_reference_candidate(c.a.expression(type_of_expr))
+    if !c.is_matching_reference(f.reference, target) {
+        if c.strict_null_checks && c.optional_chain_contains_reference(target, f.reference) && assume_true == (c.a.text(literal) != Atom.KW_UNDEFINED) {
+            t = c.get_adjusted_type_with_facts(t, TypeFactsNEUndefinedOrNull)
+        }
+        let property_access = c.get_discriminant_property_access(f, target, t)
+        if property_access.some() {
+            return c.narrow_type_by_discriminant(t, property_access, .Typeof { literal, assume_true })
+        }
+        return t
+    }
+    c.narrow_type_by_literal_expression(t, literal, assume_true)
+}
+
+/// How `narrowTypeByDiscriminant` narrows the property's type: the callbacks of the reference.
+@derive(Copy)
+pub enum DiscriminantNarrowing {
+    Predicate { ty: Type, assume_true: bool }
+    Facts(u32)
+    Typeof { literal: Node, assume_true: bool }
+    Equality { operator: Kind, value: Node, assume_true: bool }
+    Switch(SwitchClauses)
+}
+
+priv fn Checker.apply_narrowing(mut c: Checker, t: Type, narrowing: DiscriminantNarrowing) -> Type {
+    match narrowing {
+        .Predicate { ty, assume_true } => c.get_narrowed_type(t, ty, assume_true, false),
+        .Facts(facts) => c.get_type_with_facts(t, facts),
+        .Typeof { literal, assume_true } => c.narrow_type_by_literal_expression(t, literal, assume_true),
+        .Equality { operator, value, assume_true } => c.narrow_type_by_equality(t, operator, value, assume_true),
+        .Switch(clauses) => c.narrow_type_by_switch_on_discriminant(t, clauses),
+    }
+}
+
+pub fn Checker.narrow_type_by_discriminant(mut c: Checker, t: Type, access: Node, narrowing: DiscriminantNarrowing) -> Type {
+    let (prop_name, ok) = c.get_accessed_property_name(access)
+    if !ok { return t }
+    let optional_chain = c.a.is_optional_chain(access)
+    let remove_nullable = c.strict_null_checks && (optional_chain || c.is_non_null_access(access)) && c.maybe_type_of_kind(t, TypeFlagsNullable)
+    let non_null_type = t
+    if remove_nullable { non_null_type = c.get_type_with_facts(t, TypeFactsNEUndefinedOrNull) }
+    let prop_type = c.get_type_of_property_of_type(non_null_type, prop_name)
+    if prop_type.nil() { return t }
+    if remove_nullable && optional_chain { prop_type = c.get_optional_type(prop_type, false) }
+    let narrowed_prop_type = c.apply_narrowing(prop_type, narrowing)
+    c.filter_type_by(t, narrowed_prop_type.i, prop_name.i, { mut c, narrowed, name, t =>
+        let narrowed = Type { i: narrowed }
+        let discriminant_type = or_else(c.get_type_of_property_or_index_signature_of_type(t, Atom { i: name }), c.unknown_type)
+        c.type_flags(discriminant_type) & TypeFlagsNever == 0 && c.type_flags(narrowed) & TypeFlagsNever == 0
+            && c.are_types_comparable(narrowed, discriminant_type)
+    })
+}
+
+/// The facts that hold when `typeof` doesn't give the text.
+pub fn typeof_ne_facts(text: str) -> u32 {
+    if text == "string" { return TypeFactsTypeofNEString }
+    if text == "number" { return TypeFactsTypeofNENumber }
+    if text == "bigint" { return TypeFactsTypeofNEBigInt }
+    if text == "boolean" { return TypeFactsTypeofNEBoolean }
+    if text == "symbol" { return TypeFactsTypeofNESymbol }
+    if text == "undefined" { return TypeFactsNEUndefined }
+    if text == "object" { return TypeFactsTypeofNEObject }
+    if text == "function" { return TypeFactsTypeofNEFunction }
+    TypeFactsTypeofNEHostObject
+}
+
+pub fn Checker.narrow_type_by_literal_expression(mut c: Checker, t: Type, literal: Node, assume_true: bool) -> Type {
+    let text = c.a.text(literal)
+    if assume_true { return c.narrow_type_by_type_name(t, text) }
+    c.get_adjusted_type_with_facts(t, typeof_ne_facts(c.a.str(text)))
+}
+
+pub fn Checker.narrow_type_by_type_name(mut c: Checker, t: Type, type_name: Atom) -> Type {
+    let name = c.str(type_name)
+    if name == "string" { return c.narrow_type_by_type_facts(t, c.string_type.clone(), TypeFactsTypeofEQString) }
+    if name == "number" { return c.narrow_type_by_type_facts(t, c.number_type.clone(), TypeFactsTypeofEQNumber) }
+    if name == "bigint" { return c.narrow_type_by_type_facts(t, c.bigint_type.clone(), TypeFactsTypeofEQBigInt) }
+    if name == "boolean" { return c.narrow_type_by_type_facts(t, c.boolean_type.clone(), TypeFactsTypeofEQBoolean) }
+    if name == "symbol" { return c.narrow_type_by_type_facts(t, c.es_symbol_type.clone(), TypeFactsTypeofEQSymbol) }
+    if name == "object" {
+        if c.type_flags(t) & TypeFlagsAny != 0 { return t }
+        let object = c.narrow_type_by_type_facts(t, c.non_primitive_type.clone(), TypeFactsTypeofEQObject)
+        let null = c.narrow_type_by_type_facts(t, c.null_type.clone(), TypeFactsEQNull)
+        return c.get_union_type(c.list([object, null]))
+    }
+    if name == "function" {
+        if c.type_flags(t) & TypeFlagsAny != 0 { return t }
+        return c.narrow_type_by_type_facts(t, c.global_function_type.clone(), TypeFactsTypeofEQFunction)
+    }
+    if name == "undefined" { return c.narrow_type_by_type_facts(t, c.undefined_type.clone(), TypeFactsEQUndefined) }
+    c.narrow_type_by_type_facts(t, c.non_primitive_type.clone(), TypeFactsTypeofEQHostObject)
+}
+
+pub fn Checker.narrow_type_by_type_facts(mut c: Checker, t: Type, implied_type: Type, facts: u32) -> Type {
+    c.map_type_by(t, implied_type.i, facts, false, { mut c, implied_type, facts, t =>
+        let implied_type = Type { i: implied_type }
+        if c.is_type_related_to(t, implied_type, .StrictSubtype) {
+            return if c.has_type_facts(t, facts) { t } else { c.never_type }
+        }
+        if c.is_type_subtype_of(implied_type, t) { return implied_type }
+        if c.has_type_facts(t, facts) { return c.get_intersection_type(c.list([t, implied_type])) }
+        c.never_type
+    })
+}
+
+pub fn Checker.narrow_type_by_discriminant_property(mut c: Checker, t: Type, access: Node, operator: Kind, value: Node, assume_true: bool) -> Type {
+    if (operator is .EqualsEqualsEqualsToken || operator is .ExclamationEqualsEqualsToken) && c.type_flags(t) & TypeFlagsUnion != 0 {
+        let key_property_name = c.get_key_property_name(t)
+        if key_property_name != Atom.EMPTY {
+            let (accessed_name, ok) = c.get_accessed_property_name(access)
+            if ok && key_property_name == accessed_name {
+                let candidate = c.get_constituent_type_for_key_type(t, c.get_type_of_expression(value))
+                if candidate.some() {
+                    if assume_true && operator is .EqualsEqualsEqualsToken || !assume_true && operator is .ExclamationEqualsEqualsToken { return candidate }
+                    let prop_type = c.get_type_of_property_of_type(candidate, key_property_name)
+                    if prop_type.some() && c.is_unit_type(prop_type) { return c.remove_type(t, candidate) }
+                    return t
+                }
+            }
+        }
+    }
+    c.narrow_type_by_discriminant(t, access, .Equality { operator, value, assume_true })
+}
+
+pub fn Checker.is_matching_constructor_reference(mut c: Checker, f: FlowState, expr: Node) -> bool {
+    let name = NIL
+    if c.a.is_property_access_expression(expr) {
+        name = c.a.name(expr)
+    } else if c.a.is_element_access_expression(expr) && c.a.is_string_literal_like(c.a.argument_expression(expr)) {
+        name = c.a.argument_expression(expr)
+    }
+    name.some() && c.a.text(name) == Atom.KW_CONSTRUCTOR && c.is_matching_reference(f.reference, c.a.expression(expr))
+}
+
+pub fn Checker.narrow_type_by_constructor(mut c: Checker, t: Type, operator: Kind, identifier: Node, assume_true: bool) -> Type {
+    // Do not narrow when checking inequality.
+    if assume_true && !(operator is .EqualsEqualsToken) && !(operator is .EqualsEqualsEqualsToken) || !assume_true && !(operator is .ExclamationEqualsToken) && !(operator is .ExclamationEqualsEqualsToken) { return t }
+    // Get the type of the constructor identifier expression, if it is not a function then do not narrow.
+    let identifier_type = c.get_type_of_expression(identifier)
+    if !c.is_function_type(identifier_type) && !c.is_constructor_type(identifier_type) { return t }
+    // Get the prototype property of the type identifier so we can find out its type.
+    let prototype_property = c.get_property_of_type(identifier_type, Atom.PROTOTYPE)
+    if prototype_property.nil() { return t }
+    // Get the type of the prototype, if it is undefined, or the global `Object` or `Function` types then do not narrow.
+    let prototype_type = c.get_type_of_symbol(prototype_property)
+    let candidate = NIL_TYPE
+    if !c.is_type_any(prototype_type) {
+        candidate = prototype_type
+    }
+    if candidate.nil() || candidate == c.global_object_type || candidate == c.global_function_type { return t }
+    // If the type that is being narrowed is `any` then just return the `candidate` type since every type is a subtype of `any`.
+    if c.is_type_any(t) { return candidate }
+    // Filter out types that are not considered to be "constructed by" the `candidate` type.
+    c.filter_type(t, { mut c, t => c.is_constructed_by(t, candidate) })
+}
+
+pub fn Checker.is_constructed_by(mut c: Checker, source: Type, target: Type) -> bool {
+    // If either the source or target type are a class type then we need to check that they are the same exact type.
+    // This is because you may have a class `A` that defines some set of properties, and another class `B`
+    // that defines the same set of properties as class `A`, in that case they are structurally the same
+    // type, but when you do something like `instanceOfA.constructor === B` it will return false.
+    if c.type_flags(source) & TypeFlagsObject != 0 && c.type_object_flags(source) & ObjectFlagsClass != 0 || c.type_flags(target) & TypeFlagsObject != 0 && c.type_object_flags(target) & ObjectFlagsClass != 0 { return c.type_symbol(source) == c.type_symbol(target) }
+    // For all other types just check that the `source` type is a subtype of the `target` type.
+    c.is_type_subtype_of(source, target)
+}
+
+pub fn Checker.narrow_type_by_boolean_comparison(mut c: Checker, f: FlowState, t: Type, expr: Node, bool_value: Node, operator: Kind, assume_true: bool) -> Type {
+    let assume_true = assume_true
+    assume_true = assume_true != (c.a.kind(bool_value) is .TrueKeyword) != (!(operator is .ExclamationEqualsEqualsToken) && !(operator is .ExclamationEqualsToken))
+    c.narrow_type(f, t, expr, assume_true)
+}
+
+pub fn Checker.narrow_type_by_instanceof(mut c: Checker, f: FlowState, t: Type, expr: Node, assume_true: bool) -> Type {
+    let left = c.get_reference_candidate(c.a.left(expr))
+    if !c.is_matching_reference(f.reference, left) {
+        if assume_true && c.strict_null_checks && c.optional_chain_contains_reference(left, f.reference) { return c.get_adjusted_type_with_facts(t, TypeFactsNEUndefinedOrNull) }
+        return t
+    }
+    let right = c.a.right(expr)
+    let right_type = c.get_type_of_expression(right)
+    if !c.is_type_derived_from(right_type, c.global_object_type.clone()) { return t }
+    // if the right-hand side has an object type with a custom `[Symbol.hasInstance]` method, and that method
+    // has a type predicate, use the type predicate to perform narrowing. This allows normal `object` types to
+    // participate in `instanceof`, as per Step 2 of https://tc39.es/ecma262/#sec-instanceofoperator.
+    let predicate = NIL_PREDICATE
+    let signature = c.get_effects_signature(expr)
+    if signature.some() {
+        predicate = c.get_type_predicate_of_signature(signature)
+    }
+    if predicate.some() && c.predicate_kind(predicate) == TypePredicateKindIdentifier && c.predicate_parameter_index(predicate) == 0 { return c.get_narrowed_type(t, c.predicate_ty(predicate), assume_true, true) }
+    if !c.is_type_derived_from(right_type, c.global_function_type.clone()) { return t }
+    let instance_type = c.map_type(right_type, { mut c, t => c.get_instance_type(t) })
+    // Don't narrow from `any` if the target type is exactly `Object` or `Function`, and narrow
+    // in the false branch only if the target is a non-empty object type.
+    if c.is_type_any(t) && (instance_type == c.global_object_type || instance_type == c.global_function_type) || !assume_true && !(c.type_flags(instance_type) & TypeFlagsObject != 0 && !c.is_empty_anonymous_object_type(instance_type)) { return t }
+    c.get_narrowed_type(t, instance_type, assume_true, true)
+}
+
+pub fn Checker.get_narrowed_type(mut c: Checker, t: Type, candidate: Type, assume_true: bool, check_derived: bool) -> Type {
+    if c.type_flags(t) & TypeFlagsUnion == 0 { return c.get_narrowed_type_worker(t, candidate, assume_true, check_derived) }
+    let key = c.key([t.i, candidate.i, (if assume_true { 1u32 } else { 0 }) | (if check_derived { 2u32 } else { 0 })])
+    let known = Type { i: c.narrowed_types.get(key) }
+    if known.some() { return known }
+    let narrowed_type = c.get_narrowed_type_worker(t, candidate, assume_true, check_derived)
+    c.narrowed_types.set(key, narrowed_type.i)
+    narrowed_type
+}
+
+pub fn Checker.get_narrowed_type_worker(mut c: Checker, t: Type, candidate: Type, assume_true: bool, check_derived: bool) -> Type {
+    let t = t
+    if !assume_true {
+        if t == candidate { return c.never_type }
+        if check_derived {
+            return c.filter_type_by(t, candidate.i, 0, { mut c, x, _, t => !c.is_type_derived_from(t, Type { i: x }) })
+        }
+        if c.type_flags(t) & TypeFlagsUnknown != 0 { t = c.unknown_union_type }
+        let true_type = c.get_narrowed_type(t, candidate, true, false)
+        return c.recombine_unknown_type(c.filter_type_by(t, true_type.i, 0, { mut c, x, _, t => !c.is_type_subset_of(t, Type { i: x }) }))
+    }
+    if c.type_flags(t) & TypeFlagsAnyOrUnknown != 0 { return candidate }
+    if t == candidate { return candidate }
+    // We first attempt to filter the current type, narrowing constituents as appropriate and removing
+    // constituents that are unrelated to the candidate.
+    let key_property_name = if c.type_flags(t) & TypeFlagsUnion != 0 { c.get_key_property_name(t) } else { Atom { i: 0 } }
+    let narrowed_type = c.map_type_by(candidate, t.i, key_property_name.i << 1 | (if check_derived { 1 } else { 0 }), false, { mut c, t, n, candidate =>
+        c.narrow_to_candidate(Type { i: t }, candidate, Atom { i: n >> 1 }, n & 1 != 0)
+    })
+    // If filtering produced a non-empty type, return that. Otherwise, pick the most specific of the two
+    // based on assignability, or as a last resort produce an intersection.
+    if c.type_flags(narrowed_type) & TypeFlagsNever == 0 { return narrowed_type }
+    if c.is_type_subtype_of(candidate, t) { return candidate }
+    if c.is_type_assignable_to(t, candidate) { return t }
+    if c.is_type_assignable_to(candidate, t) { return candidate }
+    c.get_intersection_type(c.list([t, candidate]))
+}
+
+/// What one constituent `n` of the candidate leaves of `t` (the reference's callback in getNarrowedTypeWorker).
+priv fn Checker.narrow_to_candidate(mut c: Checker, t: Type, n: Type, key_property_name: Atom, check_derived: bool) -> Type {
+    // If a discriminant property is available, use that to reduce the type.
+    let matching = t
+    if key_property_name.i != 0 {
+        let discriminant = c.get_type_of_property_of_type(n, key_property_name)
+        if discriminant.some() {
+            let constituent = c.get_constituent_type_for_key_type(t, discriminant)
+            if constituent.some() { matching = constituent }
+        }
+    }
+    // For each constituent t in the current type, if t and c are directly related, pick the most
+    // specific of the two. When t and c are related in both directions, we prefer c for type predicates
+    // because that is the asserted type, but t for `instanceof` because generics aren't reflected in
+    // prototype object types.
+    let directly_related = if check_derived {
+        c.map_type_by(matching, n.i, 0, false, { mut c, n, _, t =>
+            let n = Type { i: n }
+            if c.is_type_derived_from(t, n) { return t }
+            if c.is_type_derived_from(n, t) { return n }
+            c.never_type
+        })
+    } else {
+        c.map_type_by(matching, n.i, 0, false, { mut c, n, _, t =>
+            let n = Type { i: n }
+            if c.is_type_strict_subtype_of(t, n) { return t }
+            if c.is_type_strict_subtype_of(n, t) { return n }
+            if c.is_type_subtype_of(t, n) { return t }
+            if c.is_type_subtype_of(n, t) { return n }
+            c.never_type
+        })
+    }
+    if c.type_flags(directly_related) & TypeFlagsNever == 0 { return directly_related }
+    // If no constituents are directly related, create intersections for any generic constituents that
+    // are related by constraint.
+    c.map_type_by(t, n.i, if check_derived { 1 } else { 0 }, false, { mut c, n, derived, t =>
+        let n = Type { i: n }
+        if c.maybe_type_of_kind(t, TypeFlagsInstantiable) {
+            let constraint = or_else(c.get_base_constraint_of_type(t), c.unknown_type)
+            let related = if derived != 0 { c.is_type_derived_from(n, constraint) } else { c.is_type_subtype_of(n, constraint) }
+            if related { return c.get_intersection_type(c.list([t, n])) }
+        }
+        c.never_type
+    })
+}
+
+pub fn Checker.get_instance_type(mut c: Checker, constructor_type: Type) -> Type {
+    let prototype_property_type = c.get_type_of_property_of_type(constructor_type, Atom.PROTOTYPE)
+    if prototype_property_type.some() && !c.is_type_any(prototype_property_type) { return prototype_property_type }
+    let construct_signatures = c.get_signatures_of_type(constructor_type, SignatureKindConstruct)
+    if c.len(construct_signatures) != 0 {
+        let types: Vec<Type> = []
+        for i in 0..c.len(construct_signatures) {
+            types.push(c.get_return_type_of_signature(c.get_erased_signature(c.at(construct_signatures, i))))
+        }
+        return c.get_union_type(c.list(types))
+    }
+    // We use the empty object type to indicate we don't know the type of objects created by
+    // this constructor function.
+    c.empty_object_type
+}
+
+pub fn Checker.narrow_type_by_private_identifier_in_in_expression(mut c: Checker, f: FlowState, t: Type, expr: Node, assume_true: bool) -> Type {
+    let target = c.get_reference_candidate(c.a.right(expr))
+    if !c.is_matching_reference(f.reference, target) { return t }
+    let symbol = c.get_symbol_for_private_identifier_expression(c.a.left(expr))
+    if symbol.nil() { return t }
+    let class_symbol = c.a.sym_parent(symbol)
+    let target_type = NIL_TYPE
+    if c.a.has_static_modifier(c.a.sym_value_declaration(symbol)) {
+        target_type = c.get_type_of_symbol(class_symbol)
+    } else {
+        target_type = c.get_declared_type_of_symbol(class_symbol)
+    }
+    c.get_narrowed_type(t, target_type, assume_true, true)
+}
+
+pub fn Checker.narrow_type_by_in_keyword(mut c: Checker, f: FlowState, t: Type, name_type: Type, assume_true: bool) -> Type {
+    let name = c.get_property_name_from_type(name_type)
+    let is_known_property = c.some_type(t, { mut c, t => c.is_type_presence_possible(t, name, true) })
+    if is_known_property {
+        // If the check is for a known property (i.e. a property declared in some constituent of
+        // the target type), we filter the target type by presence of absence of the property.
+        return c.filter_type(t, { mut c, t => c.is_type_presence_possible(t, name, assume_true) })
+    }
+    if assume_true {
+        // If the check is for an unknown property, we intersect the target type with `Record<X, unknown>`,
+        // where X is the name of the property.
+        let record_symbol = c.get_global_record_symbol()
+        if record_symbol.some() { return c.get_intersection_type(c.list([t, c.get_type_alias_instantiation(record_symbol, c.list([name_type, c.unknown_type]), NIL_ALIAS)])) }
+    }
+    t
+}
+
+pub fn Checker.is_type_presence_possible(mut c: Checker, t: Type, prop_name: Atom, assume_true: bool) -> bool {
+    let prop = c.get_property_of_type(t, prop_name)
+    if prop.some() { return c.a.sym_flags(prop) & SymbolFlagsOptional != 0 || c.a.sym_check_flags(prop) & CheckFlagsPartial != 0 || assume_true }
+    c.get_applicable_index_info_for_name(t, prop_name).some() || !assume_true
+}
+
+pub fn Checker.narrow_type_by_optional_chain_containment(mut c: Checker, f: FlowState, t: Type, operator: Kind, value: Node, assume_true: bool) -> Type {
+    // We are in a branch of obj?.foo === value (or any one of the other equality operators). We narrow obj as follows:
+    // When operator is === and type of value excludes undefined, null and undefined is removed from type of obj in true branch.
+    // When operator is !== and type of value excludes undefined, null and undefined is removed from type of obj in false branch.
+    // When operator is == and type of value excludes null and undefined, null and undefined is removed from type of obj in true branch.
+    // When operator is != and type of value excludes null and undefined, null and undefined is removed from type of obj in false branch.
+    // When operator is === and type of value is undefined, null and undefined is removed from type of obj in false branch.
+    // When operator is !== and type of value is undefined, null and undefined is removed from type of obj in true branch.
+    // When operator is == and type of value is null or undefined, null and undefined is removed from type of obj in false branch.
+    // When operator is != and type of value is null or undefined, null and undefined is removed from type of obj in true branch.
+    let equals_operator = operator is .EqualsEqualsToken || operator is .EqualsEqualsEqualsToken
+    let nullable_flags: u32 = 0
+    if operator is .EqualsEqualsToken || operator is .ExclamationEqualsToken {
+        nullable_flags = TypeFlagsNullable
+    } else {
+        nullable_flags = TypeFlagsUndefined
+    }
+    let value_type = c.get_type_of_expression(value)
+    // Note that we include any and unknown in the exclusion test because their domain includes null and undefined.
+    let remove_nullable = equals_operator != assume_true && c.every_type(value_type, { mut c, t => c.type_flags(t) & nullable_flags != 0 }) || equals_operator == assume_true && c.every_type(value_type, { mut c, t => c.type_flags(t) & (TypeFlagsAnyOrUnknown | nullable_flags) == 0 })
+    if remove_nullable { return c.get_adjusted_type_with_facts(t, TypeFactsNEUndefinedOrNull) }
+    t
+}
+
+/// A switch clause flow node: its switch statement and the range of clauses that lead to it. An empty range is the
+/// implicit fallthrough of a switch without a matching clause.
+@derive(Copy)
+pub struct SwitchClauses { pub switch_statement: Node, pub start: u32, pub end: u32 }
+
+pub fn Checker.narrow_type_by_switch_clause(mut c: Checker, f: FlowState, t: Type, data: SwitchClauses) -> Type {
+    let t = t
+    let expr = c.a.skip_parentheses(c.a.expression(data.switch_statement))
+    if c.is_matching_reference(f.reference, expr) { return c.narrow_type_by_switch_on_discriminant(t, data) }
+    if c.a.kind(expr) is .TypeOfExpression && c.is_matching_reference(f.reference, c.a.expression(expr)) {
+        return c.narrow_type_by_switch_on_type_of(t, data)
+    }
+    if c.a.kind(expr) is .TrueKeyword { return c.narrow_type_by_switch_on_true(f, t, data) }
+    if c.strict_null_checks {
+        if c.optional_chain_contains_reference(expr, f.reference) {
+            t = c.narrow_type_by_switch_optional_chain_containment(t, data, false)
+        } else if c.a.is_type_of_expression(expr) && c.optional_chain_contains_reference(c.a.expression(expr), f.reference) {
+            t = c.narrow_type_by_switch_optional_chain_containment(t, data, true)
+        }
+    }
+    let access = c.get_discriminant_property_access(f, expr, t)
+    if access.some() { return c.narrow_type_by_switch_on_discriminant_property(t, access, data) }
+    t
+}
+
+pub fn Checker.narrow_type_by_switch_on_discriminant(mut c: Checker, t: Type, data: SwitchClauses) -> Type {
+    // We only narrow if all case expressions specify
+    // values with unit types, except for the case where
+    // `type` is unknown. In this instance we map object
+    // types to the nonPrimitive type and narrow with that.
+    let switch_types = c.get_switch_clause_types(data.switch_statement)
+    if c.len(switch_types) == 0 { return t }
+    let clause_types = c.slice(switch_types, data.start, data.end)
+    let has_default_clause = data.start == data.end || c.contains(clause_types, c.never_type.clone())
+    if c.type_flags(t) & TypeFlagsUnknown != 0 && !has_default_clause {
+        let ground_clause_types: Vec<Type> = []
+        for i in 0..c.len(clause_types) {
+            let s = c.at(clause_types, i)
+            if c.type_flags(s) & (TypeFlagsPrimitive | TypeFlagsNonPrimitive) != 0 {
+                ground_clause_types.push(s)
+            } else if c.type_flags(s) & TypeFlagsObject != 0 {
+                ground_clause_types.push(c.non_primitive_type.clone())
+            } else {
+                return t
+            }
+        }
+        return c.get_union_type(c.list(ground_clause_types))
+    }
+    let discriminant_type = c.get_union_type(clause_types)
+    let case_type = NIL_TYPE
+    if c.type_flags(discriminant_type) & TypeFlagsNever != 0 {
+        case_type = c.never_type
+    } else {
+        if c.type_flags(discriminant_type) & TypeFlagsPrimitive != 0 && c.is_uniform_union_type(t) {
+            let regular_type = c.get_regular_type_of_literal_type(discriminant_type)
+            if c.union_contains_type(t, regular_type, false) { case_type = regular_type }
+        }
+        if case_type.nil() {
+            let filtered = c.filter_type_by(t, discriminant_type.i, 0, { mut c, x, _, t => c.are_types_comparable(Type { i: x }, t) })
+            case_type = c.replace_primitives_with_literals(filtered, discriminant_type)
+        }
+    }
+    if !has_default_clause { return case_type }
+    let default_type = c.filter_type_by(t, 0, switch_types.i, { mut c, _, l, t =>
+        if !c.is_unit_like_type(t) { return true }
+        let u = c.undefined_type
+        if c.type_flags(t) & TypeFlagsUndefined == 0 { u = c.get_regular_type_of_literal_type(c.extract_unit_type(t)) }
+        let switch_types: List<Type> = List { i: l }
+        for i in 0..c.len(switch_types) {
+            let s = c.at(switch_types, i)
+            if c.is_unit_type(s) && c.are_types_comparable(s, u) { return false }
+        }
+        true
+    })
+    if c.type_flags(case_type) & TypeFlagsNever != 0 { return default_type }
+    c.get_union_type(c.list([case_type, default_type]))
+}
+
+/// Whether the clauses include `default`, or are the implicit fallthrough.
+priv fn Checker.has_default_clause(c: Checker, clauses: NodeList, data: SwitchClauses) -> bool {
+    if data.start == data.end { return true }
+    for i in data.start..data.end { if c.a.kind(c.a.at(clauses, i)) is .DefaultClause { return true } }
+    false
+}
+
+pub fn Checker.narrow_type_by_switch_on_type_of(mut c: Checker, t: Type, data: SwitchClauses) -> Type {
+    let witnesses = c.get_switch_clause_type_of_witnesses(data.switch_statement)
+    if witnesses.is_empty() { return t }
+    let clauses = c.a.clauses(c.a.case_block(data.switch_statement))
+    // Equal start and end denotes implicit fallthrough; undefined marks explicit default clause.
+    if c.has_default_clause(clauses, data) {
+        // In the default clause we filter constituents down to those that are not-equal to all handled cases.
+        let not_equal_facts = c.get_not_equal_facts_from_typeof_switch(data.start, data.end, witnesses)
+        return c.filter_type_by(t, 0, not_equal_facts, { mut c, _, facts, t => c.get_type_facts(t, facts) == facts })
+    }
+    // In the non-default cause we create a union of the type narrowed by each of the listed cases.
+    let types: Vec<Type> = []
+    for i in data.start..data.end {
+        let witness = witnesses[i]
+        types.push(if witness == Atom.EMPTY { c.never_type } else { c.narrow_type_by_type_name(t, witness) })
+    }
+    c.get_union_type(c.list(types))
+}
+
+pub fn Checker.narrow_type_by_switch_on_true(mut c: Checker, f: FlowState, t: Type, data: SwitchClauses) -> Type {
+    let t = t
+    let clauses = c.a.clauses(c.a.case_block(data.switch_statement))
+    // First, narrow away all of the cases that preceded this set of cases.
+    for i in 0..data.start {
+        let clause = c.a.at(clauses, i)
+        if c.a.kind(clause) is .CaseClause { t = c.narrow_type(f, t, c.a.expression(clause), false) }
+    }
+    // If our current set has a default, then none the other cases were hit either.
+    // There's no point in narrowing by the other cases in the set, since we can
+    // get here through other paths.
+    if c.has_default_clause(clauses, data) {
+        for i in data.end..c.a.len(clauses) {
+            let clause = c.a.at(clauses, i)
+            if c.a.kind(clause) is .CaseClause { t = c.narrow_type(f, t, c.a.expression(clause), false) }
+        }
+        return t
+    }
+    // Now, narrow based on the cases in this set.
+    let types: Vec<Type> = []
+    for i in data.start..data.end {
+        let clause = c.a.at(clauses, i)
+        types.push(if c.a.kind(clause) is .CaseClause { c.narrow_type(f, t, c.a.expression(clause), true) } else { c.never_type })
+    }
+    c.get_union_type(c.list(types))
+}
+
+/// `of_typeof` picks between the reference's two `clauseCheck` callbacks: for `switch (x?.y)` and for `switch (typeof x?.y)`.
+pub fn Checker.narrow_type_by_switch_optional_chain_containment(mut c: Checker, t: Type, data: SwitchClauses, of_typeof: bool) -> Type {
+    if data.start == data.end { return t }
+    let switch_types = c.get_switch_clause_types(data.switch_statement)
+    for i in data.start..data.end {
+        // The reference slices the list, which panics when the range is past its end.
+        let s = c.at(switch_types, i)
+        let flags = c.type_flags(s)
+        let ok = if of_typeof {
+            !(flags & TypeFlagsNever != 0 || flags & TypeFlagsStringLiteral != 0 && c.get_string_literal_value(s) == "undefined")
+        } else {
+            flags & (TypeFlagsUndefined | TypeFlagsNever) == 0
+        }
+        if !ok { return t }
+    }
+    c.get_type_with_facts(t, TypeFactsNEUndefinedOrNull)
+}
+
+pub fn Checker.narrow_type_by_switch_on_discriminant_property(mut c: Checker, t: Type, access: Node, data: SwitchClauses) -> Type {
+    if data.start < data.end && c.type_flags(t) & TypeFlagsUnion != 0 {
+        let (accessed_name, ok) = c.get_accessed_property_name(access)
+        if ok && !c.a.str(accessed_name).is_empty() && c.get_key_property_name(t) == accessed_name {
+            let switch_types = c.get_switch_clause_types(data.switch_statement)
+            let types: Vec<Type> = []
+            for i in data.start..data.end {
+                types.push(or_else(c.get_constituent_type_for_key_type(t, c.at(switch_types, i)), c.unknown_type))
+            }
+            let candidate = c.get_union_type(c.list(types))
+            if candidate != c.unknown_type { return candidate }
+        }
+    }
+    c.narrow_type_by_discriminant(t, access, .Switch(data))
+}
+
+pub fn Checker.get_discriminant_property_access(mut c: Checker, f: FlowState, expr: Node, computed_type: Type) -> Node {
+    // As long as the computed type is a subset of the declared type, we use the full declared type to detect
+    // a discriminant property. In cases where the computed type isn't a subset, e.g because of a preceding type
+    // predicate narrowing, we use the actual computed type.
+    if c.type_flags(f.declared_type) & TypeFlagsUnion != 0 || c.type_flags(computed_type) & TypeFlagsUnion != 0 {
+        let access = c.get_candidate_discriminant_property_access(f, expr)
+        if access.some() {
+            let (name, ok) = c.get_accessed_property_name(access)
+            if ok {
+                let t = computed_type
+                if c.type_flags(f.declared_type) & TypeFlagsUnion != 0 && c.is_type_subset_of(computed_type, f.declared_type) {
+                    t = f.declared_type
+                }
+                if c.is_discriminant_property(t, name) { return access }
+            }
+        }
+    }
+    NIL
+}
+
+pub fn Checker.get_candidate_discriminant_property_access(mut c: Checker, f: FlowState, expr: Node) -> Node {
+    if c.a.is_binding_pattern(f.reference) || c.a.is_function_expression_or_arrow_function(f.reference) || c.a.is_object_literal_method(f.reference) {
+        // When the reference is a binding pattern or function or arrow expression, we are narrowing a pseudo-reference in
+        // getNarrowedTypeOfSymbol. An identifier for a destructuring variable declared in the same binding pattern or
+        // parameter declared in the same parameter list is a candidate.
+        if c.a.is_identifier(expr) {
+            let symbol = c.get_resolved_symbol(expr)
+            let declaration = c.a.sym_value_declaration(c.get_export_symbol_of_value_symbol_if_exported(symbol))
+            if declaration.some() && (c.a.is_binding_element(declaration) || c.a.is_parameter_declaration(declaration)) && f.reference == c.a.parent(declaration) && c.a.initializer(declaration).nil() && !c.has_dot_dot_dot_token(declaration) { return declaration }
+        }
+    } else if c.a.is_access_expression(expr) {
+        // An access expression is a candidate if the reference matches the left hand expression.
+        if c.is_matching_reference(f.reference, c.a.expression(expr)) { return expr }
+    } else if c.a.is_identifier(expr) {
+        let symbol = c.get_resolved_symbol(expr)
+        if c.is_constant_variable(symbol) {
+            let declaration = c.a.sym_value_declaration(symbol)
+            let initializer = c.get_candidate_variable_declaration_initializer(declaration)
+            // Given 'const x = obj.kind', allow 'x' as an alias for 'obj.kind'
+            if initializer.some() && c.a.is_access_expression(initializer) && c.is_matching_reference(f.reference, c.a.expression(initializer)) { return initializer }
+            // Given 'const { kind: x } = obj', allow 'x' as an alias for 'obj.kind'
+            if c.a.is_binding_element(declaration) && c.a.initializer(declaration).nil() {
+                initializer = c.get_candidate_variable_declaration_initializer(c.a.parent(c.a.parent(declaration)))
+                if initializer.some() && (c.a.is_identifier(initializer) || c.a.is_access_expression(initializer)) && c.is_matching_reference(f.reference, initializer) { return declaration }
+            }
+        }
+    }
+    NIL
+}
+
+pub fn Checker.get_candidate_variable_declaration_initializer(c: Checker, node: Node) -> Node {
+    if c.a.is_variable_declaration(node) && c.a.ty(node).nil() {
+        let initializer = c.a.initializer(node)
+        if initializer.some() { return c.a.skip_parentheses(initializer) }
+    }
+    NIL
+}
+
+/// Return a new type in which occurrences of the string, number and bigint primitives and placeholder template
+/// literal types in typeWithPrimitives have been replaced with occurrences of compatible and more specific types
+/// from typeWithLiterals. This is essentially a limited form of intersection between the two types. We avoid a
+/// true intersection because it is more costly and, when applied to union types, generates a large number of
+/// types we don't actually care about.
+pub fn Checker.replace_primitives_with_literals(mut c: Checker, type_with_primitives: Type, type_with_literals: Type) -> Type {
+    if !c.maybe_type_of_kind(type_with_primitives, TypeFlagsString | TypeFlagsTemplateLiteral | TypeFlagsNumber | TypeFlagsBigInt)
+        || !c.maybe_type_of_kind(type_with_literals, TypeFlagsStringLiteral | TypeFlagsTemplateLiteral | TypeFlagsStringMapping | TypeFlagsNumberLiteral | TypeFlagsBigIntLiteral) {
+        return type_with_primitives
+    }
+    c.map_type_by(type_with_primitives, type_with_literals.i, 0, false, { mut c, literals, _, t =>
+        let literals = Type { i: literals }
+        let flags = c.type_flags(t)
+        if flags & TypeFlagsString != 0 {
+            return c.extract_types_of_kind(literals, TypeFlagsString | TypeFlagsStringLiteral | TypeFlagsTemplateLiteral | TypeFlagsStringMapping)
+        }
+        if c.is_pattern_literal_type(t) && !c.maybe_type_of_kind(literals, TypeFlagsString | TypeFlagsTemplateLiteral | TypeFlagsStringMapping) {
+            return c.extract_types_of_kind(literals, TypeFlagsStringLiteral)
+        }
+        if flags & TypeFlagsNumber != 0 { return c.extract_types_of_kind(literals, TypeFlagsNumber | TypeFlagsNumberLiteral) }
+        if flags & TypeFlagsBigInt != 0 { return c.extract_types_of_kind(literals, TypeFlagsBigInt | TypeFlagsBigIntLiteral) }
+        t
+    })
+}
+
+pub fn Checker.is_coercible_under_double_equals(c: Checker, source: Type, target: Type) -> bool {
+    c.type_flags(source) & (TypeFlagsNumber | TypeFlagsString | TypeFlagsBooleanLiteral) != 0 && c.type_flags(target) & (TypeFlagsNumber | TypeFlagsString | TypeFlagsBoolean) != 0
+}
+
+pub fn Checker.get_type_predicate_argument(mut c: Checker, predicate: TypePredicate, call_expression: Node) -> Node {
+    if c.predicate_kind(predicate) == TypePredicateKindIdentifier || c.predicate_kind(predicate) == TypePredicateKindAssertsIdentifier {
+        let arguments = c.list(c.a.nodes(c.a.arguments(call_expression)))
+        if c.predicate_parameter_index(predicate) >= 0 && c.predicate_parameter_index(predicate) < c.len(arguments).to_i32() { return c.at(arguments, c.predicate_parameter_index(predicate).to_u32()) }
+    } else {
+        let invoked_expression = c.a.skip_parentheses(c.a.expression(call_expression))
+        if c.a.is_access_expression(invoked_expression) { return c.a.skip_parentheses(c.a.expression(invoked_expression)) }
+    }
+    NIL
+}

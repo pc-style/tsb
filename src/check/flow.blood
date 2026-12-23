@@ -1,3 +1,4 @@
+// Types at flow nodes: a walk back over the flow graph from a reference (flow.go).
 namespace ts
 
 /// A type at a flow node; nil when the node doesn't affect the reference. Incomplete types come from loops in progress.
@@ -7,3 +8,635 @@ pub struct FlowType { pub t: Type, pub incomplete: bool }
 @derive(Copy)
 pub struct SharedFlow { pub flow: FlowNode, pub flow_type: FlowType }
 
+/// One `getFlowTypeOfReference` call.
+pub struct FlowState {
+    pub reference: Node
+    pub declared_type: Type
+    pub initial_type: Type
+    pub flow_container: Node
+    /// The reference's part of a `flow_loop_cache` key; 0 until a loop needs it.
+    pub ref_key: u32 = 0
+    pub depth: u32 = 0
+    /// Where this call's entries of `Checker.shared_flows` start.
+    pub shared_flow_start: u64
+    /// The reduce labels in force, innermost last.
+    pub reduce_labels: Vec<FlowNode> = []
+}
+
+priv fn flow_type_of(t: Type) -> FlowType { FlowType { t, incomplete: false } }
+
+pub fn Checker.new_flow_type(c: Checker, t: Type, incomplete: bool) -> FlowType {
+    FlowType { t: if incomplete && c.type_flags(t) & TypeFlagsNever != 0 { c.silent_never_type } else { t }, incomplete }
+}
+
+pub fn Checker.get_flow_type_of_reference(mut c: Checker, reference: Node, declared_type: Type) -> Type {
+    c.get_flow_type_of_reference_ex(reference, declared_type, declared_type, NIL, NIL_FLOW)
+}
+
+pub fn Checker.get_flow_node_of_node(c: Checker, node: Node) -> FlowNode { if node.nil() { NIL_FLOW } else { c.a.flow_node(node) } }
+
+pub fn Checker.get_flow_type_of_reference_ex(mut c: Checker, reference: Node, declared_type: Type, initial_type: Type, flow_container: Node, flow_node: FlowNode) -> Type {
+    if c.flow_analysis_disabled { return c.error_type }
+    let flow_node = if flow_node.nil() { c.get_flow_node_of_node(reference) } else { flow_node }
+    if flow_node.nil() { return declared_type }
+    let start = c.shared_flows.len()
+    let f = FlowState {
+        reference, declared_type, initial_type: or_else(initial_type, declared_type), flow_container, shared_flow_start: start,
+    }
+    c.flow_invocation_count += 1
+    let evolved_type = c.get_type_at_flow_node(mut f, flow_node).t
+    c.shared_flows.truncate(start)
+    // When the reference is 'x' in an 'x.length', 'x.push(value)', 'x.unshift(value)' or x[n] = value' operation,
+    // we give type 'any[]' to 'x' instead of using the type determined by control flow analysis such that operations
+    // on empty arrays are possible without implicit any errors and new element types can be inferred without
+    // type mismatch errors.
+    let evolving = c.type_object_flags(evolved_type) & ObjectFlagsEvolvingArray != 0 && c.is_evolving_array_operation_target(reference)
+    let result_type = if evolving { c.auto_array_type } else { c.finalize_evolving_array_type(evolved_type) }
+    if result_type == c.unreachable_never_type { return declared_type }
+    let parent = c.a.parent(reference)
+    if parent.some() && c.a.is_non_null_expression(parent) && c.type_flags(result_type) & TypeFlagsNever == 0 {
+        let non_null = c.get_type_with_facts(result_type, TypeFactsNEUndefinedOrNull)
+        if c.type_flags(non_null) & TypeFlagsNever != 0 { return declared_type }
+    }
+    result_type
+}
+
+pub fn Checker.get_type_at_flow_node(mut c: Checker, mut f: FlowState, flow: FlowNode) -> FlowType {
+    let flow = flow
+    if f.depth == 2000 {
+        // We have made 2000 recursive invocations. To avoid overflowing the call stack we report an error
+        // and disable further control flow analysis in the containing function or module body.
+        c.flow_analysis_disabled = true
+        c.report_flow_control_error(f.reference)
+        return flow_type_of(c.error_type)
+    }
+    f.depth += 1
+    let shared_flow = NIL_FLOW
+    loop {
+        let r = c.a.flow(flow)
+        let flags = r.flags
+        if flags & FlowFlagsShared != 0 {
+            // We cache results of flow type resolution for shared nodes that were previously visited in
+            // the same getFlowTypeOfReference invocation. A node is considered shared when it is the
+            // antecedent of more than one node.
+            for i in f.shared_flow_start..c.shared_flows.len() {
+                if c.shared_flows[i].flow == flow {
+                    f.depth -= 1
+                    return c.shared_flows[i].flow_type
+                }
+            }
+            shared_flow = flow
+        }
+        let t = FlowType { t: NIL_TYPE, incomplete: false }
+        if flags & FlowFlagsAssignment != 0 {
+            t = c.get_type_at_flow_assignment(mut f, flow)
+            if t.t.nil() { flow = r.antecedent; continue }
+        } else if flags & FlowFlagsCall != 0 {
+            t = c.get_type_at_flow_call(mut f, flow)
+            if t.t.nil() { flow = r.antecedent; continue }
+        } else if flags & FlowFlagsCondition != 0 {
+            t = c.get_type_at_flow_condition(mut f, flow)
+        } else if flags & FlowFlagsSwitchClause != 0 {
+            t = c.get_type_at_switch_clause(mut f, flow)
+        } else if flags & FlowFlagsBranchLabel != 0 {
+            let antecedents = c.get_branch_label_antecedents(flow, f.reduce_labels)
+            let cell = c.a.flow_cell(antecedents)
+            if cell.next.i == 0 { flow = cell.flow; continue }
+            t = c.get_type_at_flow_branch_label(mut f, antecedents)
+        } else if flags & FlowFlagsLoopLabel != 0 {
+            let cell = c.a.flow_cell(FlowList { i: r.x })
+            if cell.next.i == 0 { flow = cell.flow; continue }
+            t = c.get_type_at_flow_loop_label(mut f, flow)
+        } else if flags & FlowFlagsArrayMutation != 0 {
+            t = c.get_type_at_flow_array_mutation(mut f, flow)
+            if t.t.nil() { flow = r.antecedent; continue }
+        } else if flags & FlowFlagsReduceLabel != 0 {
+            f.reduce_labels.push(flow)
+            t = c.get_type_at_flow_node(mut f, r.antecedent)
+            f.reduce_labels.truncate(f.reduce_labels.len() - 1)
+        } else if flags & FlowFlagsStart != 0 {
+            // Check if we should continue with the control flow of the containing function.
+            let container = r.node
+            if container.some() && container != f.flow_container && !c.a.is_property_access_expression(f.reference)
+                && !c.a.is_element_access_expression(f.reference)
+                && !(c.a.kind(f.reference) is .ThisKeyword && !c.a.is_arrow_function(container)) {
+                flow = c.a.flow_node(container)
+                continue
+            }
+            // At the top of the flow we have the initial type.
+            t = flow_type_of(f.initial_type)
+        } else {
+            // Unreachable code errors are reported in the binding phase. Here we
+            // simply return the non-auto declared type to reduce follow-on errors.
+            t = flow_type_of(c.convert_auto_to_any(f.declared_type))
+        }
+        if shared_flow.some() {
+            // Record visited node and the associated type in the cache.
+            c.shared_flows.push(SharedFlow { flow: shared_flow, flow_type: t })
+        }
+        f.depth -= 1
+        return t
+    }
+}
+
+/// The label's antecedents, or the reduced ones when a reduce label for it is in force; `reduce_labels` has the innermost last.
+pub fn Checker.get_branch_label_antecedents(c: Checker, flow: FlowNode, reduce_labels: [FlowNode]) -> FlowList {
+    let i = reduce_labels.len()
+    while i != 0 {
+        i -= 1
+        let data = c.a.flow(reduce_labels[i])
+        if data.x == flow.i { return FlowList { i: data.y } }
+    }
+    FlowList { i: c.a.flow(flow).x }
+}
+
+pub fn Checker.get_type_at_flow_assignment(mut c: Checker, mut f: FlowState, flow: FlowNode) -> FlowType {
+    let node = c.a.flow(flow).node
+    let antecedent = c.a.flow(flow).antecedent
+    // Assignments only narrow the computed type if the declared type is a union type. Thus, we
+    // only need to evaluate the assigned type if the declared type is a union type.
+    if c.is_matching_reference(f.reference, node) {
+        if !c.is_reachable_flow_node(flow) { return flow_type_of(c.unreachable_never_type) }
+        if c.get_assignment_target_kind(node) == AssignmentKindCompound {
+            let flow_type = c.get_type_at_flow_node(mut f, antecedent)
+            return c.new_flow_type(c.get_base_type_of_literal_type(flow_type.t), flow_type.incomplete)
+        }
+        if f.declared_type == c.auto_type || f.declared_type == c.auto_array_type {
+            if c.is_empty_array_assignment(node) { return flow_type_of(c.get_evolving_array_type(c.never_type.clone())) }
+            let assigned_type = c.get_widened_literal_type(c.get_initial_or_assigned_type(f.reference, node))
+            if c.is_type_assignable_to(assigned_type, f.declared_type) { return flow_type_of(assigned_type) }
+            return flow_type_of(c.any_array_type)
+        }
+        let t = f.declared_type
+        if c.is_in_compound_like_assignment(node) { t = c.get_base_type_of_literal_type(t) }
+        if c.type_flags(t) & TypeFlagsUnion != 0 {
+            return flow_type_of(c.get_assignment_reduced_type(t, c.get_initial_or_assigned_type(f.reference, node)))
+        }
+        return flow_type_of(t)
+    }
+    // We didn't have a direct match. However, if the reference is a dotted name, this
+    // may be an assignment to a left hand part of the reference. For example, for a
+    // reference 'x.y.z', we may be at an assignment to 'x.y' or 'x'. In that case,
+    // return the declared type.
+    if c.contains_matching_reference(f.reference, node) {
+        if !c.is_reachable_flow_node(flow) { return flow_type_of(c.unreachable_never_type) }
+        // A matching dotted name might also be an expando property on a function *expression*,
+        // in which case we continue control flow analysis back to the function's declaration
+        if c.a.is_variable_declaration(node) && (c.a.is_in_js_file(node) || c.a.is_var_const_like(node)) {
+            let init = c.a.initializer(node)
+            if init.some() && c.a.is_function_expression_or_arrow_function(init) { return c.get_type_at_flow_node(mut f, antecedent) }
+        }
+        return flow_type_of(f.declared_type)
+    }
+    // for (const _ in ref) acts as a nonnull on ref
+    if c.a.is_variable_declaration(node) {
+        let statement = c.a.parent(c.a.parent(node))
+        if c.a.is_for_in_statement(statement) {
+            let object = c.a.expression(statement)
+            if c.is_matching_reference(f.reference, object) || c.optional_chain_contains_reference(object, f.reference) {
+                let t = c.get_type_at_flow_node(mut f, antecedent).t
+                return flow_type_of(c.get_non_nullable_type_if_needed(c.finalize_evolving_array_type(t)))
+            }
+        }
+    }
+    // Assignment doesn't affect reference
+    flow_type_of(NIL_TYPE)
+}
+
+pub fn Checker.get_initial_or_assigned_type(mut c: Checker, reference: Node, node: Node) -> Type {
+    let t = if c.a.is_variable_declaration(node) || c.a.is_binding_element(node) { c.get_initial_type(node) } else { c.get_assigned_type(node) }
+    c.get_narrowable_type_for_reference(t, reference, CheckModeNormal)
+}
+
+pub fn Checker.get_type_at_flow_call(mut c: Checker, mut f: FlowState, flow: FlowNode) -> FlowType {
+    let node = c.a.flow(flow).node
+    let signature = c.get_effects_signature(node)
+    if signature.nil() { return flow_type_of(NIL_TYPE) }
+    let predicate = c.get_type_predicate_of_signature(signature)
+    if predicate.some() {
+        let kind = c.predicate_kind(predicate)
+        if kind == TypePredicateKindAssertsThis || kind == TypePredicateKindAssertsIdentifier {
+            let flow_type = c.get_type_at_flow_node(mut f, c.a.flow(flow).antecedent)
+            let t = c.finalize_evolving_array_type(flow_type.t)
+            let index = c.predicate_parameter_index(predicate)
+            let args = c.a.arguments(node)
+            let narrowed_type = if c.predicate_ty(predicate).some() {
+                c.narrow_type_by_type_predicate(f, t, predicate, node, true)
+            } else if kind == TypePredicateKindAssertsIdentifier && index >= 0 && index < c.a.len(args).to_i32() {
+                c.narrow_type_by_assertion(f, t, c.a.at(args, index.to_u32()))
+            } else {
+                t
+            }
+            if narrowed_type == t { return flow_type }
+            return c.new_flow_type(narrowed_type, flow_type.incomplete)
+        }
+    }
+    if c.type_flags(c.get_return_type_of_signature(signature)) & TypeFlagsNever != 0 { return flow_type_of(c.unreachable_never_type) }
+    flow_type_of(NIL_TYPE)
+}
+
+pub fn Checker.get_type_at_flow_condition(mut c: Checker, mut f: FlowState, flow: FlowNode) -> FlowType {
+    let flow_type = c.get_type_at_flow_node(mut f, c.a.flow(flow).antecedent)
+    if c.type_flags(flow_type.t) & TypeFlagsNever != 0 { return flow_type }
+    // If we have an antecedent type (meaning we're reachable in some way), we first
+    // attempt to narrow the antecedent type. If that produces the never type, and if
+    // the antecedent type is incomplete (i.e. a transient type in a loop), then we
+    // take the type guard as an indication that control *could* reach here once we
+    // have the complete type. We proceed by switching to the silent never type which
+    // doesn't report errors when operators are applied to it. Note that this is the
+    // *only* place a silent never type is ever generated.
+    let r = c.a.flow(flow)
+    let assume_true = r.flags & FlowFlagsTrueCondition != 0
+    let non_evolving_type = c.finalize_evolving_array_type(flow_type.t)
+    let narrowed_type = c.narrow_type(f, non_evolving_type, r.node, assume_true)
+    if narrowed_type == non_evolving_type { return flow_type }
+    c.new_flow_type(narrowed_type, flow_type.incomplete)
+}
+
+pub fn Checker.get_type_at_switch_clause(mut c: Checker, mut f: FlowState, flow: FlowNode) -> FlowType {
+    let flow_type = c.get_type_at_flow_node(mut f, c.a.flow(flow).antecedent)
+    let r = c.a.flow(flow)
+    let t = c.narrow_type_by_switch_clause(f, flow_type.t, SwitchClauses { switch_statement: r.node, start: r.x, end: r.y })
+    c.new_flow_type(t, flow_type.incomplete)
+}
+
+/// Whether one of the antecedent types from `start` on is `t`.
+priv fn Checker.seen_antecedent_type(c: Checker, start: u64, t: Type) -> bool {
+    for i in start..c.antecedent_types.len() { if c.antecedent_types[i] == t { return true } }
+    false
+}
+
+pub fn Checker.get_type_at_flow_branch_label(mut c: Checker, mut f: FlowState, antecedents: FlowList) -> FlowType {
+    let antecedent_start = c.antecedent_types.len()
+    let subtype_reduction = false
+    let seen_incomplete = false
+    let bypass_flow = NIL_FLOW
+    let list = antecedents
+    while list.i != 0 {
+        let antecedent = c.a.flow_cell(list).flow
+        list = c.a.flow_cell(list).next
+        let r = c.a.flow(antecedent)
+        if bypass_flow.nil() && r.flags & FlowFlagsSwitchClause != 0 && r.x == r.y {
+            // The antecedent is the bypass branch of a potentially exhaustive switch statement.
+            bypass_flow = antecedent
+            continue
+        }
+        let flow_type = c.get_type_at_flow_node(mut f, antecedent)
+        // If the type at a particular antecedent path is the declared type and the
+        // reference is known to always be assigned (i.e. when declared and initial types
+        // are the same), there is no reason to process more antecedents since the only
+        // possible outcome is subtypes that will be removed in the final union type anyway.
+        if flow_type.t == f.declared_type && f.declared_type == f.initial_type {
+            c.antecedent_types.truncate(antecedent_start)
+            return FlowType { t: flow_type.t, incomplete: false }
+        }
+        if !c.seen_antecedent_type(antecedent_start, flow_type.t) { c.antecedent_types.push(flow_type.t) }
+        // If an antecedent type is not a subset of the declared type, we need to perform
+        // subtype reduction. This happens when a "foreign" type is injected into the control
+        // flow using the instanceof operator or a user defined type predicate.
+        if !c.is_type_subset_of(flow_type.t, f.initial_type) { subtype_reduction = true }
+        if flow_type.incomplete { seen_incomplete = true }
+    }
+    if bypass_flow.some() {
+        let flow_type = c.get_type_at_flow_node(mut f, bypass_flow)
+        // If the bypass flow contributes a type we haven't seen yet and the switch statement
+        // isn't exhaustive, process the bypass flow type. Since exhaustiveness checks increase
+        // the risk of circularities, we only want to perform them when they make a difference.
+        if c.type_flags(flow_type.t) & TypeFlagsNever == 0 && !c.seen_antecedent_type(antecedent_start, flow_type.t)
+            && !c.is_exhaustive_switch_statement(c.a.flow(bypass_flow).node) {
+            if flow_type.t == f.declared_type && f.declared_type == f.initial_type {
+                c.antecedent_types.truncate(antecedent_start)
+                return FlowType { t: flow_type.t, incomplete: false }
+            }
+            c.antecedent_types.push(flow_type.t)
+            if !c.is_type_subset_of(flow_type.t, f.initial_type) { subtype_reduction = true }
+            if flow_type.incomplete { seen_incomplete = true }
+        }
+    }
+    let types: Vec<Type> = c.antecedent_types[antecedent_start..].to_vec()
+    c.antecedent_types.truncate(antecedent_start)
+    let union_type = c.get_union_or_evolving_array_type(f.declared_type, c.list(types), if subtype_reduction { UnionReductionSubtype } else { UnionReductionLiteral })
+    c.new_flow_type(union_type, seen_incomplete)
+}
+
+/// At flow control branch or loop junctions, if the type along every antecedent code path
+/// is an evolving array type, we construct a combined evolving array type. Otherwise we
+/// finalize all evolving array types.
+pub fn Checker.get_union_or_evolving_array_type(mut c: Checker, declared_type: Type, types: List<Type>, subtype_reduction: u32) -> Type {
+    let mapped: Vec<Type> = []
+    if c.is_evolving_array_type_list(types) {
+        for i in 0..c.len(types) { mapped.push(c.get_element_type_of_evolving_array_type(c.at(types, i))) }
+        return c.get_evolving_array_type(c.get_union_type(c.list(mapped)))
+    }
+    for i in 0..c.len(types) { mapped.push(c.finalize_evolving_array_type(c.at(types, i))) }
+    let result = c.recombine_unknown_type(c.get_union_type_ex(c.list(mapped), subtype_reduction, NIL_ALIAS, NIL_TYPE))
+    if result != declared_type && c.type_flags(result) & c.type_flags(declared_type) & TypeFlagsUnion != 0
+        && c.union_types(result) == c.union_types(declared_type) {
+        return declared_type
+    }
+    result
+}
+
+pub fn Checker.get_type_at_flow_loop_label(mut c: Checker, mut f: FlowState, flow: FlowNode) -> FlowType {
+    if f.ref_key == 0 { f.ref_key = c.get_flow_reference_key(f) }
+    if f.ref_key == NON_DOTTED_NAME_CACHE_KEY {
+        // No cache key is generated when binding patterns are in unnarrowable situations
+        return flow_type_of(f.declared_type)
+    }
+    let key = pair(flow.i, f.ref_key)
+    // If we have previously computed the control flow type for the reference at
+    // this flow loop junction, return the cached type.
+    let cached = Type { i: c.flow_loop_cache.get(key) }
+    if cached.some() { return flow_type_of(cached) }
+    // If this flow loop junction and reference are already being processed, return
+    // the union of the types computed for each branch so far, marked as incomplete.
+    // It is possible to see an empty array in cases where loops are nested and the
+    // back edge of the outer loop reaches an inner loop that is already being analyzed.
+    // In such cases we restart the analysis of the inner loop, which will then see
+    // a non-empty in-process array for the outer loop and eventually terminate because
+    // the first antecedent of a loop junction is always the non-looping control flow
+    // path that leads to the top.
+    for i in 0..c.flow_loop_stack.len() {
+        let types = c.flow_loop_stack[i].types
+        if c.flow_loop_stack[i].key == key && c.len(types) != 0 {
+            let t = c.get_union_or_evolving_array_type(f.declared_type, types, UnionReductionLiteral)
+            return c.new_flow_type(t, true)
+        }
+    }
+    // Add the flow loop junction and reference to the in-process stack and analyze
+    // each antecedent code path.
+    let antecedent_types: Vec<Type> = []
+    let subtype_reduction = false
+    let first_antecedent_type = flow_type_of(NIL_TYPE)
+    let list = FlowList { i: c.a.flow(flow).x }
+    while list.i != 0 {
+        let antecedent = c.a.flow_cell(list).flow
+        list = c.a.flow_cell(list).next
+        let flow_type = first_antecedent_type
+        if first_antecedent_type.t.nil() {
+            // The first antecedent of a loop junction is always the non-looping control
+            // flow path that leads to the top.
+            first_antecedent_type = c.get_type_at_flow_node(mut f, antecedent)
+            flow_type = first_antecedent_type
+        } else {
+            // All but the first antecedent are the looping control flow paths that lead
+            // back to the loop junction. We track these on the flow loop stack.
+            let types = c.list(antecedent_types)
+            c.flow_loop_stack.push(FlowLoopInfo { key, types })
+            let save_flow_type_cache = std.mem.replace(mut c.flow_type_cache, U64Map {})
+            flow_type = c.get_type_at_flow_node(mut f, antecedent)
+            c.flow_type_cache = move save_flow_type_cache
+            c.flow_loop_stack.truncate(c.flow_loop_stack.len() - 1)
+            // If we see a value appear in the cache it is a sign that control flow analysis
+            // was restarted and completed by checkExpressionCached. We can simply pick up
+            // the resulting type and bail out.
+            let cached = Type { i: c.flow_loop_cache.get(key) }
+            if cached.some() { return flow_type_of(cached) }
+        }
+        if !antecedent_types.contains(flow_type.t) { antecedent_types.push(flow_type.t) }
+        // If an antecedent type is not a subset of the declared type, we need to perform
+        // subtype reduction. This happens when a "foreign" type is injected into the control
+        // flow using the instanceof operator or a user defined type predicate.
+        if !c.is_type_subset_of(flow_type.t, f.initial_type) { subtype_reduction = true }
+        // If the type at a particular antecedent path is the declared type there is no
+        // reason to process more antecedents since the only possible outcome is subtypes
+        // that will be removed in the final union type anyway.
+        if flow_type.t == f.declared_type { break }
+    }
+    // The result is incomplete if the first antecedent (the non-looping control flow path)
+    // is incomplete.
+    let result = c.get_union_or_evolving_array_type(f.declared_type, c.list(antecedent_types), if subtype_reduction { UnionReductionSubtype } else { UnionReductionLiteral })
+    if first_antecedent_type.incomplete { return c.new_flow_type(result, true) }
+    c.flow_loop_cache.set(key, result.i)
+    flow_type_of(result)
+}
+
+pub fn Checker.get_type_at_flow_array_mutation(mut c: Checker, mut f: FlowState, flow: FlowNode) -> FlowType {
+    if f.declared_type != c.auto_type && f.declared_type != c.auto_array_type { return flow_type_of(NIL_TYPE) }
+    let node = c.a.flow(flow).node
+    let is_call = c.a.is_call_expression(node)
+    let expr = if is_call { c.a.expression(c.a.expression(node)) } else { c.a.expression(c.a.left(node)) }
+    if !c.is_matching_reference(f.reference, c.get_reference_candidate(expr)) { return flow_type_of(NIL_TYPE) }
+    let flow_type = c.get_type_at_flow_node(mut f, c.a.flow(flow).antecedent)
+    if c.type_object_flags(flow_type.t) & ObjectFlagsEvolvingArray == 0 { return flow_type }
+    let evolved_type = flow_type.t
+    if is_call {
+        let args = c.a.arguments(node)
+        for i in 0..c.a.len(args) { evolved_type = c.add_evolving_array_element_type(evolved_type, c.a.at(args, i)) }
+    } else {
+        // We must get the context free expression type so as to not recur in an uncached fashion on the LHS (which causes exponential blowup in compile time)
+        let index_type = c.get_context_free_type_of_expression(c.a.argument_expression(c.a.left(node)))
+        if c.is_type_assignable_to_kind(index_type, TypeFlagsNumberLike) {
+            evolved_type = c.add_evolving_array_element_type(evolved_type, c.a.right(node))
+        }
+    }
+    c.new_flow_type(evolved_type, flow_type.incomplete)
+}
+
+pub fn Checker.report_flow_control_error(mut c: Checker, node: Node) {
+    let block = c.a.find_ancestor(node, { n => c.a.is_function_or_module_block(n) })
+    let (pos, end) = get_range_of_token_at_position(c.file(node), c.a.list_pos(c.a.statements(block)))
+    let d = c.new_diagnostic(node, pos, end, .The_containing_function_or_module_body_is_too_large_for_control_flow_analysis, [])
+    let _ = c.add_diagnostic(d)
+}
+
+pub fn Checker.is_reachable_flow_node(mut c: Checker, flow: FlowNode) -> bool {
+    let reduce_labels: Vec<FlowNode> = []
+    let result = c.is_reachable_flow_node_worker(mut reduce_labels, flow, false)
+    c.last_flow_node = flow
+    c.last_flow_node_reachable = result
+    result
+}
+
+pub fn Checker.is_reachable_flow_node_worker(mut c: Checker, mut reduce_labels: Vec<FlowNode>, flow: FlowNode, no_cache_check: bool) -> bool {
+    let no_cache_check = no_cache_check
+    let flow = flow
+    loop {
+        if flow == c.last_flow_node { return c.last_flow_node_reachable }
+        let r = c.a.flow(flow)
+        let flags = r.flags
+        if flags & FlowFlagsShared != 0 {
+            if !no_cache_check && reduce_labels.is_empty() {
+                let known = c.flow_node_reachable.get(flow.i)
+                if known != 0 { return known == 2 }
+                let reachable = c.is_reachable_flow_node_worker(mut reduce_labels, flow, true)
+                c.flow_node_reachable.set(flow.i, if reachable { 2 } else { 1 })
+                return reachable
+            }
+            no_cache_check = false
+        }
+        if flags & (FlowFlagsAssignment | FlowFlagsCondition | FlowFlagsArrayMutation) != 0 {
+            flow = r.antecedent
+        } else if flags & FlowFlagsCall != 0 {
+            let signature = c.get_effects_signature(r.node)
+            if signature.some() {
+                let predicate = c.get_type_predicate_of_signature(signature)
+                if predicate.some() && c.predicate_kind(predicate) == TypePredicateKindAssertsIdentifier && c.predicate_ty(predicate).nil() {
+                    let args = c.a.arguments(r.node)
+                    let index = c.predicate_parameter_index(predicate)
+                    if index >= 0 && index < c.a.len(args).to_i32() && c.is_false_expression(c.a.at(args, index.to_u32())) { return false }
+                }
+                if c.type_flags(c.get_return_type_of_signature(signature)) & TypeFlagsNever != 0 { return false }
+            }
+            flow = r.antecedent
+        } else if flags & FlowFlagsBranchLabel != 0 {
+            // A branching point is reachable if any branch is reachable.
+            let list = c.get_branch_label_antecedents(flow, reduce_labels)
+            while list.i != 0 {
+                let cell = c.a.flow_cell(list)
+                if c.is_reachable_flow_node_worker(mut reduce_labels, cell.flow, false) { return true }
+                list = cell.next
+            }
+            return false
+        } else if flags & FlowFlagsLoopLabel != 0 {
+            if r.x == 0 { return false }
+            // A loop is reachable if the control flow path that leads to the top is reachable.
+            flow = c.a.flow_cell(FlowList { i: r.x }).flow
+        } else if flags & FlowFlagsSwitchClause != 0 {
+            // The control flow path representing an unmatched value in a switch statement with
+            // no default clause is unreachable if the switch statement is exhaustive.
+            if r.x == r.y && c.is_exhaustive_switch_statement(r.node) { return false }
+            flow = r.antecedent
+        } else if flags & FlowFlagsReduceLabel != 0 {
+            // Cache is unreliable once we start adjusting labels
+            c.last_flow_node = NIL_FLOW
+            reduce_labels.push(flow)
+            let result = c.is_reachable_flow_node_worker(mut reduce_labels, r.antecedent, false)
+            reduce_labels.truncate(reduce_labels.len() - 1)
+            return result
+        } else {
+            return flags & FlowFlagsUnreachable == 0
+        }
+    }
+}
+
+/// Return true if the given flow node is preceded by a 'super(...)' call in every possible code path
+/// leading to the node.
+pub fn Checker.is_post_super_flow_node(mut c: Checker, flow: FlowNode, no_cache_check: bool) -> bool {
+    let reduce_labels: Vec<FlowNode> = []
+    c.is_post_super_flow_node_worker(mut reduce_labels, flow, no_cache_check)
+}
+
+pub fn Checker.is_post_super_flow_node_worker(mut c: Checker, mut reduce_labels: Vec<FlowNode>, flow: FlowNode, no_cache_check: bool) -> bool {
+    let no_cache_check = no_cache_check
+    let flow = flow
+    loop {
+        let r = c.a.flow(flow)
+        let flags = r.flags
+        if flags & FlowFlagsShared != 0 {
+            if !no_cache_check {
+                let known = c.flow_node_post_super.get(flow.i)
+                if known != 0 { return known == 2 }
+                let post_super = c.is_post_super_flow_node_worker(mut reduce_labels, flow, true)
+                c.flow_node_post_super.set(flow.i, if post_super { 2 } else { 1 })
+                return post_super
+            }
+            no_cache_check = false
+        }
+        if flags & (FlowFlagsAssignment | FlowFlagsCondition | FlowFlagsArrayMutation | FlowFlagsSwitchClause) != 0 {
+            flow = r.antecedent
+        } else if flags & FlowFlagsCall != 0 {
+            if c.a.kind(c.a.expression(r.node)) is .SuperKeyword { return true }
+            flow = r.antecedent
+        } else if flags & FlowFlagsBranchLabel != 0 {
+            let list = c.get_branch_label_antecedents(flow, reduce_labels)
+            while list.i != 0 {
+                let cell = c.a.flow_cell(list)
+                if !c.is_post_super_flow_node_worker(mut reduce_labels, cell.flow, false) { return false }
+                list = cell.next
+            }
+            return true
+        } else if flags & FlowFlagsLoopLabel != 0 {
+            // A loop is post-super if the control flow path that leads to the top is post-super.
+            flow = c.a.flow_cell(FlowList { i: r.x }).flow
+        } else if flags & FlowFlagsReduceLabel != 0 {
+            reduce_labels.push(flow)
+            let result = c.is_post_super_flow_node_worker(mut reduce_labels, r.antecedent, false)
+            reduce_labels.truncate(reduce_labels.len() - 1)
+            return result
+        } else {
+            // Unreachable nodes are considered post-super to silence errors
+            return flags & FlowFlagsUnreachable != 0
+        }
+    }
+}
+
+/// An evolving array type tracks the element types that have so far been seen in an
+/// 'x.push(value)' or 'x[n] = value' operation along the control flow graph. Evolving
+/// array types are ultimately converted into manifest array types (using getFinalArrayType)
+/// and never escape the getFlowTypeOfReference function.
+pub fn Checker.get_evolving_array_type(mut c: Checker, element_type: Type) -> Type {
+    let key = pair(CachedTypeKindEvolvingArrayType + 1, element_type.i)
+    let known = Type { i: c.cached_types.get(key) }
+    if known.some() { return known }
+    let result = c.new_object_type(ObjectFlagsEvolvingArray, NIL_SYMBOL)
+    c.set_evolving_array_element_type(result, element_type)
+    c.cached_types.set(key, result.i)
+    result
+}
+
+pub fn Checker.get_element_type_of_evolving_array_type(mut c: Checker, t: Type) -> Type {
+    if c.type_object_flags(t) & ObjectFlagsEvolvingArray != 0 { return c.evolving_array_element_type(t) }
+    c.never_type
+}
+
+pub fn Checker.is_evolving_array_type_list(c: Checker, types: List<Type>) -> bool {
+    let has_evolving_array_type = false
+    for i3 in 0..c.len(types) {
+        let t = c.at(types, i3)
+        if c.type_flags(t) & TypeFlagsNever == 0 {
+            if c.type_object_flags(t) & ObjectFlagsEvolvingArray == 0 { return false }
+            has_evolving_array_type = true
+        }
+    }
+    has_evolving_array_type
+}
+
+/// Return true if the given node is 'x' in an 'x.length', x.push(value)', 'x.unshift(value)' or
+/// 'x[n] = value' operation, where 'n' is an expression of type any, undefined, or a number-like type.
+pub fn Checker.is_evolving_array_operation_target(mut c: Checker, node: Node) -> bool {
+    let root = c.get_reference_root(node)
+    let parent = c.a.parent(root)
+    let is_length_push_or_unshift = c.a.is_property_access_expression(parent) && (c.a.text(c.a.name(parent)) == Atom.LENGTH || c.a.is_call_expression(c.a.parent(parent)) && c.a.is_identifier(c.a.name(parent)) && c.a.is_push_or_unshift_identifier(c.a.name(parent)))
+    let is_element_assignment = c.a.is_element_access_expression(parent) && c.a.expression(parent) == root && c.a.is_binary_expression(c.a.parent(parent)) && c.a.kind(c.a.operator_token(c.a.parent(parent))) is .EqualsToken && c.a.left(c.a.parent(parent)) == parent && !c.a.is_assignment_target(c.a.parent(parent)) && c.is_type_assignable_to_kind(c.get_type_of_expression(c.a.argument_expression(parent)), TypeFlagsNumberLike)
+    is_length_push_or_unshift || is_element_assignment
+}
+
+/// When adding evolving array element types we do not perform subtype reduction. Instead,
+/// we defer subtype reduction until the evolving array type is finalized into a manifest
+/// array type.
+pub fn Checker.add_evolving_array_element_type(mut c: Checker, evolving_array_type: Type, node: Node) -> Type {
+    let new_element_type = c.get_regular_type_of_object_literal(c.get_base_type_of_literal_type(c.get_context_free_type_of_expression(node)))
+    let element_type = c.evolving_array_element_type(evolving_array_type)
+    if c.is_type_subset_of(new_element_type, element_type) { return evolving_array_type }
+    c.get_evolving_array_type(c.get_union_type(c.list([element_type, new_element_type])))
+}
+
+pub fn Checker.finalize_evolving_array_type(mut c: Checker, t: Type) -> Type {
+    if c.type_object_flags(t) & ObjectFlagsEvolvingArray != 0 { return c.get_final_array_type(t) }
+    t
+}
+
+pub fn Checker.get_final_array_type(mut c: Checker, t: Type) -> Type {
+    if c.evolving_array_final_array_type(t).nil() {
+        c.set_evolving_array_final_array_type(t, c.create_final_array_type(c.evolving_array_element_type(t)))
+    }
+    c.evolving_array_final_array_type(t)
+}
+
+pub fn Checker.create_final_array_type(mut c: Checker, element_type: Type) -> Type {
+    if c.type_flags(element_type) & TypeFlagsNever != 0 {
+        return c.auto_array_type
+    } else if c.type_flags(element_type) & TypeFlagsUnion != 0 { return c.create_array_type(c.get_union_type_ex(c.type_types(element_type), UnionReductionSubtype, NIL_ALIAS, NIL_TYPE)) }
+    c.create_array_type(element_type)
+}
+
+pub fn Checker.is_false_expression(mut c: Checker, expr: Node) -> bool {
+    let node = c.a.skip_parentheses(expr)
+    if c.a.kind(node) is .FalseKeyword { return true }
+    if c.a.is_binary_expression(node) {
+        let binary = node
+        return c.a.kind(c.a.operator_token(binary)) is .AmpersandAmpersandToken && (c.is_false_expression(c.a.left(binary)) || c.is_false_expression(c.a.right(binary))) || c.a.kind(c.a.operator_token(binary)) is .BarBarToken && c.is_false_expression(c.a.left(binary)) && c.is_false_expression(c.a.right(binary))
+    }
+    false
+}
