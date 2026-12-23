@@ -1,0 +1,966 @@
+// Which symbols fit where the cursor is: `getCompletionData` in internal/ls/completions.go.
+//
+// Auto-imports and snippets aren't ported: names that would need a new import are not offered, nor whole methods and `switch`
+// cases.
+namespace ts.ls
+
+@derive(Copy, Eq)
+enum CompletionKind { None, ObjectPropertyDeclaration, Global, PropertyAccess, MemberLike, String }
+
+// What is special about a symbol: `symbolOriginInfoKind`. No flags stand for the reference's nil.
+const ORIGIN_THIS_TYPE: u32 = 1
+const ORIGIN_SYMBOL_MEMBER: u32 = 2
+const ORIGIN_PROMISE: u32 = 4
+const ORIGIN_NULLABLE: u32 = 8
+const ORIGIN_TYPE_ONLY_ALIAS: u32 = 16
+const ORIGIN_COMPUTED_PROPERTY_NAME: u32 = 128
+
+/// One symbol to offer, with its `ORIGIN_*` flags and, for `ORIGIN_COMPUTED_PROPERTY_NAME`, its name.
+struct Suggestion {
+    symbol: ts.Symbol
+    origin: u32 = 0
+    computed_name: str = ""
+}
+
+/// What the cursor is at and what fits there. The reference keeps this in the locals of `getCompletionData`, which its closures
+/// share, and then in `completionDataData`.
+struct Search {
+    position: u32
+    context_token: ts.Node
+    previous_token: ts.Node
+    /// The node to complete with members of, after a dot.
+    node: ts.Node
+    location: ts.Node
+    in_checked_file: bool
+    inside_jsdoc_tag_type_expression: bool = false
+    property_access_to_convert: ts.Node = ts.NIL
+    is_right_of_dot: bool = false
+    is_right_of_question_dot: bool = false
+    is_right_of_open_tag: bool = false
+    is_starting_close_tag: bool = false
+    /// If we're after the `=` sign of a JSX attribute but no identifier has been typed yet, `is_jsx_initializer` is true and
+    /// `jsx_initializer` is nil.
+    is_jsx_initializer: bool = false
+    jsx_initializer: ts.Node = ts.NIL
+    /// In JSX tag name and attribute names, identifiers like "my-tag" or "aria-name" is valid identifier.
+    is_jsx_identifier_expected: bool = false
+    /// Whether a whole import statement is being typed.
+    is_import_statement: bool = false
+    is_type_only_location: bool = false
+    keyword_filters: KeywordFilters = .None
+    is_new_identifier_location: bool = false
+    /// `.None` until something other than `is_new_identifier_location` decides it.
+    commit_characters: Option<CommitCharacters> = .None
+    kind: CompletionKind = .None
+    suggestions: Vec<Suggestion> = []
+    /// The symbols that don't have `SORT_LOCATION`.
+    sort_texts: Map<ts.Symbol, u32> = Map.new()
+    seen_property_symbols: Set<ts.Symbol> = Set.new()
+    literals: Vec<ts.Value> = []
+    recommended_completion: ts.Symbol = ts.NIL_SYMBOL
+}
+
+/// What `getCompletionData` returns.
+enum CompletionData {
+    Nothing
+    Symbols(Search)
+    Keywords { items: Vec<CompletionItem>, is_new_identifier_location: bool }
+    JSDocTagName
+    JSDocTag
+    JSDocParameterName(ts.Node)
+}
+
+/// Whether a search found its place. `Continue` leaves it to the next one.
+@derive(Copy, Eq)
+enum Outcome { Continue, Success, Fail }
+
+fn get_completion_data(p: ts.LoadedProgram, mut c: ts.Checker, f: ts.SourceFile, position: u32) -> CompletionData {
+    let current_token = get_token_at_position(mut c.a, f, position)
+    let inside_jsdoc_tag_type_expression = false
+    let inside_jsdoc_import_tag = false
+    if is_in_comment(mut c.a, f, position, current_token) is .Some(_) {
+        if has_doc_comment(c.a, current_token) {
+            // The current position is next to the '@' sign, when no tag name being provided yet.
+            // Provide a full list of tag names
+            if position > 0 && f.text.byte(position.to_u64() - 1) == '@' { return .JSDocTagName }
+            // When completion is requested without "@", we will have check to make sure that
+            // there are no comments prefix the request position. We will only allow "*" and space.
+            // e.g
+            //   /** |c| /*
+            //
+            //   /**
+            //     |c|
+            //    */
+            //
+            //   /**
+            //    * |c|
+            //    */
+            //
+            //   /**
+            //    *         |c|
+            //    */
+            if is_only_comment_syntax(f, position) { return .JSDocTag }
+        }
+        // Completion should work inside certain JSDoc tags. For example:
+        //     /** @type {number | string} */
+        // Completion should work in the brackets
+        let tag = get_jsdoc_tag_at_position(c.a, current_token, position)
+        if tag.some() {
+            let tag_name = c.a.tag_name(tag)
+            if c.a.pos(tag_name) <= position && position <= c.a.end(tag_name) { return .JSDocTagName }
+            if c.a.kind(tag) is .JSDocImportTag {
+                inside_jsdoc_import_tag = true
+            } else {
+                let type_expression = try_get_type_expression_from_tag(c.a, tag)
+                if type_expression.some() {
+                    let parent = c.a.parent(current_token)
+                    if !c.a.is_declaration_name(current_token)
+                        && (!(c.a.kind(parent) is .JSDocPropertyTag) || c.a.name(parent) != current_token) {
+                        // Use as type location if inside tag's type expression
+                        inside_jsdoc_tag_type_expression = is_currently_editing_node(c.a, f, type_expression, position)
+                    }
+                }
+                let name = c.a.name(tag)
+                if !inside_jsdoc_tag_type_expression && c.a.kind(tag) is .JSDocParameterTag
+                    && (c.a.node_is_missing(name) || c.a.pos(name) <= position && position <= c.a.end(name)) {
+                    return .JSDocParameterName(tag)
+                }
+            }
+        }
+        // Proceed if the current position is in JSDoc tag expression; otherwise it is a normal
+        // comment or the plain text part of a JSDoc comment, so no completion should be available
+        if !inside_jsdoc_tag_type_expression && !inside_jsdoc_import_tag { return .Nothing }
+    }
+
+    // The decision to provide completion depends on the contextToken, which is determined through the previousToken.
+    // Note: 'previousToken' (and thus 'contextToken') can be undefined if we are the beginning of the file
+    let is_js_only_location = !inside_jsdoc_tag_type_expression && !inside_jsdoc_import_tag && c.a.is_source_file_js(f.node)
+    let (context_token, previous_token) = get_relevant_tokens(mut c.a, f, position)
+    // Find the node where completion is requested on.
+    // Also determine whether we are trying to complete with members of that node
+    // or attributes of a JSX tag.
+    let s = Search {
+        position, context_token, previous_token, node: current_token,
+        location: get_touching_property_name(mut c.a, f, position),
+        in_checked_file: is_checked_file(c.a, f, p.program.options), inside_jsdoc_tag_type_expression,
+    }
+    if context_token.some() {
+        let info = get_import_statement_completion_info(mut c.a, f, context_token)
+        if !(info.keyword_completion is .Unknown) {
+            if info.is_keyword_only_completion {
+                return .Keywords { items: [keyword_item(info.keyword_completion)], is_new_identifier_location: info.is_new_identifier_location }
+            }
+            // The only other keyword is `type`.
+            s.keyword_filters = .Type
+        }
+        if info.has_replacement_span {
+            s.is_import_statement = true
+            s.is_new_identifier_location = info.is_new_identifier_location
+        } else if is_completion_list_blocker(mut c, f, context_token, previous_token, s.location, position) {
+            if s.keyword_filters is .None { return .Nothing }
+            let (is_new_identifier_location, _) = compute_commit_characters_and_is_new_identifier(c.a, f, context_token, position)
+            return .Keywords { items: get_keyword_completions(s.keyword_filters, is_js_only_location), is_new_identifier_location }
+        }
+        if c.a.kind(context_token) is .DotToken | .QuestionDotToken {
+            if !s.find_node_before_dot(mut c.a, f) { return .Nothing }
+        } else if !s.is_import_statement {
+            s.find_jsx_place(mut c.a, f, current_token)
+        }
+    }
+    s.is_type_only_location = inside_jsdoc_tag_type_expression || inside_jsdoc_import_tag
+        || s.is_import_statement && c.a.parent(s.location).some() && c.a.is_type_only_import_or_export_declaration(c.a.parent(s.location))
+        || !is_context_token_value_location(c.a, s.context_token)
+            && (is_possibly_type_argument_position(mut c, f, s.context_token) || c.a.is_part_of_type_node(s.location)
+                || is_context_token_type_location(c.a, s.context_token))
+
+    if s.is_right_of_dot || s.is_right_of_question_dot {
+        s.get_type_script_member_symbols(mut c, f)
+    } else if s.is_right_of_open_tag {
+        let tag_names = c.get_jsx_intrinsic_tag_names_at(s.location)
+        s.add_symbols(c.vec(tag_names))
+        let _ = s.try_get_global_symbols(mut c, f)
+        s.kind = .Global
+        s.keyword_filters = .None
+    } else if s.is_starting_close_tag {
+        let tag_name = c.a.tag_name(c.a.opening_element(c.a.parent(c.a.parent(s.context_token))))
+        let tag_symbol = c.get_symbol_at_location(tag_name, false)
+        if tag_symbol.some() { s.add_symbols([tag_symbol]) }
+        s.kind = .Global
+        s.keyword_filters = .None
+    } else if !s.try_get_global_symbols(mut c, f) {
+        // For JavaScript or TypeScript, if we're not after a dot, then just try to get the
+        // global symbols in scope.  These results should be valid for either language as
+        // the set of symbols that can be referenced from this location.
+        if s.keyword_filters is .None { return .Nothing }
+        return .Keywords {
+            items: get_keyword_completions(s.keyword_filters, is_js_only_location), is_new_identifier_location: s.is_new_identifier_location,
+        }
+    }
+
+    if previous_token.some() {
+        let expected = get_contextual_type(mut c, f, previous_token, position)
+        if expected.nil() { expected = get_constraint_of_type_argument_property(mut c, previous_token) }
+        if expected.some() {
+            let types: Vec<ts.Type> = if c.type_flags(expected) & ts.TypeFlagsUnion != 0 { c.vec(c.type_types(expected)) } else { [expected] }
+            // exclude literal suggestions after <input type="text" [||] /> microsoft/TypeScript#51667) and after closing quote (microsoft/TypeScript#52675)
+            // for strings getStringLiteralCompletions handles completions
+            if !c.a.is_string_literal_like(previous_token) && !s.is_jsx_identifier_expected {
+                for t in types {
+                    // We disregard boolean literals for completion purposes.
+                    let flags = c.type_flags(t)
+                    if flags & (ts.TypeFlagsStringLiteral | ts.TypeFlagsNumberLiteral | ts.TypeFlagsBigIntLiteral) != 0 && flags & ts.TypeFlagsEnumLiteral == 0 {
+                        s.literals.push(c.literal_value(t))
+                    }
+                }
+            }
+            s.recommended_completion = get_recommended_completion(mut c, previous_token, types)
+        }
+    }
+    if s.commit_characters is .None { s.commit_characters = .Some(get_default_commit_characters(s.is_new_identifier_location)) }
+    .Symbols(s)
+}
+
+/// Finds what the dot before the cursor follows. False if it follows nothing that has members.
+fn Search.find_node_before_dot(mut s: Search, mut a: ts.Ast, f: ts.SourceFile) -> bool {
+    let dot = s.context_token
+    let parent = a.parent(dot)
+    s.is_right_of_dot = a.kind(dot) is .DotToken
+    s.is_right_of_question_dot = !s.is_right_of_dot
+    match a.kind(parent) {
+        .PropertyAccessExpression => {
+            s.property_access_to_convert = parent
+            s.node = a.expression(parent)
+            if a.node_is_missing(a.get_leftmost_access_expression(parent)) { return false }
+            // This is likely dot from incorrectly parsed expression and user is starting to write spread
+            // eg: Math.min(./**/)
+            // const x = function (./**/) {}
+            // ({./**/})
+            if (a.kind(s.node) is .CallExpression || a.is_function_like(s.node)) && a.end(s.node) == a.pos(dot) {
+                let last_child = get_last_child(mut a, f, s.node)
+                if !(a.kind(last_child) is .CloseParenToken) { return false }
+            }
+        }
+        .QualifiedName => s.node = a.left(parent),
+        .ModuleDeclaration => s.node = a.name(parent),
+        .ImportType => s.node = parent,
+        .MetaProperty => s.node = get_first_token(mut a, f, parent),
+        // There is nothing that precedes the dot, so this likely just a stray character
+        // or leading into a '...' token. Just bail out instead.
+        _ => return false,
+    }
+    true
+}
+
+/// Finds out whether the cursor is at the name of a JSX tag or attribute, or at an attribute's value.
+fn Search.find_jsx_place(mut s: Search, mut a: ts.Ast, f: ts.SourceFile, current_token: ts.Node) {
+    let parent = a.parent(s.context_token)
+    // <UI.Test /* completion position */ />
+    // If the tagname is a property access expression, we will then walk up to the top most of property access expression.
+    // Then, try to get a JSX container and its associated attributes type.
+    if a.kind(parent) is .PropertyAccessExpression {
+        s.context_token = parent
+        parent = a.parent(parent)
+    }
+    // Fix location
+    if parent == s.location {
+        if a.kind(current_token) is .GreaterThanToken && a.kind(parent) is .JsxElement | .JsxOpeningElement
+            || a.kind(current_token) is .LessThanSlashToken && a.kind(parent) is .JsxSelfClosingElement {
+            s.location = current_token
+        }
+    }
+    let previous = a.kind(s.previous_token)
+    match a.kind(parent) {
+        .JsxClosingElement => {
+            if a.kind(s.context_token) is .LessThanSlashToken {
+                s.is_starting_close_tag = true
+                s.location = s.context_token
+            }
+        }
+        .BinaryExpression | .JsxSelfClosingElement | .JsxElement | .JsxOpeningElement => {
+            if a.kind(parent) is .BinaryExpression && !binary_expression_may_be_open_tag(a, parent) { return }
+            s.is_jsx_identifier_expected = true
+            if a.kind(s.context_token) is .LessThanToken {
+                s.is_right_of_open_tag = true
+                s.location = s.context_token
+            }
+        }
+        .JsxExpression | .JsxSpreadAttribute => {
+            // First case is for `<div foo={true} [||] />` or `<div foo={true} [||] ></div>`,
+            // `parent` will be `{true}` and `previousToken` will be `}`.
+            // Second case is for `<div foo={true} t[||] ></div>`.
+            // Second case must not match for `<div foo={undefine[||]}></div>`.
+            if previous is .CloseBraceToken || previous is .Identifier && a.kind(a.parent(s.previous_token)) is .JsxAttribute {
+                s.is_jsx_identifier_expected = true
+            }
+        }
+        .JsxAttribute => {
+            // For `<div className="x" [||] ></div>`, `parent` will be JsxAttribute and `previousToken` will be its initializer.
+            if a.initializer(parent) == s.previous_token && a.end(s.previous_token) < s.position {
+                s.is_jsx_identifier_expected = true
+            } else if previous is .EqualsToken {
+                s.is_jsx_initializer = true
+            } else if previous is .Identifier {
+                s.is_jsx_identifier_expected = true
+                // For `<div x=[|f/**/|]`, `parent` will be `x` and `previousToken.parent` will be `f` (which is its own JsxAttribute).
+                // Note for `<div someBool f>` we don't want to treat this as a jsx inializer, instead it's the attribute name.
+                if parent != a.parent(s.previous_token) && a.initializer(parent).nil()
+                    && find_child_of_kind(mut a, f, parent, .EqualsToken).some() {
+                    s.is_jsx_initializer = true
+                    s.jsx_initializer = s.previous_token
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn Search.add_symbols(mut s: Search, symbols: Vec<ts.Symbol>) {
+    for symbol in symbols { s.suggestions.push(Suggestion { symbol }) }
+}
+
+// ---- After a dot
+
+/// Right of dot member completion list
+fn Search.get_type_script_member_symbols(mut s: Search, mut c: ts.Checker, f: ts.SourceFile) {
+    s.kind = .PropertyAccess
+    let node = s.node
+    let parent = c.a.parent(node)
+    // Since this is qualified name check it's a type node location
+    let is_import_type = c.a.is_literal_import_type_node(node)
+    let is_type_location = is_import_type && !c.a.is_type_of(node) || c.a.is_part_of_type_node(parent)
+        || is_possibly_type_argument_position(mut c, f, s.context_token)
+    if c.a.is_entity_name(node) || is_import_type || c.a.kind(node) is .PropertyAccessExpression {
+        let is_namespace_name = c.a.kind(parent) is .ModuleDeclaration
+        if is_namespace_name {
+            s.is_new_identifier_location = true
+            s.commit_characters = .Some(.None)
+        }
+        let symbol = c.get_symbol_at_location(node, false)
+        if symbol.some() { symbol = c.skip_alias(symbol) }
+        if symbol.some() && c.a.sym_flags(symbol) & (ts.SymbolFlagsModule | ts.SymbolFlagsEnum) != 0 {
+            s.add_exports_after_dot(mut c, f, symbol, is_import_type, is_namespace_name, is_type_location)
+            return
+        }
+    }
+    if !is_type_location || c.is_in_type_query(node) {
+        // microsoft/TypeScript#39946. Pulling on the type of a node inside of a function with a contextual `this` parameter can result in a circularity
+        // if the `node` is part of the exprssion of a `yield` or `return`. This circularity doesn't exist at compile time because
+        // we will check (and cache) the type of `this` *before* checking the type of the node.
+        let _ = c.try_get_this_type_at_ex(node, false, ts.NIL)
+        let at_node = c.get_type_at_location(node)
+        let t = c.remove_optional_type_marker(at_node)
+        if !is_type_location {
+            s.add_type_properties_or_correct_dot(mut c, t)
+        } else {
+            let non_nullable = c.get_non_nullable_type(t)
+            s.add_type_properties(mut c, non_nullable, false, false)
+        }
+    }
+}
+
+/// Extract module or enum members
+priv fn Search.add_exports_after_dot(
+    mut s: Search, mut c: ts.Checker, f: ts.SourceFile, symbol: ts.Symbol, is_import_type: bool, is_namespace_name: bool, is_type_location: bool,
+) {
+    let node = s.node
+    let value_access_node = if is_import_type { node } else { c.a.parent(node) }
+    let is_rhs_of_import_declaration = is_in_right_side_of_internal_import_equals_declaration(c.a, node)
+    let table = c.get_exports_of_module(symbol)
+    let exported_symbols = c.symbols_to_array(table)
+    for i in 0..c.len(exported_symbols) {
+        let exported = c.at(exported_symbols, i)
+        let is_valid_access = if is_namespace_name {
+            // At `namespace N.M/**/`, if this is the only declaration of `M`, don't include `M` as a completion.
+            c.a.sym_flags(exported) & ts.SymbolFlagsNamespace != 0 && has_declaration_outside(c.a, exported, c.a.parent(node))
+        } else if is_rhs_of_import_declaration {
+            // Any kind is allowed when dotting off namespace in internal import equals declaration
+            symbol_can_be_referenced_at_type_location(mut c, exported) || c.is_valid_property_access(value_access_node, c.a.sym_name(exported))
+        } else if is_type_location || s.inside_jsdoc_tag_type_expression {
+            symbol_can_be_referenced_at_type_location(mut c, exported)
+        } else {
+            c.is_valid_property_access(value_access_node, c.a.sym_name(exported))
+        }
+        if is_valid_access { s.suggestions.push(Suggestion { symbol: exported }) }
+    }
+    if is_type_location || s.inside_jsdoc_tag_type_expression { return }
+    // If the module is merged with a value, we must get the type of the class and add its properties (for inherited static methods).
+    let declarations = c.a.sym_declarations(symbol)
+    for i in 0..c.a.len(declarations) {
+        if c.a.kind(c.a.at(declarations, i)) is .SourceFile | .ModuleDeclaration | .EnumDeclaration { continue }
+        let of_symbol = c.get_type_of_symbol_at_location(symbol, node)
+        let t = c.remove_optional_type_marker(of_symbol)
+        s.add_type_properties_or_correct_dot(mut c, t)
+        return
+    }
+}
+
+priv fn has_declaration_outside(a: ts.Ast, symbol: ts.Symbol, parent: ts.Node) -> bool {
+    let declarations = a.sym_declarations(symbol)
+    for i in 0..a.len(declarations) { if a.parent(a.at(declarations, i)) != parent { return true } }
+    false
+}
+
+/// Adds the properties of a value. If it may be null or undefined, accepting one turns the `.` into `?.`.
+priv fn Search.add_type_properties_or_correct_dot(mut s: Search, mut c: ts.Checker, t: ts.Type) {
+    let t = t
+    let insert_question_dot = false
+    if c.is_nullable_type(t) {
+        t = c.get_non_nullable_type(t)
+        insert_question_dot = !s.is_right_of_question_dot
+    }
+    s.add_type_properties(mut c, t, c.a.node_flags(s.node) & ts.NodeFlagsAwaitContext != 0, insert_question_dot)
+}
+
+priv fn Search.add_type_properties(mut s: Search, mut c: ts.Checker, t: ts.Type, insert_await: bool, insert_question_dot: bool) {
+    let string_type = c.string_type
+    if c.get_index_type_of_type(t, string_type).some() {
+        s.is_new_identifier_location = true
+        s.commit_characters = .Some(.None)
+    }
+    if s.is_right_of_question_dot {
+        let calls = c.get_signatures_of_type(t, ts.SignatureKindCall)
+        if c.len(calls) != 0 {
+            s.is_new_identifier_location = true
+            // Only invalid commit character here would be `(`.
+            if s.commit_characters is .None { s.commit_characters = .Some(.All) }
+        }
+    }
+    let property_access = if c.a.kind(s.node) is .ImportType { s.node } else { c.a.parent(s.node) }
+    if s.in_checked_file {
+        let properties = c.get_augmented_properties_of_type(t)
+        for i in 0..c.len(properties) {
+            let symbol = c.at(properties, i)
+            if c.is_valid_property_access_for_completions(property_access, t, symbol) { s.add_property_symbol(mut c, symbol, false, insert_question_dot) }
+        }
+    } else {
+        // In javascript files, for union types, we don't just get the members that
+        // the individual types have in common, we also include all the members that
+        // each individual type has. This is because we're going to add all identifiers
+        // anyways. So we might as well elevate the members that were at least part
+        // of the individual types to a higher status since we know what they are.
+        let properties = get_properties_for_completion(mut c, t)
+        for i in 0..c.len(properties) {
+            let symbol = c.at(properties, i)
+            if c.is_valid_property_access_for_completions(property_access, t, symbol) { s.suggestions.push(Suggestion { symbol }) }
+        }
+    }
+    if insert_await {
+        let promise_type = c.get_promised_type_of_promise(t)
+        if promise_type.some() {
+            let properties = c.get_augmented_properties_of_type(promise_type)
+            for i in 0..c.len(properties) {
+                let symbol = c.at(properties, i)
+                if c.is_valid_property_access_for_completions(property_access, promise_type, symbol) {
+                    s.add_property_symbol(mut c, symbol, true, insert_question_dot)
+                }
+            }
+        }
+    }
+}
+
+priv fn Search.add_property_symbol(mut s: Search, mut c: ts.Checker, symbol: ts.Symbol, insert_await: bool, insert_question_dot: bool) {
+    let nullable = if insert_question_dot { ORIGIN_NULLABLE } else { 0 }
+    // For a computed property with an accessible name like `Symbol.iterator`,
+    // we'll add a completion for the *name* `Symbol` instead of for the property.
+    // If this is e.g. [Symbol.iterator], add a completion for `Symbol`.
+    let computed_name = get_computed_name(c.a, symbol)
+    if computed_name.some() {
+        let left_most_name = get_left_most_name(c.a, c.a.expression(computed_name)) // The completion is for `Symbol`, not `iterator`.
+        let name_symbol = if left_most_name.some() { c.get_symbol_at_location(left_most_name, false) } else { ts.NIL_SYMBOL }
+        // If this is nested like for `namespace N { export const sym = Symbol(); }`, we'll add the completion for `N`.
+        let first_accessible = if name_symbol.some() { get_first_symbol_in_chain(mut c, name_symbol, s.context_token) } else { ts.NIL_SYMBOL }
+        if first_accessible.some() {
+            if s.seen_property_symbols.insert(first_accessible) {
+                s.sort_texts.insert(first_accessible, SORT_GLOBALS_OR_KEYWORDS)
+                // The reference leaves a symbol that another module exports without an origin until it can import it.
+                let origin = if is_exported_by_module(mut c, first_accessible) { 0 } else { ORIGIN_SYMBOL_MEMBER | nullable }
+                s.suggestions.push(Suggestion { symbol: first_accessible, origin })
+            }
+            return
+        }
+    }
+    let origin = if insert_await && s.seen_property_symbols.insert(symbol) { ORIGIN_PROMISE | nullable } else { nullable }
+    s.suggestions.push(Suggestion { symbol, origin })
+    if is_static_property(c.a, symbol) { s.sort_texts.insert(symbol, SORT_LOCAL_DECLARATION) }
+}
+
+priv fn get_computed_name(a: ts.Ast, symbol: ts.Symbol) -> ts.Node {
+    let declarations = a.sym_declarations(symbol)
+    for i in 0..a.len(declarations) {
+        let name = a.get_name_of_declaration(a.at(declarations, i))
+        if a.kind(name) is .ComputedPropertyName { return name }
+    }
+    ts.NIL
+}
+
+priv fn is_exported_by_module(mut c: ts.Checker, symbol: ts.Symbol) -> bool {
+    let module_symbol = c.a.sym_parent(symbol)
+    if module_symbol.nil() || !c.is_external_module_symbol(module_symbol) { return false }
+    let name = c.a.sym_name(symbol)
+    let table = c.get_exports_of_module(module_symbol)
+    let exported = c.a.get(table, name)
+    if exported.some() { return exported == symbol }
+    let export_equals = c.resolve_external_module_symbol(module_symbol, false)
+    if export_equals == module_symbol { return false }
+    let t = c.get_type_of_symbol(export_equals)
+    c.should_treat_properties_of_external_module_as_exports(t) && c.get_property_of_type(t, name) == symbol
+}
+
+/// Given 'a.b.c', returns 'a'.
+priv fn get_left_most_name(a: ts.Ast, e: ts.Node) -> ts.Node {
+    let e = e
+    while a.kind(e) is .PropertyAccessExpression { e = a.expression(e) }
+    if a.kind(e) is .Identifier { e } else { ts.NIL }
+}
+
+fn get_first_symbol_in_chain(mut c: ts.Checker, symbol: ts.Symbol, enclosing_declaration: ts.Node) -> ts.Symbol {
+    let symbol = symbol
+    while symbol.some() {
+        let chain = c.get_accessible_symbol_chain(symbol, enclosing_declaration, ts.SymbolFlagsAll, false)
+        if c.len(chain) > 0 { return c.at(chain, 0) }
+        let parent = c.a.sym_parent(symbol)
+        if parent.some() && c.a.get_declaration_of_kind(parent, .SourceFile).some() { return symbol }
+        symbol = parent
+    }
+    ts.NIL_SYMBOL
+}
+
+priv fn is_static_property(a: ts.Ast, symbol: ts.Symbol) -> bool {
+    let declaration = a.sym_value_declaration(symbol)
+    declaration.some() && a.modifier_flags(declaration) & ts.ModifierFlagsStatic != 0 && a.is_class_like(a.parent(declaration))
+}
+
+/// The class or enum that an expected type names. For a union, return the first one with a recommended completion.
+priv fn get_recommended_completion(mut c: ts.Checker, previous_token: ts.Node, types: Vec<ts.Type>) -> ts.Symbol {
+    for t in types {
+        let symbol = c.type_symbol(t)
+        if symbol.nil() || c.a.sym_flags(symbol) & (ts.SymbolFlagsEnumMember | ts.SymbolFlagsEnum | ts.SymbolFlagsClass) == 0 { continue }
+        // Don't make a recommended completion for an abstract class.
+        if c.a.sym_flags(symbol) & ts.SymbolFlagsClass != 0 {
+            let declaration = c.a.get_class_like_declaration_of_symbol(symbol)
+            if declaration.some() && c.a.has_syntactic_modifier(declaration, ts.ModifierFlagsAbstract) { continue }
+        }
+        let first = get_first_symbol_in_chain(mut c, symbol, previous_token)
+        if first.some() { return first }
+    }
+    ts.NIL_SYMBOL
+}
+
+// ---- Anywhere else
+
+fn Search.try_get_global_symbols(mut s: Search, mut c: ts.Checker, f: ts.SourceFile) -> bool {
+    let outcome = s.try_get_object_type_literal_in_type_argument_completion_symbols(mut c)
+    if outcome is .Continue { outcome = s.try_get_object_like_completion_symbols(mut c, f) }
+    if outcome is .Continue && s.is_import_statement {
+        // Only auto-imports fit here.
+        s.is_new_identifier_location = true
+        outcome = .Success
+    }
+    if outcome is .Continue { outcome = s.try_get_import_or_export_clause_completion_symbols(mut c, f) }
+    if outcome is .Continue { outcome = s.try_get_import_attributes_completion_symbols(mut c) }
+    if outcome is .Continue { outcome = s.try_get_local_named_export_completion_symbols(c) }
+    if outcome is .Continue && try_get_constructor_like_completion_container(c.a, s.context_token).some() {
+        // no members, only keywords
+        s.kind = .None
+        // Declaring new property/method/accessor
+        s.is_new_identifier_location = true
+        // Has keywords for constructor parameter
+        s.keyword_filters = .ConstructorParameter
+        outcome = .Success
+    }
+    if outcome is .Continue { outcome = s.try_get_class_like_completion_symbols(mut c, f) }
+    if outcome is .Continue { outcome = s.try_get_jsx_completion_symbols(mut c, f) }
+    if outcome is .Continue {
+        s.get_global_completions(mut c, f)
+        outcome = .Success
+    }
+    outcome is .Success
+}
+
+/// Aggregates relevant symbols for completion in object literals in type argument positions.
+priv fn Search.try_get_object_type_literal_in_type_argument_completion_symbols(mut s: Search, mut c: ts.Checker) -> Outcome {
+    let type_literal = try_get_type_literal_node(c.a, s.context_token)
+    if type_literal.nil() { return .Continue }
+    let parent = c.a.parent(type_literal)
+    let container = if c.a.kind(parent) is .IntersectionType { parent } else { type_literal }
+    let expected_type = get_constraint_of_type_argument_property(mut c, container)
+    if expected_type.nil() { return .Continue }
+    let actual_type = c.get_type_from_type_node(container)
+    let members = get_properties_for_completion(mut c, expected_type)
+    let existing_members = get_properties_for_completion(mut c, actual_type)
+    let existing_names: Set<ts.Atom> = Set.new()
+    for i in 0..c.len(existing_members) { existing_names.insert(c.a.sym_name(c.at(existing_members, i))) }
+    for i in 0..c.len(members) {
+        let symbol = c.at(members, i)
+        if !existing_names.contains(c.a.sym_name(symbol)) { s.suggestions.push(Suggestion { symbol }) }
+    }
+    s.kind = .ObjectPropertyDeclaration
+    s.is_new_identifier_location = true
+    .Success
+}
+
+/// Aggregates relevant symbols for completion in object literals and object binding patterns.
+priv fn Search.try_get_object_like_completion_symbols(mut s: Search, mut c: ts.Checker, f: ts.SourceFile) -> Outcome {
+    if c.a.kind(s.context_token) is .DotDotDotToken { return .Continue }
+    let container = try_get_object_like_completion_container(mut c.a, f, s.context_token, s.position)
+    if container.nil() { return .Continue }
+    // We're looking up possible property names from contextual/inferred/declared type.
+    s.kind = .ObjectPropertyDeclaration
+    let type_members: Vec<ts.Symbol> = []
+    let existing_members = ts.NodeList { i: 0 }
+    if c.a.kind(container) is .ObjectLiteralExpression {
+        let instantiated_type = try_get_object_literal_contextual_type(mut c, container)
+        // Check completions for Object property value shorthand
+        if instantiated_type.nil() {
+            return if c.a.node_flags(container) & ts.NodeFlagsInWithStatement != 0 { .Fail } else { .Continue }
+        }
+        let completions_type = c.get_contextual_type_for_services(container, ts.ContextFlagsIgnoreNodeInferences)
+        let t = if completions_type.some() { completions_type } else { instantiated_type }
+        let (string_type, number_type) = (c.string_type, c.number_type)
+        let string_index_type = c.get_index_type_of_type(t, string_type)
+        let number_index_type = c.get_index_type_of_type(t, number_type)
+        s.is_new_identifier_location = string_index_type.some() || number_index_type.some()
+        type_members = get_properties_for_object_expression(mut c, instantiated_type, completions_type, container)
+        existing_members = c.a.properties(container)
+        // Edge case: If NumberIndexType exists
+        if type_members.is_empty() && number_index_type.nil() { return .Continue }
+    } else {
+        // We are *only* completing on properties from the type being destructured.
+        s.is_new_identifier_location = false
+        if can_get_type_of_binding_pattern(mut c, container) {
+            let type_for_object = c.get_type_at_location(container)
+            if type_for_object.nil() { return .Fail }
+            let properties = c.get_properties_of_type(type_for_object)
+            for i in 0..c.len(properties) {
+                let property = c.at(properties, i)
+                if c.is_property_accessible(container, false, false, type_for_object, property) { type_members.push(property) }
+            }
+            existing_members = c.a.elements(container)
+        }
+    }
+    if type_members.is_empty() { return .Success }
+    // Add filtered items to the completion list.
+    let spread_names: Set<ts.Atom> = Set.new()
+    let filtered = if c.a.len(existing_members) == 0 {
+        type_members
+    } else {
+        filter_object_members_list(mut c, f, move type_members, existing_members, s.position, mut spread_names)
+    }
+    s.set_member_sort_texts(c.a, filtered, spread_names)
+    s.add_symbols(filtered)
+    .Success
+}
+
+/// We don't want to complete using the type acquired by the shape
+/// of the binding pattern; we are only interested in types acquired
+/// through type declaration or inference.
+priv fn can_get_type_of_binding_pattern(mut c: ts.Checker, pattern: ts.Node) -> bool {
+    let root = c.a.get_root_declaration(c.a.parent(pattern))
+    assert c.a.is_variable_like(root)
+    let parent = c.a.parent(root)
+    let grandparent = c.a.parent(parent)
+    if c.a.has_initializer(root) || c.a.get_type_annotation_node(root).some() || c.a.kind(grandparent) is .ForOfStatement { return true }
+    if !(c.a.kind(root) is .Parameter) { return false }
+    // Also proceed if rootDeclaration is a parameter and if its containing function expression/arrow function is contextually typed -
+    // type of parameter will flow in from the contextual type of the function.
+    if c.a.is_expression(parent) { return c.get_contextual_type(parent, ts.ContextFlagsNone).some() }
+    c.a.kind(parent) is .MethodDeclaration | .SetAccessor && c.a.is_expression(grandparent)
+        && c.get_contextual_type(grandparent, ts.ContextFlagsNone).some()
+}
+
+priv fn Search.set_member_sort_texts(mut s: Search, a: ts.Ast, members: Vec<ts.Symbol>, spread_names: Set<ts.Atom>) {
+    for member in members {
+        if spread_names.contains(a.sym_name(member)) {
+            s.sort_texts.insert(member, SORT_MEMBER_DECLARED_BY_SPREAD)
+        } else if a.sym_flags(member) & ts.SymbolFlagsOptional != 0 && !s.sort_texts.contains(member) {
+            s.sort_texts.insert(member, SORT_OPTIONAL_MEMBER)
+        }
+    }
+}
+
+/// Aggregates relevant symbols for completion in import clauses and export clauses
+/// whose declarations have a module specifier; for instance, symbols will be aggregated for
+///
+///      import { | } from "moduleName";
+///      export { a as foo, | } from "moduleName";
+///
+/// but not for
+///
+///      export { | };
+priv fn Search.try_get_import_or_export_clause_completion_symbols(mut s: Search, mut c: ts.Checker, f: ts.SourceFile) -> Outcome {
+    let token = s.context_token
+    if token.nil() { return .Continue }
+    // `import { |` or `import { a as 0, | }` or `import { type | }`
+    let is_type_keyword = is_type_keyword_token_or_identifier(c.a, token)
+    let parent = c.a.parent(token)
+    let bindings = if c.a.kind(token) is .OpenBraceToken | .CommaToken { parent } else if is_type_keyword { c.a.parent(parent) } else { ts.NIL }
+    if !(c.a.kind(bindings) is .NamedImports | .NamedExports) { return .Continue }
+    // We can at least offer `type` at `import { |`
+    if !is_type_keyword { s.keyword_filters = .Type }
+    // try to show exported member for imported/re-exported module
+    let is_import = c.a.kind(bindings) is .NamedImports
+    let declaration = if is_import { c.a.parent(c.a.parent(bindings)) } else { c.a.parent(bindings) }
+    let module_specifier = c.a.module_specifier(declaration)
+    if module_specifier.nil() {
+        s.is_new_identifier_location = true
+        return if is_import { .Fail } else { .Continue }
+    }
+    let module_symbol = c.get_symbol_at_location(module_specifier, false)
+    if module_symbol.nil() {
+        s.is_new_identifier_location = true
+        return .Fail
+    }
+    s.kind = .MemberLike
+    s.is_new_identifier_location = false
+    let exports = c.get_exports_and_properties_of_module(module_symbol)
+    let existing: Set<ts.Atom> = Set.new()
+    let elements = c.a.elements(bindings)
+    for i in 0..c.a.len(elements) {
+        let element = c.a.at(elements, i)
+        if is_currently_editing_node(c.a, f, element, s.position) { continue }
+        existing.insert(c.a.text(c.a.property_name_or_name(element)))
+    }
+    let count = s.suggestions.len()
+    for i in 0..c.len(exports) {
+        let symbol = c.at(exports, i)
+        let name = c.a.sym_name(symbol)
+        if name != ts.Atom.KW_DEFAULT && !existing.contains(name) { s.suggestions.push(Suggestion { symbol }) }
+    }
+    // If there's nothing else to import, don't offer `type` either.
+    if s.suggestions.len() == count { s.keyword_filters = .None }
+    .Success
+}
+
+/// import { x } from "foo" with { | }
+priv fn Search.try_get_import_attributes_completion_symbols(mut s: Search, mut c: ts.Checker) -> Outcome {
+    let parent = c.a.parent(s.context_token)
+    let attributes = match c.a.kind(s.context_token) {
+        .OpenBraceToken | .CommaToken => parent,
+        .ColonToken => c.a.parent(parent),
+        _ => ts.NIL,
+    }
+    if !(c.a.kind(attributes) is .ImportAttributes) { return .Continue }
+    let existing: Set<ts.Atom> = Set.new()
+    let elements = c.a.attribute_list(attributes)
+    for i in 0..c.a.len(elements) { existing.insert(c.a.text(c.a.name(c.a.at(elements, i)))) }
+    let t = c.get_type_at_location(attributes)
+    let properties = c.get_augmented_properties_of_type(t)
+    for i in 0..c.len(properties) {
+        let symbol = c.at(properties, i)
+        if !existing.contains(c.a.sym_name(symbol)) { s.suggestions.push(Suggestion { symbol }) }
+    }
+    .Success
+}
+
+/// Adds local declarations for completions in named exports:
+///   export { | };
+/// Does not check for the absence of a module specifier (`export {} from "./other"`)
+/// because `try_get_import_or_export_clause_completion_symbols` runs first and handles that,
+/// preventing this function from running.
+priv fn Search.try_get_local_named_export_completion_symbols(mut s: Search, c: ts.Checker) -> Outcome {
+    let named_exports = c.a.parent(s.context_token)
+    if !(c.a.kind(s.context_token) is .OpenBraceToken | .CommaToken) || !(c.a.kind(named_exports) is .NamedExports) { return .Continue }
+    let container = c.a.find_ancestor(named_exports, { n => c.a.kind(n) is .SourceFile | .ModuleDeclaration })
+    s.kind = .None
+    s.is_new_identifier_location = false
+    let container_symbol = c.a.symbol(container)
+    let exports = if container_symbol.some() { c.a.sym_exports(container_symbol) } else { ts.NIL_TABLE }
+    let locals = c.a.locals(container)
+    for i in 0..c.a.table_len(locals) {
+        let symbol = c.a.table_symbol_at(locals, i)
+        s.suggestions.push(Suggestion { symbol })
+        if c.a.get(exports, c.a.table_name_at(locals, i)).some() { s.sort_texts.insert(symbol, SORT_OPTIONAL_MEMBER) }
+    }
+    .Success
+}
+
+/// Aggregates relevant symbols for completion in class declaration
+priv fn Search.try_get_class_like_completion_symbols(mut s: Search, mut c: ts.Checker, f: ts.SourceFile) -> Outcome {
+    let token = s.context_token
+    let decl = try_get_object_type_declaration_completion_container(mut c.a, f, token, s.location, s.position)
+    if decl.nil() { return .Continue }
+    // We're looking up possible property names from parent type.
+    s.kind = .MemberLike
+    // Declaring new property/method/accessor
+    s.is_new_identifier_location = true
+    let is_class = c.a.is_class_like(decl)
+    s.keyword_filters = if c.a.kind(token) is .AsteriskToken { .None } else if is_class { .ClassElement } else { .InterfaceElement }
+    // If you're in an interface you don't want to repeat things from super-interface. So just stop here.
+    if !is_class { return .Success }
+    let class_element = if c.a.kind(token) is .SemicolonToken { c.a.parent(c.a.parent(token)) } else { c.a.parent(token) }
+    let modifier_flags = if c.a.is_class_element(class_element) { c.a.modifier_flags(class_element) } else { ts.ModifierFlagsNone }
+    // If this is context token is not something we are editing now, consider if this would lead to be modifier.
+    if c.a.kind(token) is .Identifier && !is_currently_editing_node(c.a, f, token, s.position) {
+        match c.a.identifier_to_keyword_kind(token) {
+            .PrivateKeyword => modifier_flags |= ts.ModifierFlagsPrivate,
+            .StaticKeyword => modifier_flags |= ts.ModifierFlagsStatic,
+            .OverrideKeyword => modifier_flags |= ts.ModifierFlagsOverride,
+            _ => {}
+        }
+    }
+    if c.a.kind(class_element) is .ClassStaticBlockDeclaration { modifier_flags |= ts.ModifierFlagsStatic }
+    // No member list for private methods
+    if modifier_flags & ts.ModifierFlagsPrivate != 0 { return .Success }
+    // List of property symbols of base type that are not private and already implemented
+    let base_type_nodes = if modifier_flags & ts.ModifierFlagsOverride != 0 {
+        let extended = c.a.get_class_extends_heritage_element(decl)
+        let nodes: Vec<ts.Node> = []
+        if extended.some() { nodes.push(extended) }
+        nodes
+    } else {
+        get_all_super_type_nodes(c.a, decl)
+    }
+    let base_symbols: Vec<ts.Symbol> = []
+    for base_type_node in base_type_nodes {
+        let t = c.get_type_at_location(base_type_node)
+        if t.nil() { continue }
+        if modifier_flags & ts.ModifierFlagsStatic != 0 {
+            let symbol = c.type_symbol(t)
+            if symbol.nil() { continue }
+            t = c.get_type_of_symbol_at_location(symbol, decl)
+        }
+        let properties = c.get_properties_of_type(t)
+        for i in 0..c.len(properties) { base_symbols.push(c.at(properties, i)) }
+    }
+    for symbol in filter_class_members_list(mut c, f, move base_symbols, c.a.members(decl), modifier_flags, s.position) {
+        let declaration = c.a.sym_value_declaration(symbol)
+        if declaration.some() && c.a.is_class_element(declaration) && c.a.kind(c.a.name(declaration)) is .ComputedPropertyName {
+            let computed_name = c.symbol_to_string(symbol)
+            s.suggestions.push(Suggestion { symbol, origin: ORIGIN_COMPUTED_PROPERTY_NAME, computed_name })
+        } else {
+            s.suggestions.push(Suggestion { symbol })
+        }
+    }
+    .Success
+}
+
+priv fn Search.try_get_jsx_completion_symbols(mut s: Search, mut c: ts.Checker, f: ts.SourceFile) -> Outcome {
+    let container = try_get_containing_jsx_element(mut c.a, f, s.context_token)
+    if container.nil() { return .Continue }
+    // Cursor is inside a JSX self-closing element or opening element.
+    let attributes = c.a.attributes(container)
+    let attrs_type = c.get_contextual_type(attributes, ts.ContextFlagsNone)
+    if attrs_type.nil() { return .Continue }
+    let completions_type = c.get_contextual_type_for_services(attributes, ts.ContextFlagsIgnoreNodeInferences)
+    let properties = get_properties_for_object_expression(mut c, attrs_type, completions_type, attributes)
+    let spread_names: Set<ts.Atom> = Set.new()
+    let filtered = filter_jsx_attributes(mut c, f, move properties, c.a.properties(attributes), s.position, mut spread_names)
+    s.set_member_sort_texts(c.a, filtered, spread_names)
+    s.add_symbols(filtered)
+    s.kind = .MemberLike
+    s.is_new_identifier_location = false
+    .Success
+}
+
+/// Get all entities in the current scope.
+priv fn Search.get_global_completions(mut s: Search, mut c: ts.Checker, f: ts.SourceFile) {
+    let in_function = try_get_function_like_body_completion_container(c.a, s.context_token).some()
+    s.keyword_filters = if in_function { .FunctionLikeBody } else { .All }
+    s.kind = .Global
+    let (is_new_identifier_location, commit_characters) = compute_commit_characters_and_is_new_identifier(c.a, f, s.context_token, s.position)
+    s.is_new_identifier_location = is_new_identifier_location
+    s.commit_characters = .Some(commit_characters)
+    // We need to find the node that will give us an appropriate scope to begin
+    // aggregating completion candidates. This is achieved in 'getScopeNode'
+    // by finding the first node that encompasses a position, accounting for whether a node
+    // is "complete" to decide whether a position belongs to the node.
+    //
+    // However, at the end of an identifier, we are interested in the scope of the identifier
+    // itself, but fall outside of the identifier. For instance:
+    //
+    //      xyz => x$
+    //
+    // the cursor is outside of both the 'x' and the arrow function 'xyz => x',
+    // so 'xyz' is not returned in our results.
+    //
+    // We define 'adjustedPosition' so that we may appropriately account for
+    // being at the end of an identifier. The intention is that if requesting completion
+    // at the end of an identifier, it should be effectively equivalent to requesting completion
+    // anywhere inside/at the beginning of the identifier. So in the previous case, the
+    // 'adjustedPosition' will work as if requesting completion in the following:
+    //
+    //      xyz => $x
+    //
+    // If previousToken !== contextToken, then
+    //   - 'contextToken' was adjusted to the token prior to 'previousToken'
+    //      because we were at the end of an identifier.
+    //   - 'previousToken' is defined.
+    let adjusted_position = if s.previous_token != s.context_token { get_start_of_node(c.a, f, s.previous_token, false) } else { s.position }
+    let scope_node = get_scope_node(mut c.a, f, s.context_token, adjusted_position)
+    if scope_node.nil() { scope_node = f.node }
+    let meanings = ts.SymbolFlagsType | ts.SymbolFlagsNamespace | ts.SymbolFlagsAlias
+    if !s.is_type_only_location { meanings |= ts.SymbolFlagsValue }
+    let promote_type_only = s.previous_token.some() && !c.a.is_valid_type_only_alias_use_site(s.previous_token)
+    let in_scope = c.get_symbols_in_scope(scope_node, meanings)
+    s.add_symbols(c.vec(in_scope))
+    for suggestion in mut s.suggestions {
+        let symbol = suggestion.symbol
+        if symbol != c.arguments_symbol && !is_declared_in_file(c.a, f, symbol) { s.sort_texts.insert(symbol, SORT_GLOBALS_OR_KEYWORDS) }
+        if promote_type_only && c.a.sym_flags(symbol) & ts.SymbolFlagsValue == 0 {
+            let declarations = c.a.sym_declarations(symbol)
+            for i in 0..c.a.len(declarations) {
+                if c.a.is_type_only_import_declaration(c.a.at(declarations, i)) { suggestion.origin = ORIGIN_TYPE_ONLY_ALIAS }
+            }
+        }
+    }
+    // Need to insert 'this.' before properties of `this` type.
+    if !(c.a.kind(scope_node) is .SourceFile) {
+        let container = if c.a.is_class_like(c.a.parent(scope_node)) { scope_node } else { ts.NIL }
+        let this_type = c.try_get_this_type_at_ex(scope_node, false, container)
+        if this_type.some() && !is_probably_global_type(mut c, f, this_type) {
+            let properties = get_properties_for_completion(mut c, this_type)
+            for i in 0..c.len(properties) {
+                let symbol = c.at(properties, i)
+                s.suggestions.push(Suggestion { symbol, origin: ORIGIN_THIS_TYPE })
+                s.sort_texts.insert(symbol, SORT_SUGGESTED_CLASS_MEMBERS)
+            }
+        }
+    }
+    if s.is_type_only_location {
+        let in_assertion = s.context_token.some() && c.a.is_assertion_expression(c.a.parent(s.context_token))
+        s.keyword_filters = if in_assertion { .TypeAssertion } else { .Types }
+    }
+}
+
+fn is_declared_in_file(a: ts.Ast, f: ts.SourceFile, symbol: ts.Symbol) -> bool {
+    let declarations = a.sym_declarations(symbol)
+    for i in 0..a.len(declarations) { if a.get_source_file_of_node(a.at(declarations, i)) == f.node { return true } }
+    false
+}
+
+// ---- Documentation comments
+
+priv fn has_doc_comment(a: ts.Ast, token: ts.Node) -> bool { a.find_ancestor(token, { n => a.is_jsdoc(n) }).some() }
+
+priv fn is_only_comment_syntax(f: ts.SourceFile, position: u32) -> bool {
+    let at = f.line_starts[line_of(f, position).to_u64()].to_u64()
+    while at < position.to_u64() {
+        let r = ts.decode_rune(f.text, at)
+        if !(ts.is_white_space_single_line(r.ch) || r.ch is '*' | '/' | '(' | ')' | '|') { return false }
+        at += r.size.to_u64()
+    }
+    true
+}
+
+/// Get the corresponding JSDocTag node if the position is in a JSDoc comment
+priv fn get_jsdoc_tag_at_position(a: ts.Ast, token: ts.Node, position: u32) -> ts.Node {
+    let n = token
+    while n.some() {
+        if a.is_jsdoc_tag(n) && a.pos(n) <= position && position <= a.end(n) { return n }
+        if a.is_jsdoc(n) { return ts.NIL }
+        n = a.parent(n)
+    }
+    ts.NIL
+}
+
+priv fn try_get_type_expression_from_tag(a: ts.Ast, tag: ts.Node) -> ts.Node {
+    match a.kind(tag) {
+        .JSDocParameterTag | .JSDocPropertyTag | .JSDocReturnTag | .JSDocTypeTag | .JSDocTypedefTag | .JSDocThrowsTag | .JSDocSatisfiesTag
+            | .JSDocTemplateTag => {
+            let expression = if a.kind(tag) is .JSDocTemplateTag { a.constraint(tag) } else { a.type_expression(tag) }
+            if a.kind(expression) is .JSDocTypeExpression { expression } else { ts.NIL }
+        }
+        .JSDocAugmentsTag | .JSDocImplementsTag => a.class_name(tag),
+        _ => ts.NIL,
+    }
+}

@@ -1,0 +1,808 @@
+// Where in the code the cursor is, as completions see it: whether a value, a type, a member name or a new name goes there, what
+// contains it, and which type is expected (internal/ls/completions.go).
+//
+// The context token is the one before the word being typed; the previous token is that word, or the context token when no
+// word was started. `a` is the checker's store, where the token functions add tokens.
+namespace ts.ls
+
+fn line_of(f: ts.SourceFile, position: u32) -> u32 { ts.compute_line_of_position(f.line_starts, position) }
+
+fn line_end_of(f: ts.SourceFile, position: u32) -> u32 {
+    let next = line_of(f, position).to_u64() + 1
+    let last = if next >= f.line_starts.len() { f.text.len() } else { f.line_starts[next].to_u64() - 1 }
+    if last > 0 && last < f.text.len() && f.text.byte(last) == '\n' && f.text.byte(last - 1) == '\r' { last -= 1 }
+    last.to_u32()
+}
+
+/// In `const x = 1 * o|`, the context token is `*` and the previous token is `o`. Both are nil at the start of the file.
+fn get_relevant_tokens(mut a: ts.Ast, f: ts.SourceFile, position: u32) -> (ts.Node, ts.Node) {
+    let previous = find_preceding_token(mut a, f, position)
+    if previous.some() && position <= a.end(previous) && (a.is_member_name(previous) || ts.is_keyword_kind(a.kind(previous))) {
+        return (find_preceding_token(mut a, f, a.pos(previous)), previous)
+    }
+    (previous, previous)
+}
+
+/// Whether typing `trigger` before `position` should bring up completions; `token` is the one before `position`.
+fn is_valid_trigger(a: ts.Ast, f: ts.SourceFile, trigger: u8, token: ts.Node, position: u32) -> bool {
+    if trigger is '.' | '@' { return true }
+    // `*` asks for the template of a documentation comment, a snippet, which isn't ported.
+    if trigger == '*' { return false }
+    if token.nil() { return false }
+    let parent = a.parent(token)
+    match trigger {
+        // Only automatically bring up completions if this is an opening quote.
+        '"' | '\'' | '`' => {
+            a.kind(token) is .StringLiteral | .NoSubstitutionTemplateLiteral | .TemplateExpression | .TaggedTemplateExpression
+                && position == get_start_of_node(a, f, token, false) + 1
+        }
+        '#' => a.kind(token) is .PrivateIdentifier && a.get_containing_class(token).some(),
+        // Opening JSX tag
+        '<' => a.kind(token) is .LessThanToken && (!(a.kind(parent) is .BinaryExpression) || binary_expression_may_be_open_tag(a, parent)),
+        '/' => {
+            if a.is_string_literal_like(token) { return a.try_get_import_from_module_specifier(token).some() }
+            a.kind(token) is .LessThanSlashToken && a.kind(parent) is .JsxClosingElement
+        }
+        ' ' => a.kind(token) is .ImportKeyword && a.kind(parent) is .SourceFile,
+        _ => false,
+    }
+}
+
+fn binary_expression_may_be_open_tag(a: ts.Ast, n: ts.Node) -> bool { a.node_is_missing(a.left(n)) }
+
+/// Whether the file's types are checked: any but a JavaScript file without `checkJs` or `@ts-check`.
+fn is_checked_file(a: ts.Ast, f: ts.SourceFile, options: ts.CompilerOptions) -> bool {
+    !a.is_source_file_js(f.node) || ts.is_check_js_enabled_for_file(f, options)
+}
+
+fn is_currently_editing_node(a: ts.Ast, f: ts.SourceFile, node: ts.Node, position: u32) -> bool {
+    get_start_of_node(a, f, node, false) <= position && position <= a.end(node)
+}
+
+// ---- Types or values
+
+fn is_context_token_value_location(a: ts.Ast, token: ts.Node) -> bool {
+    if token.nil() { return false }
+    let parent = a.kind(a.parent(token))
+    a.kind(token) is .TypeOfKeyword && parent is .TypeQuery | .TypeOfExpression
+        || a.kind(token) is .AssertsKeyword && parent is .TypePredicate
+}
+
+fn is_context_token_type_location(a: ts.Ast, token: ts.Node) -> bool {
+    if token.nil() { return false }
+    let parent = a.kind(a.parent(token))
+    match a.kind(token) {
+        .ColonToken => parent is .PropertyDeclaration | .PropertySignature | .Parameter | .VariableDeclaration || ts.is_function_like_kind(parent),
+        .EqualsToken => parent is .TypeAliasDeclaration | .TypeParameter,
+        .AsKeyword => parent is .AsExpression,
+        .LessThanToken => parent is .TypeReference | .TypeAssertionExpression,
+        .ExtendsKeyword => parent is .TypeParameter,
+        .SatisfiesKeyword => parent is .SatisfiesExpression,
+        .OpenBracketToken | .CommaToken => parent is .TupleType,
+        _ => false,
+    }
+}
+
+fn is_possibly_type_argument_position(mut c: ts.Checker, f: ts.SourceFile, token: ts.Node) -> bool {
+    let token = token
+    while token.some() {
+        let .Some(info) = get_possible_type_arguments_info(mut c.a, f, token) else { return false }
+        if c.a.is_part_of_type_node(info.called) { return true }
+        if !get_possible_generic_signatures(mut c, info.called, info.n_type_arguments).is_empty() { return true }
+        token = info.called
+    }
+    false
+}
+
+/// True if symbol is a type or a module containing at least one type.
+fn symbol_can_be_referenced_at_type_location(mut c: ts.Checker, symbol: ts.Symbol) -> bool {
+    let seen_modules: Set<ts.Symbol> = Set.new()
+    can_be_referenced_at_type_location(mut c, symbol, mut seen_modules)
+}
+
+priv fn can_be_referenced_at_type_location(mut c: ts.Checker, symbol: ts.Symbol, mut seen_modules: Set<ts.Symbol>) -> bool {
+    // Since an alias can be merged with a local declaration, we need to test both the alias and its target.
+    // This code used to just test the result of `skipAlias`, but that would ignore any locally introduced meanings.
+    if non_alias_can_be_referenced_at_type_location(mut c, symbol, mut seen_modules) { return true }
+    let export_symbol = c.a.sym_export_symbol(symbol)
+    let target = c.skip_alias(if export_symbol.some() { export_symbol } else { symbol })
+    non_alias_can_be_referenced_at_type_location(mut c, target, mut seen_modules)
+}
+
+priv fn non_alias_can_be_referenced_at_type_location(mut c: ts.Checker, symbol: ts.Symbol, mut seen_modules: Set<ts.Symbol>) -> bool {
+    if c.a.sym_flags(symbol) & ts.SymbolFlagsType != 0 || symbol == c.unknown_symbol { return true }
+    if c.a.sym_flags(symbol) & ts.SymbolFlagsModule == 0 || !seen_modules.insert(symbol) { return false }
+    let table = c.get_exports_of_module(symbol)
+    let exports = c.symbols_to_array(table)
+    for i in 0..c.len(exports) { if can_be_referenced_at_type_location(mut c, c.at(exports, i), mut seen_modules) { return true } }
+    false
+}
+
+// ---- New names, where completions would be in the way
+
+/// Bail out if this is a known invalid completion location.
+fn is_completion_list_blocker(
+    mut c: ts.Checker, f: ts.SourceFile, context_token: ts.Node, previous_token: ts.Node, location: ts.Node, position: u32,
+) -> bool {
+    is_in_string_or_regular_expression_or_template_literal(c.a, context_token, position)
+        || is_solely_identifier_definition_location(mut c, f, context_token, previous_token, position)
+        || is_dot_of_numeric_literal(c.a, f, context_token)
+        || is_in_jsx_text(c.a, context_token, location)
+        || c.a.kind(context_token) is .BigIntLiteral
+}
+
+priv fn is_in_string_or_regular_expression_or_template_literal(a: ts.Ast, token: ts.Node, position: u32) -> bool {
+    // To be "in" one of these literals, the position has to be:
+    //   1. entirely within the token text.
+    //   2. at the end position of an unterminated token.
+    //   3. at the end of a regular expression (due to trailing flags like '/foo/g').
+    let is_regular_expression = a.kind(token) is .RegularExpressionLiteral
+    (is_regular_expression || a.is_string_text_containing_node(token)) && a.pos(token) < position && position < a.end(token)
+        || position == a.end(token) && (a.is_unterminated_literal(token) || is_regular_expression)
+}
+
+/// true if we are certain that the currently edited location must define a new location; false otherwise.
+priv fn is_solely_identifier_definition_location(
+    mut c: ts.Checker, f: ts.SourceFile, context_token: ts.Node, previous_token: ts.Node, position: u32,
+) -> bool {
+    let parent = c.a.parent(context_token)
+    let containing = c.a.kind(parent)
+    match c.a.kind(context_token) {
+        .CommaToken => {
+            if containing is .VariableDeclaration | .VariableStatement
+                | .EnumDeclaration // enum a { foo, |
+                | .InterfaceDeclaration // interface A<T, |
+                | .ArrayBindingPattern // var [x, y|
+                | .TypeAliasDeclaration // type Map, K, |
+            { return true }
+            if containing is .VariableDeclarationList { return !is_possibly_type_argument_position(mut c, f, context_token) }
+            if is_function_like_but_not_constructor(containing) { return true }
+            // class A<T, |
+            // var C = class D<T, |
+            let type_parameters = c.a.type_parameters(parent)
+            return c.a.is_class_like(parent) && type_parameters.some() && c.a.list_end(type_parameters) >= c.a.pos(context_token)
+        }
+        .DotToken => return containing is .ArrayBindingPattern, // var [.|
+        .ColonToken => return containing is .BindingElement, // var {x :html|
+        .OpenBracketToken => return containing is .ArrayBindingPattern, // var [x|
+        .OpenParenToken => return containing is .CatchClause || is_function_like_but_not_constructor(containing),
+        .OpenBraceToken => return containing is .EnumDeclaration, // enum a { |
+        .LessThanToken => {
+            // class A< |, var C = class D< |, interface A< |, type List< |
+            return containing is .ClassDeclaration | .ClassExpression | .InterfaceDeclaration | .TypeAliasDeclaration
+                || ts.is_function_like_kind(containing)
+        }
+        .StaticKeyword => return containing is .PropertyDeclaration && !c.a.is_class_like(c.a.parent(parent)),
+        .DotDotDotToken => return containing is .Parameter || c.a.kind(c.a.parent(parent)) is .ArrayBindingPattern, // var [...z|
+        .PublicKeyword | .PrivateKeyword | .ProtectedKeyword => {
+            return containing is .Parameter && !(c.a.kind(c.a.parent(parent)) is .Constructor)
+        }
+        .AsKeyword => return containing is .ImportSpecifier | .ExportSpecifier | .NamespaceImport,
+        .GetKeyword | .SetKeyword => return !is_from_object_type_declaration(c.a, context_token),
+        .Identifier => {
+            if containing is .ImportSpecifier | .ExportSpecifier && context_token == c.a.name(parent) && c.a.text(context_token) == ts.Atom.KW_TYPE {
+                // import { type | }
+                return false
+            }
+            if c.a.find_ancestor_kind(parent, .VariableDeclaration).some() && line_end_of(f, c.a.end(context_token)) < position {
+                // let a
+                // |
+                return false
+            }
+        }
+        .ClassKeyword | .EnumKeyword | .InterfaceKeyword | .FunctionKeyword | .VarKeyword | .ImportKeyword | .LetKeyword
+            | .ConstKeyword | .InferKeyword => return true,
+        // import { type foo| }
+        .TypeKeyword => return !(containing is .ImportSpecifier),
+        .AsteriskToken => return c.a.is_function_like(parent) && !(containing is .MethodDeclaration),
+        _ => {}
+    }
+    let keyword = keyword_for_node(c.a, context_token)
+    // If the previous token is keyword corresponding to class member completion keyword
+    // there will be completion available here
+    if is_class_member_completion_keyword(keyword) && is_from_object_type_declaration(c.a, context_token) { return false }
+    if is_constructor_parameter_completion(c.a, context_token) {
+        // constructor parameter completion is available only if
+        // - its modifier of the constructor parameter or
+        // - its name of the parameter and not being edited
+        // eg. constructor(a |<- this shouldnt show completion
+        if !(c.a.kind(context_token) is .Identifier) || ts.is_parameter_property_modifier(keyword)
+            || is_currently_editing_node(c.a, f, context_token, position) {
+            return false
+        }
+    }
+    // Previous token may have been a keyword that was converted to an identifier.
+    match keyword {
+        .AbstractKeyword | .ClassKeyword | .DeclareKeyword | .EnumKeyword | .FunctionKeyword | .InterfaceKeyword | .LetKeyword
+            | .PrivateKeyword | .ProtectedKeyword | .PublicKeyword | .StaticKeyword | .VarKeyword => return true,
+        .AsyncKeyword => return containing is .PropertyDeclaration,
+        _ => {}
+    }
+    // If we are inside a class declaration, and `constructor` is totally not present,
+    // but we request a completion manually at a whitespace...
+    if context_token == previous_token && c.a.find_ancestor(parent, { n => c.a.is_class_like(n) }).some()
+        && is_previous_property_declaration_terminated(c.a, f, context_token, position) {
+        // Don't block completions.
+        return false
+    }
+    let property = c.a.find_ancestor_kind(parent, .PropertyDeclaration)
+    // If we are inside a class declaration and typing `constructor` after property declaration...
+    if property.some() && context_token != previous_token && c.a.is_class_like(c.a.parent(c.a.parent(previous_token)))
+        // And the cursor is at the token...
+        && position <= c.a.end(previous_token) {
+        // If we are sure that the previous property declaration is terminated according to newline or semicolon...
+        if is_previous_property_declaration_terminated(c.a, f, context_token, c.a.end(previous_token)) {
+            // Don't block completions.
+            return false
+        }
+        // Should not block: `class C { blah = c/**/ }`
+        // But should block: `class C { blah = somewhat c/**/ }` and `class C { blah: SomeType c/**/ }`
+        if !(c.a.kind(context_token) is .EqualsToken)
+            && (c.a.is_initialized_property(property) || c.a.get_type_annotation_node(property).some()) {
+            return true
+        }
+    }
+    if keyword is .ConstKeyword { return true }
+    c.a.is_declaration_name(context_token) && !(containing is .ShorthandPropertyAssignment | .JsxAttribute)
+        // Don't block completions if we're in `class C /**/`, `interface I /**/` or `<T /**/>` ,
+        // because we're *past* the end of the identifier and might want to complete `extends`.
+        // If `contextToken !== previousToken`, this is `class C ex/**/`, `interface I ex/**/` or `<T ex/**/>`.
+        && !((c.a.is_class_like(parent) || containing is .InterfaceDeclaration | .TypeParameter)
+            && (context_token != previous_token || position > c.a.end(previous_token)))
+}
+
+priv fn is_function_like_but_not_constructor(kind: ts.Kind) -> bool { ts.is_function_like_kind(kind) && !(kind is .Constructor) }
+
+priv fn is_previous_property_declaration_terminated(a: ts.Ast, f: ts.SourceFile, token: ts.Node, position: u32) -> bool {
+    !(a.kind(token) is .EqualsToken) && (a.kind(token) is .SemicolonToken || line_of(f, a.end(token)) != line_of(f, position))
+}
+
+priv fn is_dot_of_numeric_literal(a: ts.Ast, f: ts.SourceFile, token: ts.Node) -> bool {
+    a.kind(token) is .NumericLiteral && a.end(token) > a.pos(token) && f.text.byte(a.end(token).to_u64() - 1) == '.'
+}
+
+priv fn is_in_jsx_text(a: ts.Ast, token: ts.Node, location: ts.Node) -> bool {
+    if a.kind(token) is .JsxText { return true }
+    if !(a.kind(token) is .GreaterThanToken) { return false }
+    let parent = a.parent(token)
+    // <Component<string> /**/ />
+    // <Component<string> /**/ ><Component>
+    // - contextToken: GreaterThanToken (before cursor)
+    // - location: JsxSelfClosingElement or JsxOpeningElement
+    // - contextToken.parent === location
+    if location == parent && a.is_jsx_opening_like_element(location) { return false }
+    // <div>/**/
+    // - contextToken: GreaterThanToken (before cursor)
+    // - location: JSXElement
+    // - different parents (JSXOpeningElement, JSXElement)
+    if a.kind(parent) is .JsxOpeningElement { return !(a.kind(a.parent(location)) is .JsxOpeningElement) }
+    a.kind(parent) is .JsxClosingElement | .JsxSelfClosingElement && a.kind(a.parent(parent)) is .JsxElement
+}
+
+// ---- Containers
+
+fn try_get_type_literal_node(a: ts.Ast, token: ts.Node) -> ts.Node {
+    let parent = a.parent(token)
+    match a.kind(token) {
+        .OpenBraceToken => if a.kind(parent) is .TypeLiteral { return parent },
+        .SemicolonToken | .CommaToken | .Identifier => {
+            if a.kind(parent) is .PropertySignature && a.kind(a.parent(parent)) is .TypeLiteral { return a.parent(parent) }
+        }
+        _ => {}
+    }
+    ts.NIL
+}
+
+/// The object literal or pattern where the name of a property goes at `position`.
+fn try_get_object_like_completion_container(mut a: ts.Ast, f: ts.SourceFile, token: ts.Node, position: u32) -> ts.Node {
+    if token.nil() { return ts.NIL }
+    let parent = a.parent(token)
+    let grandparent = a.parent(parent)
+    match a.kind(token) {
+        // const x = { |
+        // const x = { a: 0, |
+        .OpenBraceToken | .CommaToken => return if a.kind(parent) is .ObjectLiteralExpression | .ObjectBindingPattern { parent } else { ts.NIL },
+        .AsteriskToken => {
+            return if a.kind(parent) is .MethodDeclaration && a.kind(grandparent) is .ObjectLiteralExpression { grandparent } else { ts.NIL }
+        }
+        .AsyncKeyword => return if a.kind(grandparent) is .ObjectLiteralExpression { grandparent } else { ts.NIL },
+        .Identifier => {
+            let is_shorthand = a.kind(parent) is .ShorthandPropertyAssignment
+            if is_shorthand && a.text(token) == ts.Atom.KW_ASYNC { return grandparent }
+            if a.kind(grandparent) is .ObjectLiteralExpression
+                && (a.kind(parent) is .SpreadAssignment || is_shorthand && line_of(f, a.end(token)) != line_of(f, position)) {
+                return grandparent
+            }
+        }
+        _ => {
+            let above = a.parent(grandparent)
+            if a.kind(grandparent) is .MethodDeclaration | .GetAccessor | .SetAccessor && a.kind(above) is .ObjectLiteralExpression { return above }
+            if a.kind(parent) is .SpreadAssignment && a.kind(grandparent) is .ObjectLiteralExpression { return grandparent }
+            if a.kind(token) is .ColonToken { return ts.NIL }
+        }
+    }
+    let property = a.find_ancestor_kind(parent, .PropertyAssignment)
+    if property.some() && get_last_token(mut a, f, property) == token && a.kind(a.parent(property)) is .ObjectLiteralExpression {
+        return a.parent(property)
+    }
+    ts.NIL
+}
+
+fn try_get_constructor_like_completion_container(a: ts.Ast, token: ts.Node) -> ts.Node {
+    if token.nil() { return ts.NIL }
+    let parent = a.parent(token)
+    if a.kind(token) is .OpenParenToken | .CommaToken { return if a.kind(parent) is .Constructor { parent } else { ts.NIL } }
+    if is_constructor_parameter_completion(a, token) { a.parent(parent) } else { ts.NIL }
+}
+
+fn is_constructor_parameter_completion(a: ts.Ast, node: ts.Node) -> bool {
+    let parent = a.parent(node)
+    a.kind(parent) is .Parameter && a.kind(a.parent(parent)) is .Constructor
+        && (ts.is_parameter_property_modifier(a.kind(node)) || a.is_declaration_name(node))
+}
+
+/// Returns the immediate owning class declaration of a context token,
+/// on the condition that one exists and that the context implies completion should be given.
+fn try_get_object_type_declaration_completion_container(
+    mut a: ts.Ast, f: ts.SourceFile, token: ts.Node, location: ts.Node, position: u32,
+) -> ts.Node {
+    // class c { method() { } | method2() { } }
+    match a.kind(location) {
+        .EndOfFile => {
+            let statements = a.statements(a.parent(location))
+            if a.len(statements) > 0 {
+                let cls = a.at(statements, a.len(statements) - 1)
+                if a.is_object_type_declaration(cls) && find_child_of_kind(mut a, f, cls, .CloseBraceToken).nil() { return cls }
+            }
+        }
+        .PrivateIdentifier => {
+            if a.kind(a.parent(location)) is .PropertyDeclaration { return a.find_ancestor(location, { n => a.is_class_like(n) }) }
+        }
+        .Identifier => {
+            if a.identifier_to_keyword_kind(location) != ts.Kind.Unknown { return ts.NIL }
+            // class c { public prop = c| }
+            if a.kind(a.parent(location)) is .PropertyDeclaration && a.initializer(a.parent(location)) == location { return ts.NIL }
+            // class c extends React.Component { a: () => 1\n compon| }
+            if is_from_object_type_declaration(a, location) { return a.find_ancestor(location, { n => a.is_object_type_declaration(n) }) }
+        }
+        _ => {}
+    }
+    if token.nil() { return ts.NIL }
+    let parent = a.parent(token)
+    // class C { blah; constructor/**/ }
+    // or
+    // class C { blah \n constructor/**/ }
+    if a.kind(location) is .ConstructorKeyword
+        || a.kind(token) is .Identifier && a.kind(parent) is .PropertyDeclaration && a.is_class_like(location) {
+        return a.find_ancestor(token, { n => a.is_class_like(n) })
+    }
+    match a.kind(token) {
+        // class c { public prop = | /* global completions */ }
+        .EqualsToken => ts.NIL,
+        // class c {getValue(): number; | }
+        // class c { method() { } | }
+        .SemicolonToken | .CloseBraceToken => {
+            // class c { method() { } b| }
+            if is_from_object_type_declaration(a, location) && a.name(a.parent(location)) == location { return a.parent(a.parent(location)) }
+            if a.is_object_type_declaration(location) { location } else { ts.NIL }
+        }
+        // class c { |
+        // class c {getValue(): number, | }
+        .OpenBraceToken | .CommaToken => if a.is_object_type_declaration(parent) { parent } else { ts.NIL },
+        _ => {
+            if !a.is_object_type_declaration(location) { return ts.NIL }
+            // class C extends React.Component { a: () => 1\n| }
+            // class C { prop = ""\n | }
+            if line_of(f, a.end(token)) != line_of(f, position) { return location }
+            let container = a.parent(parent)
+            let keyword = keyword_for_node(a, token)
+            let is_valid_keyword = if a.is_class_like(container) {
+                is_class_member_completion_keyword(keyword)
+            } else {
+                is_interface_or_type_literal_completion_keyword(keyword)
+            }
+            if is_valid_keyword || keyword is .AsteriskToken { container } else { ts.NIL }
+        }
+    }
+}
+
+fn is_from_object_type_declaration(a: ts.Ast, node: ts.Node) -> bool {
+    let parent = a.parent(node)
+    parent.some() && a.is_class_or_type_element(parent) && a.is_object_type_declaration(a.parent(parent))
+}
+
+/// The JSX tag where the name of an attribute goes.
+fn try_get_containing_jsx_element(mut a: ts.Ast, f: ts.SourceFile, token: ts.Node) -> ts.Node {
+    if token.nil() { return ts.NIL }
+    let parent = a.parent(token)
+    let above = a.parent(parent)
+    match a.kind(token) {
+        .GreaterThanToken | .LessThanSlashToken | .SlashToken | .Identifier | .PropertyAccessExpression | .JsxNamespacedName
+            | .JsxAttributes | .JsxAttribute | .JsxSpreadAttribute => {
+            if a.kind(parent) is .JsxSelfClosingElement | .JsxOpeningElement {
+                if a.kind(token) is .GreaterThanToken {
+                    let preceding = find_preceding_token(mut a, f, a.pos(token))
+                    if a.len(a.type_arguments(parent)) == 0 || a.kind(preceding) is .SlashToken { return ts.NIL }
+                }
+                return parent
+            }
+            if a.kind(parent) is .JsxNamespacedName && a.kind(above) is .JsxSelfClosingElement | .JsxOpeningElement { return above }
+            if a.kind(parent) is .JsxAttribute { return a.parent(above) }
+        }
+        // The context token is the closing } or " of an attribute, which means
+        // its parent is a JsxExpression, whose parent is a JsxAttribute,
+        // whose parent is a JsxOpeningLikeElement
+        .StringLiteral => if a.kind(parent) is .JsxAttribute | .JsxSpreadAttribute { return a.parent(above) },
+        .CloseBraceToken => {
+            if a.kind(parent) is .JsxExpression && a.kind(above) is .JsxAttribute { return a.parent(a.parent(above)) }
+            if a.kind(parent) is .JsxSpreadAttribute { return a.parent(above) }
+        }
+        _ => {}
+    }
+    ts.NIL
+}
+
+fn try_get_function_like_body_completion_container(a: ts.Ast, token: ts.Node) -> ts.Node {
+    let prev = ts.NIL
+    let node = token
+    while node.some() && !a.is_class_like(node) {
+        if a.is_function_like_declaration(node) && prev == a.body(node) { return node }
+        prev = node
+        node = a.parent(node)
+    }
+    ts.NIL
+}
+
+/// Finds the first node that "embraces" the position, so that one may
+/// accurately aggregate locals from the closest containing scope.
+fn get_scope_node(mut a: ts.Ast, f: ts.SourceFile, initial_token: ts.Node, position: u32) -> ts.Node {
+    let scope = initial_token
+    while scope.some() && !position_belongs_to_node(mut a, f, scope, position) { scope = a.parent(scope) }
+    scope
+}
+
+/// The parameter, type parameter or variable whose declaration the cursor is in, outside of functions in it.
+fn get_closest_symbol_declaration(a: ts.Ast, context_token: ts.Node, location: ts.Node) -> ts.Node {
+    if context_token.nil() { return ts.NIL }
+    let node = context_token
+    while node.some() && !ends_declaration(a, node) {
+        if a.kind(node) is .Parameter | .TypeParameter && !(a.kind(a.parent(node)) is .IndexSignature) { return node }
+        node = a.parent(node)
+    }
+    node = location
+    while node.some() && !ends_declaration(a, node) {
+        if a.kind(node) is .VariableDeclaration { return node }
+        node = a.parent(node)
+    }
+    ts.NIL
+}
+
+priv fn ends_declaration(a: ts.Ast, node: ts.Node) -> bool {
+    if a.is_function_block(node) || a.is_binding_pattern(node) { return true }
+    // const a = () => /**/;
+    let parent = a.parent(node)
+    a.kind(parent) is .ArrowFunction && (a.body(parent) == node || a.kind(node) is .EqualsGreaterThanToken)
+}
+
+fn is_in_type_parameter_default(a: ts.Ast, token: ts.Node) -> bool {
+    if token.nil() { return false }
+    let node = token
+    let parent = a.parent(token)
+    while parent.some() {
+        if a.kind(parent) is .TypeParameter { return a.default_type(parent) == node || a.kind(node) is .EqualsToken }
+        node = parent
+        parent = a.parent(parent)
+    }
+    false
+}
+
+// ---- Expected types
+
+/// The type expected of what is typed after `previous_token`, or of that token.
+fn get_contextual_type(mut c: ts.Checker, f: ts.SourceFile, previous_token: ts.Node, position: u32) -> ts.Type {
+    let parent = c.a.parent(previous_token)
+    let containing = c.a.kind(parent)
+    match c.a.kind(previous_token) {
+        .Identifier => return get_contextual_type_from_parent(mut c, previous_token, ts.ContextFlagsNone),
+        .EqualsToken => {
+            return match containing {
+                .VariableDeclaration => c.get_contextual_type(c.a.initializer(parent), ts.ContextFlagsNone),
+                .BinaryExpression => c.get_type_at_location(c.a.left(parent)),
+                .JsxAttribute => c.get_contextual_type_for_jsx_attribute(parent, ts.ContextFlagsNone),
+                _ => ts.NIL_TYPE,
+            }
+        }
+        .NewKeyword => return c.get_contextual_type(parent, ts.ContextFlagsNone),
+        .CaseKeyword => {
+            return if containing is .CaseClause { c.get_type_at_location(c.a.expression(c.a.parent(c.a.parent(parent)))) } else { ts.NIL_TYPE }
+        }
+        .OpenBraceToken => {
+            let above = c.a.parent(parent)
+            return if containing is .JsxExpression && !(c.a.kind(above) is .JsxElement | .JsxFragment) {
+                c.get_contextual_type_for_jsx_attribute(above, ts.ContextFlagsNone)
+            } else {
+                ts.NIL_TYPE
+            }
+        }
+        // When completing after `[` in an array literal (e.g., `[/*here*/]`),
+        // we should provide contextual type for the first element
+        .OpenBracketToken => {
+            return if containing is .ArrayLiteralExpression { get_contextual_type_of_element(mut c, parent, position) } else { ts.NIL_TYPE }
+        }
+        // When completing after `]` (e.g., `[x]/*here*/`), we should not provide a contextual type
+        // for the closing bracket token itself.
+        .CloseBracketToken => return ts.NIL_TYPE,
+        // When completing after `?` in a ternary conditional (e.g., `foo(a ? /*here*/)`),
+        // we need to look at the parent conditional expression to find the contextual type.
+        .QuestionToken => {
+            return if containing is .ConditionalExpression {
+                get_contextual_type_for_conditional_expression(mut c, f, parent, position)
+            } else {
+                ts.NIL_TYPE
+            }
+        }
+        // When completing after `:` in a ternary conditional (e.g., `foo(a ? b : /*here*/)`),
+        // we need to look at the parent conditional expression to find the contextual type.
+        // Only handle this if parent is ConditionalExpression, otherwise fall through to default
+        // (colons are used in other contexts like object literals, type annotations, etc.)
+        .ColonToken => {
+            if containing is .ConditionalExpression { return get_contextual_type_for_conditional_expression(mut c, f, parent, position) }
+        }
+        // When completing after `,` in an array literal (e.g., `[x, /*here*/]`),
+        // we should provide contextual type for the element after the comma.
+        .CommaToken => if containing is .ArrayLiteralExpression { return get_contextual_type_of_element(mut c, parent, position) },
+        _ => {}
+    }
+    // Default case: see if we're in an argument position.
+    if get_argument_for_completions(mut c, f, previous_token, position) is .Some(argument) {
+        return c.get_contextual_type_for_argument_at_index(argument.0, argument.1)
+    }
+    if is_equality_operator_kind(c.a.kind(previous_token)) && containing is .BinaryExpression
+        && is_equality_operator_kind(c.a.kind(c.a.operator_token(parent))) {
+        // completion at `x ===/**/`
+        return c.get_type_at_location(c.a.left(parent))
+    }
+    get_contextual_type_with_or_without_inference(mut c, previous_token)
+}
+
+priv fn get_contextual_type_with_or_without_inference(mut c: ts.Checker, node: ts.Node) -> ts.Type {
+    let contextual_type = c.get_contextual_type_for_services(node, ts.ContextFlagsIgnoreNodeInferences)
+    if contextual_type.some() { contextual_type } else { c.get_contextual_type(node, ts.ContextFlagsNone) }
+}
+
+priv fn get_contextual_type_of_element(mut c: ts.Checker, array: ts.Node, position: u32) -> ts.Type {
+    let contextual_array_type = c.get_contextual_type(array, ts.ContextFlagsNone)
+    c.get_contextual_type_for_array_literal_at_position(contextual_array_type, array, position)
+}
+
+/// Handles completion within a conditional expression (ternary operator) by using the parent expression to find the contextual type.
+priv fn get_contextual_type_for_conditional_expression(mut c: ts.Checker, f: ts.SourceFile, conditional: ts.Node, position: u32) -> ts.Type {
+    if get_argument_for_completions(mut c, f, conditional, position) is .Some(argument) {
+        return c.get_contextual_type_for_argument_at_index(argument.0, argument.1)
+    }
+    get_contextual_type_with_or_without_inference(mut c, conditional)
+}
+
+fn is_equality_operator_kind(kind: ts.Kind) -> bool {
+    kind is .EqualsEqualsEqualsToken | .EqualsEqualsToken | .ExclamationEqualsEqualsToken | .ExclamationEqualsToken
+}
+
+/// `getArgumentInfoForCompletions`: the call that `node` is an argument of, and which one.
+fn get_argument_for_completions(mut c: ts.Checker, f: ts.SourceFile, node: ts.Node, position: u32) -> Option<(ts.Node, i32)> {
+    let info = get_immediately_containing_argument_info(mut c, f, node, position)?
+    let call = info.call_node()
+    if info.is_type_parameter_list || call.nil() { return .None }
+    .Some((call, info.argument_index.to_i32()))
+}
+
+/// What the type argument that `node` is in must be assignable to, at the place of `node` in it.
+fn get_constraint_of_type_argument_property(mut c: ts.Checker, node: ts.Node) -> ts.Type {
+    if node.nil() { return ts.NIL_TYPE }
+    if c.a.is_type_node(node) {
+        let constraint = c.get_type_argument_constraint(node)
+        if constraint.some() { return constraint }
+    }
+    let t = get_constraint_of_type_argument_property(mut c, c.a.parent(node))
+    if t.nil() { return ts.NIL_TYPE }
+    match c.a.kind(node) {
+        .PropertySignature => {
+            // Try to get the reparsed node first - we may be in JSDoc.
+            let reparsed = c.get_reparsed_node_for_node(node)
+            let symbol = c.a.symbol(reparsed)
+            if symbol.some() { return c.get_type_of_property_of_contextual_type(t, c.a.sym_name(symbol)) }
+            // In some cases, we won't have a corresponding symbol
+            // (e.g. JSDoc types that never get re-attached) so we'll use
+            // the name as declared by the property as a best-effort.
+            let name = c.a.name(reparsed)
+            let .Some(text) = c.a.try_get_text_of_property_name(name) else { return ts.NIL_TYPE }
+            c.get_type_of_property_of_contextual_type(t, text)
+        }
+        // The cursor is at a property value location like `Foo<{ x: | }`.
+        // `t` already refers to the appropriate property type.
+        .ColonToken => if c.a.kind(c.a.parent(node)) is .PropertySignature { t } else { ts.NIL_TYPE },
+        .IntersectionType | .TypeLiteral | .UnionType => t,
+        .OpenBracketToken => c.get_element_type_of_array_type(t),
+        _ => ts.NIL_TYPE,
+    }
+}
+
+fn try_get_object_literal_contextual_type(mut c: ts.Checker, node: ts.Node) -> ts.Type {
+    let t = c.get_contextual_type(node, ts.ContextFlagsNone)
+    if t.some() { return t }
+    let parent = c.a.walk_up_parenthesized_expressions(c.a.parent(node))
+    if c.a.kind(parent) is .BinaryExpression && c.a.kind(c.a.operator_token(parent)) is .EqualsToken && node == c.a.left(parent) {
+        // Object literal is assignment pattern: ({ | } = x)
+        return c.get_type_at_location(parent)
+    }
+    // f(() => (({ | })));
+    if c.a.is_expression(parent) { c.get_contextual_type(parent, ts.ContextFlagsNone) } else { ts.NIL_TYPE }
+}
+
+/// Determines if a type is exactly the same type resolved by the global 'self', 'global', or 'globalThis'.
+fn is_probably_global_type(mut c: ts.Checker, f: ts.SourceFile, t: ts.Type) -> bool {
+    // The type of `self` and `window` is the same in lib.dom.d.ts, but `window` does not exist in
+    // lib.webworker.d.ts, so checking against `self` is also a check against `window` when it exists.
+    for name in ["self", "global", "globalThis"] {
+        let atom = c.a.intern(name)
+        let symbol = c.get_global_symbol(atom, ts.SymbolFlagsValue, .None)
+        if symbol.some() && c.get_type_of_symbol_at_location(symbol, f.node) == t { return true }
+    }
+    false
+}
+
+// ---- Members
+
+/// Gets all properties on a type, but if that type is a union of several types,
+/// excludes array-like types or callable/constructable types.
+fn get_properties_for_completion(mut c: ts.Checker, t: ts.Type) -> ts.List<ts.Symbol> {
+    if c.type_flags(t) & ts.TypeFlagsUnion != 0 { c.get_all_possible_properties_of_types(c.type_types(t)) } else { c.get_augmented_properties_of_type(t) }
+}
+
+/// The properties that `obj`, an object literal or JSX attributes, may have.
+fn get_properties_for_object_expression(
+    mut c: ts.Checker, contextual_type: ts.Type, completions_type: ts.Type, obj: ts.Node,
+) -> Vec<ts.Symbol> {
+    let has_completions_type = completions_type.some() && completions_type != contextual_type
+    let types: Vec<ts.Type> = if c.type_flags(contextual_type) & ts.TypeFlagsUnion != 0 { c.vec(c.type_types(contextual_type)) } else { [contextual_type] }
+    let not_promises: Vec<ts.Type> = []
+    for t in types { if c.get_promised_type_of_promise(t).nil() { not_promises.push(t) } }
+    let promise_filtered = c.list(not_promises)
+    let t = c.get_union_type(promise_filtered)
+    if has_completions_type && c.type_flags(completions_type) & ts.TypeFlagsAnyOrUnknown == 0 {
+        let both = c.list([t, completions_type])
+        t = c.get_union_type(both)
+    }
+    let properties = get_apparent_properties(mut c, t, obj)
+    if c.type_object_flags(t) & ts.ObjectFlagsClass != 0 && contains_non_public_properties(c, properties) { return [] }
+    let result = c.vec(properties)
+    // Filter out members whose only declaration is the object literal itself to avoid
+    // self-fulfilling completions like:
+    //
+    // function f<T>(x: T) {}
+    // f({ abc/**/: "" }) // `abc` is a member of `T` but only because it declares itself
+    if has_completions_type { result.retain({ member => has_declaration_other_than_in(c.a, member, obj) }) }
+    result
+}
+
+priv fn has_declaration_other_than_in(a: ts.Ast, member: ts.Symbol, obj: ts.Node) -> bool {
+    let declarations = a.sym_declarations(member)
+    for i in 0..a.len(declarations) { if a.parent(a.at(declarations, i)) != obj { return true } }
+    a.len(declarations) == 0
+}
+
+priv fn get_apparent_properties(mut c: ts.Checker, t: ts.Type, node: ts.Node) -> ts.List<ts.Symbol> {
+    if c.type_flags(t) & ts.TypeFlagsUnion == 0 { return c.get_augmented_properties_of_type(t) }
+    let kept: Vec<ts.Type> = []
+    for member_type in c.vec(c.type_types(t)) {
+        if c.type_flags(member_type) & ts.TypeFlagsPrimitive != 0 || c.is_array_like_type(member_type)
+            || c.is_type_invalid_due_to_union_discriminant(member_type, node) || c.type_has_call_or_construct_signatures(member_type) {
+            continue
+        }
+        if c.type_object_flags(member_type) & ts.ObjectFlagsClass != 0 {
+            let properties = c.get_augmented_properties_of_type(member_type)
+            if contains_non_public_properties(c, properties) { continue }
+        }
+        kept.push(member_type)
+    }
+    let types = c.list(kept)
+    c.get_all_possible_properties_of_types(types)
+}
+
+priv fn contains_non_public_properties(c: ts.Checker, props: ts.List<ts.Symbol>) -> bool {
+    for i in 0..c.len(props) {
+        if c.get_declaration_modifier_flags_from_symbol(c.at(props, i)) & ts.ModifierFlagsNonPublicAccessibilityModifier != 0 { return true }
+    }
+    false
+}
+
+/// Filters out members that are already declared in the object literal or binding pattern.
+/// Also adds the names of existing members declared by spread assignment to `spread_names`.
+fn filter_object_members_list(
+    mut c: ts.Checker, f: ts.SourceFile, move members: Vec<ts.Symbol>, existing: ts.NodeList, position: u32,
+    mut spread_names: Set<ts.Atom>,
+) -> Vec<ts.Symbol> {
+    let existing_names: Set<ts.Atom> = Set.new()
+    for i in 0..c.a.len(existing) {
+        let member = c.a.at(existing, i)
+        let kind = c.a.kind(member)
+        // Ignore omitted expressions for missing members.
+        if !(kind is .PropertyAssignment | .ShorthandPropertyAssignment | .BindingElement | .MethodDeclaration | .GetAccessor
+            | .SetAccessor | .SpreadAssignment) { continue }
+        // If this is the current item we are editing right now, do not filter it out.
+        if is_currently_editing_node(c.a, f, member, position) { continue }
+        if kind is .SpreadAssignment {
+            add_members_declared_by_spread(mut c, member, mut spread_names)
+        } else if kind is .BindingElement && c.a.property_name(member).some() {
+            // include only identifiers in completion list
+            let name = c.a.property_name(member)
+            if c.a.kind(name) is .Identifier { existing_names.insert(c.a.text(name)) }
+        } else {
+            // TODO: Account for computed property name
+            // NOTE: if one only performs this step when m.name is an identifier,
+            // things like '__proto__' are not filtered out.
+            let name = c.a.get_name_of_declaration(member)
+            if name.some() && c.a.is_property_name_literal(name) { existing_names.insert(c.a.text(name)) }
+        }
+    }
+    members.retain({ m => !existing_names.contains(c.a.sym_name(m)) || c.a.sym_name(m) == ts.Atom.EMPTY })
+    members
+}
+
+priv fn add_members_declared_by_spread(mut c: ts.Checker, declaration: ts.Node, mut names: Set<ts.Atom>) {
+    let expression = c.a.expression(declaration)
+    let symbol = c.get_symbol_at_location(expression, false)
+    if symbol.nil() { return }
+    let t = c.get_type_of_symbol_at_location(symbol, expression)
+    if t.nil() || c.type_flags(t) & ts.TypeFlagsStructuredType == 0 { return }
+    let properties = c.structured_properties(t)
+    for i in 0..c.len(properties) { names.insert(c.a.sym_name(c.at(properties, i))) }
+}
+
+/// Filters out completion suggestions for class elements.
+fn filter_class_members_list(
+    mut c: ts.Checker, f: ts.SourceFile, move base_symbols: Vec<ts.Symbol>, existing: ts.NodeList, modifier_flags: u32, position: u32,
+) -> Vec<ts.Symbol> {
+    let existing_names: Set<ts.Atom> = Set.new()
+    for i in 0..c.a.len(existing) {
+        let member = c.a.at(existing, i)
+        // Ignore omitted expressions for missing members.
+        if !(c.a.kind(member) is .PropertyDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor) { continue }
+        // If this is the current item we are editing right now, do not filter it out
+        if is_currently_editing_node(c.a, f, member, position) { continue }
+        // Don't filter member even if the name matches if it is declared private in the list.
+        if c.a.modifier_flags(member) & ts.ModifierFlagsPrivate != 0 { continue }
+        // Do not filter it out if the static presence doesn't match.
+        if c.a.is_static(member) != (modifier_flags & ts.ModifierFlagsStatic != 0) { continue }
+        let name = c.a.name(member)
+        let existing_name = c.a.get_property_name_for_property_name_node(name)
+        if existing_name != ts.Atom.EMPTY { existing_names.insert(existing_name) }
+    }
+    base_symbols.retain({ p =>
+        let value_declaration = c.a.sym_value_declaration(p)
+        !existing_names.contains(c.a.sym_name(p)) && c.a.len(c.a.sym_declarations(p)) > 0
+            && c.get_declaration_modifier_flags_from_symbol(p) & ts.ModifierFlagsPrivate == 0
+            && !(value_declaration.some() && c.a.is_private_identifier_class_element_declaration(value_declaration))
+    })
+    base_symbols
+}
+
+/// Filters out completion suggestions according to existing JSX attributes, except the one at the cursor, and adds the names
+/// that spread attributes declare to `spread_names`.
+fn filter_jsx_attributes(
+    mut c: ts.Checker, f: ts.SourceFile, move symbols: Vec<ts.Symbol>, attributes: ts.NodeList, position: u32,
+    mut spread_names: Set<ts.Atom>,
+) -> Vec<ts.Symbol> {
+    let existing_names: Set<ts.Atom> = Set.new()
+    for i in 0..c.a.len(attributes) {
+        let attr = c.a.at(attributes, i)
+        // If this is the item we are editing right now, do not filter it out.
+        if is_currently_editing_node(c.a, f, attr, position) { continue }
+        if c.a.kind(attr) is .JsxAttribute {
+            existing_names.insert(c.a.text(c.a.name(attr)))
+        } else if c.a.kind(attr) is .JsxSpreadAttribute {
+            add_members_declared_by_spread(mut c, attr, mut spread_names)
+        }
+    }
+    symbols.retain({ s => !existing_names.contains(c.a.sym_name(s)) })
+    symbols
+}

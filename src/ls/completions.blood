@@ -1,0 +1,561 @@
+// Completions: internal/ls/completions.go.
+//
+// `get_completions_at_position` makes the list for a place in a file. completions_search.blood finds the symbols that fit,
+// completions_places.blood looks at the tokens around the cursor, and completions_keywords.blood has the keywords.
+namespace ts.ls
+
+/// One completion. Its fields say what the reference passes to `createLSPCompletionItem` and what that adds, except for what
+/// depends on the client.
+pub struct CompletionItem {
+    /// What the list shows: the name, with a `?` if it is an optional member.
+    pub label: str
+    /// The name by which `source` and the position lead to the item's details.
+    pub name: str = ""
+    /// What to insert, or empty for the label.
+    pub insert_text: str = ""
+    /// What the typed text is compared with, or empty for the label.
+    pub filter_text: str = ""
+    pub sort_text: str
+    pub kind: ScriptElementKind
+    pub is_deprecated: bool = false
+    /// Whether the editor should select it first.
+    pub preselect: bool = false
+    /// What to replace instead of the list's `optional_replacement_span`.
+    pub replacement_span: Option<(u32, u32)> = .None
+    /// Whether no character accepts it, whatever the list's `commit_characters` say.
+    pub no_commit_characters: bool = false
+    /// One of the `COMPLETION_SOURCE_*`, or empty.
+    pub source: str = ""
+}
+
+pub struct CompletionList {
+    pub items: Vec<CompletionItem>
+    /// The characters that accept an item and are typed after it.
+    pub commit_characters: CommitCharacters
+    /// The name that the cursor is in.
+    pub optional_replacement_span: Option<(u32, u32)>
+}
+
+/// Completions that require `this.` insertion text.
+pub const COMPLETION_SOURCE_THIS_PROPERTY: str = "ThisProperty/"
+/// A type-only import that needs to be promoted in order to be used at the completion location.
+pub const COMPLETION_SOURCE_TYPE_ONLY_ALIAS: str = "TypeOnlyAlias/"
+/// Completions for an object literal expression.
+pub const COMPLETION_SOURCE_OBJECT_LITERAL_MEMBER_WITH_COMMA: str = "ObjectLiteralMemberWithComma/"
+
+// `SortText`: editors sort by these.
+const SORT_LOCAL_DECLARATION: u32 = 10
+const SORT_LOCATION: u32 = 11
+const SORT_OPTIONAL_MEMBER: u32 = 12
+const SORT_MEMBER_DECLARED_BY_SPREAD: u32 = 13
+const SORT_SUGGESTED_CLASS_MEMBERS: u32 = 14
+const SORT_GLOBALS_OR_KEYWORDS: u32 = 15
+const SORT_JAVASCRIPT_IDENTIFIERS: u32 = 18
+
+fn sort_text(sort: u32, deprecated: bool) -> str { if deprecated { "z${sort}" } else { "${sort}" } }
+
+/// The number that the protocol has for a kind of completion: `getCompletionsSymbolKind`.
+pub fn get_completions_symbol_kind(kind: ScriptElementKind) -> u32 {
+    match kind {
+        .Warning => 1, // Text
+        .MemberFunctionElement | .ConstructSignatureElement | .CallSignatureElement | .IndexSignatureElement => 2, // Method
+        .FunctionElement | .LocalFunctionElement => 3, // Function
+        .MemberVariableElement | .MemberGetAccessorElement | .MemberSetAccessorElement => 5, // Field
+        .ConstElement | .LetElement | .VariableElement | .LocalVariableElement | .Alias | .ParameterElement => 6, // Variable
+        .ClassElement | .TypeElement => 7, // Class
+        .InterfaceElement => 8, // Interface
+        .ModuleElement | .ExternalModuleName => 9, // Module
+        .EnumElement => 13, // Enum
+        .PrimitiveType | .Keyword => 14, // Keyword
+        .ScriptElement => 17, // File
+        .Directory => 19, // Folder
+        .EnumMemberElement => 20, // EnumMember
+        .String => 21, // Constant
+        _ => 10, // Property
+    }
+}
+
+/// What can be typed at `position`: `getCompletionsAtPosition`. `trigger` is the character that made the editor ask, if one did.
+pub fn get_completions_at_position(
+    p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, position: u32, trigger: Option<u8> = .None,
+) -> Option<CompletionList> {
+    c.start()
+    let f: view ts.SourceFile = p.program.files[file.i.to_u64()]
+    let (_, previous_token) = get_relevant_tokens(mut c.a, f, position)
+    let in_string = is_in_string(c.a, f, position, previous_token)
+    if trigger is .Some(character) {
+        if !in_string && !is_valid_trigger(c.a, f, character, previous_token, position) { return .None }
+        // The reference answers a space after `import` with an empty list that the editor asks to complete again.
+        if character == ' ' { return .None }
+    }
+    if in_string { return ts.todo("get_string_literal_completions") }
+    let previous = c.a.kind(previous_token)
+    let statement = c.a.parent(previous_token)
+    if previous is .BreakKeyword | .ContinueKeyword | .Identifier && c.a.is_break_or_continue_statement(statement) {
+        let items = get_label_statement_completions(c.a, f, statement, position)
+        if items.is_empty() { return .None }
+        return .Some(CompletionList { items, commit_characters: .All, optional_replacement_span: name_range(c.a, f, previous_token) })
+    }
+    match get_completion_data(p, mut c, f, position) {
+        .Nothing => .None,
+        .Symbols(s) => completion_info_from_data(p, mut c, f, move s),
+        .Keywords { items, is_new_identifier_location } => .Some(CompletionList {
+            items, commit_characters: get_default_commit_characters(is_new_identifier_location),
+            optional_replacement_span: name_range(c.a, f, previous_token),
+        }),
+        // If the current position is a jsDoc tag name, only tag names should be provided for completion
+        .JSDocTagName => jsdoc_completion_info(get_jsdoc_tag_completions(mut c, f, position, true)),
+        // If the current position is a jsDoc tag, only tags should be provided for completion
+        .JSDocTag => jsdoc_completion_info(get_jsdoc_tag_completions(mut c, f, position, false)),
+        .JSDocParameterName(tag) => jsdoc_completion_info(get_jsdoc_parameter_name_completions(c.a, tag)),
+    }
+}
+
+priv fn jsdoc_completion_info(move items: Vec<CompletionItem>) -> Option<CompletionList> {
+    .Some(CompletionList { items, commit_characters: .All, optional_replacement_span: .None })
+}
+
+/// `getOptionalReplacementSpan`: where a name is.
+fn name_range(a: ts.Ast, f: ts.SourceFile, node: ts.Node) -> Option<(u32, u32)> {
+    if a.kind(node) is .Identifier | .PrivateIdentifier { .Some((get_start_of_node(a, f, node, false), a.end(node))) } else { .None }
+}
+
+fn completion_info_from_data(p: ts.LoadedProgram, mut c: ts.Checker, f: ts.SourceFile, move s: Search) -> Option<CompletionList> {
+    // Verify if the file is JSX language variant
+    if f.language_variant == ts.LanguageVariantJSX {
+        if get_jsx_closing_tag_completion(mut c.a, f, s.location, s.position) is .Some(list) { return .Some(list) }
+    }
+    // When the completion is for the expression of a case clause (e.g. `case |`),
+    // filter literals & enum symbols whose values are already present in existing case clauses.
+    let case_clause = c.a.find_ancestor_kind(s.context_token, .CaseClause)
+    if case_clause.some()
+        && (c.a.kind(s.context_token) is .CaseKeyword || c.a.is_node_descendant_of(s.context_token, c.a.expression(case_clause))) {
+        let existing = get_case_values(mut c, c.a.clauses(c.a.parent(case_clause)))
+        s.literals.retain({ literal => !existing.contains(literal) })
+        // The reference keeps what it knows about a symbol by its index and drops symbols from the list only.
+        let kept: u64 = 0
+        for i in 0..s.suggestions.len() {
+            let symbol = s.suggestions[i].symbol
+            let declaration = c.a.sym_value_declaration(symbol)
+            if c.a.kind(declaration) is .EnumMember {
+                let value = c.get_constant_value(declaration)
+                if value != ts.Value.None && existing.contains(value) { continue }
+            }
+            s.suggestions[kept].symbol = symbol
+            kept += 1
+        }
+        s.suggestions.truncate(kept)
+    }
+    if s.in_checked_file && !s.is_new_identifier_location && s.suggestions.is_empty() && s.keyword_filters is .None { return .None }
+
+    let items: Vec<CompletionItem> = []
+    let unique_names = add_completion_entries_from_symbols(p, mut c, f, s, mut items)
+    if !(s.keyword_filters is .None) {
+        let filter_out_ts_only_keywords = !s.inside_jsdoc_tag_type_expression && c.a.is_source_file_js(f.node)
+        for kind in get_keywords(s.keyword_filters, filter_out_ts_only_keywords) {
+            let beside_symbol = if s.is_type_only_location { is_type_keyword(kind) } else { is_contextual_keyword_in_auto_importable_expression_space(kind) }
+            if unique_names.insert(ts.token_to_string(kind)) || beside_symbol { items.push(keyword_item(kind)) }
+        }
+    }
+    if is_assert_expected(c.a, f, s.context_token, s.position) && unique_names.insert("assert") { items.push(keyword_item(.AssertKeyword)) }
+    for literal in s.literals {
+        let item = create_completion_item_for_literal(c.a, f, literal, s.is_jsx_initializer)
+        unique_names.insert(item.label.clone())
+        items.push(item)
+    }
+    if !s.in_checked_file { add_js_completion_entries(c.a, f, s.position, mut unique_names, mut items) }
+    // Here the reference offers all missing `case` clauses of a `switch` at once, as a snippet.
+    .Some(CompletionList {
+        items, commit_characters: s.commit_characters ?? .All, optional_replacement_span: name_range(c.a, f, s.location),
+    })
+}
+
+/// Adds an item for each symbol that has a name to offer. The result is the set of names.
+fn add_completion_entries_from_symbols(
+    p: ts.LoadedProgram, mut c: ts.Checker, f: ts.SourceFile, s: Search, mut items: Vec<CompletionItem>,
+) -> Set<str> {
+    let closest_symbol_declaration = get_closest_symbol_declaration(c.a, s.context_token, s.location)
+    let is_js = c.a.is_source_file_js(f.node)
+    let labels = Labels.at(f, s.position)
+    // Tracks unique names.
+    // Value is set to false for global variables or completions from external module exports, because we can have multiple of those;
+    // true otherwise. Based on the order we add things we will always see locals first, then globals, then module exports.
+    // So adding a completion for a local will prevent us from adding completions for external module exports sharing the same name.
+    let uniques: Map<str, bool> = Map.new()
+    for suggestion in s.suggestions {
+        let symbol = suggestion.symbol
+        let .Some((name, needs_convert)) = get_completion_entry_display_name_for_symbol(c, f, suggestion, s.kind, s.is_jsx_identifier_expected) else {
+            continue
+        }
+        if uniques.get(name) ?? false { continue }
+        if s.kind is .Global && !should_include_symbol(p, mut c, f, symbol, s, closest_symbol_declaration) { continue }
+        // When in a value location in a JS file, ignore symbols that definitely seem to be type-only.
+        if !s.is_type_only_location && is_js && symbol_appears_to_be_type_only(mut c, symbol) { continue }
+        let sort = s.sort_texts.get(symbol) ?? SORT_LOCATION
+        let deprecated = is_deprecated(mut c, symbol)
+        let sort = sort_text(sort, deprecated)
+        let .Some(item) = create_completion_item(mut c, f, s, suggestion, name, needs_convert, move sort, labels) else { continue }
+        items.push(item)
+        // True for locals; false for globals, module exports from other files, `this.` completions.
+        let should_shadow_later_symbols = suggestion.origin is 0 | ORIGIN_TYPE_ONLY_ALIAS
+            && (c.a.sym_parent(symbol).some() || is_declared_in_file(c.a, f, symbol))
+        uniques.insert(name, should_shadow_later_symbols)
+    }
+    let names: Set<str> = Set.new()
+    for name in uniques.keys_view() { names.insert(name.clone()) }
+    names
+}
+
+fn should_include_symbol(
+    p: ts.LoadedProgram, mut c: ts.Checker, f: ts.SourceFile, symbol: ts.Symbol, s: Search, closest: ts.Node,
+) -> bool {
+    // export = /**/ here we want to get all meanings, so any symbol is ok
+    if c.a.kind(c.a.parent(s.location)) is .ExportAssignment { return true }
+    let value_declaration = c.a.sym_value_declaration(symbol)
+    // Filter out variables from their own initializers
+    // `const a = /* no 'a' here */`
+    if c.a.kind(closest) is .VariableDeclaration && value_declaration == closest { return false }
+    // Filter out current and latter parameters from defaults
+    // `function f(a = /* no 'a' and 'b' here */, b) { }` or
+    // `function f<T = /* no 'T' and 'T2' here */>(a: T, b: T2) { }`
+    let declarations = c.a.sym_declarations(symbol)
+    let declaration = if value_declaration.some() { value_declaration } else if c.a.len(declarations) > 0 { c.a.at(declarations, 0) } else { ts.NIL }
+    if closest.some() && declaration.some() {
+        let owner = c.a.parent(closest)
+        if c.a.kind(closest) is .Parameter && c.a.kind(declaration) is .Parameter {
+            let parameters = c.a.parameters(owner)
+            if c.a.pos(declaration) >= c.a.pos(closest) && c.a.pos(declaration) < c.a.list_end(parameters) { return false }
+        } else if c.a.kind(closest) is .TypeParameter && c.a.kind(declaration) is .TypeParameter {
+            // filter out the directly self-recursive type parameters
+            // `type A<K extends /* no 'K' here*/> = K`
+            if closest == declaration && c.a.kind(s.context_token) is .ExtendsKeyword { return false }
+            if is_in_type_parameter_default(c.a, s.context_token) && !(c.a.kind(owner) is .InferType) {
+                let type_parameters = c.a.type_parameters(owner)
+                if type_parameters.some() && c.a.pos(declaration) >= c.a.pos(closest) && c.a.pos(declaration) < c.a.list_end(type_parameters) {
+                    return false
+                }
+            }
+        }
+    }
+    // External modules can have global export declarations that will be
+    // available as global keywords in all scopes. But if the external module
+    // already has an explicit export and user only wants to use explicit
+    // module imports then the global keywords will be filtered out so auto
+    // import suggestions will win in the completion.
+    let symbol_origin = c.skip_alias(symbol)
+    // We only want to filter out the global keywords.
+    // Auto Imports are not available for scripts so this conditional is always false.
+    let parent = c.a.sym_parent(symbol)
+    if f.external_module_indicator.some() && !p.program.options.allow_umd_global_access.is_true() && symbol != symbol_origin
+        && (s.sort_texts.get(symbol) ?? 0) == SORT_GLOBALS_OR_KEYWORDS && parent.some() && c.is_external_module_symbol(parent) {
+        return false
+    }
+    let all_flags = c.a.sym_flags(symbol) | c.a.combined_local_and_export_symbol_flags(symbol_origin)
+    if c.a.sym_flags(symbol) & ts.SymbolFlagsAlias != 0 { all_flags |= c.get_symbol_flags(symbol) }
+    // import m = /**/ <-- It can only access namespace (if typing import = x. this would get member symbols and not namespace)
+    if is_in_right_side_of_internal_import_equals_declaration(c.a, s.location) { return all_flags & ts.SymbolFlagsNamespace != 0 }
+    // It's a type, but you can reach it by namespace.type as well.
+    if s.is_type_only_location { return symbol_can_be_referenced_at_type_location(mut c, symbol) }
+    // expressions are value space (which includes the value namespaces)
+    all_flags & ts.SymbolFlagsValue != 0
+}
+
+priv fn symbol_appears_to_be_type_only(mut c: ts.Checker, symbol: ts.Symbol) -> bool {
+    let target = c.skip_alias(symbol)
+    let flags = c.a.combined_local_and_export_symbol_flags(target)
+    let declarations = c.a.sym_declarations(symbol)
+    flags & ts.SymbolFlagsValue == 0
+        && (c.a.len(declarations) == 0 || !c.a.is_in_js_file(c.a.at(declarations, 0)) || flags & ts.SymbolFlagsType != 0)
+}
+
+priv fn is_deprecated(mut c: ts.Checker, symbol: ts.Symbol) -> bool {
+    let target = c.skip_alias(symbol)
+    let declarations = c.a.sym_declarations(target)
+    for i in 0..c.a.len(declarations) { if !c.is_deprecated_declaration(c.a.at(declarations, i)) { return false } }
+    c.a.len(declarations) > 0
+}
+
+/// The name to show for a symbol, and whether it takes brackets, as in `x["a b"]`. `.None` if it can't be named here.
+fn get_completion_entry_display_name_for_symbol(
+    c: ts.Checker, f: ts.SourceFile, suggestion: Suggestion, kind: CompletionKind, is_jsx_identifier_expected: bool,
+) -> Option<(str, bool)> {
+    let symbol = suggestion.symbol
+    let is_computed = suggestion.origin & ORIGIN_COMPUTED_PROPERTY_NAME != 0
+    let name = if is_computed { suggestion.computed_name.clone() } else { c.str(c.a.symbol_name(symbol)) }
+    if name == "" { return .None }
+    let flags = c.a.sym_flags(symbol)
+    // If the symbol is external module, don't show it in the completion list
+    // (i.e declare module "http" { const x; } | // <= request completion here, "http" should not be there)
+    if flags & ts.SymbolFlagsModule != 0 && name.byte(0) is '"' | '\'' { return .None }
+    // If the symbol is the internal name of an ES symbol, it is not a valid entry. Internal names for ES symbols start with "__@"
+    if c.is_known_symbol(symbol) { return .None }
+    // name is a valid identifier or private identifier text
+    if ts.is_identifier_text(name, is_jsx_identifier_expected) { return .Some((name, false)) }
+    let declaration = c.a.sym_value_declaration(symbol)
+    if declaration.some() && c.a.is_private_identifier_class_element_declaration(declaration) { return .Some((name, false)) }
+    // Allow non-identifier import/export aliases since we can insert them as string literals
+    if flags & ts.SymbolFlagsAlias != 0 { return .Some((name, true)) }
+    match kind {
+        .MemberLike => if is_computed { .Some((name, false)) } else { .None },
+        .ObjectPropertyDeclaration => .Some((quote(c.a, f, name), false)),
+        // For a 'this.' completion it will be in a global context, but may have a non-identifier name.
+        // Don't add a completion for a name starting with a space. See https://github.com/Microsoft/TypeScript/pull/20547
+        .PropertyAccess | .Global => if name.byte(0) == ' ' { .None } else { .Some((name, true)) },
+        .None | .String => .Some((name, false)),
+    }
+}
+
+fn create_completion_item(
+    mut c: ts.Checker, f: ts.SourceFile, s: Search, suggestion: Suggestion, name: str, needs_convert: bool, move sort: str, labels: Labels,
+) -> Option<CompletionItem> {
+    let symbol = suggestion.symbol
+    let origin = suggestion.origin
+    let access = s.property_access_to_convert
+    let insert_text = ""
+    let replacement_span: Option<(u32, u32)> = .None
+    let insert_question_dot = origin & ORIGIN_NULLABLE != 0
+    let use_braces = origin & ORIGIN_SYMBOL_MEMBER != 0 || needs_convert
+    if s.kind is .String { ts.todo<()>("completions in strings") }
+    if origin & ORIGIN_THIS_TYPE != 0 {
+        insert_text = if needs_convert {
+            "this${if insert_question_dot { "?." } else { "" }}[${quote_property_name(c.a, f, name)}]"
+        } else {
+            "this${if insert_question_dot { "?." } else { "." }}${name}"
+        }
+    } else if access.some() && (use_braces || insert_question_dot) {
+        // We should only have needsConvertPropertyAccess if there's a property access to convert. But see microsoft/TypeScript#21790.
+        // Somehow there was a global with a non-identifier name. Hopefully someone will complain about getting a "foo bar" global completion and provide a repro.
+        insert_text = if !use_braces { name.clone() } else if needs_convert { "[${quote_property_name(c.a, f, name)}]" } else { "[${name}]" }
+        if insert_question_dot || c.a.question_dot_token(access).some() { insert_text = "?.${insert_text}" }
+        let dot = find_child_of_kind(mut c.a, f, access, .DotToken)
+        if dot.nil() { dot = find_child_of_kind(mut c.a, f, access, .QuestionDotToken) }
+        if dot.nil() { return .None }
+        // If the text after the '.' starts with this name, write over it. Else, add new text.
+        let end = if name.starts_with(c.a.str(c.a.text(c.a.name(access)))) { c.a.end(access) } else { c.a.end(dot) }
+        replacement_span = .Some((get_start_of_node(c.a, f, dot, false), end))
+    }
+    if s.is_jsx_initializer {
+        insert_text = "{${if insert_text == "" { name } else { insert_text }}}"
+        if s.jsx_initializer.some() { replacement_span = .Some((get_start_of_node(c.a, f, s.jsx_initializer, false), c.a.end(s.jsx_initializer))) }
+    }
+    if origin & ORIGIN_PROMISE != 0 && access.some() {
+        if insert_text == "" { insert_text = name.clone() }
+        let expression = c.a.expression(access)
+        let preceding = find_preceding_token(mut c.a, f, c.a.pos(access))
+        let semicolon = if preceding.some() && position_is_asi_candidate(mut c.a, f, c.a.end(preceding), c.a.parent(preceding)) { ";" } else { "" }
+        let dot = if needs_convert { "" } else if insert_question_dot { "?." } else { "." }
+        insert_text = "${semicolon}(await ${c.a.get_text_of_node(f, expression)})${dot}${insert_text}"
+        let parent = c.a.parent(access)
+        let wrap_node = if c.a.kind(parent) is .AwaitExpression { parent } else { expression }
+        replacement_span = .Some((get_start_of_node(c.a, f, wrap_node, false), c.a.end(access)))
+    }
+    let source = if origin & ORIGIN_THIS_TYPE != 0 {
+        COMPLETION_SOURCE_THIS_PROPERTY
+    } else if origin & ORIGIN_TYPE_ONLY_ALIAS != 0 {
+        COMPLETION_SOURCE_TYPE_ONLY_ALIAS
+    } else {
+        ""
+    }
+    if s.kind is .ObjectPropertyDeclaration && s.context_token.some() && is_missing_comma(mut c.a, f, s) {
+        source = COMPLETION_SOURCE_OBJECT_LITERAL_MEMBER_WITH_COMMA
+    }
+    let named_bindings = c.a.find_ancestor(s.location, { n => c.a.kind(n) is .NamedImports | .NamedExports })
+    if named_bindings.some() {
+        let is_import = c.a.kind(named_bindings) is .NamedImports
+        if !ts.is_identifier_text(name, false) {
+            insert_text = quote(c.a, f, name)
+            // Check if it is `import { ^here as name } from '...'``.
+            // We have to access the scanner here to check if it is `{ ^here as name }`` or `{ ^here, as, name }`.
+            if is_import && !is_followed_by_as_name(f, s.position) {
+                insert_text = "${insert_text} as ${generate_identifier_for_arbitrary_string(name)}"
+            }
+        } else if is_import {
+            let possible_token = ts.string_to_token(name)
+            if possible_token is .AwaitKeyword || ts.is_non_contextual_keyword(possible_token) { insert_text = "${name} as ${name}_" }
+        }
+    }
+    let kind = get_symbol_kind(mut c, symbol, s.location)
+    let preselect = is_recommended_completion_match(mut c, symbol, s.recommended_completion)
+    let modifiers = get_symbol_modifiers(mut c, symbol)
+    let filter_text = labels.get_filter_text(insert_text, name)
+    let label = name.clone()
+    // Copied from vscode ts extension: `MyCompletionItem.constructor`.
+    let is_member = s.kind is .ObjectPropertyDeclaration | .MemberLike | .PropertyAccess
+    if is_member && modifiers & ScriptElementKindModifierOptional != 0 {
+        if insert_text == "" { insert_text = name.clone() }
+        if filter_text == "" { filter_text = name.clone() }
+        label = "${name}?"
+    }
+    .Some(CompletionItem {
+        label, name: name.clone(), insert_text, filter_text, sort_text: sort, kind, preselect, replacement_span, source: source.clone(),
+        is_deprecated: modifiers & ScriptElementKindModifierDeprecated != 0,
+        no_commit_characters: kind is .Warning | .String,
+    })
+}
+
+/// Provide object member completions when missing commas, and insert missing commas.
+/// For example:
+///
+///    interface I {
+///        a: string;
+///        b: number
+///     }
+///
+///     const cc: I = { a: "red" | }
+///
+/// Completion should add a comma after "red" and provide completions for b
+priv fn is_missing_comma(mut a: ts.Ast, f: ts.SourceFile, s: Search) -> bool {
+    let token = s.context_token
+    let preceding = find_preceding_token_ex(mut a, f, a.pos(token), token, false)
+    if a.kind(preceding) is .CommaToken { return false }
+    let parent = a.parent(token)
+    if a.kind(a.parent(parent)) is .MethodDeclaration | .GetAccessor | .SetAccessor || a.kind(parent) is .SpreadAssignment { return true }
+    let property = a.find_ancestor_kind(parent, .PropertyAssignment)
+    if property.some() && get_last_token(mut a, f, property) == token { return true }
+    a.kind(parent) is .ShorthandPropertyAssignment && line_of(f, a.end(token)) != line_of(f, s.position)
+}
+
+priv fn is_followed_by_as_name(f: ts.SourceFile, position: u32) -> bool {
+    let scanner = ts.Scanner.new(f.text)
+    scanner.reset_pos(position)
+    scanner.scan() is .AsKeyword && scanner.scan() is .Identifier
+}
+
+priv fn is_recommended_completion_match(mut c: ts.Checker, symbol: ts.Symbol, recommended: ts.Symbol) -> bool {
+    symbol == recommended || c.a.sym_flags(symbol) & ts.SymbolFlagsExportValue != 0 && c.get_export_symbol_of_symbol(symbol) == recommended
+}
+
+/// The values of a switch's cases: `newCaseClauseTracker`.
+fn get_case_values(mut c: ts.Checker, clauses: ts.NodeList) -> Set<ts.Value> {
+    let values: Set<ts.Value> = Set.new()
+    for i in 0..c.a.len(clauses) {
+        let clause = c.a.at(clauses, i)
+        if c.a.kind(clause) is .DefaultClause { continue }
+        let expression = c.a.skip_parentheses(c.a.expression(clause))
+        if c.a.is_literal_expression(expression) {
+            let text = c.a.text(expression)
+            match c.a.kind(expression) {
+                .NoSubstitutionTemplateLiteral | .StringLiteral => { values.insert(.Str(text)) }
+                .NumericLiteral => { values.insert(ts.Value.number(ts.number_from_string(c.a.str(text)))) }
+                .BigIntLiteral => {
+                    let value = ts.parse_valid_big_int(c.a.str(text))
+                    values.insert(.BigInt { negative: value.negative, digits: c.a.intern(value.base10_value) })
+                }
+                _ => {}
+            }
+        } else {
+            let symbol = c.get_symbol_at_location(c.a.expression(clause), false)
+            if symbol.nil() { continue }
+            let declaration = c.a.sym_value_declaration(symbol)
+            if !(c.a.kind(declaration) is .EnumMember) { continue }
+            let value = c.get_constant_value(declaration)
+            if value != ts.Value.None { values.insert(value) }
+        }
+    }
+    values
+}
+
+priv fn create_completion_item_for_literal(a: ts.Ast, f: ts.SourceFile, literal: ts.Value, is_jsx_initializer: bool) -> CompletionItem {
+    let label = match literal {
+        .Str(text) => quote(a, f, a.str(text)),
+        .Num(bits) => ts.number_to_string(std.f64.from_bits(bits)),
+        .BigInt { negative, digits } => "${if negative { "-" } else { "" }}${a.str(digits)}n",
+        _ => ts.unreachable("a literal type has a string, a number or a bigint"),
+    }
+    let insert_text = if !is_jsx_initializer { "" } else if literal is .Str(text) { jsx_attribute_initializer_text(a, f, a.str(text)) } else { "{${label}}" }
+    if insert_text == label { insert_text = "" }
+    CompletionItem { label, insert_text, sort_text: sort_text(SORT_LOCATION, false), kind: .String, no_commit_characters: true }
+}
+
+/// The other names in a JavaScript file whose types aren't checked, since any of them may fit.
+priv fn add_js_completion_entries(a: ts.Ast, f: ts.SourceFile, position: u32, mut unique_names: Set<str>, mut items: Vec<CompletionItem>) {
+    for (name, pos) in get_name_table(a, f) {
+        // Skip identifiers produced only from the current location
+        if pos == position || !ts.is_identifier_text(a.str(name), false) || !unique_names.insert(a.str(name).to_owned()) { continue }
+        items.push(CompletionItem {
+            label: a.str(name).to_owned(), sort_text: sort_text(SORT_JAVASCRIPT_IDENTIFIERS, false), kind: .Warning, no_commit_characters: true,
+        })
+    }
+}
+
+/// All names in the file with their positions, or `u32.MAX` for one that appears more than once: `GetNameTable`.
+/// The reference has no order for them either.
+priv fn get_name_table(a: ts.Ast, f: ts.SourceFile) -> Vec<(ts.Atom, u32)> {
+    let names: Vec<(ts.Atom, u32)> = []
+    let rows: Map<ts.Atom, u64> = Map.new()
+    let pending: Vec<ts.Node> = [f.node]
+    while !pending.is_empty() {
+        let node = pending.pop() ?? ts.NIL
+        let is_name = a.kind(node) is .Identifier && !a.is_tag_name(node) && a.text(node) != ts.Atom.EMPTY
+            || a.is_string_or_numeric_literal_like(node) && literal_is_name(a, node) || a.kind(node) is .PrivateIdentifier
+        if is_name {
+            if rows.lookup(a.text(node)) is .Some(row) {
+                names[row].1 = u32.MAX
+            } else {
+                rows.insert(a.text(node), names.len())
+                names.push((a.text(node), a.pos(node)))
+            }
+        }
+        let _ = a.for_each_child_and_jsdoc(node, { child =>
+            pending.push(child)
+            false
+        })
+    }
+    names
+}
+
+/// We want to store any numbers/strings if they were a name that could be
+/// related to a declaration.  So, if we have 'import x = require("something")'
+/// then we want 'something' to be in the name table.  Similarly, if we have
+/// "a['propname']" then we want to store "propname" in the name table.
+priv fn literal_is_name(a: ts.Ast, node: ts.Node) -> bool {
+    a.is_declaration_name(node) || a.kind(a.parent(node)) is .ExternalModuleReference || a.is_argument_of_element_access_expression(node)
+        || a.is_literal_computed_property_declaration_name(node)
+}
+
+/// In the TypeScript JSX element, if such element is not defined. When users query for completion at closing tag,
+/// instead of simply giving unknown value, the completion will return the tag-name of an associated opening-element.
+/// For example:
+///     var x = <div> </ /*1*/
+/// The completion list at "1" will contain "div>" with type any
+/// And at `<div> </ /*1*/ >` (with a closing `>`), the completion list will contain "div".
+/// And at property access expressions `<MainComponent.Child> </MainComponent. /*1*/ >` the completion will
+/// return full closing tag with an optional replacement span
+/// For example:
+///     var x = <MainComponent.Child> </     MainComponent /*1*/  >
+///     var y = <MainComponent.Child> </   /*2*/   MainComponent >
+/// the completion list at "1" and "2" will contain "MainComponent.Child" with a replacement span of closing tag name
+priv fn get_jsx_closing_tag_completion(mut a: ts.Ast, f: ts.SourceFile, location: ts.Node, position: u32) -> Option<CompletionList> {
+    // We wanna walk up the tree till we find a JSX closing element.
+    let closing = location
+    while a.kind(closing) is .LessThanSlashToken | .GreaterThanToken | .Identifier | .PropertyAccessExpression { closing = a.parent(closing) }
+    if !(a.kind(closing) is .JsxClosingElement) { return .None }
+    let has_closing_angle_bracket = find_child_of_kind(mut a, f, closing, .GreaterThanToken).some()
+    let tag = a.get_text_of_node(f, a.tag_name(a.opening_element(a.parent(closing))))
+    let name = if has_closing_angle_bracket { tag } else { "${tag}>" }
+    let closing_name = a.tag_name(closing)
+    .Some(CompletionList {
+        items: [named_item(f, position, name, .ClassElement)],
+        commit_characters: .All, optional_replacement_span: .Some((get_start_of_node(a, f, closing_name, false), a.end(closing_name))),
+    })
+}
+
+priv fn named_item(f: ts.SourceFile, position: u32, name: str, kind: ScriptElementKind) -> CompletionItem {
+    let filter_text = Labels.at(f, position).get_filter_text("", name)
+    CompletionItem { label: name.clone(), name: name.clone(), filter_text, sort_text: sort_text(SORT_LOCATION, false), kind }
+}
+
+/// The labels that `break` or `continue` can name.
+priv fn get_label_statement_completions(a: ts.Ast, f: ts.SourceFile, statement: ts.Node, position: u32) -> Vec<CompletionItem> {
+    let items: Vec<CompletionItem> = []
+    let uniques: Set<ts.Atom> = Set.new()
+    let current = statement
+    while current.some() && !a.is_function_like(current) {
+        if a.kind(current) is .LabeledStatement && uniques.insert(a.text(a.label(current))) {
+            let name = a.str(a.text(a.label(current))).to_owned()
+            items.push(named_item(f, position, name, .Label))
+        }
+        current = a.parent(current)
+    }
+    items
+}

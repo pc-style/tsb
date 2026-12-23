@@ -1,0 +1,214 @@
+// What a completion inserts, and what the typed text is compared with (internal/ls/completions.go and lsutil).
+namespace ts.ls
+
+/// The word that ends at the cursor, and the dot before it, by which an editor filters completions.
+struct Labels {
+    word_start: u32
+    dot_accessor: str
+}
+
+/// Ported from vscode: `getWordLengthAndStart` and `getDotAccessor`.
+fn Labels.at(f: ts.SourceFile, position: u32) -> Labels {
+    let start = position.to_u64()
+    let word_start: u32 = 0
+    while start > 0 {
+        let before = start - 1
+        while before > 0 && f.text.byte(before) & 0xc0 == 0x80 { before -= 1 }
+        let ch = ts.decode_rune(f.text, before).ch
+        if is_word_separator(ch) { break }
+        start = before
+        word_start = ch
+    }
+    // If word starts with `@`, disregard this first character.
+    if word_start == '@' {
+        start += 1
+        word_start = ts.decode_rune(f.text, start).ch
+    }
+    let dot_accessor = if start > 1 && f.text.byte(start - 2) == '?' && f.text.byte(start - 1) == '.' {
+        "?."
+    } else if start > 0 && f.text.byte(start - 1) == '.' {
+        "."
+    } else {
+        ""
+    }
+    Labels { word_start, dot_accessor }
+}
+
+priv fn is_word_separator(ch: u32) -> bool {
+    ch is '`' | '~' | '!' | '@' | '%' | '^' | '&' | '*' | '(' | ')' | '-' | '=' | '+' | '[' | '{' | ']' | '}' | '\\' | '|'
+        | ';' | ':' | '\'' | '"' | ',' | '.' | '<' | '>' | '/' | '?' || is_unicode_space(ch)
+}
+
+/// Go's `unicode.IsSpace`.
+priv fn is_unicode_space(ch: u32) -> bool {
+    ch >= 0x09 && ch <= 0x0d || ch >= 0x2000 && ch <= 0x200a
+        || ch is 0x20 | 0x85 | 0xa0 | 0x1680 | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000
+}
+
+/// Ported from vscode ts extension: `getFilterText`. Empty when the label will do.
+fn Labels.get_filter_text(l: Labels, insert_text: str, label: str) -> str {
+    // Private field completion, e.g. label `#bar`.
+    if label.starts_with("#") {
+        // `method() { this.#| }`
+        // `method() { #| }`
+        // or, without `#`:
+        // `method() { this.| }`
+        // `method() { | }`
+        if insert_text == "" { return if l.word_start == '#' { "" } else { label[1..].clone() } }
+        if insert_text.starts_with("this.#") { return if l.word_start == '#' { "" } else { insert_text[6..].clone() } }
+    }
+    // For `this.` completions, generally don't set the filter text since we don't want them to be overly deprioritized. microsoft/vscode#74164
+    if insert_text.starts_with("this.") { return "" }
+    // Handle the case:
+    // ```
+    // const xyz = { 'ab c': 1 };
+    // xyz.ab|
+    // ```
+    // In which case we want to insert a bracket accessor but should use `.abc` as the filter text instead of
+    // the bracketed insert text.
+    if insert_text.starts_with("[") { return "${l.dot_accessor}${trim_element_access(insert_text)}" }
+    // Handle this case like the case above:
+    // ```
+    // const xyz = { 'ab c': 1 } | undefined;
+    // xyz.ab|
+    // ```
+    // filterText should be `.ab c` instead of `?.['ab c']`, and `.abc` instead of `?.abc.
+    if insert_text.starts_with("?.[") { return "${l.dot_accessor}${trim_element_access(insert_text[2..])}" }
+    if insert_text.starts_with("?.") { return "${l.dot_accessor}${insert_text[2..]}" }
+    // In all other cases, fall back to using the insertText.
+    insert_text.clone()
+}
+
+/// `["ab c"]` -> `ab c`
+/// `['ab c']` -> `ab c`
+/// `[123]` -> `123`
+priv fn trim_element_access(text: str) -> str {
+    let from: u64 = 0
+    let to = text.len()
+    if text.starts_with("[") { from += 1 }
+    if to > from && text.ends_with("]") { to -= 1 }
+    if to > from && text.byte(from) is '\'' | '"' && text.byte(to - 1) == text.byte(from) {
+        let is_one_quote = to - from == 1
+        from += 1
+        if !is_one_quote { to -= 1 }
+    }
+    text[from..to].clone()
+}
+
+/// `quote`: a string literal with the quotes that the file's imports have.
+pub fn quote(a: ts.Ast, f: ts.SourceFile, text: str) -> str { quote_string(text, get_quote_preference(a, f)) }
+
+fn get_quote_preference(a: ts.Ast, f: ts.SourceFile) -> u8 {
+    for n in f.imports {
+        // ignore synthetic import added when importHelpers: true
+        if a.kind(n) is .StringLiteral && !a.node_is_synthesized(a.parent(n)) {
+            return if a.token_flags(n) & ts.TokenFlagsSingleQuote != 0 { '\'' } else { '"' }
+        }
+    }
+    '"'
+}
+
+fn quote_string(text: str, quote_char: u8) -> str {
+    let mark = if quote_char == '\'' { "'" } else if quote_char == '`' { "`" } else { "\"" }
+    "${mark}${escape_string(text, quote_char)}${mark}"
+}
+
+/// `lsutil.EscapeString`: for a literal that may be in a comment.
+fn escape_string(text: str, quote_char: u8) -> str { ts.escape_string(text, quote_char).replace("*/", "*\\/") }
+
+fn quote_property_name(a: ts.Ast, f: ts.SourceFile, name: str) -> str {
+    if name != "" && name.byte(0) >= '0' && name.byte(0) <= '9' && ts.is_numeric_literal_name(name) { name.clone() } else { quote(a, f, name) }
+}
+
+/// A string as the value of a JSX attribute.
+fn jsx_attribute_initializer_text(a: ts.Ast, f: ts.SourceFile, value: str) -> str {
+    let preferred = get_quote_preference(a, f)
+    for q in [preferred, if preferred == '"' { '\'' } else { '"' }] {
+        if jsx_attribute_string_can_contain(value, q) { return if q == '"' { "\"${value}\"" } else { "'${value}'" } }
+    }
+    "{${quote(a, f, value)}}"
+}
+
+/// JSX attribute strings have no escape sequences and their character references
+/// are decoded only during emit, so values containing the quote character, a
+/// possible character reference, or a lone surrogate must be written as an
+/// expression instead.
+priv fn jsx_attribute_string_can_contain(value: str, quote_char: u8) -> bool {
+    let at: u64 = 0
+    let has_ampersand = false
+    while at < value.len() {
+        let r = ts.decode_rune(value, at)
+        if r.ch == quote_char.to_u32() || r.ch == ts.RUNE_ERROR && r.size == 1 || r.ch >= 0xd800 && r.ch <= 0xdfff { return false }
+        if has_ampersand && r.ch == ';' { return false }
+        has_ampersand = has_ampersand || r.ch == '&'
+        at += r.size.to_u64()
+    }
+    true
+}
+
+/// Converts "(example, text)" into "_example_text_".
+fn generate_identifier_for_arbitrary_string(text: str) -> str {
+    let needs_underscore = false
+    let identifier: Vec<u8> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let r = ts.decode_rune(text, at)
+        let next = at + r.size.to_u64()
+        if if at == 0 { ts.is_identifier_start(r.ch) } else { ts.is_identifier_part(r.ch) } {
+            if needs_underscore { identifier.push('_') }
+            for i in at..next { identifier.push(text.byte(i)) }
+            needs_underscore = false
+        } else {
+            needs_underscore = true
+        }
+        at = next
+    }
+    // Default to "_" if the provided text was empty
+    if needs_underscore || identifier.is_empty() { identifier.push('_') }
+    std.text.from_utf8_lossy(identifier)
+}
+
+// ---- Automatic semicolons: lsutil/asi.go
+
+/// Whether a statement or member that ends at `position` ends without a semicolon, so that `(` after it would go on with it.
+fn position_is_asi_candidate(mut a: ts.Ast, f: ts.SourceFile, position: u32, context: ts.Node) -> bool {
+    let n = context
+    while n.some() && a.end(n) == position {
+        if ends_with_comma_or_semicolon(a.kind(n)) || ends_with_block_or_semicolon(a.kind(n)) || ends_with_semicolon(a.kind(n)) {
+            return node_is_asi_candidate(mut a, f, n)
+        }
+        n = a.parent(n)
+    }
+    false
+}
+
+priv fn ends_with_comma_or_semicolon(kind: ts.Kind) -> bool {
+    kind is .CallSignature | .ConstructSignature | .IndexSignature | .PropertySignature | .MethodSignature
+}
+
+priv fn ends_with_block_or_semicolon(kind: ts.Kind) -> bool {
+    kind is .FunctionDeclaration | .Constructor | .MethodDeclaration | .GetAccessor | .SetAccessor | .ModuleDeclaration
+}
+
+priv fn ends_with_semicolon(kind: ts.Kind) -> bool {
+    kind is .VariableStatement | .ExpressionStatement | .DoStatement | .ContinueStatement | .BreakStatement | .ReturnStatement
+        | .ThrowStatement | .DebuggerStatement | .PropertyDeclaration | .TypeAliasDeclaration | .ImportDeclaration
+        | .ImportEqualsDeclaration | .ExportDeclaration | .NamespaceExportDeclaration | .ExportAssignment
+}
+
+priv fn node_is_asi_candidate(mut a: ts.Ast, f: ts.SourceFile, node: ts.Node) -> bool {
+    let kind = a.kind(node)
+    let last_token = get_last_token(mut a, f, node)
+    if a.kind(last_token) is .SemicolonToken { return false }
+    if ends_with_comma_or_semicolon(kind) {
+        if a.kind(last_token) is .CommaToken { return false }
+    } else if ends_with_block_or_semicolon(kind) {
+        let last_child = get_last_child(mut a, f, node)
+        if if kind is .ModuleDeclaration { a.kind(last_child) is .ModuleBlock } else { a.is_function_block(last_child) } { return false }
+    }
+    // See comment in parser's `parseDoStatement`
+    if kind is .DoStatement { return true }
+    let next_token = find_next_token(mut a, f, node, f.node)
+    if next_token.nil() || a.kind(next_token) is .CloseBraceToken { return true }
+    line_of(f, a.end(node)) != line_of(f, get_start_of_node(a, f, next_token, false))
+}
