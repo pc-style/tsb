@@ -21,6 +21,7 @@ pub struct CheckerCounts { pub symbols: u64 = 0, pub types: u64 = 0, pub instant
 
 /// The work of one checker, each list in the program's order.
 struct CheckerJob {
+    /// The checker's number, for the trace.
     checker: u32
     check: Vec<FileId> = []
     /// The files to look for errors in what their declaration files would be. They count only when there are no others.
@@ -37,6 +38,8 @@ struct CheckerTasks {
     checks_globals: bool = false
     /// Any error means that nothing is written.
     stops_at_errors: bool
+    /// When the trace began, or 0 without one.
+    traced_from: u64
 }
 
 /// What one checker found and printed.
@@ -50,11 +53,14 @@ struct CheckerResult {
     has_global_errors: bool = false
     counts: CheckerCounts = CheckerCounts {}
     checked_at: u64 = 0
+    /// With a trace: what the checker noted, and the text of its `types_N.json`.
+    trace: TraceLog = TraceLog {}
+    types: str = ""
 }
 
 /// Finds the errors to report for the whole program, as `GetDiagnosticsOfAnyProgram` does, and writes its output, as
 /// `Program.Emit` does. `files` has the program's files and its config files.
-pub fn LoadedProgram.check_and_emit<F: DiagFiles>(p: LoadedProgram, files: F) -> Compilation
+pub fn LoadedProgram.check_and_emit<F: DiagFiles>(p: LoadedProgram, files: F, mut tracing: Tracing) -> Compilation
     needs { std.tasks.Tasks, std.sys.Clock, ts.vfs.Fs }
 {
     let program: view Program = p.program
@@ -72,7 +78,8 @@ pub fn LoadedProgram.check_and_emit<F: DiagFiles>(p: LoadedProgram, files: F) ->
         let print: Vec<(FileId, EmitOnly)> = if no_emit || skips_emit { [] } else { [(file, EmitOnly.All) for file in emit] }
         jobs = program.get_checker_jobs(check, if declares { emit } else { [] }, print)
     }
-    let results = p.run_jobs(jobs, CheckerTasks { checks_globals: early.checks_globals, stops_at_errors })
+    tracing.checks_from = std.perf.now_ns()
+    let results = p.run_jobs(jobs, CheckerTasks { checks_globals: early.checks_globals, stops_at_errors, traced_from: tracing.log.start })
 
     let found: Vec<Diagnostic> = []
     let declarations: Vec<Diagnostic> = []
@@ -81,7 +88,8 @@ pub fn LoadedProgram.check_and_emit<F: DiagFiles>(p: LoadedProgram, files: F) ->
     let outputs: Vec<Option<FileOutput>> = []
     for _ in 0..program.files.len() { outputs.push(.None) }
     for r in move results {
-        let CheckerResult { diagnostics, declarations: undeclared, outputs: printed, counts: made, checked_at: at, .. } = move r
+        let CheckerResult { diagnostics, declarations: undeclared, outputs: printed, counts: made, checked_at: at, trace, types, .. } = move r
+        tracing.add_checker(move trace, move types)
         found.append_move(move diagnostics)
         for (_, errors) in move undeclared { declarations.append_move(move errors) }
         for (file, output) in move printed { outputs[file.i] = .Some(move output) }
@@ -91,7 +99,8 @@ pub fn LoadedProgram.check_and_emit<F: DiagFiles>(p: LoadedProgram, files: F) ->
     let diagnostics = finish_diagnostics(files, move early, move found, move declarations)
     // A checker that found nothing has printed its files, but another one may have found an error.
     if stops_at_errors && !diagnostics.is_empty() { skips_emit = true }
-    let emitted = if skips_emit { EmitResult { emit_skipped: true } } else { write_outputs(move outputs) }
+    let emitted = if skips_emit { EmitResult { emit_skipped: true } } else { write_outputs(program, move outputs, mut tracing.log) }
+    tracing.add_phases(!options.list_files_only.is_true())
     Compilation { diagnostics, emitted, counts, checked_at }
 }
 
@@ -107,6 +116,7 @@ pub struct FileWork {
     pub counts: CheckerCounts = CheckerCounts {}
     /// When the last checker had checked its files. 0 when nothing was asked for yet.
     pub checked_at: u64 = 0
+    pub tracing: Tracing = Tracing {}
 }
 
 pub fn FileWork.new(p: Program) -> FileWork {
@@ -127,11 +137,16 @@ pub fn LoadedProgram.work_on_files(
     let program: view Program = p.program
     let jobs = program.get_checker_jobs(check, declarations, print)
     jobs.retain { j => !j.is_empty() }
-    let tasks = CheckerTasks { stops_at_errors: program.options.no_emit_on_error.is_true() }
+    let count = program.checker_count()
+    if work.tracing.is_on() && count > 1 {
+        for i in 0..jobs.len() { jobs[i].checker = work.tracing.free_number(jobs[i].checker, count) }
+    }
+    let tasks = CheckerTasks { stops_at_errors: program.options.no_emit_on_error.is_true(), traced_from: work.tracing.log.start }
     let is_shared = jobs.len() > 1
     let results: Vec<CheckerResult> = if is_shared { p.run_jobs(jobs, tasks) } else { [p.run_checker(jobs[0], tasks, mut c)] }
     for r in move results {
-        let CheckerResult { checked, declarations: undeclared, outputs, has_global_errors, counts, checked_at, .. } = move r
+        let CheckerResult { checked, declarations: undeclared, outputs, has_global_errors, counts, checked_at, trace, types, .. } = move r
+        work.tracing.add_checker(move trace, move types)
         for (file, errors) in move checked { work.checked[file.i] = .Some(move errors) }
         for (file, errors) in move undeclared { work.declarations[file.i] = .Some(move errors) }
         for (file, output) in move outputs { work.outputs[file.i] = .Some(move output) }
@@ -179,6 +194,8 @@ fn LoadedProgram.run_checker(p: LoadedProgram, job: CheckerJob, tasks: CheckerTa
     let program: view Program = p.program
     let out = CheckerResult {}
     let has_errors = false
+    // The main thread's checker has a log of its own, for what it does outside of jobs.
+    let own_trace = std.mem.replace(mut c.check.trace, TraceLog { start: tasks.traced_from, checker: job.checker })
     if tasks.checks_globals {
         // Every checker finds the same errors in the globals, and then none of them checks its files.
         out.diagnostics = p.get_checker_diagnostics(mut c.check, job.check)
@@ -202,6 +219,7 @@ fn LoadedProgram.run_checker(p: LoadedProgram, job: CheckerJob, tasks: CheckerTa
         }
     }
     out.checked_at = std.sys.Clock.now()
+    if !job.check.is_empty() { c.check.trace.checked = std.perf.now_ns() }
     if !(tasks.stops_at_errors && has_errors) {
         for i in 0..job.print.len() {
             let (file, only) = job.print[job.print.len() - 1 - i]
@@ -210,6 +228,8 @@ fn LoadedProgram.run_checker(p: LoadedProgram, job: CheckerJob, tasks: CheckerTa
     }
     out.has_global_errors = !c.check.get_global_diagnostics().is_empty()
     out.counts = c.check.counts()
+    if tasks.traced_from != 0 { out.types = c.check.dump_types() }
+    out.trace = std.mem.replace(mut c.check.trace, move own_trace)
     out
 }
 

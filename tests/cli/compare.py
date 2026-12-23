@@ -7,6 +7,7 @@ usage: python3 tests/cli/compare.py [-v] [GROUP ...]
   init        --init with random options, beside tsc itself
   config      --showConfig and errors in random config files, on disk, beside tsc itself
   locale      --locale with many language tags, and what each of the 13 translations changes, beside tsc itself
+  trace       the files of --generateTrace, without the times, beside tsc itself
 Build tsb first: blood build --dev -o /tmp/tsb-cli (or set TSB)."""
 import collections
 import concurrent.futures
@@ -71,6 +72,20 @@ def run(program, args, cwd, env, width):
     return process.wait(), b"".join(chunks).decode("utf-8", "replace"), stderr
 
 
+def comparable(name, text):
+    """Leaves out of a trace what depends on time, and on where each program keeps the library and binds files."""
+    if not name.startswith("trace/"):
+        return text
+    text = re.sub(r"bundled:///libs/|/[^\"]*?/typescript-linux-x64/lib/", "LIB/", text, flags=re.I)
+    if name != "trace/trace.json":
+        # A unique symbol's name has a number, which differs in every run of tsc.
+        return re.sub(r"(__@\w+@)\d+", r"\1N", text)
+    events = [e for e in json.loads(text) if e["ph"] in "BEI" and not e["name"].startswith("bind")]
+    # An incremental build notes that the main thread writes output once for each file in tsc, and once for all in tsb.
+    whole = {(e["ph"], e["cat"], e["name"]) for e in events if "args" not in e}
+    return [sorted(whole), sorted(json.dumps([e["ph"], e["cat"], e["name"], e["args"]]) for e in events if "args" in e)]
+
+
 def live_case(case):
     """Each program gets the same files at the same path, because output names it."""
     args, files, env, width = case
@@ -86,7 +101,7 @@ def live_case(case):
                 at.write_text(text)
             status, output, stderr = run(program, args, root, env, width)
             after = {str(p.relative_to(root)): p.read_bytes().decode("utf-8", "replace") for p in root.rglob("*") if p.is_file()}
-            written = {name: text for name, text in sorted(after.items()) if files.get(name) != text}
+            written = {name: comparable(name, text) for name, text in sorted(after.items()) if files.get(name) != text}
             results.append(({"status": status, "output": output, "files": written}, stderr))
     name = json.dumps({"args": args, "env": env, "width": width, "files": files})
     return name, results[0], results[1]
@@ -177,7 +192,33 @@ def locale():
     return beside_tsc(cases)
 
 
-GROUPS = {"help": help, "init": init, "config": config, "locale": locale}
+def trace():
+    files = {
+        "a.ts": """import { Box, Tree } from "./b";
+type Unwrap<T> = T extends Box<infer U> ? U : T;
+type Mapped<T> = { readonly [K in keyof T]?: T[K] };
+interface Variance<out T, in U> { get(): T; set(u: U): void }
+export const x: Unwrap<Box<string>> = "a";
+export const m: Mapped<{ a: 1; b: [number, string] }> = { a: 1 };
+export function f<T extends object>(t: Tree<T>, c: Variance<string, number>) { const all = []; all.push(t); return all; }
+const { p, ...rest } = { p: 1, q: "é", r: 10n };
+export { rest };
+let box: Box<string | number> = { value: "s" } as Box<string>;
+export default class K<T> { static s = Symbol(); #q = 1; m(this: K<T>): `a${string}` { return "ab"; } }
+""",
+        "b.ts": "export interface Box<T> { value: T }\nexport interface Tree<T> { left?: Tree<T>; right?: Tree<T>; v: Box<T> }\n",
+        "js.js": "/** @param {string} a */\nexport function j(a) { return a.length }\n",
+        "tsconfig.json": '{ "compilerOptions": { "strict": true, "target": "es2022", "module": "esnext", "outDir": "out", "allowJs": true } }',
+    }
+    options = [
+        [], ["--declaration", "--sourceMap"], ["--noEmit"], ["--skipLibCheck"], ["--incremental"], ["--checkJs"],
+        ["--checkers", "2"], ["--noEmitOnError", "--noUnusedLocals"], ["--generateTrace", "a.ts"], ["--strict", "false"],
+    ]
+    cases = [(["--generateTrace", "trace", "--singleThreaded", *o], files, {}, None) for o in options]
+    return beside_tsc([*cases, (["--generateTrace", "trace", "--checkers", "2"], files, {}, None)])
+
+
+GROUPS = {"help": help, "init": init, "config": config, "locale": locale, "trace": trace}
 
 
 def main():
