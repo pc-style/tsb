@@ -1,0 +1,482 @@
+// Inference contexts: their creation, and the types inferred from the candidates in them (inference.go).
+// The inference from types to types that collects the candidates is in infer_types.blood.
+namespace ts
+
+/// `compare_types` is `.Assignable` where the reference passes nil.
+pub fn Checker.new_inference_context(mut c: Checker, type_parameters: List<Type>, signature: Signature, flags: u32, compare_types: TypeComparer) -> InferenceContext {
+    let inferences: Vec<InferenceInfo> = []
+    for i in 0..c.len(type_parameters) { inferences.push(c.new_inference_info(c.at(type_parameters, i))) }
+    c.new_inference_context_worker(c.list(inferences), signature, flags, compare_types)
+}
+
+pub fn Checker.clone_inference_context(mut c: Checker, n: InferenceContext, extra_flags: u32) -> InferenceContext {
+    if n.nil() { return NIL_INFERENCE }
+    let inferences: Vec<InferenceInfo> = []
+    let from_ = c.context_inferences(n)
+    for i in 0..c.len(from_) { inferences.push(c.clone_inference_info(c.at(from_, i))) }
+    c.new_inference_context_worker(c.list(inferences), c.context_signature(n), c.context_flags(n) | extra_flags, c.context_compare_types(n))
+}
+
+pub fn Checker.clone_inferred_part_of_context(mut c: Checker, n: InferenceContext) -> InferenceContext {
+    let inferences: Vec<InferenceInfo> = []
+    let from_ = c.context_inferences(n)
+    for i in 0..c.len(from_) {
+        if c.has_inference_candidates(c.at(from_, i)) { inferences.push(c.clone_inference_info(c.at(from_, i))) }
+    }
+    if inferences.is_empty() { return NIL_INFERENCE }
+    c.new_inference_context_worker(c.list(inferences), c.context_signature(n), c.context_flags(n), c.context_compare_types(n))
+}
+
+pub fn Checker.new_inference_context_worker(mut c: Checker, inferences: List<InferenceInfo>, signature: Signature, flags: u32, compare_types: TypeComparer) -> InferenceContext {
+    let n = InferenceContext { i: c.inference_contexts.len().to_u32() }
+    c.inference_contexts.push(InferenceContextData.default())
+    c.set_context_inferences(n, inferences)
+    c.set_context_signature(n, signature)
+    c.set_context_flags(n, flags)
+    c.set_context_compare_types(n, compare_types)
+    c.set_context_mapper(n, c.new_mapper(.Inference { context: n, fixing: true }))
+    c.set_context_non_fixing_mapper(n, c.new_mapper(.Inference { context: n, fixing: false }))
+    n
+}
+
+/// `compareTypes(source, target, reportErrors)` for a comparer that was passed around.
+pub fn Checker.compare_with(mut c: Checker, compare_types: TypeComparer, source: Type, target: Type, report_errors: bool) -> i32 {
+    match compare_types {
+        .Assignable => c.compare_types_assignable_worker(source, target, report_errors),
+        .Identical => c.compare_types_identical(source, target),
+        .Subtype => c.compare_types_subtype_of(source, target),
+        .Relater => todo("a TypeComparer that is a method of a Relater"),
+    }
+}
+
+pub fn Checker.add_intra_expression_inference_site(mut c: Checker, n: InferenceContext, node: Node, t: Type) {
+    c.inference_contexts[n.i].intra_expression_inference_sites.push(IntraExpressionInferenceSite { node, ty: t })
+}
+
+/// We collect intra-expression inference sites within object and array literals to handle cases where
+/// inferred types flow between context sensitive element expressions. For example:
+///
+///	declare function foo<T>(arg: [(n: number) => T, (x: T) => void]): void;
+///	foo([_a => 0, n => n.toFixed()]);
+///
+/// Above, both arrow functions in the tuple argument are context sensitive, thus both are omitted from the
+/// pass that collects inferences from the non-context sensitive parts of the arguments. In the subsequent
+/// pass where nothing is omitted, we need to commit to an inference for T in order to contextually type the
+/// parameter in the second arrow function, but we want to first infer from the return type of the first
+/// arrow function. This happens automatically when the arrow functions are discrete arguments (because we
+/// infer from each argument before processing the next), but when the arrow functions are elements of an
+/// object or array literal, we need to perform intra-expression inferences early.
+pub fn Checker.infer_from_intra_expression_sites(mut c: Checker, n: InferenceContext) {
+    // The reference walks the slice it started with, and drops every site at the end.
+    let count = c.inference_contexts[n.i].intra_expression_inference_sites.len()
+    for i in 0..count {
+        if i >= c.inference_contexts[n.i].intra_expression_inference_sites.len() { break }
+        let site = c.inference_contexts[n.i].intra_expression_inference_sites[i]
+        let contextual_type = if c.a.is_method_declaration(site.node) {
+            c.get_contextual_type_for_object_literal_method(site.node, ContextFlagsNoConstraints)
+        } else {
+            c.get_contextual_type(site.node, ContextFlagsNoConstraints)
+        }
+        if contextual_type.some() {
+            c.infer_types(c.context_inferences(n), site.ty, contextual_type, InferencePriorityNone, false)
+        }
+    }
+    c.inference_contexts[n.i].intra_expression_inference_sites.clear()
+}
+
+pub fn Checker.get_inferred_type(mut c: Checker, n: InferenceContext, index: i32) -> Type {
+    let inference = c.at(c.context_inferences(n), index.to_u32())
+    if c.inference_inferred_type(inference).nil() {
+        if c.inference_type_parameter(inference) == c.error_type {
+            return c.inference_type_parameter(inference)
+        }
+        let inferred_type: Type = NIL_TYPE
+        let fallback_type: Type = NIL_TYPE
+        if c.context_signature(n).some() {
+            let inferred_covariant_type: Type = NIL_TYPE
+            if c.len(c.inference_candidates(inference)) != 0 {
+                inferred_covariant_type = c.get_covariant_inference(inference, c.context_signature(n))
+            }
+            let inferred_contravariant_type: Type = NIL_TYPE
+            if c.len(c.inference_contra_candidates(inference)) != 0 {
+                inferred_contravariant_type = c.get_contravariant_inference(inference)
+            }
+            if inferred_covariant_type.some() || inferred_contravariant_type.some() {
+                // If we have both co- and contra-variant inferences, we prefer the co-variant inference if it is not 'never',
+                // all co-variant inferences are assignable to it (i.e. it isn't one of a conflicting set of candidates), it is
+                // assignable to some contra-variant inference, and no other type parameter is constrained to this type parameter
+                // and has inferences that would conflict. Otherwise, we prefer the contra-variant inference.
+                // Similarly ignore co-variant `any` inference when both are available as almost everything is assignable to it
+                // and it would spoil the overall inference.
+                let prefer_covariant_type = inferred_covariant_type.some() && (inferred_contravariant_type.nil() ||
+                    c.type_flags(inferred_covariant_type) & (TypeFlagsNever | TypeFlagsAny) == 0 && c.covariant_inference_fits(n, inference, inferred_covariant_type))
+                if prefer_covariant_type {
+                    inferred_type = inferred_covariant_type
+                    fallback_type = inferred_contravariant_type
+                } else {
+                    inferred_type = inferred_contravariant_type
+                    fallback_type = inferred_covariant_type
+                }
+            } else if c.context_flags(n) & InferenceFlagsNoDefault != 0 {
+                // We use silentNeverType as the wildcard that signals no inferences.
+                inferred_type = c.silent_never_type
+            } else {
+                // Infer either the default or the empty object type when no inferences were
+                // made. It is important to remember that in this case, inference still
+                // succeeds, meaning there is no error for not having inference candidates. An
+                // inference error only occurs when there are *conflicting* candidates, i.e.
+                // candidates with no common supertype.
+                let default_type = c.get_default_from_type_parameter(c.inference_type_parameter(inference))
+                if default_type.some() {
+                    // Instantiate the default type. Any forward reference to a type
+                    // parameter should be instantiated to the empty object type.
+                    inferred_type = c.instantiate_type(default_type, c.merge_type_mappers(c.new_backreference_mapper(n, index.to_u32()), c.context_non_fixing_mapper(n)))
+                }
+            }
+        } else {
+            inferred_type = c.get_type_from_inference(inference)
+        }
+        c.set_inference_inferred_type(inference, inferred_type)
+        if c.inference_inferred_type(inference).nil() {
+            c.set_inference_inferred_type(inference, (if c.context_flags(n) & InferenceFlagsAnyDefault != 0 { c.any_type } else { c.unknown_type }))
+        }
+        let compare_types = c.context_compare_types(n)
+        let constraint = c.get_constraint_of_type_parameter(c.inference_type_parameter(inference))
+        if constraint.some() {
+            let instantiated_constraint = c.instantiate_type(constraint, c.context_non_fixing_mapper(n))
+            // A pure return type inference is still filtered in a recursive call resolution, whose result can become the type of the enclosing declaration.
+            if inferred_type.some() && (c.context_flags(n) & InferenceFlagsNoConstraintChecks == 0 || c.inference_priority(inference) == InferencePriorityReturnType) {
+                let constraint_with_this = c.get_type_with_this_argument(instantiated_constraint, inferred_type, false)
+                if c.compare_with(compare_types, inferred_type, constraint_with_this, false) == TernaryFalse {
+                    let filtered_by_constraint: Type = NIL_TYPE
+                    if c.inference_priority(inference) == InferencePriorityReturnType {
+                        // If we have a pure return type inference, we may succeed by removing constituents of the inferred type
+                        // that aren't assignable to the constraint type (pure return type inferences are speculation anyway).
+                        filtered_by_constraint = c.map_type_by(inferred_type, constraint_with_this, n.i, false, { mut c, constraint_with_this, n, t =>
+                            let compare_types = c.context_compare_types(InferenceContext { i: n })
+                            if c.compare_with(compare_types, t, constraint_with_this, false) != TernaryFalse { t } else { c.never_type }
+                        })
+                    }
+                    inferred_type = (if filtered_by_constraint.some() && c.type_flags(filtered_by_constraint) & TypeFlagsNever == 0 { filtered_by_constraint } else { NIL_TYPE })
+                }
+            }
+            if inferred_type.nil() {
+                // If the fallback type satisfies the constraint, we pick it. Otherwise, we pick the constraint.
+                inferred_type = (if fallback_type.some() && c.compare_with(compare_types, fallback_type, c.get_type_with_this_argument(instantiated_constraint, fallback_type, false), false) != TernaryFalse { fallback_type } else { instantiated_constraint })
+            }
+            c.set_inference_inferred_type(inference, inferred_type)
+        }
+        c.clear_active_mapper_caches()
+    }
+    c.inference_inferred_type(inference)
+}
+
+/// The second half of `preferCovariantType`: the inference is assignable to some contra-variant candidate, and no other type
+/// parameter is constrained to this one and has candidates that aren't assignable to it.
+priv fn Checker.covariant_inference_fits(mut c: Checker, n: InferenceContext, inference: InferenceInfo, inferred_covariant_type: Type) -> bool {
+    let contra_candidates = c.inference_contra_candidates(inference)
+    let some_contra = false
+    for i in 0..c.len(contra_candidates) {
+        if c.is_type_assignable_to(inferred_covariant_type, c.at(contra_candidates, i)) { some_contra = true; break }
+    }
+    if !some_contra { return false }
+    let all_ = c.context_inferences(n)
+    for i in 0..c.len(all_) {
+        let other = c.at(all_, i)
+        if other != inference && c.get_constraint_of_type_parameter(c.inference_type_parameter(other)) != c.inference_type_parameter(inference) { continue }
+        let candidates = c.inference_candidates(other)
+        for j in 0..c.len(candidates) {
+            if !c.is_type_assignable_to(c.at(candidates, j), inferred_covariant_type) { return false }
+        }
+    }
+    true
+}
+
+pub fn Checker.get_inferred_types(mut c: Checker, n: InferenceContext) -> List<Type> {
+    let result: Vec<Type> = []
+    let list20 = c.context_inferences(n)
+    for i in 0..c.len(list20) {
+        result.push(c.get_inferred_type(n, i.to_i32()))
+    }
+    c.list(result)
+}
+
+pub fn Checker.get_mapper_from_context(mut c: Checker, n: InferenceContext) -> TypeMapper {
+    if n.nil() {
+        return NIL_MAPPER
+    }
+    c.context_mapper(n)
+}
+
+/// Return a type mapper that combines the context's return mapper with a mapper that erases any additional type parameters
+/// to their inferences at the time of creation.
+pub fn Checker.create_outer_return_mapper(mut c: Checker, context: InferenceContext) -> TypeMapper {
+    if c.context_outer_return_mapper(context).nil() {
+        let clone = c.clone_inference_context(context, InferenceFlagsNone)
+        let mapper = c.context_mapper(clone)
+        if c.context_return_mapper(context).some() {
+            mapper = c.new_merged_type_mapper(c.context_return_mapper(context), mapper)
+        }
+        c.set_context_outer_return_mapper(context, mapper)
+    }
+    c.context_outer_return_mapper(context)
+}
+
+pub fn Checker.get_covariant_inference(mut c: Checker, inference: InferenceInfo, signature: Signature) -> Type {
+    // Extract all object and array literal types and replace them with a single widened and normalized type.
+    let candidates = c.union_object_and_array_literal_candidates(c.inference_candidates(inference))
+    // We widen inferred literal types if
+    // all inferences were made to top-level occurrences of the type parameter, and
+    // the type parameter has no constraint or its constraint includes no primitive or literal types, and
+    // the type parameter was fixed during inference or does not occur at top-level in the return type.
+    let primitive_constraint = c.has_primitive_constraint(c.inference_type_parameter(inference)) || c.is_const_type_variable(c.inference_type_parameter(inference), 0)
+    let widen_literal_types = !primitive_constraint && c.inference_top_level(inference) && (c.inference_is_fixed(inference) || !c.is_type_parameter_at_top_level_in_return_type(signature, c.inference_type_parameter(inference)))
+    let base_candidates = candidates
+    if primitive_constraint || widen_literal_types {
+        let mapped: Vec<Type> = []
+        for i in 0..c.len(candidates) {
+            let t = c.at(candidates, i)
+            mapped.push(if primitive_constraint { c.get_regular_type_of_literal_type(t) } else { c.get_widened_literal_type(t) })
+        }
+        base_candidates = c.list(mapped)
+    }
+    // If all inferences were made from a position that implies a combined result, infer a union type.
+    // Otherwise, infer a common supertype.
+    let unwidened_type: Type = NIL_TYPE
+    if c.inference_priority(inference) & InferencePriorityPriorityImpliesCombination != 0 {
+        unwidened_type = c.get_union_type_ex(base_candidates, UnionReductionSubtype, NIL_ALIAS, NIL_TYPE)
+    } else {
+        unwidened_type = c.get_common_supertype(base_candidates)
+    }
+    c.get_widened_type(unwidened_type)
+}
+
+pub fn Checker.get_contravariant_inference(mut c: Checker, inference: InferenceInfo) -> Type {
+    if c.inference_priority(inference) & InferencePriorityPriorityImpliesCombination != 0 {
+        return c.get_intersection_type(c.inference_contra_candidates(inference))
+    }
+    c.get_common_subtype(c.inference_contra_candidates(inference))
+}
+
+pub fn Checker.union_object_and_array_literal_candidates(mut c: Checker, candidates: List<Type>) -> List<Type> {
+    if c.len(candidates) > 1 {
+        let object_literals: Vec<Type> = []
+        let non_literal_types: Vec<Type> = []
+        for i in 0..c.len(candidates) {
+            let t = c.at(candidates, i)
+            if c.is_object_or_array_literal_type(t) { object_literals.push(t) } else { non_literal_types.push(t) }
+        }
+        if !object_literals.is_empty() {
+            non_literal_types.push(c.get_union_type_ex(c.list(object_literals), UnionReductionSubtype, NIL_ALIAS, NIL_TYPE))
+            return c.list(non_literal_types)
+        }
+    }
+    candidates
+}
+
+pub fn Checker.has_primitive_constraint(mut c: Checker, t: Type) -> bool {
+    let constraint = c.get_constraint_of_type_parameter(t)
+    if constraint.some() {
+        if c.type_flags(constraint) & TypeFlagsConditional != 0 {
+            constraint = c.get_default_constraint_of_conditional_type(constraint)
+        }
+        return c.maybe_type_of_kind(constraint, TypeFlagsPrimitive | TypeFlagsIndex | TypeFlagsTemplateLiteral | TypeFlagsStringMapping)
+    }
+    false
+}
+
+pub fn Checker.is_type_parameter_at_top_level(mut c: Checker, t: Type, tp: Type, depth: i32) -> bool {
+    if t == tp { return true }
+    if c.type_flags(t) & TypeFlagsUnionOrIntersection != 0 {
+        let types = c.union_types(t)
+        for i in 0..c.len(types) { if c.is_type_parameter_at_top_level(c.at(types, i), tp, depth) { return true } }
+    }
+    depth < 3 && c.type_flags(t) & TypeFlagsConditional != 0 &&
+        (c.is_type_parameter_at_top_level(c.get_true_type_from_conditional_type(t), tp, depth + 1) ||
+            c.is_type_parameter_at_top_level(c.get_false_type_from_conditional_type(t), tp, depth + 1))
+}
+
+pub fn Checker.is_type_parameter_at_top_level_in_return_type(mut c: Checker, signature: Signature, type_parameter: Type) -> bool {
+    let type_predicate = c.get_type_predicate_of_signature(signature)
+    if type_predicate.some() {
+        return c.predicate_ty(type_predicate).some() && c.is_type_parameter_at_top_level(c.predicate_ty(type_predicate), type_parameter, 0)
+    }
+    c.is_type_parameter_at_top_level(c.get_return_type_of_signature(signature), type_parameter, 0)
+}
+
+pub fn Checker.get_type_from_inference(mut c: Checker, inference: InferenceInfo) -> Type {
+    if c.len(c.inference_candidates(inference)) != 0 {
+        return c.get_union_type_ex(c.inference_candidates(inference), UnionReductionSubtype, NIL_ALIAS, NIL_TYPE)
+    } else if c.len(c.inference_contra_candidates(inference)) != 0 {
+        return c.get_intersection_type(c.inference_contra_candidates(inference))
+    }
+    NIL_TYPE
+}
+
+pub fn Checker.get_common_supertype(mut c: Checker, types: List<Type>) -> Type {
+    if c.len(types) == 1 { return c.at(types, 0) }
+    // Remove nullable types from each of the candidates.
+    let primary_types = types
+    if c.strict_null_checks {
+        let mapped: Vec<Type> = []
+        for i in 0..c.len(types) {
+            mapped.push(c.filter_type(c.at(types, i), { mut c, u => c.type_flags(u) & TypeFlagsNullable == 0 }))
+        }
+        primary_types = c.list(mapped)
+    }
+    // When the candidate types are all literal types with the same base type, return a union
+    // of those literal types. Otherwise, return the leftmost type for which no type to the
+    // right is a supertype.
+    let supertype = if c.literal_types_with_same_base_type(primary_types) { c.get_union_type(primary_types) } else { c.get_single_common_supertype(primary_types) }
+    // Add any nullable types that occurred in the candidates back to the result.
+    if primary_types.key() == types.key() { return supertype }
+    c.get_nullable_type(supertype, c.get_combined_type_flags(types) & TypeFlagsNullable)
+}
+
+pub fn Checker.get_single_common_supertype(mut c: Checker, types: List<Type>) -> Type {
+    // First, find the leftmost type for which no type to the right is a strict supertype, and if that
+    // type is a strict supertype of all other candidates, return it. Otherwise, return the leftmost type
+    // for which no type to the right is a (regular) supertype.
+    let candidate = c.find_leftmost_type(types, true)
+    let is_supertype = true
+    for i in 0..c.len(types) {
+        let t = c.at(types, i)
+        if t != candidate && !c.is_type_strict_subtype_of(t, candidate) { is_supertype = false; break }
+    }
+    if is_supertype { return candidate }
+    c.find_leftmost_type(types, false)
+}
+
+/// The leftmost type for which no type to the right is a supertype, strict or regular.
+pub fn Checker.find_leftmost_type(mut c: Checker, types: List<Type>, strict: bool) -> Type {
+    let candidate = NIL_TYPE
+    for i in 0..c.len(types) {
+        let t = c.at(types, i)
+        if candidate.nil() || (if strict { c.is_type_strict_subtype_of(candidate, t) } else { c.is_type_subtype_of(candidate, t) }) { candidate = t }
+    }
+    candidate
+}
+
+/// Return the leftmost type for which no type to the right is a subtype.
+pub fn Checker.get_common_subtype(mut c: Checker, types: List<Type>) -> Type {
+    let subtype: Type = NIL_TYPE
+    for i in 0..c.len(types) {
+        let t = c.at(types, i)
+        if subtype.nil() || c.is_type_subtype_of(t, subtype) {
+            subtype = t
+        }
+    }
+    subtype
+}
+
+pub fn Checker.get_combined_type_flags(mut c: Checker, types: List<Type>) -> u32 {
+    let flags = TypeFlagsNone
+    for i in 0..c.len(types) {
+        let t = c.at(types, i)
+        if c.type_flags(t) & TypeFlagsUnion != 0 {
+            flags |= c.get_combined_type_flags(c.type_types(t))
+        } else {
+            flags |= c.type_flags(t)
+        }
+    }
+    flags
+}
+
+pub fn Checker.literal_types_with_same_base_type(mut c: Checker, types: List<Type>) -> bool {
+    let common_base_type: Type = NIL_TYPE
+    for i in 0..c.len(types) {
+        let t = c.at(types, i)
+        if c.type_flags(t) & TypeFlagsNever == 0 {
+            let base_type = c.get_base_type_of_literal_type(t)
+            if common_base_type.nil() {
+                common_base_type = base_type
+            }
+            if base_type == t || base_type != common_base_type {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn Checker.is_from_inference_blocked_source(c: Checker, t: Type) -> bool {
+    if c.type_symbol(t).nil() { return false }
+    let declarations = c.a.sym_declarations(c.type_symbol(t))
+    for i in 0..c.a.len(declarations) { if c.is_skip_direct_inference_node(c.a.at(declarations, i)) { return true } }
+    false
+}
+
+pub fn Checker.is_skip_direct_inference_node(c: Checker, node: Node) -> bool {
+    c.skip_direct_inference_nodes.get(node.i) != 0
+}
+
+pub fn Checker.new_inference_info(mut c: Checker, type_parameter: Type) -> InferenceInfo {
+    c.inferences.push(InferenceInfoData { type_parameter, priority: InferencePriorityMaxValue, top_level: true, implied_arity: -1, ..InferenceInfoData.default() })
+    InferenceInfo { i: c.inferences.len().to_u32() - 1 }
+}
+
+pub fn Checker.clone_inference_info(mut c: Checker, info: InferenceInfo) -> InferenceInfo {
+    let copy = c.inferences[info.i]
+    c.inferences.push(copy)
+    InferenceInfo { i: c.inferences.len().to_u32() - 1 }
+}
+
+pub fn Checker.clear_cached_inferences(mut c: Checker, inferences: List<InferenceInfo>) {
+    for i in 0..c.len(inferences) {
+        let inference = c.at(inferences, i)
+        if !c.inference_is_fixed(inference) {
+            c.set_inference_inferred_type(inference, NIL_TYPE)
+        }
+    }
+}
+
+pub fn Checker.has_inference_candidates(c: Checker, info: InferenceInfo) -> bool {
+    c.len(c.inference_candidates(info)) != 0 || c.len(c.inference_contra_candidates(info)) != 0
+}
+
+/// `core.Every(infos, hasInferenceCandidates)`
+pub fn Checker.every_has_inference_candidates(c: Checker, infos: List<InferenceInfo>) -> bool {
+    for i in 0..c.len(infos) { if !c.has_inference_candidates(c.at(infos, i)) { return false } }
+    true
+}
+
+/// `core.Some(infos, hasInferenceCandidates)`
+pub fn Checker.some_has_inference_candidates(c: Checker, infos: List<InferenceInfo>) -> bool {
+    for i in 0..c.len(infos) { if c.has_inference_candidates(c.at(infos, i)) { return true } }
+    false
+}
+
+pub fn Checker.has_inference_candidates_or_default(c: Checker, info: InferenceInfo) -> bool {
+    c.has_inference_candidates(info) || c.has_type_parameter_default(c.inference_type_parameter(info))
+}
+
+pub fn Checker.has_type_parameter_default(c: Checker, tp: Type) -> bool {
+    if c.type_symbol(tp).some() {
+        let list26 = c.a.sym_declarations(c.type_symbol(tp))
+        for i26 in 0..c.a.len(list26) {
+            let d = c.a.at(list26, i26)
+            if c.a.is_type_parameter_declaration(d) && c.a.default_type(d).some() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn Checker.has_overlapping_inferences(c: Checker, a: List<InferenceInfo>, b: List<InferenceInfo>) -> bool {
+    for i in 0..c.len(a) {
+        if c.has_inference_candidates(c.at(a, i)) && c.has_inference_candidates(c.at(b, i)) {
+            return true
+        }
+    }
+    false
+}
+
+/// `mergeInferences(target.inferences, source)`: the context gets the infos of `source` where it has no candidates itself.
+pub fn Checker.merge_inferences(mut c: Checker, target: InferenceContext, source: List<InferenceInfo>) {
+    let merged = c.vec(c.context_inferences(target))
+    for i in 0..merged.len() {
+        if !c.has_inference_candidates(merged[i]) && c.has_inference_candidates(c.at(source, i.to_u32())) { merged[i] = c.at(source, i.to_u32()) }
+    }
+    c.set_context_inferences(target, c.list(merged))
+}
