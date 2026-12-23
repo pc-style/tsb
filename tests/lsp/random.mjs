@@ -13,7 +13,8 @@
 //   stale-both   the running servers agree, and so do the new ones. Questions that go through several projects aren't reported here,
 //                because every one that an earlier question has loaded counts.
 // Not reported: `reference`, when only the running reference differs from a new one; and `undecided`, when several sessions of the
-// reference don't agree, because the order in which it goes through files is random.
+// reference don't agree, because the order in which it goes through files is random, or when a question that goes through several
+// projects gets the same answer from both once they have brought all projects up to date.
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -60,7 +61,11 @@ class Server {
     }
     async start() {
         await this.client.initialize(this.workspace.root, { capabilities, initializationOptions: { userPreferences: preferences } });
-        this.tell(this.workspace.openAll());
+        const opened = this.workspace.openAll();
+        this.tell(opened);
+        // The reference picks the projects to search by programs that can be older than files opened later. A question about each file
+        // brings them up to date.
+        await Promise.all(opened.map(m => this.request("textDocument/documentSymbol", { textDocument: { uri: m.params.textDocument.uri } })));
         return this;
     }
     tell(messages) {
@@ -117,6 +122,10 @@ function openProject(project) {
 
 const start = (command, workspace) => new Server(command, workspace).start();
 const same = (step, a, b) => compareAnswers(step.kind, a, b) !== "different";
+/** Nobody types faster than this. Some mistakes only show when a server has gone on with one edit before the next one comes. */
+const breath = () => new Promise(done => setTimeout(done, 20));
+/** The questions that go through several projects. Which ones depends on what earlier questions have loaded. */
+const throughProjects = /^(references|groupedReferences|implementation|rename|fileRename|workspaceSymbol|incomingCalls|codeLensResolve)/;
 
 /** What the answers to the last of the steps are, and what that means. `verdict` is undefined when there is no difference. */
 async function judge(workspace, steps, refs = 1) {
@@ -126,7 +135,7 @@ async function judge(workspace, steps, refs = 1) {
     try {
         for (const step of steps.slice(0, -1)) {
             if (step.do === "ask") await Promise.all(running.map(s => s.ask(step, false)));
-            else { const messages = workspace.apply(step); for (const s of running) s.tell(messages); }
+            else { const messages = workspace.apply(step); for (const s of running) s.tell(messages); await breath(); }
         }
         all.push(...await servers());
         const [ours, ...rest] = await Promise.all(all.map(s => s.ask(last))), theirs = rest.slice(0, refs), [newOurs, ...newTheirs] = rest.slice(refs);
@@ -136,6 +145,12 @@ async function judge(workspace, steps, refs = 1) {
         const verdict = same(last, ours, newOurs)
             ? agree(ours, theirs) ? undefined : agree(ours, newTheirs) ? "reference" : areSure([...theirs, ...newTheirs]) ? "wrong" : "undecided"
             : !agree(newOurs, newTheirs) ? areSure(newTheirs) ? "wrong" : "undecided" : agree(ours, theirs) ? "stale-both" : "stale";
+        if (throughProjects.test(last.kind) && (verdict === "wrong" || verdict === "stale")) {
+            // The reference picks the projects to search by programs that it may not have updated since the last edit. This updates them.
+            await Promise.all(all.map(s => s.ask({ ...last, kind: "workspaceSymbol", name: "zzNothing" })));
+            const [now, ...others] = await Promise.all(running.map(s => s.ask(last)));
+            if (agree(now, others)) return { verdict: "undecided", answers };
+        }
         return { verdict, answers };
     } finally {
         for (const s of all) s.stop();
@@ -212,6 +227,7 @@ async function explore(workspace, seed, times) {
             const step = edits === 0 ? undefined : chooser.edit();
             if (edits > 0 && (!step || !act(step))) continue;
             edits++;
+            await breath();
             // Several edits can come before the next question.
             if (edits > 1 && chooser.r.chance(20)) continue;
             const fresh = await start(options.tsb, workspace);
@@ -227,8 +243,7 @@ async function explore(workspace, seed, times) {
                 count[want?.error ? 2 : !result || result.length === 0 ? 1 : 0]++;
                 steps.push(question);
                 const verdict = !same(question, got, renewed) ? same(question, got, want) ? "stale-both" : "stale" : same(question, got, want) ? undefined : "wrong";
-                // What the servers find in other projects depends on which of them earlier questions have loaded.
-                if (verdict === "stale-both" && /^(references|groupedReferences|implementation|rename|fileRename|workspaceSymbol|incomingCalls|codeLensResolve)/.test(question.kind)) continue;
+                if (verdict === "stale-both" && throughProjects.test(question.kind)) continue;
                 const key = `${verdict} ${question.kind}`;
                 if (verdict && !found.has(key)) found.set(key, { verdict, steps: [...steps] });
             }

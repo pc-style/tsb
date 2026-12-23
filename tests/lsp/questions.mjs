@@ -85,9 +85,9 @@ export const followUps = {
     outgoingCalls: calls("callHierarchy/outgoingCalls"),
     codeLensResolve: ["codeLens", result => (result ?? []).map(lens =>
         [`${lens.range.start.line + 1}:${lens.range.start.character + 1} ${lens.data.kind}`, "codeLens/resolve", lens])],
-    /** Three of the completions at a name. */
+    /** Three of the completions at a name, of those that are in the list with and without auto-imports. */
     completionDetails: ["completion", result => {
-        const items = supported("completion", { result }).result?.items ?? [];
+        const items = (supported("completion", { result }).result?.items ?? []).filter(i => !canHide(i));
         return [...new Set([items[0], items[Math.floor(items.length / 2)], items.at(-1)])].filter(Boolean).map(i => [i.label, "completionItem/resolve", i]);
     }],
     codeAction: ["diagnostic", (result, uri) => fixable(result).map(d =>
@@ -115,6 +115,9 @@ export function supported(kind, answer) {
     return answer;
 }
 
+/** Keywords (14) and the other names in a JavaScript file (1) aren't listed beside an auto-import of the same name. */
+const canHide = item => item.kind === 14 || item.kind === 1;
+
 const sorted = list => list.map(x => [canonical(x), x]).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([, x]) => x);
 
 /** The references of Visual Studio by symbol: each heading with its references, and no numbers, which depend on the order. */
@@ -122,19 +125,19 @@ function withoutNumbers(items) {
     if (items[0]?._vs_id === undefined) return items;
     const groups = new Map();
     for (const { _vs_id: id, _vs_definitionId: heading, ...item } of items) heading === undefined ? groups.set(id, [item]) : groups.get(heading).push(item);
-    return [...groups.values()];
+    return [...groups.values()].map(([heading, ...places]) => [heading, ...sorted(places)]);
 }
 
 /** "same", "reordered" when only the order of a list of places differs, or "different". */
 export function compareAnswers(kind, got, want) {
     if (kind === "completion") {
-        // Keywords (14) and the other names in a JavaScript file (1) aren't listed beside an auto-import of the same name.
         const imported = new Set([got, want].flatMap(answer => answer?.result?.items ?? []).filter(i => i.data?.autoImport).map(i => i.label));
-        [got, want] = [got, want].map(answer => answer?.result?.items ? { result: { ...answer.result, items: answer.result.items.filter(i => ![14, 1].includes(i.kind) || !imported.has(i.label)) } } : answer);
+        [got, want] = [got, want].map(answer => answer?.result?.items ? { result: { ...answer.result, items: answer.result.items.filter(i => !canHide(i) || !imported.has(i.label)) } } : answer);
     }
     const [a, b] = [supported(kind, got), supported(kind, want)];
     if (canonical(a) === canonical(b)) return "same";
-    // The reference has no order for what it finds in projects that it only loads for a request, nor for the names of a JavaScript file.
+    // The reference has no order for what it finds in projects that it only loads for a request, for the names of a JavaScript file, or
+    // for the files of a project once some have come or gone.
     const unordered = answer => {
         const r = answer?.result, key = Array.isArray(r) ? undefined : r?.items ? "items" : "documentChanges", list = key ? r?.[key] : withoutNumbers(r);
         if (r?.changes) return canonical(Object.entries(r.changes).map(([uri, edits]) => [canonical(uri), sorted(edits)]).sort());
