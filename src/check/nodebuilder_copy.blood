@@ -1,0 +1,611 @@
+// Copies type syntax from the source when every name in it still means the same at the enclosing declaration, and builds
+// the parts that don't from their types. From checker/nodecopy.go.
+//
+// The reference's visitor closes over its recovery boundary. Here the boundary is the last one in `b.ctx.boundaries`:
+// a nested copy pushes its own and removes it before it returns. Left out: `walkNodeForExpandability`, for hover only.
+namespace ts
+
+pub fn NodeBuilderImpl.reuse_node(mut b: NodeBuilderImpl, mut c: Checker, node: Node) -> Node {
+    if node.nil() { NIL } else { b.try_reuse_existing_node_helper(mut c, node) }
+}
+
+pub fn NodeBuilderImpl.reuse_name(mut b: NodeBuilderImpl, mut c: Checker, node: Node, is_method: bool) -> Node {
+    let r = b.reuse_node(mut c, node)
+    if r.nil() { return r }
+    let Some(text) = c.a.try_get_text_of_property_name(r) else { return r }
+    let renamed = match c.classify_property_name(text, c.a.is_string_literal(r), is_method) {
+        .Identifier => {
+            if c.a.is_identifier(r) { return r }
+            c.new_name(text)
+        }
+        .StringLiteral => {
+            if c.a.is_string_literal(r) { return r }
+            c.a.new_string_literal(text, TokenFlagsNone)
+        }
+        .NumericLiteral => return r,
+    }
+    c.e.set_original(renamed, r)
+    b.set_text_range(mut c, renamed, r)
+}
+
+pub fn NodeBuilderImpl.reuse_type_node(mut b: NodeBuilderImpl, mut c: Checker, node: Node) -> Node {
+    if node.nil() { return NIL }
+    let r = b.reuse_node(mut c, node)
+    if r.some() { return r }
+    b.report(mut c, .InferenceFallback(node))
+    let t = b.get_type_from_type_node(mut c, node, false)
+    b.type_to_type_node(mut c, t)
+}
+
+// ---- Recovery boundaries
+
+fn NodeBuilderImpl.create_recovery_boundary(mut b: NodeBuilderImpl) {
+    b.ctx.boundaries.push(RecoveryBoundary {
+        old_tracked_symbols: std.mem.replace(mut b.ctx.tracked_symbols, []),
+        old_encountered_error: b.ctx.encountered_error,
+        old_approximate_length: b.ctx.approximate_length,
+    })
+}
+
+/// Hands the boundary's symbols or errors to the tracker outside it, and says whether the copy can be used.
+fn NodeBuilderImpl.finalize_boundary(mut b: NodeBuilderImpl, mut c: Checker) -> bool {
+    let bound = b.ctx.boundaries.pop() ?? RecoveryBoundary {}
+    b.ctx.encountered_error = bound.old_encountered_error
+    b.ctx.approximate_length = bound.old_approximate_length
+    let had_error = bound.had_error
+    let deferred_reports = std.mem.replace(mut bound.deferred_reports, [])
+    let tracked_symbols = std.mem.replace(mut bound.tracked_symbols, [])
+    b.ctx.tracked_symbols = std.mem.replace(mut bound.old_tracked_symbols, [])
+    for r in deferred_reports { b.report(mut c, r) }
+    if had_error { return false }
+    for x in tracked_symbols { let _ = b.track_symbol(mut c, x.symbol, x.enclosing_declaration, x.meaning) }
+    true
+}
+
+/// `bound.markError(nil)`
+fn NodeBuilderImpl.mark_error(mut b: NodeBuilderImpl) {
+    let n = b.ctx.boundaries.len()
+    b.ctx.boundaries[n - 1].had_error = true
+}
+fn NodeBuilderImpl.had_error(b: NodeBuilderImpl) -> bool { b.ctx.boundaries[b.ctx.boundaries.len() - 1].had_error }
+
+fn NodeBuilderImpl.try_reuse_existing_node_helper(mut b: NodeBuilderImpl, mut c: Checker, existing: Node) -> Node {
+    b.create_recovery_boundary()
+    let transformed = b.visit_existing(mut c, existing)
+    if !b.finalize_boundary(mut c) { return NIL }
+    b.ctx.approximate_length += c.a.end(existing) - c.a.pos(existing)
+    transformed
+}
+
+// ---- Module specifiers in copied import types
+
+fn NodeBuilderImpl.get_module_specifier_override(mut b: NodeBuilderImpl, mut c: Checker, parent: Node, lit: Node) -> Atom {
+    if b.ctx.enclosing_file == c.a.get_source_file_of_node(lit) { return Atom.EMPTY }
+    let attributes = c.a.attributes(parent)
+    let mode = if attributes.some() { c.a.get_resolution_mode_override(attributes) ?? ModuleKind.None } else { ModuleKind.None }
+    let original_name = c.a.text(lit)
+    let name = original_name
+    let node_symbol = c.try_get_resolved_symbol_from_type_node(parent)
+    let meaning = if c.a.is_type_of(parent) { SymbolFlagsValue } else { SymbolFlagsType }
+    let parent_symbol = NIL_SYMBOL
+    if node_symbol.some() && c.symbol_accessible(node_symbol, b.ctx.enclosing_declaration, meaning) {
+        let chain = b.lookup_symbol_chain(mut c, node_symbol, meaning, true)
+        parent_symbol = c.at(chain, 0)
+    }
+    if parent_symbol.some() && c.is_external_module_symbol(parent_symbol) {
+        name = b.get_specifier_for_module_symbol(mut c, parent_symbol, mode).specifier
+    } else {
+        let target_file = c.get_external_module_file_from_declaration(parent)
+        if target_file.some() { name = b.get_specifier_for_module_symbol(mut c, c.a.symbol(target_file), mode).specifier }
+    }
+    if c.a.str(name).contains("/node_modules/") {
+        b.ctx.encountered_error = true
+        b.report(mut c, .LikelyUnsafeImportRequired { specifier: name, symbol_name: Atom.EMPTY })
+    }
+    if name != original_name { name } else { Atom.EMPTY }
+}
+
+fn NodeBuilderImpl.rewrite_module_specifier(mut b: NodeBuilderImpl, mut c: Checker, parent: Node, lit: Node) -> Node {
+    let new_name = b.get_module_specifier_override(mut c, parent, lit)
+    if new_name == Atom.EMPTY {
+        new_name = b.rewrite_content_mapped_module_specifier(c, c.a.text(lit))
+        if new_name == c.a.text(lit) { return lit }
+    }
+    let r = c.a.new_string_literal(new_name, TokenFlagsNone)
+    c.e.set_original(r, lit)
+    r
+}
+
+fn NodeBuilderImpl.get_enclosing_declaration_ignoring_fake_scope(b: NodeBuilderImpl, c: Checker) -> Node {
+    let enclosing = b.ctx.enclosing_declaration
+    while enclosing.some() && b.fake_scopes.get(enclosing.i) != 0 { enclosing = c.a.parent(enclosing) }
+    enclosing
+}
+
+// ---- Names
+
+fn NodeBuilderImpl.attach_symbol_to_leftmost_identifier(mut b: NodeBuilderImpl, mut c: Checker, leftmost: Node, node: Node, symbol: Symbol) -> Node {
+    if node == leftmost {
+        let name = NIL
+        if symbol.some() {
+            let t = c.get_declared_type_of_symbol(symbol)
+            if c.a.sym_flags(symbol) & SymbolFlagsTypeParameter != 0 { name = b.type_parameter_to_name(mut c, t) }
+        }
+        if name.nil() { name = c.new_name(c.a.text(node)) }
+        name = b.set_text_range(mut c, name, node)
+        c.e.add_emit_flags(name, EFNoAsciiEscaping)
+        return name
+    }
+    let kind = c.a.kind(node)
+    let out = c.clone_node(node)
+    for s in 0..child_slot_count(kind) {
+        let child = Node { i: c.a.slot(node, s.to_u8()) }
+        if child.nil() || slot_class(kind, s) != 'N' { continue }
+        let copy = b.attach_symbol_to_leftmost_identifier(mut c, leftmost, child, symbol)
+        c.a.set_slot(out, s.to_u8(), copy.i)
+    }
+    b.set_text_range(mut c, out, node)
+}
+
+fn NodeBuilderImpl.copy_unattached(b: NodeBuilderImpl, mut c: Checker, node: Node) -> Node {
+    let copy = c.deep_clone_node(node)
+    b.set_text_range(mut c, copy, node)
+}
+
+/// A copy of an entity name, and whether using it is an error because it means something else here or can't be reached.
+fn NodeBuilderImpl.track_existing_entity_name(mut b: NodeBuilderImpl, mut c: Checker, node: Node) -> (bool, Node) {
+    let enclosing_declaration = b.ctx.enclosing_declaration
+    let leftmost = c.a.get_first_identifier(node)
+    if c.a.is_in_js_file(node) && c.a.is_commonjs_export_name(leftmost) { return (true, b.copy_unattached(mut c, node)) }
+    let meaning = c.get_meaning_of_entity_name_reference(node)
+    if c.a.is_this_identifier(leftmost) {
+        // `this` isn't a bindable identifier - skip resolution, find a relevant `this` binding directly and avoid exhaustive scope traversal
+        let container = c.get_this_container(leftmost, false, false)
+        let symbol = c.get_symbol_of_declaration(container)
+        let accessible = c.symbol_accessible(symbol, leftmost, meaning)
+        if !accessible { b.report(mut c, .InaccessibleThis) }
+        return (!accessible, b.attach_symbol_to_leftmost_identifier(mut c, leftmost, node, symbol))
+    }
+    let symbol = c.resolve_entity_name(leftmost, meaning, true, true, NIL)
+    if enclosing_declaration.some() && !(symbol.some() && c.a.sym_flags(symbol) & SymbolFlagsTypeParameter != 0) {
+        // getExportSymbolOfValueSymbolIfExported allows us to look up the exported symbol of the global object
+        symbol = c.get_export_symbol_of_value_symbol_if_exported(symbol)
+        // Some declarations may be transplanted to a new location.
+        // When this happens we need to make sure that the name has the same meaning at both locations
+        // We also check for the unknownSymbol because when we create a fake scope some parameters may actually not be usable
+        // either because they are the expanded rest parameter,
+        // or because they are the newly added parameters from the tuple, which might have different meanings in the original context
+        let at_location = c.resolve_entity_name(leftmost, meaning, true, true, enclosing_declaration)
+        if !c.is_same_name_at_location(symbol, at_location) {
+            if at_location != c.unknown_symbol { b.report(mut c, .InferenceFallback(node)) }
+            return (true, b.copy_unattached(mut c, node))
+        }
+        symbol = at_location
+    }
+    if symbol.nil() { return (false, b.copy_unattached(mut c, node)) }
+    let introduces_error = false
+    let flags = c.a.sym_flags(symbol)
+    let value_declaration = c.a.sym_value_declaration(symbol)
+    // If a parameter is resolvable in the current context it is also visible, so no need to go to symbol accesibility
+    let is_parameter = flags & SymbolFlagsFunctionScopedVariable != 0 && value_declaration.some()
+        && (c.a.is_part_of_parameter_declaration(value_declaration) || c.a.is_jsdoc_parameter_tag(value_declaration))
+    if !is_parameter {
+        // Type parameters are visible in the current context if they are are resolvable
+        if flags & SymbolFlagsTypeParameter == 0 && !c.a.is_declaration_name(node) && !c.symbol_accessible(symbol, enclosing_declaration, meaning) {
+            b.report(mut c, .InferenceFallback(node))
+            introduces_error = true
+        } else {
+            let _ = b.track_symbol(mut c, symbol, enclosing_declaration, meaning)
+        }
+    }
+    (introduces_error, b.attach_symbol_to_leftmost_identifier(mut c, leftmost, node, symbol))
+}
+
+fn Checker.is_same_name_at_location(mut c: Checker, symbol: Symbol, at_location: Symbol) -> bool {
+    if at_location == c.unknown_symbol { return false }
+    if at_location.nil() || symbol.nil() { return at_location.some() || symbol.nil() }
+    let exported = c.get_export_symbol_of_value_symbol_if_exported(at_location)
+    c.get_symbol_if_same_reference(exported, symbol).some()
+}
+
+/// `exports`, `module.exports.x`
+fn Ast.is_commonjs_export_name(a: Ast, leftmost: Node) -> bool {
+    let parent = a.parent(leftmost)
+    a.is_exports_identifier(leftmost) || a.is_module_exports_access_expression(parent)
+        || a.kind(parent) is .QualifiedName && a.is_module_identifier(a.left(parent)) && a.is_exports_identifier(a.right(parent))
+}
+
+fn NodeBuilderImpl.serialize_type_name(mut b: NodeBuilderImpl, mut c: Checker, node: Node, is_type_of: bool, type_arguments: NodeList) -> Node {
+    let meaning = if is_type_of { SymbolFlagsValue } else { SymbolFlagsType }
+    let symbol = c.resolve_entity_name(node, meaning, true, false, node)
+    if symbol.nil() { return NIL }
+    let resolved_symbol = if c.a.sym_flags(symbol) & SymbolFlagsAlias != 0 { c.resolve_alias(symbol) } else { symbol }
+    if !c.symbol_accessible(symbol, b.ctx.enclosing_declaration, meaning) { return NIL }
+    b.symbol_to_type_node(mut c, resolved_symbol, meaning, type_arguments)
+}
+
+/// `rewriteContentMappedModuleSpecifier`: only the declaration emitter asks for it, under `rewriteRelativeImportExtensions`.
+fn NodeBuilderImpl.rewrite_content_mapped_module_specifier(b: NodeBuilderImpl, c: Checker, specifier: Atom) -> Atom {
+    if b.ctx.internal_flags & NodeBuilderInternalFlagsRewriteModuleSpecifiers == 0 || !c.options.rewrite_relative_import_extensions.is_true() { return specifier }
+    todo("rewriteContentMappedModuleSpecifier")
+}
+
+// ---- The visitor
+
+/// `visitor.VisitNode`: the copy of a node; nil when the copy leaves it out.
+fn NodeBuilderImpl.visit_existing(mut b: NodeBuilderImpl, mut c: Checker, node: Node) -> Node {
+    // If there was an error in a sibling node bail early, the result will be discarded anyway
+    if node.nil() || b.had_error() { return node }
+    let tracked_symbols_top = b.ctx.tracked_symbols.len()
+    let unreported_errors_top = b.ctx.boundaries[b.ctx.boundaries.len() - 1].deferred_reports.len()
+    let r = if c.a.is_function_like(node) || c.a.kind(node) is .MappedType { b.visit_existing_in_scope(mut c, node) } else { b.visit_existing_worker(mut c, node) }
+    // always clone a new node
+    if r == node && !c.a.node_is_synthesized(node) { r = c.deep_clone_node(node) }
+    r = b.set_text_range(mut c, r, node)
+    if !b.had_error() { return r }
+    // We want to clone the subtree, so when we mark it up with __pos and __end in quickfixes,
+    //  we don't get odd behavior because of reused nodes. We also need to clone to _remove_
+    //  the position information if the node comes from a different file than the one the node builder
+    //  is set to build for (even though we are reusing the node structure, the position information
+    //  would make the printer print invalid spans for literals and identifiers, and the formatter would
+    //  choke on the mismatched positonal spans between a parent and an injected child from another file).
+    if c.a.is_type_node(node) && !(c.a.kind(node) is .TypePredicate) {
+        // `endRecoveryScope`: nothing had failed when this node began, or it wouldn't have been visited.
+        let n = b.ctx.boundaries.len()
+        b.ctx.boundaries[n - 1].had_error = false
+        b.ctx.boundaries[n - 1].deferred_reports.truncate(unreported_errors_top)
+        b.ctx.tracked_symbols.truncate(tracked_symbols_top)
+        let t = b.get_type_from_type_node(mut c, node, false)
+        return b.type_to_type_node(mut c, t)
+    }
+    let copy = c.clone_node(node)
+    b.set_text_range(mut c, copy, node)
+}
+
+fn NodeBuilderImpl.visit_existing_in_scope(mut b: NodeBuilderImpl, mut c: Checker, node: Node) -> Node {
+    let (params, type_params) = if c.a.is_function_like(node) {
+        let signature = c.get_signature_from_declaration(node)
+        (c.signature_parameters(signature), c.signature_type_parameters(signature))
+    } else {
+        let symbol = c.get_symbol_of_declaration(c.a.type_parameter(node))
+        let parameter = c.get_declared_type_of_type_parameter(symbol)
+        (List<Symbol> { i: 0 }, c.list([parameter]))
+    }
+    let scope = b.enter_new_scope(mut c, node, params, type_params, List { i: 0 }, NIL_MAPPER)
+    let r = b.visit_existing_worker(mut c, node)
+    b.leave_scope(mut c, move scope)
+    r
+}
+
+/// `visitor.VisitNodes`: the same list when no node of it changed.
+fn NodeBuilderImpl.visit_existing_nodes(mut b: NodeBuilderImpl, mut c: Checker, list: NodeList) -> NodeList {
+    if list.nil() { return list }
+    let out: Vec<Node> = []
+    let changed = false
+    for i in 0..c.a.len(list) {
+        let node = c.a.at(list, i)
+        let copy = b.visit_existing(mut c, node)
+        if copy != node { changed = true }
+        if copy.some() { out.push(copy) }
+    }
+    if changed { c.a.new_list(out, c.a.list_pos(list), c.a.list_end(list)) } else { list }
+}
+
+/// `visitor.VisitEachChild`: the same node when no child of it changed.
+fn NodeBuilderImpl.visit_existing_children(mut b: NodeBuilderImpl, mut c: Checker, node: Node) -> Node {
+    let kind = c.a.kind(node)
+    let out = NIL
+    for i in 0..child_slot_count(kind) {
+        let s = c.a.visit_slot(node, kind, i)
+        let v = c.a.slot(node, s.to_u8())
+        if v == 0 { continue }
+        let copy = if slot_class(kind, s) == 'N' {
+            b.visit_existing_child(mut c, Node { i: v }).i
+        } else if s == SLOT_modifiers[kind.ix()].to_u32() {
+            b.visit_existing_nodes(mut c, NodeList { i: v }).i
+        } else {
+            b.visit_existing_child_list(mut c, NodeList { i: v }).i
+        }
+        if copy == v { continue }
+        if out.nil() { out = c.clone_node(node) }
+        c.a.set_slot(out, s.to_u8(), copy)
+    }
+    if out.nil() { node } else { out }
+}
+
+/// The visitor's hook for a child: remembers whether the child comes from another file than the one built for.
+fn NodeBuilderImpl.visit_existing_child(mut b: NodeBuilderImpl, mut c: Checker, node: Node) -> Node {
+    let n = b.ctx.boundaries.len() - 1
+    let old = b.ctx.boundaries[n].non_local_node
+    let file = b.ctx.enclosing_file
+    b.ctx.boundaries[n].non_local_node = file.nil() || file != c.a.get_source_file_of_node(c.e.most_original(node))
+    let r = b.visit_existing(mut c, node)
+    b.ctx.boundaries[n].non_local_node = old
+    r
+}
+
+/// The visitor's hook for a child list: one from another file loses its position, so that the printer doesn't look for its
+/// line breaks in the wrong text.
+fn NodeBuilderImpl.visit_existing_child_list(mut b: NodeBuilderImpl, mut c: Checker, list: NodeList) -> NodeList {
+    let r = b.visit_existing_nodes(mut c, list)
+    if r.nil() || !b.ctx.boundaries[b.ctx.boundaries.len() - 1].non_local_node { return r }
+    c.new_nodes(c.a.nodes(r))
+}
+
+/// `visitExistingNodeTreeSymbolsWorker`, in functions of their own per kind, because this recursion follows the syntax.
+fn NodeBuilderImpl.visit_existing_worker(mut b: NodeBuilderImpl, mut c: Checker, node: Node) -> Node {
+    match c.a.kind(node) {
+        .JSDocTypeExpression | .JSDocNonNullableType => return b.visit_existing(mut c, c.a.ty(node)),
+        .JSDocAllType => return c.a.new_keyword_type_node(.AnyKeyword),
+        .JSDocNullableType => {
+            let inner = b.visit_existing(mut c, c.a.ty(node))
+            let null = c.a.new_keyword_expression(.NullKeyword)
+            return c.new_union_of(inner, c.a.new_literal_type_node(null))
+        }
+        .JSDocOptionalType => {
+            let inner = b.visit_existing(mut c, c.a.ty(node))
+            return c.new_union_of(inner, c.a.new_keyword_type_node(.UndefinedKeyword))
+        }
+        .JSDocVariadicType => {
+            let inner = b.visit_existing(mut c, c.a.ty(node))
+            return c.a.new_array_type_node(inner)
+        }
+        .JSDocTypeLiteral => return b.visit_existing_jsdoc_type_literal(mut c, node),
+        .ThisType => return node,
+        .TypeParameter => return b.visit_existing_type_parameter(mut c, node),
+        .TypeReference => {
+            let name = c.a.type_name(node)
+            if c.a.is_identifier(name) && c.a.text(name) == Atom.EMPTY {
+                let replacement = c.a.new_keyword_type_node(.AnyKeyword)
+                c.e.set_original(replacement, node)
+                return replacement
+            }
+            let r = b.try_visit_type_reference(mut c, node)
+            return b.or_error(r, node)
+        }
+        .IndexedAccessType => {
+            let r = b.try_visit_indexed_access(mut c, node)
+            return b.or_error(r, node)
+        }
+        .TypeQuery => {
+            let r = b.try_visit_type_query(mut c, node)
+            return b.or_error(r, node)
+        }
+        .TypeOperator => {
+            if c.a.operator(node) is .KeyOfKeyword {
+                let r = b.try_visit_key_of(mut c, node)
+                return b.or_error(r, node)
+            }
+            if c.a.operator(node) is .UniqueKeyword && c.a.kind(c.a.ty(node)) is .SymbolKeyword {
+                let enclosing = b.get_enclosing_declaration_ignoring_fake_scope(c)
+                // Only a unique symbol declared around the enclosing declaration is the same one there.
+                if c.a.find_ancestor(node, { x => x == enclosing }).nil() { return b.or_error(NIL, node) }
+            }
+        }
+        .ImportType => if c.a.is_literal_import_type_node(node) { return b.visit_existing_import_type(mut c, node) },
+        _ => {}
+    }
+    b.visit_existing_member(mut c, node)
+}
+
+/// The rest of the worker: declarations with computed names, and nodes that need a type or a flag.
+fn NodeBuilderImpl.visit_existing_member(mut b: NodeBuilderImpl, mut c: Checker, original: Node) -> Node {
+    let node = original
+    let name = c.a.name(node)
+    if name.some() && c.a.kind(name) is .ComputedPropertyName && !c.has_late_bindable_name(node) {
+        if !c.a.has_dynamic_name(node) { return b.visit_existing_children(mut c, node) }
+        if b.should_remove_declaration(mut c, name) { return NIL }
+    }
+    let kind = c.a.kind(node)
+    let untyped = c.a.is_function_like(node) || kind is .PropertyDeclaration | .PropertySignature | .Parameter && c.a.initializer(node).nil()
+    if untyped && c.a.ty(node).nil() {
+        node = b.visit_existing_children(mut c, node)
+        if node == original {
+            node = c.clone_node(original)
+            node = b.set_text_range(mut c, node, original)
+        }
+        let any = c.a.new_keyword_type_node(.AnyKeyword)
+        if kind is .PropertyDeclaration | .PropertySignature | .Parameter | .MethodSignature | .CallSignature | .JSDocSignature
+            | .ConstructSignature | .IndexSignature | .FunctionType | .ConstructorType {
+            let typed = c.clone_node(node)
+            c.a.set_ty(typed, any)
+            if kind is .Parameter { c.a.set_modifiers(typed, NIL_LIST) }
+            return typed
+        }
+    }
+    match kind {
+        .ComputedPropertyName if c.a.is_entity_name_expression(c.a.expression(node)) => {
+            let (introduces_error, expression) = b.track_existing_entity_name(mut c, c.a.expression(node))
+            if introduces_error {
+                b.mark_error()
+                return b.visit_existing_children(mut c, node)
+            }
+            let r = c.a.new_computed_property_name(expression)
+            c.updated(r, node)
+        }
+        .TypePredicate => b.visit_existing_type_predicate(mut c, node),
+        .ConditionalType => b.visit_existing_conditional_type(mut c, node),
+        .TupleType | .MappedType => b.visit_existing_on_one_line(mut c, node),
+        .TypeLiteral if b.ctx.flags & NodeBuilderFlagsMultilineObjectLiterals == 0 => b.visit_existing_on_one_line(mut c, node),
+        .StringLiteral | .NoSubstitutionTemplateLiteral => {
+            let r = c.clone_node(node)
+            if kind is .StringLiteral && b.ctx.flags & NodeBuilderFlagsUseSingleQuotesForStringLiteralType != 0 {
+                c.a.set_token_flags(r, c.a.token_flags(node) | TokenFlagsSingleQuote)
+            }
+            c.e.add_emit_flags(r, EFNoAsciiEscaping)
+            r
+        }
+        _ => b.visit_existing_children(mut c, node),
+    }
+}
+
+/// The copy, or an error and the node itself when there is none.
+fn NodeBuilderImpl.or_error(mut b: NodeBuilderImpl, copy: Node, node: Node) -> Node {
+    if copy.some() { return copy }
+    b.mark_error()
+    node
+}
+
+fn Checker.new_union_of(mut c: Checker, x: Node, y: Node) -> Node {
+    let types = c.new_nodes([x, y])
+    c.a.new_union_type_node(types)
+}
+
+/// Whether a declaration with a dynamic name that can't be bound late must go; `AllowUnresolvedNames` keeps names of type `any`.
+fn NodeBuilderImpl.should_remove_declaration(b: NodeBuilderImpl, mut c: Checker, name: Node) -> bool {
+    if b.ctx.internal_flags & NodeBuilderInternalFlagsAllowUnresolvedNames == 0 || !c.a.is_entity_name_expression(c.a.expression(name)) { return true }
+    let t = c.check_computed_property_name(name)
+    c.type_flags(t) & TypeFlagsAny == 0
+}
+
+fn NodeBuilderImpl.visit_existing_jsdoc_type_literal(mut b: NodeBuilderImpl, mut c: Checker, node: Node) -> Node {
+    let members: Vec<Node> = []
+    let tags = c.a.jsdoc_property_tags(node)
+    for i in 0..c.a.len(tags) {
+        let tag = c.a.at(tags, i)
+        if !(c.a.kind(tag) is .JSDocPropertyTag | .JSDocParameterTag) { continue }
+        let name = c.a.name(tag)
+        let target_name = if c.a.is_identifier(name) { name } else { c.a.right(name) }
+        let copied_name = b.visit_existing(mut c, target_name)
+        let type_expression = c.a.type_expression(tag)
+        let optional = c.a.is_bracketed(tag) || type_expression.some() && c.a.kind(type_expression) is .JSDocOptionalType
+        let question = if optional { c.a.new_token(.QuestionToken) } else { NIL }
+        let t = b.visit_existing(mut c, type_expression)
+        members.push(c.a.new_property_signature_declaration(NIL_LIST, copied_name, question, t, NIL))
+    }
+    let list = c.new_nodes(members)
+    c.a.new_type_literal_node(list)
+}
+
+fn NodeBuilderImpl.visit_existing_type_parameter(mut b: NodeBuilderImpl, mut c: Checker, node: Node) -> Node {
+    let (_, name) = b.track_existing_entity_name(mut c, c.a.name(node))
+    let modifiers = b.visit_existing_nodes(mut c, c.a.modifiers(node))
+    let constraint = b.visit_existing(mut c, c.a.constraint(node))
+    let expression = b.visit_existing(mut c, c.a.expression(node))
+    let default_type = b.visit_existing(mut c, c.a.default_type(node))
+    let r = c.a.new_type_parameter_declaration(modifiers, name, constraint, expression, default_type)
+    c.updated(r, node)
+}
+
+fn NodeBuilderImpl.visit_existing_import_type(mut b: NodeBuilderImpl, mut c: Checker, node: Node) -> Node {
+    // assert keyword in imported attributes is deprecated, so we don't reuse types that contain it
+    // Ex: import("pkg", { assert: {} }
+    let attributes = c.a.attributes(node)
+    if attributes.some() && c.a.token(attributes) is .AssertKeyword { return b.or_error(NIL, node) }
+    let t = b.get_type_from_type_node(mut c, node, true)
+    if t.nil() { return b.or_error(NIL, node) }
+    let argument = c.a.argument(node)
+    let original_specifier = c.a.literal(argument)
+    let specifier = b.rewrite_module_specifier(mut c, node, original_specifier)
+    if specifier == original_specifier { specifier = b.visit_existing(mut c, specifier) } // visit node if not replaced
+    if specifier != original_specifier { argument = c.a.new_literal_type_node(specifier) }
+    let copied_attributes = b.visit_existing(mut c, attributes)
+    let qualifier = b.visit_existing(mut c, c.a.qualifier(node))
+    let type_arguments = b.visit_existing_nodes(mut c, c.a.type_arguments(node))
+    let r = c.a.new_import_type_node(c.a.is_type_of(node), argument, copied_attributes, qualifier, type_arguments)
+    c.updated(r, node)
+}
+
+fn NodeBuilderImpl.visit_existing_type_predicate(mut b: NodeBuilderImpl, mut c: Checker, node: Node) -> Node {
+    let name = c.a.parameter_name(node)
+    let parameter_name = NIL
+    if c.a.is_identifier(name) {
+        let (introduces_error, copy) = b.track_existing_entity_name(mut c, name)
+        if introduces_error { b.mark_error() }
+        parameter_name = copy
+    } else {
+        parameter_name = c.clone_node(name)
+    }
+    let asserts_modifier = b.visit_existing(mut c, c.a.asserts_modifier(node))
+    let t = b.visit_existing(mut c, c.a.ty(node))
+    let r = c.a.new_type_predicate_node(asserts_modifier, parameter_name, t)
+    c.updated(r, node)
+}
+
+fn NodeBuilderImpl.visit_existing_conditional_type(mut b: NodeBuilderImpl, mut c: Checker, node: Node) -> Node {
+    let check_type = b.visit_existing(mut c, c.a.check_type(node))
+    let infer_type_parameters = c.get_infer_type_parameters(node)
+    let scope = b.enter_new_scope(mut c, node, List { i: 0 }, infer_type_parameters, List { i: 0 }, NIL_MAPPER)
+    let extends_type = b.visit_existing(mut c, c.a.extends_type(node))
+    let true_type = b.visit_existing(mut c, c.a.true_type(node))
+    b.leave_scope(mut c, move scope)
+    let false_type = b.visit_existing(mut c, c.a.false_type(node))
+    let r = c.a.new_conditional_type_node(check_type, extends_type, true_type, false_type)
+    c.updated(r, node)
+}
+
+fn NodeBuilderImpl.visit_existing_on_one_line(mut b: NodeBuilderImpl, mut c: Checker, node: Node) -> Node {
+    let r = b.visit_existing_children(mut c, node)
+    if r == node {
+        r = c.clone_node(node)
+        r = b.set_text_range(mut c, r, node)
+    }
+    c.e.add_emit_flags(r, EFSingleLine)
+    r
+}
+
+// ---- Types that start with a name. Nil when the copy would mean something else.
+
+fn NodeBuilderImpl.try_visit_simple_type_node(mut b: NodeBuilderImpl, mut c: Checker, node: Node) -> Node {
+    let inner = c.a.skip_parentheses(node)
+    match c.a.kind(inner) {
+        .TypeReference => b.try_visit_type_reference(mut c, inner),
+        .TypeQuery => b.try_visit_type_query(mut c, inner),
+        .IndexedAccessType => b.try_visit_indexed_access(mut c, inner),
+        .TypeOperator if c.a.operator(inner) is .KeyOfKeyword => b.try_visit_key_of(mut c, inner),
+        _ => b.visit_existing(mut c, node),
+    }
+}
+
+fn NodeBuilderImpl.try_visit_indexed_access(mut b: NodeBuilderImpl, mut c: Checker, node: Node) -> Node {
+    let object_type = b.try_visit_simple_type_node(mut c, c.a.object_type(node))
+    if object_type.nil() { return NIL }
+    let index_type = b.visit_existing(mut c, c.a.index_type(node))
+    let r = c.a.new_indexed_access_type_node(object_type, index_type)
+    r = c.updated(r, node)
+    b.set_text_range(mut c, r, node)
+}
+
+fn NodeBuilderImpl.try_visit_key_of(mut b: NodeBuilderImpl, mut c: Checker, node: Node) -> Node {
+    let t = b.try_visit_simple_type_node(mut c, c.a.ty(node))
+    if t.nil() { return NIL }
+    let r = c.a.new_type_operator_node(c.a.operator(node), t)
+    r = c.updated(r, node)
+    b.set_text_range(mut c, r, node)
+}
+
+fn NodeBuilderImpl.try_visit_type_query(mut b: NodeBuilderImpl, mut c: Checker, node: Node) -> Node {
+    let name = c.a.expr_name(node)
+    let (introduces_error, copied_name) = b.track_existing_entity_name(mut c, name)
+    let type_arguments = b.visit_existing_nodes(mut c, c.a.type_arguments(node))
+    if introduces_error {
+        let serialized_name = b.serialize_type_name(mut c, name, true, type_arguments)
+        return b.set_text_range(mut c, serialized_name, name)
+    }
+    let r = c.a.new_type_query_node(copied_name, type_arguments)
+    r = c.updated(r, node)
+    b.set_text_range(mut c, r, node)
+}
+
+fn NodeBuilderImpl.try_visit_type_reference(mut b: NodeBuilderImpl, mut c: Checker, node: Node) -> Node {
+    if c.a.is_const_type_reference(node) { return NIL }
+    let symbol = c.try_get_resolved_symbol_from_type_node(node)
+    if symbol.nil() { return NIL }
+    if c.a.sym_flags(symbol) & SymbolFlagsTypeParameter != 0 {
+        let declared_type = c.get_declared_type_of_symbol(symbol)
+        // refers to type parameter remapped by context
+        if b.ctx.mapper.some() && c.get_mapped_type(declared_type, b.ctx.mapper) != declared_type { return NIL }
+    }
+    let t = b.get_type_from_type_node(mut c, node, false)
+    if !c.can_reuse_existing_js_type_node(node, t) { return NIL }
+    let name = c.a.type_name(node)
+    let (introduces_error, copied_name) = b.track_existing_entity_name(mut c, name)
+    let type_arguments = b.visit_existing_nodes(mut c, c.a.type_arguments(node))
+    if introduces_error {
+        let serialized_name = b.serialize_type_name(mut c, name, false, type_arguments)
+        return b.set_text_range(mut c, serialized_name, name)
+    }
+    let r = c.a.new_type_reference_node(copied_name, type_arguments)
+    r = c.updated(r, node)
+    b.set_text_range(mut c, r, node)
+}
