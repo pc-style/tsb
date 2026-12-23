@@ -128,7 +128,10 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   The traces of `--generateTrace` have no `bindSourceFiles` for the same reason, and miss some short events.
 - `tsc --watch` keeps its old answer when a program imports its own `package.json` and an edit changes `exports` or `type` there.
   `tsb --watch` reports what a fresh run of either compiler reports.
-- `--explainFiles` can list the importers of a referenced project's source in another order. `tsc`'s order varies between runs.
+- `tsc --watch` can keep its old answer when `tsconfig.json` is saved during a build, or twice at once. `tsb --watch` reports what a
+  fresh run reports.
+- `--explainFiles` can list the importers of a referenced project's source in another order, and `--traceResolution` can say "Found" at
+  another lookup of a `package.json`. `tsc`'s threads decide both, so they vary between runs. With `--singleThreaded` both are equal.
 - `changeFileSet` in a `.tsbuildinfo` had another order after one edit sequence with `--incremental --noEmit`. We don't know why, or
   whether `tsc`'s own order is stable there.
 - `--outDir` with bytes that aren't UTF-8 writes to a folder with another name.
