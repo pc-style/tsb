@@ -74,21 +74,14 @@ priv fn Checker.get_property_of_constituent(mut c: Checker, t: Type, name: Atom,
     (c.get_property_of_type_ex(apparent, name, skip_object_function_property_augment, false), apparent)
 }
 
-/// `get_value_member_of_resolved_object_type` for the layout property at `index`, or nil when only the full lookup can tell.
-priv fn Checker.get_value_member_at(mut c: Checker, t: Type, index: u32) -> Symbol {
-    if c.type_flags(t) != TypeFlagsObject ||
-        c.type_object_flags(t) & (ObjectFlagsMapped | ObjectFlagsMembersResolved) != ObjectFlagsMembersResolved ||
-        c.type_symbol(t).some() && c.a.sym_flags(c.type_symbol(t)) & SymbolFlagsValueModule != 0 {
-        return NIL_SYMBOL
-    }
-    let prop = c.structured_property_at(t, index)
-    if prop.some() && c.a.sym_flags(prop) & SymbolFlagsValue != 0 { prop } else { NIL_SYMBOL }
-}
-
 /// Whether two symbols are instances of one another with identical types: `compareProperties` with `compareTypesEqual`. Instances share
 /// the declarations and flags of the symbol they were made from, so that only their types can differ.
 priv fn Checker.are_equal_instances(mut c: Checker, a: Symbol, b: Symbol) -> bool {
-    if c.get_target_symbol(a) != c.get_target_symbol(b) { return false }
+    c.get_target_symbol(a) == c.get_target_symbol(b) && c.have_same_non_missing_type(a, b)
+}
+
+@inline
+priv fn Checker.have_same_non_missing_type(mut c: Checker, a: Symbol, b: Symbol) -> bool {
     let t = c.get_non_missing_type_of_symbol(a)
     t == c.get_non_missing_type_of_symbol(b)
 }
@@ -114,18 +107,116 @@ priv fn Checker.has_type_parameter_declarations(c: Checker, symbol: Symbol) -> b
     false
 }
 
-/// A name that several types of an intersection have. When it has only two types, also where the name is among the layout properties
-/// of each.
-@derive(Copy)
-pub struct RepeatedName { pub name: Atom, pub places: Option<(u32, u32)> }
+/// The type whose properties `get_layout_properties_of_type` lists for a type of an intersection, when each can be taken from there
+/// by its place in the list. Otherwise nil.
+pub fn Checker.get_property_holder(mut c: Checker, t: Type) -> Type {
+    let holder = c.get_reduced_apparent_type(t)
+    if c.type_flags(holder) != TypeFlagsObject || c.type_object_flags(holder) & ObjectFlagsMembersResolved == 0 { return NIL_TYPE }
+    let symbol = c.type_symbol(holder)
+    if symbol.some() && c.a.sym_flags(symbol) & SymbolFlagsValueModule != 0 { return NIL_TYPE }
+    if c.type_object_flags(holder) & ObjectFlagsMapped != 0 {
+        // A lookup by name takes the apparent type once more.
+        let apparent = c.get_reduced_apparent_type(holder)
+        if apparent != holder { return NIL_TYPE }
+    }
+    holder
+}
+
+/// Names that several types of an intersection have.
+pub struct RepeatedNames {
+    pub names: Vec<Atom>
+    /// For each name its place in the property list of every type, from 1 on; 0 where the type doesn't have it.
+    pub places: Vec<u32>
+}
+
+/// The names that are in more than one list, in the order of their first places. No list has a name twice.
+priv fn Checker.get_repeated_names(mut c: Checker, lists: [List<Symbol>]) -> RepeatedNames {
+    let names: Vec<Atom> = []
+    let places: Vec<u32> = []
+    let missing = c.a.atoms.len().to_u64()
+    if c.name_marks.len() < missing { c.name_marks.append_copy(Vec.filled(missing - c.name_marks.len(), 0)) }
+    let first = lists[0]
+    if lists.len() == 2 {
+        let second = lists[1]
+        for i in 0..c.len(second) { c.name_marks[c.a.sym_name(c.at(second, i)).i] = i + 1 }
+        for i in 0..c.len(first) {
+            let name = c.a.sym_name(c.at(first, i))
+            let place = c.name_marks[name.i]
+            if place != 0 {
+                names.push(name)
+                places.push(i + 1)
+                places.push(place)
+            }
+        }
+        for i in 0..c.len(second) { c.name_marks[c.a.sym_name(c.at(second, i)).i] = 0 }
+        return RepeatedNames { names, places }
+    }
+    // Count the lists after the first one that have a name.
+    for list in lists[1..] {
+        for i in 0..c.len(list) { c.name_marks[c.a.sym_name(c.at(list, i)).i] += 1 }
+    }
+    for i in 0..c.len(first) {
+        let name = c.a.sym_name(c.at(first, i))
+        if c.name_marks[name.i] != 0 {
+            names.push(name)
+            c.name_marks[name.i] = 1
+        }
+    }
+    for list in lists[1..] {
+        for i in 0..c.len(list) {
+            let name = c.a.sym_name(c.at(list, i))
+            if c.name_marks[name.i] > 1 { names.push(name) }
+            c.name_marks[name.i] = 0
+        }
+    }
+    // The marks are zero again. Now they tell where a name is in `names`, from 1 on.
+    let width = lists.len()
+    places.append_copy(Vec.filled(names.len() * width, 0))
+    for k in 0..names.len() { c.name_marks[names[k].i] = k.to_u32() + 1 }
+    for j in 0..width {
+        let list = lists[j]
+        for i in 0..c.len(list) {
+            let k = c.name_marks[c.a.sym_name(c.at(list, i)).i]
+            if k != 0 { places[(k - 1).to_u64() * width + j] = i + 1 }
+        }
+    }
+    for name in names { c.name_marks[name.i] = 0 }
+    RepeatedNames { names, places }
+}
+
+/// The property that the cache without augmented properties has by a name. `kept` counts the names among those seen so far that are
+/// in the cache: when it has no others, there is nothing to look up.
+@inline
+priv fn Checker.get_unexpected_property(c: Checker, t: Type, name: Atom, kept: u32) -> Symbol {
+    let cache = c.union_property_cache_without_function_property_augment(t)
+    if cache.i == 0 || c.a.table_len(cache) == kept { NIL_SYMBOL } else { c.a.get(cache, name) }
+}
+
+/// Whether one of the names in several lists makes a property that reduces the intersection to `never`. `holders` and `lists` have an
+/// item for each type.
+pub fn Checker.some_repeated_property_reduces_to_never(mut c: Checker, t: Type, holders: [Type], lists: [List<Symbol>], mut left_out: Vec<Atom>) -> bool {
+    let repeated = c.get_repeated_names(lists)
+    let width = lists.len()
+    let kept: u32 = 0
+    for k in 0..repeated.names.len() {
+        let places = repeated.places[k * width..(k + 1) * width]
+        if c.property_reduces_to_never(t, repeated.names[k], holders, places, mut left_out, mut kept) { return true }
+    }
+    false
+}
 
 /// `isNeverReducedProperty` for the property that an intersection has by a name which several of its types have. Hardly any of these
 /// properties are asked for afterwards, so one that takes several symbols isn't made: `left_out` gets its name. All types are
-/// created as they are when the property is made.
-pub fn Checker.property_reduces_to_never(mut c: Checker, t: Type, repeated: RepeatedName, mut left_out: Vec<Atom>) -> bool {
-    let name = repeated.name
-    let known = c.a.get(c.union_property_cache_without_function_property_augment(t), name)
-    if known.some() { return c.is_never_reduced_property(known) }
+/// created as they are when the property is made. `places` has the name's place in the property list of each type, from 1 on, and
+/// `holders` the types to take it from, or nil where only a lookup by name will do.
+priv fn Checker.property_reduces_to_never(
+    mut c: Checker, t: Type, name: Atom, holders: [Type], places: [u32], mut left_out: Vec<Atom>, mut kept: u32,
+) -> bool {
+    let known = c.get_unexpected_property(t, name, kept)
+    if known.some() {
+        kept += 1
+        return c.is_never_reduced_property(known)
+    }
     let types = c.union_types(t)
     let first = NIL_SYMBOL
     let second = NIL_SYMBOL
@@ -133,11 +224,13 @@ pub fn Checker.property_reduces_to_never(mut c: Checker, t: Type, repeated: Repe
     let optional: u32 = SymbolFlagsOptional
     let merged_instantiations = false
     for i in 0..c.len(types) {
-        let of = c.at(types, i)
         let prop = NIL_SYMBOL
-        if repeated.places is .Some((at_first, at_second)) { prop = c.get_value_member_at(of, if i == 0 { at_first } else { at_second }) }
-        if prop.nil() {
-            let (found, _) = c.get_property_of_constituent(of, name, true)
+        if holders[i].some() {
+            if places[i] == 0 { continue }
+            prop = c.structured_property_at(holders[i], places[i] - 1)
+        }
+        if prop.nil() || c.a.sym_flags(prop) & SymbolFlagsValue == 0 {
+            let (found, _) = c.get_property_of_constituent(c.at(types, i), name, true)
             if found.nil() { continue }
             prop = found
         }
@@ -154,6 +247,7 @@ pub fn Checker.property_reduces_to_never(mut c: Checker, t: Type, repeated: Repe
         // Most of these are asked for.
         let clone = c.clone_merged_property(first, t)
         c.keep_unaugmented_property(t, name, clone)
+        kept += 1
         return false
     }
     left_out.push(name)
@@ -163,6 +257,137 @@ pub fn Checker.property_reduces_to_never(mut c: Checker, t: Type, repeated: Repe
         props.append_copy(others)
         return c.several_reduce_to_never(props, optional)
     }
+    c.two_reduce_to_never(first, second, optional != 0) || c.is_private_in_some([first, second])
+}
+
+/// A name that two member layouts share, and where it is in each.
+@derive(Copy)
+pub struct SharedMember { pub name: Atom, pub first_slot: u32, pub second_slot: u32, pub traits: u32 }
+
+/// The members that two layouts share: `Checker.shared_members[start..end]`. Of these, `merged` have `SHARED_GENERIC`.
+@derive(Copy)
+pub struct SharedLayouts { pub start: u32, pub end: u32, pub merged: u32 }
+
+/// Every type with these layouts has the declared symbols as members, or instances of them. The other traits need this one.
+priv const SHARED_DECLARED: u32 = 1
+/// The members are instances of one symbol.
+priv const SHARED_SYMBOL: u32 = 2
+/// They are, and `has_generic_parent` holds.
+priv const SHARED_GENERIC: u32 = 4
+/// The property is optional: no class member among the symbols is required.
+priv const SHARED_OPTIONAL: u32 = 8
+/// `is_private_in_some`
+priv const SHARED_PRIVATE: u32 = 16
+
+/// Whether these are two types with member layouts.
+pub fn Checker.have_layouts(c: Checker, holders: [Type]) -> bool {
+    holders.len() == 2 && holders[0].some() && holders[1].some()
+        && c.structured_lazy_state(holders[0]).some() && c.structured_lazy_state(holders[1]).some()
+}
+
+/// What two layouts share. Many intersections have the same two.
+priv fn Checker.get_shared_layouts(mut c: Checker, first: MemberLayout, second: MemberLayout) -> SharedLayouts {
+    let key = pair(first.i, second.i)
+    let known = c.shared_layout_index.get(key)
+    if known != 0 { return c.shared_layouts[known] }
+    let result = c.compare_layouts(first, second)
+    c.shared_layout_index.set(key, c.shared_layouts.len().to_u32())
+    c.shared_layouts.push(result)
+    result
+}
+
+@inline(never)
+priv fn Checker.compare_layouts(mut c: Checker, first: MemberLayout, second: MemberLayout) -> SharedLayouts {
+    let start = c.shared_members.len().to_u32()
+    let merged: u32 = 0
+    let first_members = c.layout_members(first)
+    let second_members = c.layout_members(second)
+    let lists = [c.layout_properties(first), c.layout_properties(second)]
+    let repeated = c.get_repeated_names(lists)
+    for k in 0..repeated.names.len() {
+        let first_slot = repeated.places[k * 2] - 1
+        let second_slot = repeated.places[k * 2 + 1] - 1
+        let traits = c.get_shared_traits(c.a.table_symbol_at(first_members, first_slot), c.a.table_symbol_at(second_members, second_slot))
+        if traits & SHARED_GENERIC != 0 { merged += 1 }
+        c.shared_members.push(SharedMember { name: repeated.names[k], first_slot, second_slot, traits })
+    }
+    SharedLayouts { start, end: c.shared_members.len().to_u32(), merged }
+}
+
+/// For the symbols that two layouts have by one name.
+priv fn Checker.get_shared_traits(mut c: Checker, first: Symbol, second: Symbol) -> u32 {
+    let optional: u32 = SymbolFlagsOptional
+    for symbol in [first, second] {
+        let flags = c.a.sym_flags(symbol)
+        // A symbol that the checker made may stand for another one in each type.
+        if flags & SymbolFlagsTransient != 0 || flags & SymbolFlagsValue == 0 { return 0 }
+        if flags & SymbolFlagsClassMember != 0 { optional &= flags }
+    }
+    let traits = SHARED_DECLARED
+    if first == second {
+        traits |= SHARED_SYMBOL
+        let parent = c.a.sym_parent(first)
+        if parent.some() && c.has_type_parameter_declarations(parent) {
+            // Without the type, `has_generic_parent` has to make those of the type parameters.
+            if c.declared_type_links.rows[c.declared_type_links.peek(c.get_merged_symbol(parent).i)].declared_type.nil() { return 0 }
+            traits |= SHARED_GENERIC
+        }
+    }
+    if optional != 0 { traits |= SHARED_OPTIONAL }
+    if c.is_private_in_some([first, second]) { traits |= SHARED_PRIVATE }
+    traits
+}
+
+/// `some_repeated_property_reduces_to_never` for two types with member layouts, which tell in advance most of what it looks at.
+pub fn Checker.some_shared_member_reduces_to_never(mut c: Checker, t: Type, first_type: Type, second_type: Type, mut left_out: Vec<Atom>) -> bool {
+    let first_lazy = c.object_lazy(first_type)
+    let second_lazy = c.object_lazy(second_type)
+    let first_layout = c.lazy_layout(first_lazy)
+    let second_layout = c.lazy_layout(second_lazy)
+    let shared = c.get_shared_layouts(first_layout, second_layout)
+    let kept: u32 = 0
+    for k in shared.start..shared.end {
+        let member = c.shared_members[k]
+        let traits = member.traits
+        let known = c.get_unexpected_property(t, member.name, kept)
+        if traits & SHARED_DECLARED == 0 || known.some() {
+            if c.property_reduces_to_never(t, member.name, [first_type, second_type], [member.first_slot + 1, member.second_slot + 1], mut left_out, mut kept) {
+                return true
+            }
+            continue
+        }
+        let first = c.lazy_member_at(first_lazy, member.first_slot)
+        let second = c.lazy_member_at(second_lazy, member.second_slot)
+        let is_merged = first == second
+        if traits & SHARED_SYMBOL != 0 && !is_merged {
+            is_merged = c.have_same_non_missing_type(first, second)
+            if is_merged && traits & SHARED_GENERIC != 0 {
+                // Most of these are asked for.
+                let clone = c.clone_merged_property(first, t)
+                c.keep_merged_property(t, member.name, clone, shared.merged)
+                kept += 1
+                continue
+            }
+        }
+        left_out.push(member.name)
+        if is_merged { continue }
+        let is_never = c.two_reduce_to_never(first, second, traits & SHARED_OPTIONAL != 0)
+        if is_never || traits & SHARED_PRIVATE != 0 { return true }
+    }
+    false
+}
+
+/// `keep_unaugmented_property` for one of about `count` properties.
+priv fn Checker.keep_merged_property(mut c: Checker, t: Type, name: Atom, prop: Symbol, count: u32) {
+    if c.union_property_cache_without_function_property_augment(t).i == 0 {
+        let table = c.a.new_table_with_capacity(count)
+        c.set_union_property_cache_without_function_property_augment(t, table)
+    }
+    c.a.set(c.union_property_cache_without_function_property_augment(t), name, prop)
+}
+
+/// Whether a property of two symbols is a discriminant that nothing satisfies.
+priv fn Checker.two_reduce_to_never(mut c: Checker, first: Symbol, second: Symbol, is_optional: bool) -> bool {
     let first_type = c.get_type_of_symbol(first)
     let first_write_type = c.get_write_type_beside(first, first_type)
     let second_type = c.get_type_of_symbol(second)
@@ -171,8 +396,7 @@ pub fn Checker.property_reduces_to_never(mut c: Checker, t: Type, repeated: Repe
     if first_write_type != first_type || second_write_type != second_type {
         let _ = c.intersection_of([first_write_type, second_write_type], IntersectionFlagsNone, NIL_ALIAS)
     }
-    optional == 0 && c.type_flags(both) & TypeFlagsNever != 0 && c.are_discriminants([first_type, second_type])
-        || c.is_private_in_some([first, second])
+    !is_optional && c.type_flags(both) & TypeFlagsNever != 0 && c.are_discriminants([first_type, second_type])
 }
 
 /// `property_reduces_to_never` for more than two symbols, whose types are only intersected when that can matter.
@@ -418,19 +642,16 @@ priv fn Checker.clone_merged_property(mut c: Checker, single_prop: Symbol, conta
     // No symbol from a union/intersection should have a `.parent` set (since unions/intersections don't act as symbol parents)
     // Unless that parent is "reconstituted" from the "first value declaration" on the symbol (which is likely different than its instantiated parent!)
     // They also have a `.containingType` set, which affects some services endpoints behavior, like `getRootSymbol`
-    let single_prop_type = NIL_TYPE
-    let single_prop_mapper = NIL_MAPPER
-    if c.a.sym_flags(single_prop) & SymbolFlagsTransient != 0 {
-        let links = c.value_symbol_links.peek(single_prop.i)
-        single_prop_type = c.value_symbol_links.rows[links].resolved_type
-        single_prop_mapper = c.value_symbol_links.rows[links].mapper
-    }
-    let clone = c.create_symbol_with_type(single_prop, single_prop_type)
+    let flags = c.a.sym_flags(single_prop)
+    let source = c.value_symbol_links.rows[c.value_symbol_links.peek(single_prop.i)]
+    let (resolved_type, mapper) = if flags & SymbolFlagsTransient != 0 { (source.resolved_type, source.mapper) } else { (NIL_TYPE, NIL_MAPPER) }
+    let clone = c.a.new_symbol_declared_as(flags | SymbolFlagsTransient, c.a.sym_check_flags(single_prop) & CheckFlagsReadonly, c.a.sym_name(single_prop), single_prop)
     let declaration = c.a.sym_value_declaration(single_prop)
     if declaration.some() { c.a.set_sym_parent(clone, c.a.sym_parent(c.a.symbol(declaration))) }
     let links = c.value_symbol_links.at(clone.i)
-    c.value_symbol_links.rows[links].containing_type = containing_type
-    c.value_symbol_links.rows[links].mapper = single_prop_mapper
+    c.value_symbol_links.rows[links] = ValueSymbolLinks {
+        resolved_type, target: single_prop, mapper, name_type: source.name_type, containing_type, ..ValueSymbolLinks.default()
+    }
     let write_type = c.get_write_type_of_symbol(single_prop)
     c.value_symbol_links.rows[links].write_type = write_type
     clone
