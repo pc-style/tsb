@@ -1,0 +1,143 @@
+// The compiler's answers as the protocol's JSON: internal/ls/lsconv/converters.go.
+namespace ts.lsp
+
+/// What the client said about itself, as far as answers depend on it.
+@derive(Default)
+pub struct Client {
+    pub capabilities: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub pull_related_information: bool = false
+    pub pull_tags: Vec<i64> = []
+    pub push_related_information: bool = false
+    pub push_tags: Vec<i64> = []
+    pub push_diagnostics: bool = true
+}
+
+pub fn Client.new(params: [u8]) -> Client {
+    let c = Client {}
+    let known = field(params, "capabilities") ?? b"{}"
+    c.capabilities.push_bytes(known)
+    c.pull_related_information = true_at(known, "textDocument.diagnostic.relatedInformation")
+    c.pull_tags = numbers(field(known, "textDocument.diagnostic.tagSupport.valueSet") ?? b"[]")
+    c.push_related_information = true_at(known, "textDocument.publishDiagnostics.relatedInformation")
+    c.push_tags = numbers(field(known, "textDocument.publishDiagnostics.tagSupport.valueSet") ?? b"[]")
+    c.push_diagnostics = !true_at(params, "initializationOptions.disablePushDiagnostics")
+    c
+}
+
+fn numbers(json: [u8]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for e in elements(json) { out.push(std.num.parse_i64(e) ?? continue) }
+    out
+}
+
+/// Line starts by file, worked out when they're first needed.
+pub struct LineMaps { rows: Map<u32, u64> = Map.new(), starts: Vec<Vec<u32>> = [] }
+
+fn LineMaps.row<F: ts.DiagFiles>(mut m: LineMaps, files: F, file: ts.FileId) -> u64 {
+    if m.rows.lookup(file.i) is .Some(row) { return row }
+    let row = m.starts.len()
+    m.rows.insert(file.i, row)
+    m.starts.push(ts.compute_lsp_line_starts(files.diag_file_text(file)))
+    row
+}
+
+/// Writes answers about one program. `F` has its files, and perhaps its config files.
+pub struct Converter<F: ts.DiagFiles> { files: F, documents: view Documents, maps: LineMaps = LineMaps {} }
+
+fn Converter.position<F: ts.DiagFiles>(mut v: Converter<F>, file: ts.FileId, offset: u32) -> Position {
+    let row = v.maps.row(v.files, file)
+    let text = v.files.diag_file_text(file)
+    let starts: [u32] = v.maps.starts[row]
+    let line = ts.compute_line_of_position(starts, offset)
+    let start = starts[line]
+    let end = std.num.min(offset.to_u64(), text.len())
+    let character = if v.documents.utf8 { offset - start } else { ts.utf16_len(text[start.to_u64()..end]).to_u32() }
+    Position { line, character }
+}
+
+/// The offset in the program's text of a position from the client.
+pub fn Converter.offset<F: ts.DiagFiles>(mut v: Converter<F>, file: ts.FileId, p: Position) -> u32 {
+    let row = v.maps.row(v.files, file)
+    let starts: [u32] = v.maps.starts[row]
+    offset_of_position(v.files.diag_file_text(file), starts, p, v.documents.utf8)
+}
+
+fn push_position(mut w: JsonWriter, p: Position) {
+    w.open('{')
+    w.number_field("line", p.line.to_i64())
+    w.number_field("character", p.character.to_i64())
+    w.close('}')
+}
+
+pub fn Converter.push_range<F: ts.DiagFiles>(mut v: Converter<F>, mut w: JsonWriter, file: ts.FileId, pos: u32, end: u32) {
+    let nowhere = file == ts.NO_FILE || pos == ts.NO_POS
+    let from = if nowhere { Position { line: 0, character: 0 } } else { v.position(file, pos) }
+    let to = if nowhere { from } else { v.position(file, end) }
+    w.open('{')
+    w.key("start")
+    push_position(mut w, from)
+    w.key("end")
+    push_position(mut w, to)
+    w.close('}')
+}
+
+pub fn Converter.push_location<F: ts.DiagFiles>(mut v: Converter<F>, mut w: JsonWriter, file: ts.FileId, pos: u32, end: u32) {
+    let file_name = v.files.diag_file_name(file).to_owned()
+    w.open('{')
+    w.string_field("uri", v.documents.uri_of(file_name))
+    w.key("range")
+    v.push_range(mut w, file, pos, end)
+    w.close('}')
+}
+
+/// Style errors are errors in what the server pushes, and warnings in what the client pulls.
+pub fn Converter.push_diagnostics<F: ts.DiagFiles>(
+    mut v: Converter<F>, mut w: JsonWriter, diagnostics: [ts.Diagnostic], related_information: bool, tags: [i64], pulled: bool,
+) {
+    w.open('[')
+    for d in diagnostics {
+        let severity: i64 = match d.category { .Suggestion => 4, .Message => 3, .Warning => 2, .Error => 1 }
+        if pulled && severity == 1 && ts.ls.is_style_check(d.msg) { severity = 2 }
+        w.open('{')
+        w.key("range")
+        v.push_range(mut w, d.file, d.pos, d.end)
+        w.number_field("severity", severity)
+        w.number_field("code", d.code().to_i64())
+        w.string_field("source", "ts")
+        w.string_field("message", message_text(d))
+        let shown_tags: Vec<i64> = []
+        if d.msg.reports_unnecessary() && has_tag(tags, 1) { shown_tags.push(1) }
+        if d.msg.reports_deprecated() && has_tag(tags, 2) { shown_tags.push(2) }
+        if !shown_tags.is_empty() {
+            w.key("tags")
+            w.open('[')
+            for t in shown_tags { w.number(t) }
+            w.close(']')
+        }
+        if related_information && !d.related_information.is_empty() {
+            w.key("relatedInformation")
+            w.open('[')
+            for r in d.related_information {
+                w.open('{')
+                w.key("location")
+                v.push_location(mut w, if r.has_file() { r.file } else { d.file }, if r.has_file() { r.pos } else { ts.NO_POS }, r.end)
+                w.string_field("message", r.localize())
+                w.close('}')
+            }
+            w.close(']')
+        }
+        w.close('}')
+    }
+    w.close(']')
+}
+
+fn has_tag(tags: [i64], tag: i64) -> bool {
+    for t in tags { if t == tag { return true } }
+    false
+}
+
+fn message_text(d: ts.Diagnostic) -> str {
+    let out = std.bytes.Bytes.new()
+    ts.write_flattened_diagnostic_message(mut out, d, "\n")
+    out.into_str_lossy()
+}

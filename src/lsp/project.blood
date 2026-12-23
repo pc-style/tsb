@@ -1,0 +1,159 @@
+// One project's program and the answers about it: internal/project/project.go.
+//
+// Each project runs in a process of its own, forked from the server. A trap in the compiler then costs one answer, as a recovered
+// panic does in the reference, and a project's memory goes away with it. The server passes on the client's messages about
+// documents and the requests for this project, one request at a time.
+namespace ts.lsp
+
+/// The server's own question to a project: whether its program has a file.
+pub const CONTAINS_FILE: str = "$/containsFile"
+/// Tells the project of files without a config file which files it has.
+pub const SET_ROOTS: str = "$/setRoots"
+
+pub struct Project {
+    /// The config file, or "" for the files that have none.
+    pub config_name: str
+    /// The files of a project without a config file.
+    pub roots: Vec<str>
+    pub base_directory: str
+    pub documents: Documents
+    pub client: Client
+    parsed: ts.ParsedFiles = ts.ParsedFiles {}
+    /// The last diagnostics about the config file that the client got.
+    published: str = ""
+    /// Something changed since the program was loaded.
+    stale: bool = false
+}
+
+/// Answers requests from `input` until it ends.
+pub fn Project.run(mut p: Project, libs: view ts.ParsedLibs, input: i32, output: i32)
+    needs { std.os.Libc, ts.vfs.Fs, std.tasks.Tasks }
+{
+    let reader = FrameReader.new(input)
+    let next = p.next_request(mut reader, .None) ?? return
+    loop {
+        p.stale = false
+        let open = p.documents.open_files()
+        let files = ts.DiagFileList {}
+        let loaded = provide { ts.vfs.Fs.Editor(open), ts.module.Cache.Live } {
+            ts.new_program(p.parse_config(mut files), mut files, ts.vfs.LIB_PATH, .Some(libs), .Some(p.parsed))
+        }
+        p.parsed.add(std.mem.take(mut loaded.parsed))
+        let reported = ts.ReportedFiles { program: loaded.program, others: files }
+        if p.client.push_diagnostics && p.config_name != "" { p.publish(ts.ls.get_project_diagnostics(loaded, reported), reported, output) }
+        let c = ts.Checker.blank(loaded.program)
+        while !p.stale {
+            if !write_frame(output, p.answer(loaded, reported, mut c, next)) { return }
+            next = p.next_request(mut reader, .Some(loaded.program)) ?? return
+        }
+    }
+}
+
+/// Takes in messages up to the next request. `.None` when the server is gone.
+fn Project.next_request(mut p: Project, mut reader: FrameReader, program: Option<view ts.Program>) -> Option<Message>
+    needs { std.os.Libc, ts.vfs.Fs }
+{
+    loop {
+        match reader.next() {
+            .Message(body) => {
+                let m = read_message(move body) ?? continue
+                if !m.id.is_empty() { return .Some(m) }
+                p.notice(m, program)
+            }
+            .Partial => { if !reader.fill() { return .None } }
+            .Broken => return .None,
+        }
+    }
+}
+
+fn Project.notice(mut p: Project, m: Message, program: Option<view ts.Program>) needs { ts.vfs.Fs } {
+    match m.method {
+        "workspace/didChangeWatchedFiles" => {
+            ts.vfs.Fs.clear_cache()
+            p.stale = true
+        }
+        "$/setRoots" => {
+            p.roots = []
+            for name in elements(m.params()) { p.roots.push(std.json.Cursor.new(name).as_str() ?? continue) }
+            p.stale = true
+        }
+        _ => {
+            let file_name = file_name_of_uri(string_at(m.params(), "textDocument.uri") ?? "")
+            let event = p.documents.apply(m.method, m.params())
+            if event is .None | .Saved || p.stale { return }
+            // Opening or closing a file changes nothing when the program has the same text.
+            let path = ts.path_key(file_name, p.documents.case_sensitive)
+            let text: Option<str> = if p.documents.find(path) is .Some(i) { Option.Some(p.documents.open[i].text.clone()) } else { ts.vfs.Fs.read_file(file_name) }
+            let .Some(known) = program else { return }
+            if known.get_source_file_by_path(path) is .Some(file) {
+                p.stale = text != .Some(known.files[file.i.to_u64()].text.clone())
+            } else {
+                // It could be a config file, or the target of an import that led nowhere.
+                p.stale = event == .Changed || !ts.vfs.Fs.file_exists(file_name)
+            }
+        }
+    }
+}
+
+fn Project.parse_config(p: Project, mut files: ts.DiagFileList) -> ts.ParsedCommandLine needs { ts.vfs.Fs } {
+    if p.config_name == "" {
+        return ts.ParsedCommandLine.new(inferred_options(), p.roots.clone(), p.base_directory)
+    }
+    ts.get_parsed_command_line_of_config_file(p.config_name, ts.CompilerOptions {}, ts.ConfigObject.new(), mut files) catch {
+        unreadable => {
+            let line = ts.ParsedCommandLine.new(ts.CompilerOptions {}, [], ts.get_directory_path(p.config_name))
+            line.errors.push(unreadable)
+            return line
+        }
+    }
+}
+
+/// The options of files without a config file: `NewInferredProject`.
+fn inferred_options() -> ts.CompilerOptions {
+    ts.CompilerOptions {
+        allow_js: .True, module: .ESNext, module_resolution: .Bundler, target: ts.SCRIPT_TARGET_LATEST_STANDARD, jsx: .ReactJSX,
+        allow_importing_ts_extensions: .True, strict_null_checks: .True, strict_function_types: .True, source_map: .True,
+        allow_non_ts_extensions: .True, resolve_json_module: .True,
+    }
+}
+
+fn Project.publish(mut p: Project, diagnostics: [ts.Diagnostic], files: ts.ReportedFiles, output: i32) needs { std.os.Libc } {
+    let v = Converter { files, documents: p.documents }
+    let w = JsonWriter.new()
+    w.open('{')
+    w.string_field("uri", p.documents.uri_of(p.config_name))
+    w.key("diagnostics")
+    v.push_diagnostics(mut w, diagnostics, p.client.push_related_information, p.client.push_tags, false)
+    w.close('}')
+    let params = w.out.into_str_lossy()
+    if params == p.published { return }
+    let _ = write_frame(output, call_message("", "textDocument/publishDiagnostics", params))
+    p.published = move params
+}
+
+fn Project.answer(p: Project, loaded: ts.LoadedProgram, files: ts.ReportedFiles, mut c: ts.Checker, m: Message) -> std.bytes.Bytes {
+    let params = m.params()
+    if m.method == CONTAINS_FILE {
+        let found = loaded.program.get_source_file_by_path(string_at(params, "path") ?? "").is_some()
+        return result_message(m.id, if found { "true" } else { "false" })
+    }
+    let uri = string_at(params, "textDocument.uri") ?? ""
+    let path = ts.path_key(file_name_of_uri(uri), p.documents.case_sensitive)
+    let .Some(file) = loaded.program.get_source_file_by_path(path) else {
+        return error_message(m.id, .InternalError, "no project found for URI $uri")
+    }
+    let v = Converter { files, documents: p.documents }
+    let w = JsonWriter.new()
+    match m.method {
+        "textDocument/diagnostic" => {
+            w.open('{')
+            w.string_field("kind", "full")
+            w.key("items")
+            let found = ts.ls.get_all_diagnostics(loaded, mut c, file)
+            v.push_diagnostics(mut w, found, p.client.pull_related_information, p.client.pull_tags, true)
+            w.close('}')
+        }
+        _ => return error_message(m.id, .InvalidRequest, "InvalidRequest"),
+    }
+    result_message(m.id, w.out)
+}

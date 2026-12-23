@@ -1,0 +1,156 @@
+// Which project a file belongs to: `findOrCreateDefaultConfiguredProjectForFile` in internal/project/projectcollectionbuilder.go
+// and `computeConfigFileName` in internal/project/configfileregistrybuilder.go.
+namespace ts.lsp
+
+/// What the search needs to know about a config file.
+struct ConfigFacts {
+    has_files: bool
+    /// The root files, by path, when they are all that the project may have.
+    only_files: Option<Set<str>> = .None
+    references: Vec<str> = []
+    disable_solution_searching: bool = false
+    disable_referenced_project_load: bool = false
+}
+
+fn Server.config_facts(mut s: Server, config_name: str) -> ConfigFacts needs { ts.vfs.Fs } {
+    if s.configs.get_cloned(config_name) is .Some(known) { return known }
+    let open = s.documents.open_files()
+    let files = ts.DiagFileList {}
+    let facts = ConfigFacts { has_files: false }
+    let parsed: Option<ts.ParsedCommandLine> = try {
+        Option.Some(provide { ts.vfs.Fs.Editor(open) } {
+            ts.get_parsed_command_line_of_config_file(config_name, ts.CompilerOptions {}, ts.ConfigObject.new(), mut files)?
+        })
+    } catch { _ => .None }
+    if parsed is .Some(config) {
+        facts.has_files = !config.file_names.is_empty()
+        if config.options.composite.is_true() {
+            let paths: Set<str> = Set.new()
+            for name in config.file_names { paths.insert(ts.path_key(name, s.documents.case_sensitive)) }
+            facts.only_files = .Some(move paths)
+        }
+        for r in config.project_references ?? [] { facts.references.push(ts.resolve_project_reference_path(r)) }
+        facts.disable_solution_searching = config.options.disable_solution_searching.is_true()
+        facts.disable_referenced_project_load = config.options.disable_referenced_project_load.is_true()
+    }
+    s.configs.insert(config_name.clone(), facts.clone())
+    facts
+}
+
+/// The config file of the project that has the file, "" for the project without one, or `.None` when no project has it.
+fn Server.find_home(mut s: Server, file_name: str, libs: view ts.ParsedLibs) -> Option<str>
+    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs }
+{
+    let path = ts.path_key(file_name, s.documents.case_sensitive)
+    if s.homes.get_cloned(path) is .Some(known) { return .Some(known) }
+    let is_open = s.documents.find(path).is_some()
+    if !is_open {
+        for i in 0..s.workers.len() {
+            if s.workers[i].alive && s.has_file(i, path, libs) { return .Some(s.workers[i].config_name.clone()) }
+        }
+    }
+    let visited: Set<str> = Set.new()
+    let config_name = if file_name.starts_with("^/") { "" } else { compute_config_file_name(file_name, false) }
+    while config_name != "" {
+        if s.search_projects(config_name, path, mut visited, libs) is .Some(home) {
+            if is_open { s.homes.insert(path, home.clone()) }
+            return .Some(home)
+        }
+        config_name = compute_config_file_name(config_name, true)
+    }
+    if !is_open { return .None }
+    s.homes.insert(path, "")
+    .Some("")
+}
+
+/// Finds the project of each open document that has none yet.
+fn Server.find_homes(mut s: Server, libs: view ts.ParsedLibs)
+    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs }
+{
+    for i in 0..s.documents.open.len() { s.find_home(s.documents.open[i].file_name.clone(), libs) }
+    s.update_roots()
+}
+
+/// Looks in a project, then in those it refers to, level by level.
+fn Server.search_projects(mut s: Server, config_name: str, path: str, mut visited: Set<str>, libs: view ts.ParsedLibs) -> Option<str>
+    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs }
+{
+    let queue: Vec<str> = [config_name.clone()]
+    let at: u64 = 0
+    while at < queue.len() {
+        let name = queue[at].clone()
+        at += 1
+        if !visited.insert(name.clone()) { continue }
+        let facts = s.config_facts(name)
+        let may_have = facts.has_files && (facts.only_files is .None || facts.only_files is .Some(only) && only.contains(path))
+        if may_have {
+            let i = s.worker_for(name, libs)
+            if s.has_file(i, path, libs) { return .Some(name) }
+        }
+        if !facts.disable_referenced_project_load { for r in facts.references { queue.push(r.clone()) } }
+    }
+    .None
+}
+
+/// Asks a project's process, and waits for the answer.
+fn Server.has_file(mut s: Server, i: u64, path: str, libs: view ts.ParsedLibs) -> bool
+    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs }
+{
+    let w = JsonWriter.new()
+    w.open('{')
+    w.string_field("path", path)
+    w.close('}')
+    s.workers[i].contains = .None
+    s.workers[i].queue.push(Queued { id: OWN_QUESTION.clone(), method: CONTAINS_FILE.clone(), body: call_message(OWN_QUESTION, CONTAINS_FILE, w.out) })
+    s.pump(i)
+    loop {
+        if s.workers[i].contains is .Some(answer) { return answer }
+        s.hear(i, libs)
+    }
+}
+
+fn Server.files_without_config(s: Server) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in s.documents.open { if s.homes.get_cloned(d.path) == .Some("") { out.push(d.file_name.clone()) } }
+    out
+}
+
+/// Tells the project without a config file which files it has, when that has changed.
+fn Server.update_roots(mut s: Server) needs { std.os.Libc } {
+    let roots = s.files_without_config()
+    for i in 0..s.workers.len() {
+        if s.workers[i].config_name != "" || s.workers[i].roots == roots { continue }
+        s.workers[i].roots = roots.clone()
+        if !s.workers[i].alive { return }
+        let w = JsonWriter.new()
+        w.open('[')
+        for r in roots { w.string(r) }
+        w.close(']')
+        s.workers[i].queue.push(Queued { id: "", method: SET_ROOTS.clone(), body: call_message("", SET_ROOTS, w.out) })
+        return s.pump(i)
+    }
+}
+
+/// The nearest config file in the directory of `file_name` or above it, or "". With `of_config`, `file_name` is a config file and
+/// the search is for the next one after it.
+fn compute_config_file_name(file_name: str, of_config: bool) -> str needs { ts.vfs.Fs } {
+    let skip_tsconfig = of_config
+    let skip_jsconfig = of_config && !file_name.ends_with("/tsconfig.json")
+    let directory = ts.get_directory_path(file_name)
+    loop {
+        if !skip_tsconfig {
+            let candidate = ts.resolve_in_directory(directory, "tsconfig.json")
+            if ts.vfs.Fs.file_exists(candidate) { return candidate }
+        }
+        if !skip_jsconfig {
+            let candidate = ts.resolve_in_directory(directory, "jsconfig.json")
+            if ts.vfs.Fs.file_exists(candidate) { return candidate }
+        }
+        if directory.ends_with("/node_modules") { return "" }
+        skip_tsconfig = false
+        skip_jsconfig = false
+        let parent = ts.get_directory_path(directory)
+        if parent == directory { return "" }
+        directory = move parent
+    }
+}

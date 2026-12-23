@@ -1,0 +1,123 @@
+// Descriptors, pipes and the framing of messages: internal/jsonrpc/baseproto.go.
+namespace ts.lsp
+
+/// Messages that arrive on a descriptor, each a `Content-Length` header and that many bytes of JSON.
+pub struct FrameReader {
+    pub fd: i32
+    buffer: std.bytes.Bytes
+}
+
+pub enum Frame {
+    Message(std.bytes.Bytes)
+    /// The bytes so far end within a message.
+    Partial
+    /// The header can't be read, so there is no telling where the next message starts.
+    Broken
+}
+
+pub fn FrameReader.new(fd: i32) -> FrameReader { FrameReader { fd, buffer: std.bytes.Bytes.new() } }
+
+/// Takes in what has arrived, and waits when nothing has. Returns false at the end of the input.
+pub fn FrameReader.fill(mut r: FrameReader) -> bool needs { std.os.Libc } {
+    let chunk: Vec<u8> = Vec.filled(65536, 0)
+    let n = read_some(r.fd, mut chunk)
+    if n == 0 { return false }
+    r.buffer.push_bytes(chunk[..n])
+    true
+}
+
+/// The next message that has arrived in full.
+pub fn FrameReader.next(mut r: FrameReader) -> Frame {
+    let length: Option<u64> = .None
+    let at: u64 = 0
+    loop {
+        let b = r.buffer.view_of()
+        let .Some(end) = find_line_end(b, at) else { return .Partial }
+        if end == at {
+            at += 2
+            break
+        }
+        let line = b[at..end]
+        let .Some(colon) = std.bytes.find_byte_opt(line, ':') else { return .Broken }
+        if is_content_length(line[..colon]) {
+            let value: u64 = 0
+            let digits: u64 = 0
+            for c in line[colon + 1..] {
+                if c == ' ' { continue }
+                if c < '0' || c > '9' || digits > 18 { return .Broken }
+                value = value * 10 + (c - '0').to_u64()
+                digits += 1
+            }
+            if digits == 0 { return .Broken }
+            length = .Some(value)
+        }
+        at = end + 2
+    }
+    let .Some(size) = length else { return .Broken }
+    if r.buffer.len() < at + size { return .Partial }
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(r.buffer.view_range(at, at + size))
+    r.buffer.consume(at + size)
+    .Message(body)
+}
+
+fn find_line_end(b: [u8], from: u64) -> Option<u64> {
+    for i in from..b.len() {
+        if b[i] == '\r' && i + 1 < b.len() && b[i + 1] == '\n' { return .Some(i) }
+    }
+    .None
+}
+
+fn is_content_length(name: [u8]) -> bool {
+    let want: [u8] = "content-length"
+    if name.len() != want.len() { return false }
+    for i in 0..want.len() { if std.text.ascii_lower(name[i]) != want[i] { return false } }
+    true
+}
+
+pub fn write_frame(fd: i32, body: [u8]) -> bool needs { std.os.Libc } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Content-Length: ${body.len()}\r\n\r\n")
+    out.push_bytes(body)
+    write_fully(fd, out)
+}
+
+// ---- Descriptors
+
+/// Reads at least a byte, or returns 0 at the end of the input or after an error.
+fn read_some(fd: i32, mut into: [u8]) -> u64 needs { std.os.Libc } {
+    loop {
+        let got: std.os.Attempt<i64> = try { std.os.Attempt.Done { value: std.os.Libc.read(fd, mut into)? } } catch {
+            std.os.Errno { code } => std.os.interrupted<i64>(code),
+        }
+        let settled = std.os.settle(got) ?? return 0
+        if settled is .Some(n) { return n.to_u64() }
+    }
+}
+
+/// Returns false when the other end is gone.
+fn write_fully(fd: i32, bytes: [u8]) -> bool needs { std.os.Libc } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let got: std.os.Attempt<i64> = try { std.os.Attempt.Done { value: std.os.Libc.write(fd, bytes[at..])? } } catch {
+            std.os.Errno { code } => std.os.interrupted<i64>(code),
+        }
+        let settled = std.os.settle(got) ?? return false
+        if settled is .Some(n) { at += n.to_u64() }
+    }
+    true
+}
+
+/// Waits until one of `fds` has input or has ended, and returns their indexes.
+fn wait_for_input(fds: [i32]) -> Vec<u64> needs { std.os.Libc } {
+    let batch = std.os.poll_batch(fds[0], std.os.POLLIN)
+    for i in 1..fds.len() { batch.items[i] = std.os.PollFd { fd: fds[i], events: std.os.POLLIN, revents: 0 } }
+    let ready: Vec<u64> = []
+    loop {
+        let got = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(fds.len()), -1)? } catch { std.os.Errno { .. } => 0 }
+        for i in 0..fds.len() { if batch.items[i].revents != 0 { ready.push(i) } }
+        if got > 0 { return ready }
+    }
+}
+
+fn close_fd(fd: i32) needs { std.os.Libc } { std.os.close_quiet(std.os.from_raw(fd)) }

@@ -1,0 +1,160 @@
+// The documents the client has open, and positions in them: internal/ls/lsconv/converters.go, internal/project/overlayfs.go and
+// `DocumentUri` in internal/lsp/lsproto/lsp.go.
+namespace ts.lsp
+
+@derive(Copy, Eq)
+pub struct Position { pub line: u32, pub character: u32 }
+
+/// The offset of a position. One past the end of its line or of the text is moved there, and one within a surrogate pair is moved
+/// before it. A character is a UTF-16 code unit, or a byte when `utf8` was agreed on.
+pub fn offset_of_position(text: [u8], line_starts: [u32], p: Position, utf8: bool) -> u32 {
+    let length = text.len().to_u32()
+    if p.line.to_u64() >= line_starts.len() { return length }
+    let at = std.num.min(line_starts[p.line], length)
+    let end = if p.line.to_u64() + 1 < line_starts.len() { std.num.min(line_starts[p.line + 1], length) } else { length }
+    if utf8 { return if p.character > end - at { end } else { at + p.character } }
+    let units: u32 = 0
+    while at < end {
+        let r = ts.decode_rune(text, at.to_u64())
+        let width: u32 = if r.ch >= 0x10000 { 2 } else { 1 }
+        if units + width > p.character { break }
+        units += width
+        at += r.size
+    }
+    at
+}
+
+pub fn position_at(json: [u8], path: str) -> Option<Position> {
+    let p = field(json, path)?
+    .Some(Position { line: number_at(p, "line")?.to_u32(), character: number_at(p, "character")?.to_u32() })
+}
+
+// ---- Open documents
+
+pub struct Document { pub uri: str, pub file_name: str, pub path: str, pub version: i64, pub text: str }
+
+@derive(Default)
+pub struct Documents {
+    pub open: Vec<Document> = []
+    pub case_sensitive: bool = true
+    pub utf8: bool = false
+}
+
+/// What a message did to the documents.
+@derive(Copy, Eq)
+pub enum DocumentEvent { None, Opened, Changed, Closed, Saved }
+
+pub fn Documents.find(d: Documents, path: str) -> Option<u64> {
+    for i in 0..d.open.len() { if d.open[i].path == path { return .Some(i) } }
+    .None
+}
+
+pub fn Documents.open_files(d: Documents) -> ts.vfs.OpenFiles {
+    let out = ts.vfs.OpenFiles { case_sensitive: d.case_sensitive }
+    for o in d.open {
+        out.add(o.path, ts.vfs.OpenFile { file_name: o.file_name.clone(), text: o.text.clone() })
+    }
+    out
+}
+
+/// Takes in a `textDocument/did...` notification.
+pub fn Documents.apply(mut d: Documents, method: str, params: [u8]) -> DocumentEvent {
+    let .Some(uri) = string_at(params, "textDocument.uri") else { return .None }
+    let file_name = file_name_of_uri(uri)
+    let path = ts.path_key(file_name, d.case_sensitive)
+    let known = d.find(path)
+    match method {
+        "textDocument/didOpen" => {
+            if known is .Some(i) { let _ = d.open.remove(i) ?? return .None }
+            d.open.push(Document {
+                uri, file_name, path, version: number_at(params, "textDocument.version") ?? 0,
+                text: string_at(params, "textDocument.text") ?? "",
+            })
+            .Opened
+        }
+        "textDocument/didChange" => {
+            let .Some(i) = known else { return .None }
+            d.open[i].version = number_at(params, "textDocument.version") ?? 0
+            for change in elements(field(params, "contentChanges") ?? b"[]") { d.change(i, change) }
+            .Changed
+        }
+        "textDocument/didClose" => {
+            let .Some(i) = known else { return .None }
+            let _ = d.open.remove(i) ?? return .None
+            .Closed
+        }
+        "textDocument/didSave" => .Saved,
+        _ => .None,
+    }
+}
+
+fn Documents.change(mut d: Documents, i: u64, change: [u8]) {
+    let new_text = string_at(change, "text") ?? ""
+    let start = position_at(change, "range.start")
+    let end = position_at(change, "range.end")
+    let text = std.mem.take(mut d.open[i].text)
+    if start is .Some(from) && end is .Some(to) {
+        let starts = ts.compute_lsp_line_starts(text)
+        let a = offset_of_position(text, starts, from, d.utf8).to_u64()
+        let b = std.num.max(offset_of_position(text, starts, to, d.utf8).to_u64(), a)
+        new_text = "${text[..a]}$new_text${text[b..]}"
+    }
+    d.open[i].text = move new_text
+}
+
+// ---- Names
+
+/// The name the compiler knows a document by. One without a file, such as `untitled:Untitled-1`, gets a name below `^/`.
+pub fn file_name_of_uri(uri: str) -> str {
+    if ts.vfs.is_bundled(uri) { return uri.clone() }
+    if !uri.starts_with("file://") {
+        let colon = std.text.find(uri, ":") ?? return uri.clone()
+        let rest: view str = uri[colon + 1..]
+        if !rest.starts_with("//") { return "^/${uri[..colon]}/ts-nul-authority/$rest" }
+        return "^/${uri[..colon]}/${rest[2..]}"
+    }
+    let rest: view str = uri[7..]
+    let cut = rest.len()
+    for i in 0..rest.len() {
+        if rest.byte(i) is '?' | '#' {
+            cut = i
+            break
+        }
+    }
+    let path = ""
+    std.enc.push_percent_decode_lossy(mut path, rest[..cut])
+    if !path.starts_with("/") { path = "//$path" }
+    // `/c:/a.ts` on Windows.
+    let p: [u8] = path
+    if p.len() >= 3 && p[2] == ':' && std.text.is_ascii_alpha(p[1]) { path = "${std.text.lower(path[1..2])}${path[2..]}" }
+    ts.normalize_path(path)
+}
+
+/// `FileNameToDocumentURI`. An open document keeps the client's spelling.
+pub fn Documents.uri_of(d: Documents, file_name: str) -> str from {} {
+    let path = ts.path_key(file_name, d.case_sensitive)
+    if d.find(path) is .Some(i) { return d.open[i].uri.clone() }
+    if ts.vfs.is_bundled(file_name) { return file_name.clone() }
+    if file_name.starts_with("^/") {
+        let end = std.text.find_from(file_name, "/", 2) ?? return file_name.clone()
+        let after = std.text.find_from(file_name, "/", end + 1) ?? return file_name.clone()
+        let scheme = file_name[2..end]
+        let authority = file_name[end + 1..after]
+        let rest = file_name[after + 1..]
+        return if authority == "ts-nul-authority" { "$scheme:$rest" } else { "$scheme://$authority/$rest" }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("file://")
+    let rest: view str = if file_name.starts_with("//") { file_name[2..] } else { file_name }
+    if !rest.starts_with("/") && rest.contains(":") { out.push_byte('/') }
+    let r: [u8] = rest
+    for c in r {
+        if c == '/' || std.text.is_ascii_alnum(c) || c is '-' | '_' | '.' | '~' { out.push_byte(c) }
+        else {
+            out.push_byte('%')
+            out.push_byte("0123456789ABCDEF".byte((c >> 4).to_u64()))
+            out.push_byte("0123456789ABCDEF".byte((c & 15).to_u64()))
+        }
+    }
+    out.into_str_lossy()
+}

@@ -1,0 +1,362 @@
+// The language server: internal/lsp/server.go. It reads the client's messages, keeps the open documents, and passes each request
+// to the project of its file. It never waits for an answer, except to learn which project a file belongs to.
+namespace ts.lsp
+
+/// As many as one `poll` can watch, with room for the client.
+const MAX_PROJECTS: u64 = 12
+/// The id of the server's own question to a project.
+const OWN_QUESTION: str = "\"$\""
+
+/// A message for a project that is still at work on an earlier one.
+struct Queued { id: str, method: str, body: std.bytes.Bytes }
+
+/// A project's process, as the server sees it.
+struct Worker {
+    config_name: str
+    roots: Vec<str> = []
+    pid: i32 = 0
+    to: i32 = -1
+    from: FrameReader
+    alive: bool = false
+    queue: Vec<Queued> = []
+    /// The request it is at work on, or an empty id.
+    running: str = ""
+    running_method: str = ""
+    /// The client has its answer already: it canceled the request.
+    dropped: bool = false
+    /// The answer to `CONTAINS_FILE`.
+    contains: Option<bool> = .None
+}
+
+pub struct Server {
+    current_directory: str
+    documents: Documents
+    client: Client = Client {}
+    initialized: bool = false
+    shut_down: bool = false
+    exit: Option<u8> = .None
+    next_id: u64 = 1
+    workers: Vec<Worker> = []
+    configs: Map<str, ConfigFacts> = Map.new()
+    /// The config file of the project that each open document belongs to, by path. "" is the project without one.
+    homes: Map<str, str> = Map.new()
+}
+
+/// Serves the client on standard input and output. Returns the exit code.
+///
+/// Nothing here may start a task: a forked project has only the thread that forked it.
+pub fn serve(current_directory: str) -> u8
+    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs }
+{
+    let libs = ts.parse_libs(true)
+    let s = Server {
+        current_directory: current_directory.clone(),
+        documents: Documents { case_sensitive: ts.vfs.Fs.use_case_sensitive_file_names() },
+    }
+    let input = FrameReader.new(0)
+    loop {
+        loop {
+            match input.next() {
+                .Message(body) => s.receive(move body, libs),
+                .Partial => break,
+                .Broken => return 1,
+            }
+            if s.exit is .Some(code) {
+                s.stop_all()
+                return code
+            }
+        }
+        let fds: Vec<i32> = [0]
+        let watched: Vec<u64> = []
+        for i in 0..s.workers.len() {
+            if !s.workers[i].alive { continue }
+            fds.push(s.workers[i].from.fd)
+            watched.push(i)
+        }
+        for ready in wait_for_input(fds) {
+            if ready > 0 {
+                s.hear(watched[ready - 1], libs)
+            } else if !input.fill() {
+                s.stop_all()
+                return if s.shut_down { 0 } else { 1 }
+            }
+        }
+    }
+}
+
+fn Server.send(s: Server, body: [u8]) needs { std.os.Libc } { let _ = write_frame(1, body) }
+
+// ---- From the client
+
+fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.ParsedLibs)
+    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs }
+{
+    let m = read_message(move body) ?? {
+        s.send(error_message("", .InvalidRequest, "InvalidRequest"))
+        return
+    }
+    // The answers to the server's requests say nothing it needs.
+    if m.method.is_empty() { return }
+    if !m.id.is_empty() && !s.initialized {
+        if m.method == "initialize" { s.initialize(m) } else { s.send(error_message(m.id, .ServerNotInitialized, "ServerNotInitialized")) }
+        return
+    }
+    let params = m.params()
+    match m.method {
+        "initialized" => s.register_for_changes(),
+        "shutdown" => {
+            s.shut_down = true
+            s.send(result_message(m.id, "null"))
+        }
+        "exit" => s.exit = .Some(if s.shut_down { 0 } else { 1 }),
+        "$/cancelRequest" => s.cancel(std.text.from_utf8_lossy(field(params, "id") ?? b"")),
+        "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose" | "textDocument/didSave" => {
+            let event = s.documents.apply(m.method, params)
+            let file_name = file_name_of_uri(string_at(params, "textDocument.uri") ?? "")
+            if event is .None | .Saved { return }
+            if file_name.ends_with(".json") {
+                s.configs.clear()
+                s.homes.clear()
+            }
+            s.tell_all(m)
+            if event == .Changed { return }
+            s.homes.remove(ts.path_key(file_name, s.documents.case_sensitive))
+            if event == .Closed { return s.update_roots() }
+            s.find_homes(libs)
+            s.stop_unused()
+        }
+        "workspace/didChangeWatchedFiles" => {
+            ts.vfs.Fs.clear_cache()
+            s.configs.clear()
+            s.homes.clear()
+            s.tell_all(m)
+        }
+        _ => {
+            if m.id.is_empty() { return }
+            if !is_document_request(m.method) { return s.send(error_message(m.id, .InvalidRequest, "InvalidRequest")) }
+            if !(params.len() > 0 && params[0] is '{' | '[') {
+                return s.send(error_message(m.id, .InvalidParams, "InvalidParams: params must be an object or array"))
+            }
+            s.find_homes(libs)
+            let uri = string_at(params, "textDocument.uri") ?? ""
+            let .Some(home) = s.find_home(file_name_of_uri(uri), libs) else {
+                return s.send(error_message(m.id, .InternalError, "no project found for URI $uri"))
+            }
+            let i = s.worker_for(home, libs)
+            s.workers[i].queue.push(Queued { id: m.id.clone(), method: m.method.clone(), body: m.body.clone() })
+            s.pump(i)
+        }
+    }
+}
+
+/// Requests that a project answers.
+fn is_document_request(method: str) -> bool { method is "textDocument/diagnostic" }
+
+fn Server.initialize(mut s: Server, m: Message) needs { std.os.Libc } {
+    let params = m.params()
+    s.initialized = true
+    s.client = Client.new(params)
+    for e in elements(field(params, "capabilities.general.positionEncodings") ?? b"[]") { if e == "\"utf-8\"" { s.documents.utf8 = true } }
+    let w = JsonWriter.new()
+    w.open('{')
+    w.key("capabilities")
+    w.open('{')
+    w.string_field("positionEncoding", if s.documents.utf8 { "utf-8" } else { "utf-16" })
+    w.key("textDocumentSync")
+    w.raw("{\"openClose\":true,\"change\":2,\"save\":true}")
+    w.key("diagnosticProvider")
+    w.raw("{\"identifier\":\"typescript\",\"interFileDependencies\":true,\"workspaceDiagnostics\":false}")
+    w.close('}')
+    w.key("serverInfo")
+    w.open('{')
+    w.string_field("name", "tsb")
+    w.string_field("version", ts.VERSION)
+    w.close('}')
+    w.close('}')
+    s.send(result_message(m.id, w.out))
+}
+
+fn Server.register_for_changes(mut s: Server) needs { std.os.Libc } {
+    if !true_at(s.client.capabilities, "workspace.didChangeWatchedFiles.dynamicRegistration") { return }
+    let id = "\"ts${s.next_id}\""
+    s.next_id += 1
+    let watchers = "[{\"globPattern\":\"**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs,json}\"}]"
+    let registration = "{\"id\":\"typescript-file-watch-id\",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":$watchers}}"
+    s.send(call_message(id, "client/registerCapability", "{\"registrations\":[$registration]}"))
+}
+
+fn Server.cancel(mut s: Server, id: str) needs { std.os.Libc } {
+    for w in mut s.workers {
+        if w.running == id && !id.is_empty() && !w.dropped {
+            w.dropped = true
+        } else {
+            let at = w.queue.len()
+            for i in 0..w.queue.len() { if w.queue[i].id == id { at = i } }
+            if at == w.queue.len() { continue }
+            let _ = w.queue.remove(at) ?? continue
+        }
+        let _ = write_frame(1, error_message(id, .RequestCancelled, "RequestCancelled"))
+        return
+    }
+}
+
+// ---- Projects
+
+/// Queues a notification for every project.
+fn Server.tell_all(mut s: Server, m: Message) needs { std.os.Libc } {
+    for i in 0..s.workers.len() {
+        // A new process starts with the documents as they are.
+        if !s.workers[i].alive { continue }
+        s.workers[i].queue.push(Queued { id: "", method: m.method.clone(), body: m.body.clone() })
+        s.pump(i)
+    }
+}
+
+/// Hands a project its messages up to the next request, unless it is at work.
+fn Server.pump(mut s: Server, i: u64) needs { std.os.Libc } {
+    while s.workers[i].alive && s.workers[i].running.is_empty() && !s.workers[i].queue.is_empty() {
+        let q = s.workers[i].queue.remove(0) ?? return
+        let _ = write_frame(s.workers[i].to, q.body)
+        s.workers[i].running = q.id.clone()
+        s.workers[i].running_method = q.method.clone()
+        s.workers[i].dropped = false
+    }
+}
+
+/// Passes on what a project has written, and gives it more to do.
+fn Server.hear(mut s: Server, i: u64, libs: view ts.ParsedLibs)
+    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs }
+{
+    if !s.workers[i].alive { return }
+    if !s.workers[i].from.fill() { return s.recover(i, libs) }
+    while s.workers[i].from.next() is .Message(body) {
+        let id = std.text.from_utf8_lossy(field(body, "id") ?? b"")
+        if id.is_empty() {
+            s.send(body)
+            continue
+        }
+        if id == OWN_QUESTION { s.workers[i].contains = .Some(true_at(body, "result")) }
+        else if !s.workers[i].dropped { s.send(body) }
+        s.workers[i].running = ""
+    }
+    s.pump(i)
+}
+
+/// A project's process has ended by itself, which only a trap does. Its request fails, and another process does the rest.
+fn Server.recover(mut s: Server, i: u64, libs: view ts.ParsedLibs)
+    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs }
+{
+    let id = std.mem.take(mut s.workers[i].running)
+    let method = s.workers[i].running_method.clone()
+    if id == OWN_QUESTION { s.workers[i].contains = .Some(false) }
+    else if !id.is_empty() && !s.workers[i].dropped {
+        s.send(error_message(id, .InternalError, "InternalError: panic handling request $method"))
+    }
+    s.stop(i)
+    // The new process has the documents already.
+    let queue = std.mem.take(mut s.workers[i].queue)
+    queue.retain { q => !q.id.is_empty() }
+    s.workers[i].queue = move queue
+    if !s.workers[i].queue.is_empty() {
+        s.start(i, libs)
+        s.pump(i)
+    }
+}
+
+/// The row of a project's process, which is started when there is none.
+fn Server.worker_for(mut s: Server, config_name: str, libs: view ts.ParsedLibs) -> u64
+    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs }
+{
+    let at = s.workers.len()
+    let free = s.workers.len()
+    for i in 0..s.workers.len() {
+        if s.workers[i].config_name == config_name { at = i }
+        else if !s.workers[i].alive { free = i }
+    }
+    if at == s.workers.len() {
+        let w = Worker { config_name: config_name.clone(), from: FrameReader.new(-1) }
+        if config_name == "" { w.roots = s.files_without_config() }
+        if free < s.workers.len() {
+            at = free
+            s.workers[at] = move w
+        } else {
+            if s.workers.len() == MAX_PROJECTS { s.make_room() }
+            at = s.workers.len()
+            s.workers.push(move w)
+        }
+    }
+    if !s.workers[at].alive { s.start(at, libs) }
+    at
+}
+
+/// Ends the project that was started first of those that have nothing to do.
+fn Server.make_room(mut s: Server) needs { std.os.Libc, std.test.TrapChild } {
+    let at: u64 = 0
+    for i in 0..s.workers.len() {
+        if s.workers[i].running.is_empty() && s.workers[i].queue.is_empty() {
+            at = i
+            break
+        }
+    }
+    s.stop(at)
+    let _ = s.workers.remove(at) ?? return
+}
+
+fn Server.start(mut s: Server, i: u64, libs: view ts.ParsedLibs)
+    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs }
+{
+    let down = std.sys.PipePair { read: -1, write: -1 }
+    let up = std.sys.PipePair { read: -1, write: -1 }
+    std.test.TrapChild.pipe(mut down) ?? 0
+    std.test.TrapChild.pipe(mut up) ?? 0
+    let pid = std.test.TrapChild.fork() ?? -1
+    if pid == 0 {
+        // Other projects end when nobody can write to them any more.
+        for w in s.workers { if w.alive { close_fd(w.to) } }
+        close_fd(down.write)
+        close_fd(up.read)
+        let p = Project {
+            config_name: s.workers[i].config_name.clone(), roots: s.workers[i].roots.clone(), base_directory: s.current_directory.clone(),
+            documents: std.mem.take(mut s.documents), client: std.mem.take(mut s.client),
+        }
+        p.run(libs, down.read, up.write)
+        std.sys.Process.exit(0)
+    }
+    close_fd(down.read)
+    close_fd(up.write)
+    s.workers[i].pid = pid
+    s.workers[i].to = down.write
+    s.workers[i].from = FrameReader.new(up.read)
+    s.workers[i].alive = pid > 0
+}
+
+fn Server.stop(mut s: Server, i: u64) needs { std.os.Libc, std.test.TrapChild } {
+    if !s.workers[i].alive { return }
+    s.workers[i].alive = false
+    s.workers[i].running = ""
+    close_fd(s.workers[i].to)
+    close_fd(s.workers[i].from.fd)
+    let _ = std.test.wait_status(s.workers[i].pid) ?? 0
+}
+
+fn Server.stop_all(mut s: Server) needs { std.os.Libc, std.test.TrapChild } { for i in 0..s.workers.len() { s.stop(i) } }
+
+/// Ends the projects that no open document belongs to, and takes back what they said about their config files.
+fn Server.stop_unused(mut s: Server) needs { std.os.Libc, std.test.TrapChild } {
+    for i in 0..s.workers.len() {
+        if !s.workers[i].alive || !s.workers[i].running.is_empty() || !s.workers[i].queue.is_empty() { continue }
+        let used = false
+        s.homes.for_each { _, home => if home == s.workers[i].config_name { used = true } }
+        if used { continue }
+        s.stop(i)
+        if s.workers[i].config_name != "" && s.client.push_diagnostics {
+            let w = JsonWriter.new()
+            w.open('{')
+            w.string_field("uri", s.documents.uri_of(s.workers[i].config_name))
+            w.key("diagnostics")
+            w.raw("[]")
+            w.close('}')
+            s.send(call_message("", "textDocument/publishDiagnostics", w.out))
+        }
+    }
+}

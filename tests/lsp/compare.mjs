@@ -1,0 +1,108 @@
+// Asks tsb and the reference the same questions about real files, and prints where the answers differ.
+//   node tests/lsp/compare.mjs [--tsb PATH] [--ref PATH] [--only diagnostic,hover] [--diff] FILE...
+// Every file is opened in a directory of its own with a tsconfig.json, unless --root names a project that has it.
+import { cpSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { Client } from "./client.mjs";
+
+const options = { tsb: "build/tsb", ref: `${process.env.HOME}/ref/tsc/node_modules/.bin/tsc`, only: "", root: "", options: "{}" };
+const files = [];
+let showDiff = false;
+for (let i = 2; i < process.argv.length; i++) {
+    const a = process.argv[i];
+    if (a === "--diff") showDiff = true;
+    else if (a.startsWith("--")) options[a.slice(2)] = process.argv[++i];
+    else files.push(a);
+}
+
+const position = p => ({ position: p });
+/** What to ask at each identifier. */
+const atIdentifiers = {
+    hover: ["textDocument/hover", position],
+    definition: ["textDocument/definition", position],
+    typeDefinition: ["textDocument/typeDefinition", position],
+    references: ["textDocument/references", p => ({ position: p, context: { includeDeclaration: true } })],
+    documentHighlight: ["textDocument/documentHighlight", position],
+    prepareRename: ["textDocument/prepareRename", position],
+    rename: ["textDocument/rename", p => ({ position: p, newName: "renamed" })],
+    signatureHelp: ["textDocument/signatureHelp", position],
+};
+/** What to ask once per file. */
+const atFiles = {
+    diagnostic: "textDocument/diagnostic",
+    documentSymbol: "textDocument/documentSymbol",
+};
+const wanted = name => options.only === "" || options.only.split(",").includes(name);
+
+const capabilities = {
+    textDocument: {
+        hover: { contentFormat: ["markdown", "plaintext"] },
+        publishDiagnostics: { relatedInformation: true, tagSupport: { valueSet: [1, 2] } },
+        diagnostic: { relatedInformation: true, tagSupport: { valueSet: [1, 2] } },
+        documentSymbol: { hierarchicalDocumentSymbolSupport: true },
+        definition: { linkSupport: true },
+        typeDefinition: { linkSupport: true },
+        rename: { prepareSupport: true },
+        signatureHelp: { signatureInformation: { documentationFormat: ["markdown"], parameterInformation: { labelOffsetSupport: true }, activeParameterSupport: true } },
+    },
+};
+
+/** The positions of the names in a text, by a scan that also finds words in comments, where both servers should be silent. */
+function names(text) {
+    const out = [];
+    text.split(/\r\n|\r|\n/).forEach((line, i) => {
+        for (const m of line.matchAll(/[\p{L}_$][\p{L}\p{N}_$]*/gu)) out.push({ at: { line: i, character: m.index }, name: m[0] });
+    });
+    return out;
+}
+
+/** JSON with sorted keys, so that only contents count. Each compiler has its lib files somewhere else. */
+const canonical = value => JSON.stringify(value, (_, v) => v && typeof v === "object" && !Array.isArray(v)
+    ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a < b ? -1 : 1)) : v)
+    ?.replaceAll(/(?:file|bundled):\/\/[^"]*\/(lib\.[\w.]*d\.ts)/g, "$1");
+
+async function ask(server, root, file, text) {
+    const client = server === "tsb" ? new Client(options.tsb, ["--lsp", "--stdio"], root) : new Client(options.ref, ["--lsp", "--stdio"], root);
+    await client.initialize(root, { capabilities });
+    client.open(file, text);
+    const uri = pathToFileURL(file).href;
+    const answers = new Map();
+    const pending = [];
+    const add = (key, method, params) => pending.push(client.request(method, { textDocument: { uri }, ...params }).then(a => answers.set(key, a)));
+    for (const [name, method] of Object.entries(atFiles)) if (wanted(name)) add(name, method, {});
+    for (const { at, name } of names(text)) {
+        for (const [kind, [method, params]] of Object.entries(atIdentifiers)) {
+            if (wanted(kind)) add(`${kind} ${at.line + 1}:${at.character + 1} ${name}`, method, params(at));
+        }
+    }
+    await Promise.all(pending);
+    await client.close();
+    return answers;
+}
+
+const totals = new Map();
+for (const file of files) {
+    let root = options.root, path = file;
+    if (!root) {
+        root = mkdtempSync(join(tmpdir(), "lsp-"));
+        path = join(root, basename(file));
+        cpSync(file, path);
+        writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true, target: "esnext", ...JSON.parse(options.options) }, files: [basename(file)] }));
+    }
+    const text = readFileSync(path, "utf8");
+    const [ours, theirs] = [await ask("tsb", root, path, text), await ask("ref", root, path, text)];
+    for (const [key, expected] of theirs) {
+        const kind = key.split(" ")[0];
+        const total = totals.get(kind) ?? { same: 0, different: 0, crashed: 0 };
+        totals.set(kind, total);
+        const got = ours.get(key);
+        if (canonical(got) === canonical(expected)) { total.same++; continue; }
+        total.different++;
+        if (/panic/.test(got?.error?.message ?? "")) total.crashed++;
+        if (showDiff) console.log(`${basename(file)} ${key}\n  tsb: ${canonical(got)?.slice(0, 600)}\n  ref: ${canonical(expected).slice(0, 600)}`);
+    }
+}
+for (const [kind, t] of totals) console.log(`${kind}: ${t.same} same, ${t.different} different${t.crashed ? `, ${t.crashed} of them crashes` : ""}`);
+process.exitCode = [...totals.values()].some(t => t.different) ? 1 : 0;
