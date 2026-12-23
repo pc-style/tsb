@@ -1,0 +1,316 @@
+// What `--generateTrace` notes while a program is loaded, checked and printed, and the list of a checker's types:
+// internal/checker/tracer.go and the type tracer of internal/tracing. src/program/tracing.blood writes the files.
+namespace ts
+
+/// What one task noted. It does nothing until it has a `start`.
+@derive(Default)
+pub struct TraceLog {
+    /// When the trace began, by `std.perf.now_ns`.
+    pub start: u64 = 0
+    /// The number of the checker that notes this.
+    pub checker: u32 = 0
+    /// When that checker had checked its files.
+    pub checked: u64 = 0
+    pub events: Vec<TraceEvent> = []
+}
+
+/// The row of the trace viewer that shows an event.
+pub enum TraceThread { Main, Checker(u32), File(str) }
+
+pub struct TraceEvent {
+    /// `B` where something begins, `E` where it ends, `X` for all of it, and `I` for a moment.
+    pub phase: str
+    pub category: str
+    pub name: str
+    pub thread: TraceThread
+    /// By `std.perf.now_ns`.
+    pub at: u64
+    /// Of an `X`, in nanoseconds.
+    pub duration: u64 = 0
+    /// What stands between the braces of a JSON object, sorted by key.
+    pub args: str = ""
+}
+
+/// Short events are left out, unless one of the marks at this distance falls into them.
+const TRACE_SAMPLE_INTERVAL: u64 = 10_000_000
+
+@inline
+pub fn TraceLog.is_on(l: TraceLog) -> bool { l.start != 0 }
+
+pub fn TraceLog.begin(mut l: TraceLog, category: str, name: str, move thread: TraceThread, move args: str) {
+    if l.start == 0 { return }
+    l.events.push(TraceEvent { phase: "B", category: category.clone(), name: name.clone(), thread, at: std.perf.now_ns(), args })
+}
+
+pub fn TraceLog.end(mut l: TraceLog, category: str, name: str, move thread: TraceThread, move args: str) {
+    if l.start == 0 { return }
+    l.events.push(TraceEvent { phase: "E", category: category.clone(), name: name.clone(), thread, at: std.perf.now_ns(), args })
+}
+
+/// `"key":"text"`, for the arguments of an event.
+pub fn trace_arg(key: str, text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(key.len() + text.len() + 5)
+    push_json_string(mut out, key)
+    out.push_byte(':')
+    push_json_string(mut out, text)
+    out.into_str_lossy()
+}
+
+// ---- Events of a checker
+
+/// The time for `trace_sample` and `trace_node`, or 0 when nothing is noted.
+@inline
+pub fn Checker.trace_start(c: Checker) -> u64 { if c.trace.start == 0 { 0 } else { std.perf.now_ns() } }
+
+/// Notes something that took from `from` until now, if it took long enough. The keys of `args` are sorted.
+@cold
+pub fn Checker.trace_sample(mut c: Checker, from_: u64, category: str, name: str, args: [(str, u32)]) {
+    let duration = std.perf.now_ns() - from_
+    if !c.trace.is_sampled(from_, duration) { return }
+    let text = c.trace.checker_args(args)
+    let thread = TraceThread.Checker(c.trace.checker)
+    c.trace.events.push(TraceEvent { phase: "X", category: category.clone(), name: name.clone(), thread, at: from_, duration, args: text })
+}
+
+/// `trace_sample` for the check of a node.
+@cold
+pub fn Checker.trace_node(mut c: Checker, from_: u64, name: str, node: Node) {
+    let duration = std.perf.now_ns() - from_
+    if !c.trace.is_sampled(from_, duration) { return }
+    let path = trace_arg("path", c.file(node).file_name)
+    let args = "\"checkerId\":${c.trace.checker},\"end\":${c.a.end(node)},\"kind\":${c.a.kind(node).ix()},$path,\"pos\":${c.a.pos(node)}"
+    let thread = TraceThread.Checker(c.trace.checker)
+    c.trace.events.push(TraceEvent { phase: "X", category: "check", name: name.clone(), thread, at: from_, duration, args })
+}
+
+/// Notes that a limit was reached. The keys of `args` are sorted.
+@cold
+pub fn Checker.trace_limit(mut c: Checker, name: str, args: [(str, u32)]) {
+    if c.trace.start == 0 { return }
+    let text = c.trace.checker_args(args)
+    let thread = TraceThread.Checker(c.trace.checker)
+    c.trace.events.push(TraceEvent { phase: "I", category: "checkTypes", name: name.clone(), thread, at: std.perf.now_ns(), args: text })
+}
+
+/// `trace_sample` for the comparison of two types.
+@cold
+pub fn Checker.trace_relation(mut c: Checker, from_: u64, source: Type, target: Type) {
+    c.trace_sample(from_, "checkTypes", "structuredTypeRelatedTo", [("sourceId", source.i), ("targetId", target.i)])
+}
+
+@cold
+pub fn Checker.trace_relation_limit(mut c: Checker, name: str, r: Relater, source: Type, target: Type) {
+    c.trace_limit(name, [
+        ("depth", r.source_stack.len().to_u32()), ("sourceId", source.i), ("targetDepth", r.target_stack.len().to_u32()),
+        ("targetId", target.i),
+    ])
+}
+
+/// Notes two unions or intersections with very many pairs of types to compare: `traceUnionsOrIntersectionsTooLarge`.
+@cold
+pub fn Checker.trace_large_types(mut c: Checker, source: Type, target: Type) {
+    if c.type_flags(source) & TypeFlagsUnionOrIntersection == 0 || c.type_flags(target) & TypeFlagsUnionOrIntersection == 0 { return }
+    // There's a fast path for comparing unions of primitive types.
+    if c.type_object_flags(source) & c.type_object_flags(target) & ObjectFlagsPrimitiveUnion != 0 { return }
+    let (source_size, target_size) = (c.len(c.type_types(source)), c.len(c.type_types(target)))
+    if source_size.to_u64() * target_size.to_u64() <= 1_000_000 { return }
+    c.trace_limit("traceUnionsOrIntersectionsTooLarge_DepthLimit", [
+        ("sourceId", source.i), ("sourceSize", source_size), ("targetId", target.i), ("targetSize", target_size),
+    ])
+}
+
+/// Notes that a file begins to be checked, or that it's done.
+@cold
+pub fn Checker.trace_file_check(mut c: Checker, source_file: Node, begins: bool) {
+    let args = "\"checkerId\":${c.trace.checker},${trace_arg("path", c.file(source_file).file_name)}"
+    let thread = TraceThread.Checker(c.trace.checker)
+    if begins { c.trace.begin("check", "checkSourceFile", thread, args) } else { c.trace.end("check", "checkSourceFile", thread, args) }
+}
+
+fn TraceLog.is_sampled(l: TraceLog, from_: u64, duration: u64) -> bool {
+    TRACE_SAMPLE_INTERVAL - (from_ - l.start) % TRACE_SAMPLE_INTERVAL <= duration
+}
+
+/// The arguments with the checker's number, which sorts before every key that is used here.
+fn TraceLog.checker_args(l: TraceLog, args: [(str, u32)]) -> str {
+    let out = "\"checkerId\":${l.checker}"
+    for (key, value) in args { out.push(",\"$key\":$value") }
+    out
+}
+
+/// Notes that the variances of a generic type begin to be worked out.
+@cold
+pub fn Checker.trace_variances_begin(mut c: Checker, symbol: Symbol, arity: u32) {
+    let args = "\"arity\":$arity,\"checkerId\":${c.trace.checker},\"id\":${c.get_declared_type_of_symbol(symbol).i}"
+    let thread = TraceThread.Checker(c.trace.checker)
+    c.trace.begin("checkTypes", "getVariancesWorker", thread, args)
+}
+
+@cold
+pub fn Checker.trace_variances_end(mut c: Checker, symbol: Symbol, arity: u32, variances: List<u32>) {
+    let args = "\"arity\":$arity,\"checkerId\":${c.trace.checker},\"id\":${c.get_declared_type_of_symbol(symbol).i},\"variances\":["
+    for i in 0..c.len(variances) { args.push("${if i == 0 { "" } else { "," }}\"${variance_name(c.at(variances, i))}\"") }
+    args.push("]")
+    let thread = TraceThread.Checker(c.trace.checker)
+    c.trace.end("checkTypes", "getVariancesWorker", thread, args)
+}
+
+/// `VarianceFlags.String`
+fn variance_name(v: u32) -> str {
+    let name = match v & VarianceFlagsVarianceMask {
+        VarianceFlagsInvariant => "in out",
+        VarianceFlagsBivariant => "[bivariant]",
+        VarianceFlagsContravariant => "in",
+        VarianceFlagsCovariant => "out",
+        VarianceFlagsIndependent => "[independent]",
+        _ => "",
+    }
+    if v & VarianceFlagsUnmeasurable != 0 { return "$name (unmeasurable)" }
+    if v & VarianceFlagsUnreliable != 0 { "$name (unreliable)" } else { name }
+}
+
+// ---- The list of types
+
+const TYPE_FLAG_NAMES: [(u32, str); 29] = [
+    (TypeFlagsAny, "Any"), (TypeFlagsUnknown, "Unknown"), (TypeFlagsUndefined, "Undefined"), (TypeFlagsNull, "Null"),
+    (TypeFlagsVoid, "Void"), (TypeFlagsString, "String"), (TypeFlagsNumber, "Number"), (TypeFlagsBigInt, "BigInt"),
+    (TypeFlagsBoolean, "Boolean"), (TypeFlagsESSymbol, "ESSymbol"), (TypeFlagsStringLiteral, "StringLiteral"),
+    (TypeFlagsNumberLiteral, "NumberLiteral"), (TypeFlagsBigIntLiteral, "BigIntLiteral"),
+    (TypeFlagsBooleanLiteral, "BooleanLiteral"), (TypeFlagsUniqueESSymbol, "UniqueESSymbol"),
+    (TypeFlagsEnumLiteral, "EnumLiteral"), (TypeFlagsEnum, "Enum"), (TypeFlagsNonPrimitive, "NonPrimitive"),
+    (TypeFlagsNever, "Never"), (TypeFlagsTypeParameter, "TypeParameter"), (TypeFlagsObject, "Object"),
+    (TypeFlagsIndex, "Index"), (TypeFlagsTemplateLiteral, "TemplateLiteral"), (TypeFlagsStringMapping, "StringMapping"),
+    (TypeFlagsSubstitution, "Substitution"), (TypeFlagsIndexedAccess, "IndexedAccess"), (TypeFlagsConditional, "Conditional"),
+    (TypeFlagsUnion, "Union"), (TypeFlagsIntersection, "Intersection"),
+]
+
+/// The text of `types_N.json`: every type the checker made, one on a line, so that the line is the type's number.
+pub fn Checker.dump_types(mut c: Checker) -> str {
+    let from_ = c.trace_start()
+    // Showing a type can make more, which stay out of the list.
+    let count = c.types.len().to_u32()
+    let out = std.bytes.Bytes.with_capacity(count.to_u64() * 100)
+    out.push_byte('[')
+    let identities: Map<u64, u32> = Map.new()
+    for i in 1..count {
+        if i != 1 { out.push_str(",\n") }
+        c.dump_type(Type { i }, mut identities, mut out)
+    }
+    out.push_str("]\n")
+    // The reference doesn't note this, but it can take as long as everything before.
+    c.trace_sample(from_, "session", "dumpTypes", [])
+    out.into_str_lossy()
+}
+
+/// Appends one type as JSON, as `buildTypeDescriptor` does. `identities` numbers the recursion identities as they come up.
+fn Checker.dump_type(mut c: Checker, t: Type, mut identities: Map<u64, u32>, mut out: std.bytes.Bytes) {
+    let flags = c.type_flags(t)
+    let object_flags = c.type_object_flags(t)
+    let symbol = c.type_symbol(t)
+    let alias = c.type_alias(t)
+    if alias.some() { symbol = c.alias_symbol(alias) }
+    out.push_str("{\"id\":${t.i}")
+    if flags & TypeFlagsIntrinsic != 0 && c.type_kind(t) == TypeKindIntrinsic {
+        push_trace_text("intrinsicName", c.str(c.intrinsic_name(t)), mut out)
+    }
+    if symbol.some() { push_trace_text("symbolName", c.str(c.a.sym_name(symbol)), mut out) }
+    let identity: u64 = match c.get_recursion_identity(t) {
+        .Node(n) => n.i.to_u64(),
+        .Symbol(s) => 1 << 32 | s.i.to_u64(),
+        .Type(x) => 2 << 32 | x.i.to_u64(),
+    }
+    let known = identities.len().to_u32()
+    let token = identities.lookup(identity) ?? known
+    if token == known { identities.insert(identity, known) }
+    out.push_str(",\"recursionId\":$token")
+    if object_flags & ObjectFlagsTuple != 0 { out.push_str(",\"isTuple\":true") }
+    if flags & TypeFlagsUnion != 0 { c.push_trace_types("unionTypes", c.union_types(t), mut out) }
+    if flags & TypeFlagsIntersection != 0 { c.push_trace_types("intersectionTypes", c.union_types(t), mut out) }
+    if alias.some() { c.push_trace_types("aliasTypeArguments", c.alias_type_arguments(alias), mut out) }
+    if flags & TypeFlagsIndex != 0 { push_trace_type("keyofType", c.index_target(t), mut out) }
+    if flags & TypeFlagsIndexedAccess != 0 {
+        push_trace_type("indexedAccessObjectType", c.indexed_access_object_type(t), mut out)
+        push_trace_type("indexedAccessIndexType", c.indexed_access_index_type(t), mut out)
+    }
+    if flags & TypeFlagsConditional != 0 {
+        push_trace_type("conditionalCheckType", c.conditional_check_type(t), mut out)
+        push_trace_type("conditionalExtendsType", c.conditional_extends_type(t), mut out)
+        push_trace_branch("conditionalTrueType", c.conditional_resolved_true_type(t), mut out)
+        push_trace_branch("conditionalFalseType", c.conditional_resolved_false_type(t), mut out)
+    }
+    if flags & TypeFlagsSubstitution != 0 {
+        push_trace_type("substitutionBaseType", c.substitution_base_type(t), mut out)
+        push_trace_type("constraintType", c.substitution_constraint(t), mut out)
+    }
+    if flags & TypeFlagsObject != 0 {
+        if object_flags & ObjectFlagsReference != 0 {
+            push_trace_type("instantiatedType", c.object_target(t), mut out)
+            c.push_trace_types("typeArguments", c.object_resolved_type_arguments(t), mut out)
+            c.push_trace_location("referenceLocation", c.object_node(t), mut out)
+        }
+        if object_flags & ObjectFlagsReverseMapped != 0 {
+            push_trace_type("reverseMappedSourceType", c.reverse_mapped_source(t), mut out)
+            push_trace_type("reverseMappedMappedType", c.reverse_mapped_mapped_type(t), mut out)
+            push_trace_type("reverseMappedConstraintType", c.reverse_mapped_constraint_type(t), mut out)
+        }
+        if object_flags & ObjectFlagsEvolvingArray != 0 {
+            push_trace_type("evolvingArrayElementType", c.evolving_array_element_type(t), mut out)
+            push_trace_type("evolvingArrayFinalType", c.evolving_array_final_array_type(t), mut out)
+        }
+    }
+    c.push_trace_location("destructuringPattern", Node { i: c.pattern_for_type.get(t.i) }, mut out)
+    if symbol.some() {
+        let declarations = c.a.sym_declarations(symbol)
+        if c.a.len(declarations) != 0 { c.push_trace_location("firstDeclaration", c.a.at(declarations, 0), mut out) }
+    }
+    out.push_str(",\"flags\":[")
+    let first = true
+    for (flag, name) in TYPE_FLAG_NAMES {
+        if flags & flag == 0 { continue }
+        out.push_str(if first { "\"" } else { ",\"" })
+        out.push_str(name)
+        out.push_byte('"')
+        first = false
+    }
+    out.push_str(if first { "\"None\"]" } else { "]" })
+    // Showing other types can take endless work, because it resolves what checking never needed.
+    if object_flags & ObjectFlagsAnonymous != 0 || flags & TypeFlagsLiteral != 0 {
+        push_trace_text("display", c.type_to_string(t), mut out)
+    }
+    out.push_byte('}')
+}
+
+fn push_trace_text(key: str, text: str, mut out: std.bytes.Bytes) {
+    if text.is_empty() { return }
+    out.push_str(",\"$key\":")
+    push_json_string(mut out, text)
+}
+
+fn push_trace_type(key: str, t: Type, mut out: std.bytes.Bytes) { if t.some() { out.push_str(",\"$key\":${t.i}") } }
+
+/// A branch that nothing has asked for yet is -1.
+fn push_trace_branch(key: str, t: Type, mut out: std.bytes.Bytes) {
+    out.push_str(if t.some() { ",\"$key\":${t.i}" } else { ",\"$key\":-1" })
+}
+
+fn Checker.push_trace_types(c: Checker, key: str, types: List<Type>, mut out: std.bytes.Bytes) {
+    if c.len(types) == 0 { return }
+    out.push_str(",\"$key\":[")
+    for i in 0..c.len(types) {
+        if i != 0 { out.push_byte(',') }
+        out.push_str("${c.at(types, i).i}")
+    }
+    out.push_byte(']')
+}
+
+fn Checker.push_trace_location(c: Checker, key: str, node: Node, mut out: std.bytes.Bytes) {
+    if node.nil() || c.a.get_source_file_of_node(node).nil() { return }
+    let file = c.file(node)
+    let (line, character) = get_ecma_line_and_utf16_character_of_position(
+        file.text, file.line_starts, c.a.get_token_pos_of_node(file, node, false))
+    let (end_line, end_character) = get_ecma_line_and_utf16_character_of_position(file.text, file.line_starts, c.a.end(node))
+    out.push_str(",\"$key\":{\"path\":")
+    push_json_string(mut out, to_file_name_lower_case(file.file_name))
+    out.push_str(",\"start\":{\"line\":${line + 1},\"character\":${character + 1}}")
+    out.push_str(",\"end\":{\"line\":${end_line + 1},\"character\":${end_character + 1}}}")
+}

@@ -1,0 +1,212 @@
+// The files of `--generateTrace`, which show in a trace viewer what a compilation did and when: internal/tracing/tracing.go.
+//
+// `trace.json` has the events of all threads, `types_N.json` the types of checker N, and `legend.json` says which belong
+// together. The reference appends every event to one file under a lock. Here each task notes its own (see `TraceLog`), and they
+// are put in order at the end.
+//
+// Two things differ, because tsb works differently. A file is bound right after it's parsed, so `bindSourceFile` comes within
+// `createProgram` and there is no `bindSourceFiles`. And a file is printed while it's transformed, so `emitPrint` is only the
+// writing. A run for the reference's baselines puts the binding where the reference has it.
+namespace ts
+
+const TRACE_MAIN_THREAD: u64 = 1
+const TRACE_FIRST_CHECKER_THREAD: u64 = 2
+const TRACE_FIRST_FILE_THREAD: u64 = 1_000_000
+const TRACE_FILE_THREADS: u64 = 1_000_000_000
+
+/// A trace that is being made. It does nothing until it's started.
+@derive(Default)
+pub struct Tracing {
+    /// What the main thread noted, and later all the rest.
+    pub log: TraceLog = TraceLog {}
+    directory: str = ""
+    config_file_path: str = ""
+    /// For the reference's baselines: events are numbered instead of timed, and those that depend on the time are left out.
+    testing: bool = false
+    /// The checkers that have a `types_N.json`, and its text.
+    types: Vec<(u32, str)> = []
+}
+
+/// Starts the trace that the options ask for. Answers why not, when its files can't be written.
+pub fn Tracing.start(options: CompilerOptions, testing: bool) -> std.Result<Tracing, str> needs { ts.vfs.Fs } {
+    let directory = options.generate_trace.clone()
+    if directory.is_empty() { return .Ok(Tracing {}) }
+    let t = Tracing { log: TraceLog { start: std.perf.now_ns() }, directory, config_file_path: options.config_file_path.clone(), testing }
+    if t.write("trace.json", t.trace_text()) is .Some(message) { return .Err("failed to write trace file header: $message") }
+    .Ok(move t)
+}
+
+pub fn Tracing.is_on(t: Tracing) -> bool { t.log.is_on() }
+
+/// Notes how the program was loaded, from `started` until now.
+pub fn Tracing.add_loading(mut t: Tracing, p: LoadedProgram, started: u64) {
+    if !t.is_on() { return }
+    let args = trace_arg("configFilePath", p.program.options.config_file_path)
+    if t.testing { return t.add_loading_for_tests(p, args) }
+    t.log.add("B", "program", "createProgram", .Main, args, started)
+    for (name, path, times) in p.load_times {
+        t.add_span("parse", "createSourceFile", name, times.started, times.parsed)
+        if times.bound > times.parsed { t.add_span("bind", "bindSourceFile", path, times.parsed, times.bound) }
+    }
+    t.log.end("program", "createProgram", .Main, args)
+}
+
+/// The order of the reference with one thread. The first events of the checker come later than all of these.
+fn Tracing.add_loading_for_tests(mut t: Tracing, p: LoadedProgram, args: str) {
+    let start = t.log.start
+    t.log.add("B", "program", "createProgram", .Main, args, start)
+    for (name, _, _) in p.load_times { t.add_span("parse", "createSourceFile", name, start, start) }
+    t.log.add("E", "program", "createProgram", .Main, args, start)
+    t.log.add("B", "bind", "bindSourceFiles", .Main, "", start)
+    for i in 0..p.program.files.len() {
+        t.add_span("bind", "bindSourceFile", p.program.files[p.program.files.len() - 1 - i].path, start, start)
+    }
+    t.log.add("E", "bind", "bindSourceFiles", .Main, "", start)
+}
+
+/// Takes in what a checker noted, and the text of its types.
+pub fn Tracing.add_checker(mut t: Tracing, move trace: TraceLog, move types: str) {
+    if !t.is_on() { return }
+    let TraceLog { checker, checked, events, .. } = move trace
+    if checked > t.log.checked { t.log.checked = checked }
+    t.log.events.append_move(move events)
+    t.types.push((checker, types))
+}
+
+/// Notes on the main thread how long checking and output took together, from `started` until now.
+pub fn Tracing.add_phases(mut t: Tracing, started: u64, emits: bool) {
+    if !t.is_on() { return }
+    let between = started
+    if t.log.checked != 0 {
+        between = t.log.checked
+        t.log.add("B", "check", "checkSourceFiles", .Main, "", started)
+        t.log.add("E", "check", "checkSourceFiles", .Main, "", between)
+    }
+    if !emits { return }
+    t.log.add("B", "emit", "emit", .Main, "", between)
+    t.log.end("emit", "emit", .Main, "")
+}
+
+/// Notes something about the file `path`.
+fn Tracing.add_span(mut t: Tracing, category: str, name: str, path: str, from_: u64, to: u64) {
+    t.log.add("B", category, name, .File(path.clone()), trace_arg("path", path), from_)
+    t.log.add("E", category, name, .File(path.clone()), trace_arg("path", path), to)
+}
+
+pub fn TraceLog.add(mut l: TraceLog, phase: str, category: str, name: str, move thread: TraceThread, args: str, at: u64) {
+    l.events.push(TraceEvent { phase: phase.clone(), category: category.clone(), name: name.clone(), thread, at, args: args.clone() })
+}
+
+// ---- Writing
+
+/// Writes the files. Answers why, when that fails.
+pub fn Tracing.finish(move t: Tracing) -> Option<str> needs { ts.vfs.Fs } {
+    if !t.is_on() { return .None }
+    for (number, text) in t.types {
+        if t.write("types_$number.json", text) is .Some(message) { return .Some("failed to dump types for checker $number: $message") }
+    }
+    // Events at the same time stay in the order in which they were noted.
+    t.log.events.sort_by_key { e => e.at }
+    if t.write("trace.json", t.trace_text()) is .Some(message) { return .Some("failed to write trace file: $message") }
+    if t.write("legend.json", t.legend_text()) is .Some(message) { return .Some("failed to write legend file: $message") }
+    .None
+}
+
+fn Tracing.write(t: Tracing, name: str, text: str) -> Option<str> needs { ts.vfs.Fs } {
+    try {
+        ts.vfs.Fs.write_file(resolve_in_directory(t.directory, name), text)?
+        .None
+    } catch { e => .Some(e.message.clone()) }
+}
+
+/// Which types belong to which trace, sorted by the path of the types.
+fn Tracing.legend_text(t: Tracing) -> str {
+    let rows: Vec<(str, u32)> = []
+    for (number, _) in t.types { rows.push((resolve_in_directory(t.directory, "types_$number.json"), number)) }
+    if rows.is_empty() { return "[]" }
+    rows.sort()
+    let out = std.bytes.Bytes.new()
+    for i in 0..rows.len() {
+        let (path, number) = rows[i]
+        out.push_str(if i == 0 { "[\n  {\n" } else { ",\n  {\n" })
+        if !t.config_file_path.is_empty() { push_legend_line("configFilePath", t.config_file_path, mut out) }
+        push_legend_line("tracePath", resolve_in_directory(t.directory, "trace.json"), mut out)
+        push_legend_line("typesPath", path, mut out)
+        out.push_str("    \"checkerId\": $number\n  }")
+    }
+    out.push_str("\n]")
+    out.into_str_lossy()
+}
+
+fn push_legend_line(key: str, text: str, mut out: std.bytes.Bytes) {
+    out.push_str("    \"$key\": ")
+    push_json_string(mut out, text)
+    out.push_str(",\n")
+}
+
+/// Which number a thread has in `trace.json`. The reference makes one for each checker and one for each file, so that things that
+/// overlap don't share a row in the viewer.
+struct TraceThreads { by_name: Map<str, u64> = Map.new(), taken: Map<u64, bool> = Map.new() }
+
+fn Tracing.trace_text(t: Tracing) -> str {
+    let out = std.bytes.Bytes.with_capacity(t.log.events.len() * 200 + 400)
+    let clock = TraceClock { start: t.log.start, count: if t.testing { .Some(1) } else { .None } }
+    let first = clock.text(t.log.start)
+    out.push_str("[\n{\"pid\":1,\"tid\":1,\"ph\":\"M\",\"cat\":\"__metadata\",\"ts\":$first,\"name\":\"process_name\",\"args\":{\"name\":\"tsc\"}}")
+    out.push_str(",\n{\"pid\":1,\"tid\":1,\"ph\":\"M\",\"cat\":\"__metadata\",\"ts\":$first,\"name\":\"thread_name\",\"args\":{\"name\":\"Main\"}}")
+    out.push_str(",\n{\"pid\":1,\"tid\":1,\"ph\":\"M\",\"cat\":\"disabled-by-default-devtools.timeline\",\"ts\":$first,\"name\":\"TracingStartedInBrowser\"}")
+    let threads = TraceThreads {}
+    for e in t.log.events {
+        if t.testing && e.phase == "X" { continue }
+        let at = clock.text(e.at)
+        let thread = threads.number(e.thread, first, mut out)
+        out.push_str(",\n{\"pid\":1,\"tid\":$thread,\"ph\":\"${e.phase}\",\"cat\":\"${e.category}\",\"ts\":$at,\"name\":\"${e.name}\"")
+        if e.phase == "I" { out.push_str(",\"s\":\"g\"") }
+        if e.phase == "X" { out.push_str(",\"dur\":${microseconds(e.duration)}") }
+        if !e.args.is_empty() {
+            out.push_str(",\"args\":{")
+            out.push_str(e.args)
+            out.push_byte('}')
+        }
+        out.push_byte('}')
+    }
+    out.push_str("\n]\n")
+    out.into_str_lossy()
+}
+
+/// What `ts` says: microseconds since the start, or with a `count` how many times it was asked.
+struct TraceClock { start: u64, count: Option<u64> }
+
+fn TraceClock.text(mut c: TraceClock, at: u64) -> str {
+    let .Some(n) = c.count else { return microseconds(at - c.start) }
+    c.count = .Some(n + 1)
+    "$n"
+}
+
+/// Nanoseconds as microseconds, without zeros at the end.
+fn microseconds(ns: u64) -> str {
+    let rest = ns % 1000
+    if rest == 0 { return "${ns / 1000}" }
+    let digits = "${1000 + rest}"
+    let end: u64 = if rest % 100 == 0 { 2 } else if rest % 10 == 0 { 3 } else { 4 }
+    "${ns / 1000}.${digits[1..end]}"
+}
+
+/// Appends the name of a thread the first time it's met.
+fn TraceThreads.number(mut threads: TraceThreads, thread: TraceThread, first: str, mut out: std.bytes.Bytes) -> u64 {
+    let (name, wanted) = match thread {
+        .Main => return TRACE_MAIN_THREAD,
+        .Checker(number) => ("checker:$number", TRACE_FIRST_CHECKER_THREAD + number.to_u64()),
+        .File(path) => {
+            let name = "file:$path"
+            let hash = xxh3_64(std.bytes.of_str(name))
+            (name, TRACE_FIRST_FILE_THREAD + hash % TRACE_FILE_THREADS)
+        }
+    }
+    if threads.by_name.lookup(name) is .Some(known) { return known }
+    while threads.taken.contains(wanted) { wanted += 1 }
+    threads.taken.insert(wanted, true)
+    out.push_str(",\n{\"pid\":1,\"tid\":$wanted,\"ph\":\"M\",\"cat\":\"__metadata\",\"ts\":$first,\"name\":\"thread_name\",\"args\":{${trace_arg("name", name)}}}")
+    threads.by_name.insert(name, wanted)
+    wanted
+}
