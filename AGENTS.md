@@ -32,6 +32,8 @@ fast, honest about what fails. `ARCHITECTURE.md` holds the contracts and `PORTIN
 - After your last rebase, and before you land, run the kinds of `build/tsb-test check` that your change touches. The merge queue
   runs all of them only after landing, at most twice an hour. When `land.sh` says that main is red and lists a commit of yours,
   find out first of all whether it broke those cases.
+- When you changed `src/check`, `src/bind` or `src/ast`, also run `tests/differential/counts.py` on a release build before you land. It
+  compares errors, types and instantiations with `tsc`'s on 15 projects. Equal counts on one or two projects prove little.
 - Generated files say so in their first line and name their generator in `tools/gen/`.
 - Keep reference checkouts, corpora and build output outside the repository (`~/ref`, `/tmp`): `blood` loads every file under
   the package directory and refuses symlinks.
@@ -55,5 +57,7 @@ blood build -o build/tsb        # release binary; add --dev for a fast unoptimiz
 blood build tsb_test.main -o build/tsb-test --dev --opt 2     # the test runner; tests/conformance/README.md has its commands
 build/tsb-test check --kind errors,types,symbols              # exit 1 when a case stopped passing. This is for the checker;
                                 # js,dts,map for written files, tsc,tsbuild for the command line, fourslash,project for the editor
+python3 -I benchmarks/corpora.py fetch                        # the benchmark projects, once per machine
+python3 -I tests/differential/counts.py build/tsb             # errors, types and instantiations against tsc's, 11 s on 16 CPUs
 tools/swarm/land.sh             # rebase, check, push to main
 ```

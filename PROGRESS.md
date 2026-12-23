@@ -40,25 +40,27 @@ error and needs a message to go on.
 
 ## Who owns what
 
-A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-23T16:10Z; the others are done:
+A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-23T17:55Z; the others are done:
 
 **The goal since 15:00Z is to be faster than tsrs.** The table under "Speed" in ROADMAP.md says which thread has which part of the work.
 
-- Lead: symbols and names; also huge pages for malloc.
-- 22: the speed of instantiation.
+- Lead: `counts.py` in the merge queue, and timings of release builds.
+- 22: effect by parts, against tsrs. Instantiation is done (57d3222).
 - 28: the speed of member resolution. Reusing mapped members is done (5b2b602); next is what each call costs. research/tsrs-gap.md has the comparison.
 - 27: the speed of unions, then of relations.
 - 01: the pages of `PagedMap`, then the CPU time of `-b`. Parsed declaration files are shared (d310d8e), which saves 7% CPU time.
 - 07: what loading keeps in memory, and loading speed.
 - 08: the speed of parsing and scanning.
 - 10: the speed of binding.
-- 15b: the speed of control flow. Config, command line and `--watch` are done on Linux.
+- 15b: the speed of symbols, names and sorting. Control flow is done (79ba6a9). Config, command line and `--watch` are done on Linux.
 - 17: the speed of `--incremental`.
-- 23: the speed of expressions, statements, contextual types and calls.
+- 23: the types that are missing since 9520d6f: 31 on typescript-5.9, 8 on hono and on hono-spec, 1 on effect. Then the speed of
+  expressions, statements, contextual types and calls.
 - 24: a run of the whole suite after landings, then the speed of writing files.
 - 31: four checkers: page faults and memory.
 - 18: the pass list of the editor tests. Of the 13 bugs that random edits and requests found, 26 has fixed its eight (b030011) and 20 four of its five (6375d82). Left: `tests/lsp/findings/files-listed-before-open.json`.
-- 26: the speed of indexed and property access. Its open list for the language server is done (b030011).
+- 26: the tables that compare tsb with tsrs by parts, and 37 types too many on hono-spec with four checkers. Indexed and property
+  access is done (3f636e6). Its open list for the language server is done (b030011).
 - 20: the speed of properties of unions and intersections. Edits that change imports are done; five findings of random edits are open.
 - 21: the `--api` server: symbols, types and signatures next. Then code that nothing calls in `src/ls`, once the editor threads are done.
 - 25: the speed of inference and conditional types. Content mappers in the language server are done (db62362).
