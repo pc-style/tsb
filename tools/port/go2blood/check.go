@@ -851,7 +851,13 @@ next:
 			fmt.Fprintf(&b, "\n// ---- %s\n", file)
 		}
 		n++
-		fmt.Fprintf(&b, "%s { todo(%q) }\n", s.text, s.name[len("Checker."):])
+		// A stub writes to the checker where its signature says so. Without that, `blood check` accepts callers that hold a
+		// view of the checker across the call, and refuses them once the function has a real body.
+		writes := ""
+		if strings.Contains(s.text, "(mut c: Checker") {
+			writes = "c.was_canceled = true; "
+		}
+		fmt.Fprintf(&b, "%s { %stodo(%q) }\n", s.text, writes, s.name[len("Checker."):])
 	}
 	if err := os.WriteFile(filepath.Join(root, "src/check/stubs_gen.blood"), []byte(b.String()), 0o644); err != nil {
 		panic(err)
