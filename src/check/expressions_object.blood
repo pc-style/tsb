@@ -6,6 +6,7 @@ priv struct ObjectLiteralPart {
     node: Node
     contextual_type: Type
     in_destructuring_pattern: bool
+    const_context: u8 // as in `ContextualInfo`; 0 means that the type of the literal has to ask again
     properties_table: SymbolTable
     properties: Vec<Symbol> = []
     object_flags: u32 = ObjectFlagsFreshLiteral
@@ -19,7 +20,7 @@ priv struct ObjectLiteralPart {
 priv fn Checker.create_object_literal_type(mut c: Checker, part: ObjectLiteralPart) -> Type {
     let node = part.node
     let index_infos: Vec<IndexInfo> = []
-    let is_readonly = c.is_const_context(node)
+    let is_readonly = if part.const_context != 0 { part.const_context == 2 } else { c.is_const_context(node) }
     if part.has_computed_string_property || part.has_computed_number_property || part.has_computed_symbol_property {
         let properties = c.list(part.properties)
         if part.has_computed_string_property { index_infos.push(c.get_object_literal_index_info(is_readonly, properties, c.string_type.clone())) }
@@ -67,9 +68,12 @@ pub fn Checker.check_object_literal(mut c: Checker, node: Node, check_mode: u32)
     c.check_node_deferred(node)
     let in_destructuring_pattern = c.a.is_assignment_target(node)
     // Grammar checking
-    c.check_grammar_object_literal_expression(node, in_destructuring_pattern)
+    let distinct_names = c.members_have_distinct_names(node, properties)
+    c.check_grammar_object_literal_expression(node, in_destructuring_pattern, distinct_names)
     let spread = c.empty_object_type
+    let (types, instantiations) = (c.types.len(), c.total_instantiation_count)
     c.push_cached_contextual_type(node)
+    let makes_nothing = c.types.len() == types && c.total_instantiation_count == instantiations
     let contextual_type = c.get_apparent_type_of_contextual_type(node, ContextFlagsNone)
     let contextual_type_has_pattern: bool = false
     if contextual_type.some() {
@@ -83,7 +87,9 @@ pub fn Checker.check_object_literal(mut c: Checker, node: Node, check_mode: u32)
     if in_const_context {
         check_flags = CheckFlagsReadonly
     }
-    let part = ObjectLiteralPart { node, contextual_type, in_destructuring_pattern, properties_table: c.a.new_table_with_capacity(count) }
+    // Finding the contextual type and this answer again makes nothing either, so the type of the literal can use it.
+    let const_context = if makes_nothing { c.contextual_infos[c.find_contextual_node(node, true).to_u64()].const_context } else { 0 }
+    let part = ObjectLiteralPart { node, contextual_type, in_destructuring_pattern, const_context, properties_table: c.a.new_table_with_capacity(count) }
     // Spreads may cause an early bail; ensure computed names are always checked (this is cached)
     // As otherwise they may not be checked until exports for the type at this position are retrieved,
     // which may never occur.
@@ -214,10 +220,13 @@ pub fn Checker.check_object_literal(mut c: Checker, node: Node, check_mode: u32)
                     part.pattern_with_computed_properties = true
                 }
             }
+        } else if distinct_names {
+            c.a.table_append(part.properties_table, c.a.sym_name(member), member)
         } else {
             c.a.set(part.properties_table, c.a.sym_name(member), member)
         }
-        part.properties.push(member)
+        // Only spreads and computed names look at the list; the table is enough for the type.
+        if has_spread || has_computed { part.properties.push(member) }
     }
     c.pop_contextual_type()
     if c.is_error_type(spread) {
@@ -547,7 +556,19 @@ pub fn Checker.has_default_value(mut c: Checker, node: Node) -> bool {
     c.a.is_binding_element(node) && c.a.initializer(node).some() || c.a.is_property_assignment(node) && c.has_default_value(c.a.initializer(node)) || c.a.is_shorthand_property_assignment(node) && c.a.object_assignment_initializer(node).some() || c.a.is_binary_expression(node) && c.a.kind(c.a.operator_token(node)) is .EqualsToken
 }
 
-pub fn Checker.is_const_context(mut c: Checker, node: Node) -> bool { c.const_context(node).is_const }
+pub fn Checker.is_const_context(mut c: Checker, node: Node) -> bool {
+    // Every item of a literal asks about the literals around it. Their contextual types stay the same while they are being checked.
+    let index = c.find_contextual_node(node, true)
+    if index < 0 { return c.const_context(node).is_const }
+    let at = index.to_u64()
+    let known = c.contextual_infos[at].const_context
+    if known != 0 { return known == 2 }
+    let (types, instantiations) = (c.types.len(), c.total_instantiation_count)
+    let is_const = c.const_context(node).is_const
+    // An answer that made something has to be found again, as the reference does, for the same number of types and instantiations.
+    if c.types.len() == types && c.total_instantiation_count == instantiations { c.contextual_infos[at].const_context = if is_const { 2 } else { 1 } }
+    is_const
+}
 
 /// What `is_const_context` found. `contextual_type` is `get_contextual_type(node, ContextFlagsNone)` when `known`.
 priv struct ConstContext { is_const: bool, known: bool = false, contextual_type: Type = NIL_TYPE }
@@ -610,7 +631,7 @@ pub fn Checker.is_valid_const_assertion_argument(mut c: Checker, node: Node) -> 
             let expr = c.a.skip_parentheses(c.a.expression(node))
             let symbol: Symbol = NIL_SYMBOL
             if c.a.is_entity_name_expression(expr) {
-                symbol = c.resolve_entity_name(expr, SymbolFlagsValue, true, false, NIL)
+                symbol = c.resolve_value_name(expr)
             }
             return symbol.some() && c.a.sym_flags(symbol) & SymbolFlagsEnum != 0
         }
@@ -878,8 +899,16 @@ pub fn Checker.is_readonly_symbol_with(mut c: Checker, symbol: Symbol, modifiers
     // Object.defineProperty assignments with writable false or no setter
     // Unions and intersections of the above (unions and intersections eagerly set isReadonly on creation)
     let flags = c.a.sym_flags(symbol)
-    c.a.sym_check_flags(symbol) & CheckFlagsReadonly != 0 || flags & SymbolFlagsProperty != 0 && modifiers & ModifierFlagsReadonly != 0
-        || flags & SymbolFlagsVariable != 0 && c.get_declaration_node_flags_from_symbol(symbol) & NodeFlagsConstant != 0
+    let readonly = c.a.sym_check_flags(symbol) & CheckFlagsReadonly != 0 || flags & SymbolFlagsProperty != 0 && modifiers & ModifierFlagsReadonly != 0
+    // Nearly all are properties, and only JavaScript has more to look at for those.
+    if readonly || flags & (SymbolFlagsVariable | SymbolFlagsAccessor | SymbolFlagsEnumMember) == 0 && !c.file_index.any_js { return readonly }
+    c.is_readonly_by_declaration(symbol, flags)
+}
+
+/// The rest of `is_readonly_symbol_with`, for a symbol that isn't a plain property.
+@inline(never)
+priv fn Checker.is_readonly_by_declaration(mut c: Checker, symbol: Symbol, flags: u32) -> bool {
+    flags & SymbolFlagsVariable != 0 && c.get_declaration_node_flags_from_symbol(symbol) & NodeFlagsConstant != 0
         || flags & SymbolFlagsAccessor != 0 && flags & SymbolFlagsSetAccessor == 0 || flags & SymbolFlagsEnumMember != 0 || c.has_readonly_assignment_declaration(symbol)
 }
 
@@ -903,6 +932,30 @@ pub fn Checker.check_expression_for_mutable_location(mut c: Checker, node: Node,
     if c.is_type_assertion(node) { return t }
     let contextual_type = if context.known { context.contextual_type } else { c.get_contextual_type(node, ContextFlagsNone) }
     c.get_widened_literal_like_type_for_contextual_type(t, c.instantiate_contextual_type(contextual_type, node, ContextFlagsNone))
+}
+
+/// `resolve_entity_name` for the value that an expression names, without errors. Checking a name remembers its symbol, and a lookup of
+/// values alone finds the same one: the wider meaning only adds locals that stand for an export, which this follows.
+pub fn Checker.resolve_value_name(mut c: Checker, name: Node) -> Symbol {
+    let known = if c.a.is_identifier(name) { Symbol { i: c.symbol_node_links.get(name.i) } } else { NIL_SYMBOL }
+    if known.some() && known != c.unknown_symbol {
+        let flags = c.a.sym_flags(known)
+        let is_export = flags & SymbolFlagsExportValue != 0
+        let symbol = if is_export { c.a.sym_export_symbol(known) } else { known }
+        // A local that is also a value itself hides the export, and CommonJS files don't find their exports by name.
+        if !is_export || flags & SymbolFlagsValue == 0 && symbol.some() && !c.a.is_in_js_file(name) {
+            symbol = c.get_merged_symbol(symbol)
+            while c.a.sym_flags(symbol) & SymbolFlagsValue == 0 && c.a.sym_flags(symbol) & SymbolFlagsAlias != 0 { symbol = c.resolve_alias(symbol) }
+            return symbol
+        }
+    }
+    // Flow analysis asks about the same `b.c` of `a[b.c]` at every node it visits, and finding nothing takes a search of all scopes.
+    let found = Symbol { i: c.value_names.get(name.i) }
+    if found.some() { return if found == c.unknown_symbol { NIL_SYMBOL } else { found } }
+    let symbol = c.resolve_entity_name(name, SymbolFlagsValue, true, false, NIL)
+    // The unknown symbol can stand for an alias that is still being resolved.
+    if symbol != c.unknown_symbol { c.value_names.set(name.i, or_else(symbol, c.unknown_symbol).i) }
+    symbol
 }
 
 pub fn Checker.get_resolved_symbol(mut c: Checker, node: Node) -> Symbol {
