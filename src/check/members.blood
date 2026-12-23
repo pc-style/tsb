@@ -117,10 +117,17 @@ pub fn Checker.get_properties_of_type(mut c: Checker, t: Type) -> List<Symbol> {
 }
 
 pub fn Checker.get_properties_of_object_type(mut c: Checker, t: Type) -> List<Symbol> {
-    if c.type_flags(t) & TypeFlagsObject != 0 {
-        return c.structured_properties(c.resolve_structured_type_members(t))
+    let r = c.types[t.i]
+    if r.flags & TypeFlagsObject == 0 { return List { i: 0 } }
+    if r.object_flags & ObjectFlagsMembersResolved != 0 {
+        let properties = c.structured[r.s].properties
+        if properties.some() { return properties }
     }
-    List { i: 0 }
+    c.make_properties_of_object_type(t)
+}
+@inline(never)
+priv fn Checker.make_properties_of_object_type(mut c: Checker, t: Type) -> List<Symbol> {
+    c.structured_properties(c.resolve_structured_type_members(t))
 }
 
 /// For classes and interfaces, the layout properties of the type are uninstantiated symbols from
@@ -128,6 +135,17 @@ pub fn Checker.get_properties_of_object_type(mut c: Checker, t: Type) -> List<Sy
 /// of members (and not their type), using the layout properties helps defer instantiation of
 /// the members. For example, `keyof T` can be computed entirely from layout properties.
 pub fn Checker.get_layout_properties_of_type(mut c: Checker, t: Type) -> List<Symbol> {
+    let r = c.types[t.i]
+    // Most callers ask about a type literal or an object literal's type, which has no layout.
+    if r.flags & TypeFlagsObject != 0 &&
+        r.object_flags & (ObjectFlagsMembersResolved | ObjectFlagsMapped | ObjectFlagsClassOrInterface | ObjectFlagsReference) == ObjectFlagsMembersResolved {
+        let properties = c.structured[r.s].properties
+        if properties.some() { return properties }
+    }
+    c.find_layout_properties_of_type(t)
+}
+@inline(never)
+priv fn Checker.find_layout_properties_of_type(mut c: Checker, t: Type) -> List<Symbol> {
     let t = c.get_reduced_apparent_type(t)
     let lazy = c.get_lazy_state_of_type(t)
     if lazy.nil() { return c.get_properties_of_type(t) }
@@ -203,6 +221,32 @@ pub fn Checker.get_property_of_type(mut c: Checker, t: Type, name: Atom) -> Symb
 // @param type a type to look up property from
 // @param name a name of property to look up in a given type
 pub fn Checker.get_property_of_type_ex(mut c: Checker, t: Type, name: Atom, skip_object_function_property_augment: bool, include_type_only_members: bool) -> Symbol {
+    let r = c.types[t.i]
+    if r.flags & TypeFlagsObject == 0 || r.object_flags & (ObjectFlagsMapped | ObjectFlagsMembersResolved) != ObjectFlagsMembersResolved {
+        return c.get_property_of_reduced_apparent_type(t, name, skip_object_function_property_augment, include_type_only_members)
+    }
+    c.get_property_of_resolved_object_type(t, name, skip_object_function_property_augment, include_type_only_members)
+}
+
+/// Nearly every member is found and is a value of a type that isn't a module's. The rest has functions of its own.
+@inline
+priv fn Checker.get_property_of_resolved_object_type(mut c: Checker, t: Type, name: Atom, skip_object_function_property_augment: bool, include_type_only_members: bool) -> Symbol {
+    let symbol = c.structured_member(t, name)
+    if symbol.some() {
+        let module = c.type_symbol(t)
+        if c.a.sym_flags(symbol) & SymbolFlagsValue != 0 && (module.nil() || c.a.sym_flags(module) & SymbolFlagsValueModule == 0) { return symbol }
+        // If this is the type of a module, `resolved.members.get(name)` might have effectively skipped over
+        // an `export type * from './foo'`, leaving `symbolIsValue` unable to see that the symbol is being
+        // viewed through a type-only export.
+        if !include_type_only_members && c.is_exported_type_only(module, name) { return NIL_SYMBOL }
+        if c.symbol_is_value_ex(symbol, include_type_only_members) { return symbol }
+    }
+    if skip_object_function_property_augment { return NIL_SYMBOL }
+    c.get_property_of_every_object(t, name)
+}
+
+@inline(never)
+priv fn Checker.get_property_of_reduced_apparent_type(mut c: Checker, t: Type, name: Atom, skip_object_function_property_augment: bool, include_type_only_members: bool) -> Symbol {
     let t = c.get_reduced_apparent_type(t)
     let flags = c.type_flags(t)
     if flags & TypeFlagsObject != 0 {
@@ -211,16 +255,7 @@ pub fn Checker.get_property_of_type_ex(mut c: Checker, t: Type, name: Atom, skip
             if declared.some() { return declared }
         }
         let resolved = c.resolve_structured_type_members(t)
-        let symbol = c.structured_member(resolved, name)
-        if symbol.some() {
-            // If this is the type of a module, `resolved.members.get(name)` might have effectively skipped over
-            // an `export type * from './foo'`, leaving `symbolIsValue` unable to see that the symbol is being
-            // viewed through a type-only export.
-            if !include_type_only_members && c.is_exported_type_only(c.type_symbol(t), name) { return NIL_SYMBOL }
-            if c.symbol_is_value_ex(symbol, include_type_only_members) { return symbol }
-        }
-        if skip_object_function_property_augment { return NIL_SYMBOL }
-        return c.get_property_of_every_object(resolved, name)
+        return c.get_property_of_resolved_object_type(resolved, name, skip_object_function_property_augment, include_type_only_members)
     }
     if flags & TypeFlagsIntersection != 0 {
         let prop = c.get_property_of_union_or_intersection_type(t, name, true)
@@ -235,27 +270,45 @@ pub fn Checker.get_property_of_type_ex(mut c: Checker, t: Type, name: Atom, skip
 }
 
 /// A property that every function or every object has, for a type without a member of that name.
+@inline(never)
 priv fn Checker.get_property_of_every_object(mut c: Checker, resolved: Type, name: Atom) -> Symbol {
-    let function_type = NIL_TYPE
+    let symbol = NIL_SYMBOL
     if resolved == c.any_function_type {
-        function_type = c.global_function_type
+        symbol = c.get_property_of_global_type(c.global_function_type.clone(), 1, name)
     } else if c.len(c.structured_call_signatures(resolved)) != 0 {
-        function_type = c.global_callable_function_type
+        symbol = c.get_property_of_global_type(c.global_callable_function_type.clone(), 2, name)
     } else if c.len(c.structured_construct_signatures(resolved)) != 0 {
-        function_type = c.global_newable_function_type
+        symbol = c.get_property_of_global_type(c.global_newable_function_type.clone(), 3, name)
     }
-    if function_type.some() {
-        let symbol = c.get_property_of_object_type(function_type, name)
-        if symbol.some() { return symbol }
-    }
-    let global_object_type = c.global_object_type
-    c.get_property_of_object_type(global_object_type, name)
+    if symbol.some() { return symbol }
+    c.get_property_of_global_type(c.global_object_type.clone(), 0, name)
 }
+
+/// `getPropertyOfObjectType(t, name)`. Most names that are looked for here are missing, which their bit tells without a search.
+priv fn Checker.get_property_of_global_type(mut c: Checker, t: Type, which: u64, name: Atom) -> Symbol {
+    let names = c.global_member_names[which]
+    if names == 0 { c.collect_global_member_names(t, which) } else if names & member_name_bit(name) == 0 { return NIL_SYMBOL }
+    c.get_property_of_object_type(t, name)
+}
+@inline(never)
+priv fn Checker.collect_global_member_names(mut c: Checker, t: Type, which: u64) {
+    if c.type_flags(t) & TypeFlagsObject == 0 { return }
+    let resolved = c.resolve_structured_type_members(t)
+    let lazy = c.structured_lazy_state(resolved)
+    let members = if lazy.some() { c.layout_members(c.lazy_layout(lazy)) } else { c.structured[c.structured_row(resolved)].members }
+    let names: u64 = 0
+    for i in 0..c.a.table_len(members) { names |= member_name_bit(c.a.table_name_at(members, i)) }
+    // Late binding can still add names to a type that is being resolved.
+    if c.resolving_object_type_stack.len() == 0 { c.global_member_names[which] = names }
+}
+@inline @overflow(wrap)
+priv fn member_name_bit(name: Atom) -> u64 { 1u64 << ((name.i * 0x9E37_79B1) >> 26).to_u64() }
 
 /// We allow accessing declared members of a class or interface while building its member layout. This
 /// means that base classes of a class or interface can access members declared in the class or interface
 /// during its resolution without causing a circularity error. Members resolved by this function are
 /// eventually propagated into the resolved members of the class or interface.
+@inline(never)
 pub fn Checker.get_declared_property_of_resolving_type(mut c: Checker, t: Type, name: Atom) -> Symbol {
     let i = c.resolving_object_type_stack.len()
     while i > 0 {
@@ -319,9 +372,16 @@ pub fn Checker.get_signatures_of_type(mut c: Checker, t: Type, kind: u32) -> Lis
 }
 
 pub fn Checker.get_signatures_of_structured_type(mut c: Checker, t: Type, kind: u32) -> List<Signature> {
-    if c.type_flags(t) & TypeFlagsStructuredType == 0 || c.type_object_flags(t) & (ObjectFlagsMapped | ObjectFlagsReverseMapped) != 0 {
+    let r = c.types[t.i]
+    if r.flags & TypeFlagsStructuredType == 0 || r.object_flags & (ObjectFlagsMapped | ObjectFlagsReverseMapped) != 0 {
         return List { i: 0 }
     }
+    if r.object_flags & ObjectFlagsMembersResolved == 0 { return c.resolve_signatures_of_structured_type(t, kind) }
+    let members = c.structured[r.s]
+    if kind == SignatureKindCall { members.call_signatures } else { members.construct_signatures }
+}
+@inline(never)
+priv fn Checker.resolve_signatures_of_structured_type(mut c: Checker, t: Type, kind: u32) -> List<Signature> {
     let resolved = c.resolve_structured_type_members(t)
     if kind == SignatureKindCall { c.structured_call_signatures(resolved) } else { c.structured_construct_signatures(resolved) }
 }
@@ -331,15 +391,17 @@ pub fn Checker.get_index_infos_of_type(mut c: Checker, t: Type) -> List<IndexInf
 }
 
 pub fn Checker.get_index_infos_of_structured_type(mut c: Checker, t: Type) -> List<IndexInfo> {
-    if c.type_flags(t) & TypeFlagsStructuredType != 0 {
-        // A mapped type that takes its members from another one has no index signatures.
-        if c.type_object_flags(t) & (ObjectFlagsMapped | ObjectFlagsMembersResolved) == ObjectFlagsMapped && c.mapped_members_models.get(t.i) != 0 {
-            return List { i: 0 }
-        }
-        let structured_type_members = c.resolve_structured_type_members(t)
-        return c.structured_index_infos(structured_type_members)
-    }
-    List { i: 0 }
+    let r = c.types[t.i]
+    if r.flags & TypeFlagsStructuredType == 0 { return List { i: 0 } }
+    if r.object_flags & ObjectFlagsMembersResolved != 0 { return c.structured[r.s].index_infos }
+    c.resolve_index_infos_of_structured_type(t)
+}
+@inline(never)
+priv fn Checker.resolve_index_infos_of_structured_type(mut c: Checker, t: Type) -> List<IndexInfo> {
+    // A mapped type that takes its members from another one has no index signatures.
+    if c.type_object_flags(t) & ObjectFlagsMapped != 0 && c.mapped_members_models.get(t.i) != 0 { return List { i: 0 } }
+    let resolved = c.resolve_structured_type_members(t)
+    c.structured_index_infos(resolved)
 }
 
 /// Return the indexing info of the given kind in the given type. Creates synthetic union index types when necessary and
@@ -476,9 +538,10 @@ pub fn Checker.resolve_object_type_members(mut c: Checker, t: Type) {
         if c.len(type_arguments) + 1 == c.len(type_parameters) { type_arguments = c.append(type_arguments, t) }
     }
     let resolved = c.resolve_declared_members(source)
-    let call_signatures = c.interface_declared_call_signatures(resolved)
-    let construct_signatures = c.interface_declared_construct_signatures(resolved)
-    let index_infos = c.interface_declared_index_infos(resolved)
+    let declared = c.interfaces[c.ext_of(resolved, TypeKindInterface, TypeKindTuple)]
+    let call_signatures = declared.declared_call_signatures
+    let construct_signatures = declared.declared_construct_signatures
+    let index_infos = declared.declared_index_infos
     if type_parameters.key() != type_arguments.key() {
         mapper = c.new_type_mapper(type_parameters, type_arguments)
         call_signatures = c.instantiate_signatures(call_signatures, mapper)
@@ -516,7 +579,7 @@ pub fn Checker.resolve_object_type_members(mut c: Checker, t: Type) {
     }
     c.set_structured_data(t, NIL_TABLE, List { i: 0 }, call_signatures, construct_signatures, index_infos)
     c.lazy_states.push(LazyStateData {
-        layout, mapper, base_types: instantiated_base_types, properties_resolved: false, first_member: 0,
+        layout, names: c.layout_members(layout), mapper, base_types: instantiated_base_types, properties_resolved: false, first_member: 0,
     })
     c.set_object_lazy(t, LazyState { i: c.lazy_states.len().to_u32() - 1 })
     c.propagate_resolved_declared_members()
@@ -541,6 +604,23 @@ pub fn Checker.propagate_resolved_declared_members(mut c: Checker) {
 pub fn Checker.get_member_layout(mut c: Checker, t: Type, base_types: List<Type>) -> MemberLayout {
     if c.type_object_flags(t) & ObjectFlagsReference == 0 { return c.create_member_layout(t, base_types) }
     let source = c.get_target_type(t)
+    if c.len(base_types) > 1 { return c.find_member_layout(source, base_types) }
+    // With one base type at most, two numbers are the key.
+    let base_layout = MemberLayout { i: 0 }
+    if c.len(base_types) == 1 {
+        let base_type = c.at(base_types, 0)
+        if c.type_object_flags(base_type) & ObjectFlagsReference == 0 { return c.find_member_layout(source, base_types) }
+        c.resolve_structured_type_members(base_type)
+        base_layout = c.lazy_layout(c.object_lazy(base_type))
+    }
+    let key = source.i.to_u64() << 32 | base_layout.i.to_u64()
+    let known = MemberLayout { i: c.single_base_layouts.get(key) }
+    if !known.nil() && c.layout_declared_count(known) == c.a.table_len(c.interface_declared_members(source)) { return known }
+    let layout = c.find_member_layout(source, base_types)
+    c.single_base_layouts.set(key, layout.i)
+    layout
+}
+priv fn Checker.find_member_layout(mut c: Checker, source: Type, base_types: List<Type>) -> MemberLayout {
     let key = c.get_member_layout_key(source, base_types, base_types)
     let layout = MemberLayout { i: c.member_layout_cache.get(key) }
     if layout.nil() {
@@ -636,13 +716,13 @@ priv fn Checker.is_signature_type_literal(c: Checker, t: Type) -> bool {
 
 pub fn Checker.create_member_layout(mut c: Checker, t: Type, base_types: List<Type>) -> MemberLayout {
     let members = c.a.new_table()
-    let base_indices: Vec<i32> = []
-    let base_slots: Vec<i32> = []
+    let sources: Vec<MemberSource> = []
     // Add declared members
     let declared = c.interface_declared_members(t)
+    let declared_count = c.a.table_len(declared)
     for i in 0..c.a.table_len(declared) {
         let symbol = c.a.table_symbol_at(declared, i)
-        if c.is_named_member(symbol, c.a.table_name_at(declared, i)) { c.add_layout_member(members, mut base_indices, mut base_slots, symbol, -1, -1) }
+        if c.is_named_member(symbol, c.a.table_name_at(declared, i)) { c.add_layout_member(members, mut sources, symbol, MemberSource { base: 0, slot: 0 }) }
     }
     // Add inherited members
     for i in 0..c.len(base_types) {
@@ -650,21 +730,24 @@ pub fn Checker.create_member_layout(mut c: Checker, t: Type, base_types: List<Ty
         if c.type_object_flags(base_type) & (ObjectFlagsReference | ObjectFlagsClassOrInterface) != 0 {
             c.resolve_structured_type_members(base_type)
             let inherited = c.layout_members(c.lazy_layout(c.object_lazy(base_type)))
-            // A class that is a namespace too can hide a member behind an `export type *`, which takes a search.
+            // A class that is a namespace too can hide a member behind an `export type *`, which takes a search. So does an alias.
             let has_slots = c.a.sym_flags(c.type_symbol(base_type)) & SymbolFlagsValueModule == 0
             for j in 0..c.a.table_len(inherited) {
                 let symbol = c.a.table_symbol_at(inherited, j)
-                if !c.is_static_private_identifier_property(symbol) { c.add_layout_member(members, mut base_indices, mut base_slots, symbol, i.to_i32(), if has_slots { j.to_i32() } else { -1 }) }
+                let slot = if has_slots && c.a.sym_flags(symbol) & SymbolFlagsValue != 0 { j + 1 } else { 0 }
+                if !c.is_static_private_identifier_property(symbol) { c.add_layout_member(members, mut sources, symbol, MemberSource { base: i + 1, slot }) }
             }
         } else {
             let inherited = c.get_properties_of_type(base_type)
             for j in 0..c.len(inherited) {
                 let symbol = c.at(inherited, j)
-                if !c.is_static_private_identifier_property(symbol) { c.add_layout_member(members, mut base_indices, mut base_slots, symbol, i.to_i32(), -1) }
+                if !c.is_static_private_identifier_property(symbol) { c.add_layout_member(members, mut sources, symbol, MemberSource { base: i + 1, slot: 0 }) }
             }
         }
     }
-    c.member_layouts.push(MemberLayoutData { members, base_indices: c.list(base_indices), base_slots: c.list(base_slots), layout_properties: List { i: 0 } })
+    let first_source = c.member_sources.len().to_u32()
+    c.member_sources.append_copy(sources)
+    c.member_layouts.push(MemberLayoutData { members, declared_count, first_source, layout_properties: List { i: 0 } })
     MemberLayout { i: c.member_layouts.len().to_u32() - 1 }
 }
 
@@ -941,18 +1024,16 @@ pub fn Checker.table_symbols(c: Checker, table: SymbolTable) -> Vec<Symbol> {
     out
 }
 
-priv fn Checker.add_layout_member(
-    mut c: Checker, members: SymbolTable, mut base_indices: Vec<i32>, mut base_slots: Vec<i32>, symbol: Symbol, base_index: i32, base_slot: i32,
-) {
+priv fn Checker.add_layout_member(mut c: Checker, members: SymbolTable, mut sources: Vec<MemberSource>, symbol: Symbol, source: MemberSource) {
     let name = c.a.sym_name(symbol)
     if c.a.find(members, name) == std.u32.MAX {
         c.a.table_append(members, name, symbol)
-        base_indices.push(base_index)
-        base_slots.push(base_slot)
+        sources.push(source)
     }
 }
 
 /// Whether `module` is a value module that exports `name` only through `export type *`.
+@inline(never)
 priv fn Checker.is_exported_type_only(c: Checker, module: Symbol, name: Atom) -> bool {
     if module.nil() || c.a.sym_flags(module) & SymbolFlagsValueModule == 0 { return false }
     for entry in c.module_symbol_links.rows[c.module_symbol_links.peek(module.i)].type_only_export_star_map {
