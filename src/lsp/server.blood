@@ -105,12 +105,21 @@ pub struct Server {
     /// The options of files without a config file.
     inferred: ts.CompilerOptions
     mapper_registrations: MapperRegistrations = MapperRegistrations {}
+    api: ApiSessions = ApiSessions.new()
 }
 
-/// Serves the client on standard input and output. Returns the exit code.
+/// How `serve` ended.
+pub enum Served {
+    /// With an exit code.
+    Ended(u8)
+    /// This is a new process now, which has to serve the API sessions. The language server goes on in the old one.
+    ForSessions(SessionsProcess)
+}
+
+/// Serves the client on standard input and output.
 ///
 /// Nothing here may start a task: a forked project has only the thread that forked it.
-pub fn serve(current_directory: str, inferred: ts.CompilerOptions = inferred_options()) -> u8
+pub fn serve(current_directory: str, inferred: ts.CompilerOptions = inferred_options()) -> Served
     needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
     let libs = ts.parse_libs(true)
@@ -124,17 +133,21 @@ pub fn serve(current_directory: str, inferred: ts.CompilerOptions = inferred_opt
             match input.next() {
                 .Message(body) => s.receive(move body, libs),
                 .Partial => break,
-                .Broken => return 1,
+                .Broken => return .Ended(1),
             }
+            if s.api.becomes is .Some(p) { return .ForSessions(p) }
             if s.exit is .Some(code) {
                 s.stop_all()
-                return code
+                return .Ended(code)
             }
         }
         s.continue_searches(libs)
         while !s.held.is_empty() && !s.awaits_settings {
             let held = s.held.len()
-            for body in std.mem.take(mut s.held) { s.receive(body.clone(), libs) }
+            for body in std.mem.take(mut s.held) {
+                s.receive(body.clone(), libs)
+                if s.api.becomes is .Some(p) { return .ForSessions(p) }
+            }
             s.continue_searches(libs)
             if s.held.len() == held { break }
         }
@@ -147,12 +160,15 @@ pub fn serve(current_directory: str, inferred: ts.CompilerOptions = inferred_opt
             fds.push(s.workers[i].from.fd)
             watched.push(i)
         }
+        if s.api.alive { fds.push(s.api.from.fd) }
         for ready in wait_for_input(fds) {
-            if ready > 0 {
+            if ready > watched.len() {
+                s.api.hear(s.documents)
+            } else if ready > 0 {
                 s.hear(watched[ready - 1], libs)
             } else if !input.fill() {
                 s.stop_all()
-                return if s.shut_down { 0 } else { 1 }
+                return .Ended(if s.shut_down { 0 } else { 1 })
             }
         }
     }
@@ -191,12 +207,16 @@ fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.Parse
         "workspace/didChangeConfiguration" => {
             if field(params, "settings") is .Some(settings) && settings.len() > 0 && settings[0] == '{' {
                 s.client.take_settings(Settings.new(settings))
+                let sections: Vec<str> = []
+                for name in SETTINGS_SECTIONS { sections.push(std.text.from_utf8_lossy(field(settings, name) ?? b"null")) }
+                s.api.take_settings(sections)
                 s.begin_version()
                 s.tell_all(m)
             }
         }
         "shutdown" => {
             s.shut_down = true
+            s.api.stop()
             s.send(result_message(m.id, "null"))
         }
         "exit" => s.exit = .Some(if s.shut_down { 0 } else { 1 }),
@@ -204,8 +224,10 @@ fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.Parse
         "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose" | "textDocument/didSave" => {
             if m.method == "textDocument/didChange" { s.give_up_outdated_lenses(string_at(params, "textDocument.uri") ?? "") }
             if m.method != "textDocument/didSave" { s.begin_version() }
-            let event = s.documents.apply(m.method, params)
             let file_name = file_name_of_uri(string_at(params, "textDocument.uri") ?? "")
+            if m.method != "textDocument/didSave" { s.api.keep(s.documents, ts.path_key(file_name, s.documents.case_sensitive)) }
+            let event = s.documents.apply(m.method, params)
+            if event == .Opened { s.api.note_question(file_name) }
             if event is .None | .Saved { return }
             s.asked_since_edit = []
             s.newest_file = ""
@@ -244,7 +266,15 @@ fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.Parse
             s.asked_since_edit = []
             s.newest_file = ""
             let body = call_message("", m.method, "{\"changes\":[${std.text.join(changes, ",")}]}")
-            s.tell_all(Message { id: "", method: m.method.clone(), body })
+            let told = Message { id: "", method: m.method.clone(), body }
+            s.api.note_changes(told, s.documents)
+            s.tell_all(told)
+        }
+        "custom/initializeAPISession" => {
+            if api_session_problem(params) is .Some(why) { return s.send(error_message(m.id, .InvalidParams, "InvalidParams: $why")) }
+            let others: Vec<i32> = []
+            for w in s.workers { if w.alive { others.push(w.to) } }
+            s.api.open(m, others, s.documents, s.client)
         }
         _ => {
             if m.id.is_empty() { return }
@@ -253,7 +283,10 @@ fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.Parse
                 return s.send(error_message(m.id, .InvalidParams, "InvalidParams: params must be an object or array"))
             }
             s.find_homes(libs)
-            if m.method == WILL_RENAME_FILES || m.method == WORKSPACE_SYMBOL { for name in s.loaded.clone() { s.refresh_homes(name, libs) } }
+            if m.method == WILL_RENAME_FILES || m.method == WORKSPACE_SYMBOL {
+                s.api.note_question("")
+                for name in s.loaded.clone() { s.refresh_homes(name, libs) }
+            }
             if m.method == WILL_RENAME_FILES { return s.start_file_renames(m.id, params, false, libs) }
             if m.method == WORKSPACE_SYMBOL { return s.start_symbol_search(m, libs) }
             let file_name = file_name_of_request(m)
@@ -265,6 +298,7 @@ fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.Parse
                 s.held.push(m.body.clone())
                 return
             }
+            s.api.note_question(file_name)
             s.refresh_homes(home, libs)
             home = s.find_home(file_name, libs) ?? home
             if is_cross_project_request(m.method) { return s.start_search(m, home) }
@@ -317,6 +351,7 @@ fn Server.ask_for_settings(mut s: Server) needs { std.os.Libc } {
 /// Takes in the settings, a list with one object for each section.
 fn Server.settle(mut s: Server, answer: [u8]) {
     let sections = elements(answer)
+    s.api.take_settings(sections)
     let settings = Settings {}
     for i in 0..std.num.min(sections.len(), SETTINGS_SECTIONS.len()) { settings.read_section(SETTINGS_SECTIONS[i], sections[i]) }
     s.client.take_settings(move settings)
@@ -656,6 +691,7 @@ fn Server.start(mut s: Server, i: u64, version: u64, libs: view ts.ParsedLibs)
     if pid == 0 {
         // Other projects end when nobody can write to them any more.
         for w in s.workers { if w.alive { close_fd(w.to) } }
+        if s.api.alive { close_fd(s.api.to) }
         s.look_at(version)
         close_fd(down.write)
         close_fd(up.read)
@@ -685,7 +721,10 @@ fn Server.stop(mut s: Server, i: u64) needs { std.os.Libc, std.test.TrapChild } 
     let _ = std.test.wait_status(s.workers[i].pid) ?? 0
 }
 
-fn Server.stop_all(mut s: Server) needs { std.os.Libc, std.test.TrapChild } { for i in 0..s.workers.len() { s.stop(i) } }
+fn Server.stop_all(mut s: Server) needs { std.os.Libc, std.test.TrapChild } {
+    s.api.stop()
+    for i in 0..s.workers.len() { s.stop(i) }
+}
 
 fn Server.is_home(s: Server, config_name: str) -> bool {
     let used = false

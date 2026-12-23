@@ -13,6 +13,8 @@ struct Gathering {
     configs: Map<str, ConfigFacts> = Map.new()
     /// What happens to the snapshot: "create" or "update".
     verb: str
+    /// Whether a config file came or went that an open file may belong to: `programStructureChanged`.
+    is_restructured: bool = false
 }
 
 /// What the search for a file's project needs to know of a config file.
@@ -224,6 +226,14 @@ fn Session.search_upwards(mut s: Session, mut g: Gathering, name: str, path: str
     .Some(ts.path_key(found, s.case_sensitive))
 }
 
+/// Marks the project as dirty. `file` is the only one that changed since its process loaded the program, or "".
+fn SnapshotProject.note_change(mut p: SnapshotProject, file: str, mark: str) {
+    p.is_dirty = true
+    p.changed_file = file.clone()
+    p.changed_mark = mark.clone()
+    p.changes += 1
+}
+
 /// Whether the project was asked for with the same roots.
 fn SnapshotProject.has_roots_of(a: SnapshotProject, b: SnapshotProject) -> bool {
     let of_a: Option<Vec<str>> = if a.config is .Some(c) { .Some(c.file_names.clone()) } else { .None }
@@ -283,7 +293,7 @@ fn Session.set_inferred_roots(mut s: Session, mut g: Gathering, move roots: Vec<
         let has = if g.projects[row].config is .Some(c) { c.file_names == config.file_names } else { s.has_config(g.projects[row].worker, config, .None) }
         if !has {
             g.projects[row].config = .Some(move config)
-            g.projects[row].is_dirty = true
+            g.projects[row].note_change("", "")
         }
         return
     }
@@ -315,18 +325,99 @@ fn Session.update_project(mut s: Session, mut g: Gathering, row: u64) -> bool
 fn Session.request_file(mut s: Session, mut g: Gathering, next: Snapshot, name: str)
     needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
 {
+    if next.documents is .Some(d) && d.has_file(name) { return s.request_document(mut g, next, name)? }
     let retained: Set<str> = Set.new()
     if s.search_upwards(mut g, name, ts.path_key(name, s.case_sensitive), false, mut retained)?.is_some() { return }
-    // The reference names an open file twice here.
-    let roots: Vec<str> = [name.clone()]
+    // The reference names a file twice here that a session opened.
+    let roots = s.files_without_config(mut g, next)?
+    roots.push(name.clone())
+    s.set_inferred_roots(mut g, move roots)
+    let _ = s.update_and_compare(mut g, INFERRED_PROJECT)?
+}
+
+/// The same for a file that the user has open. Its project was found when it was opened.
+fn Session.request_document(mut s: Session, mut g: Gathering, next: Snapshot, name: str)
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
+    let path = ts.path_key(name, s.case_sensitive)
+    let has_changed = g.is_restructured
+    let is_in = false
+    if s.find_project(mut g, name, true)? is .Some(p) {
+        if s.update_and_compare(mut g, p.id)? { has_changed = true }
+        is_in = if g.row(p.id) is .Some(row) { s.inclusion(g.projects[row].worker, path)? != NOT_IN } else { false }
+    }
+    if !is_in {
+        for p in g.projects.clone() { if p.id != INFERRED_PROJECT && !is_synthetic_id(p.id) && s.update_and_compare(mut g, p.id)? { has_changed = true } }
+    }
+    if has_changed {
+        let roots = s.files_without_config(mut g, next)?
+        s.set_inferred_roots(mut g, move roots)
+    }
+    if has_changed || !is_in { let _ = s.update_and_compare(mut g, INFERRED_PROJECT)? }
+}
+
+/// `DidRequestProjectTrees` for all projects.
+fn Session.request_project_trees(mut s: Session, mut g: Gathering, next: Snapshot)
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
+    let queue: Vec<str> = []
+    for p in g.projects.clone() {
+        if p.id == INFERRED_PROJECT || is_synthetic_id(p.id) { continue }
+        let _ = s.update_and_compare(mut g, p.id)?
+        if g.row(p.id) is .Some(row) { queue.push(s.config_name_of(g.projects[row])) }
+    }
+    let seen: Set<str> = Set.new()
+    loop {
+        let config_name = queue.pop() ?? break
+        if !seen.insert(config_name.clone()) { continue }
+        let facts = s.config_facts(mut g, config_name)
+        if facts.disable_referenced_project_load { continue }
+        for r in facts.references.clone() { if s.load_for_search(mut g, r)?.is_some() { queue.push(r.clone()) } }
+    }
+    let roots = s.files_without_config(mut g, next)?
+    s.set_inferred_roots(mut g, move roots)
+    let _ = s.update_and_compare(mut g, INFERRED_PROJECT)?
+}
+
+/// The open files that belong to no project with a config file: `collectInferredProjectRoots`.
+fn Session.files_without_config(mut s: Session, mut g: Gathering, next: Snapshot) -> Vec<str>
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
+    let out: Vec<str> = []
     for open in next.open_files.values() {
         let home = s.find_project(mut g, open, true)?
         let is_configured = if home is .Some(p) { p.id != INFERRED_PROJECT } else { false }
-        if !is_configured { roots.push(open.clone()) }
+        if !is_configured { out.push(open.clone()) }
     }
-    s.set_inferred_roots(mut g, move roots)
-    if g.row(INFERRED_PROJECT) is .Some(row) { let _ = s.update_project(mut g, row) }
+    out
+}
+
+/// Brings the program of a project up to date, if there is one. Returns whether it has other files now, or is gone.
+fn Session.update_and_compare(mut s: Session, mut g: Gathering, id: str) -> bool
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
     s.finish_loading(mut g)?
+    let row = g.row(id) ?? return false
+    if !g.projects[row].is_dirty { return false }
+    let before = g.projects[row].worker
+    if !s.update_project(mut g, row) { return true }
+    s.finish_loading(mut g)?
+    s.has_other_files(before, g.projects[row].worker)
+}
+
+/// Whether the programs of two processes have different files, apart from their texts.
+fn Session.has_other_files(mut s: Session, before: u64, after: u64) -> bool
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    let old: Set<str> = Set.new()
+    for (path, _) in ts.lsp.members(s.file_ids(before)) { old.insert(path.clone()) }
+    let new = s.file_ids(after)
+    let count: u64 = 0
+    for (path, _) in ts.lsp.members(new) {
+        if !old.contains(path) { return true }
+        count += 1
+    }
+    count != old.len()
 }
 
 /// Has the project of a file find out what the file can import.
@@ -364,12 +455,23 @@ fn Session.gather_for_files(
         }
         g.projects.retain({ p => !closing.contains(p.id) })
     }
-    if request.opens_files.is_empty() && request.closes_files.is_empty() { return }
+    for name in request.rehomes {
+        let needed: Set<str> = Set.new()
+        let _ = s.search_upwards(mut g, name, ts.path_key(name, s.case_sensitive), false, mut needed)?
+        g.is_restructured = true
+    }
+    if !request.closed_in_editor.is_empty() && g.row(INFERRED_PROJECT) is .Some(row) {
+        let p = g.projects[row].clone()
+        let roots = if p.config is .Some(c) { c.file_names.clone() } else if s.workers[p.worker].project is .Some(o) { o.config.file_names.clone() } else { [] }
+        roots.retain({ name => !request.closed_in_editor.contains(ts.path_key(name, s.case_sensitive)) })
+        s.set_inferred_roots(mut g, move roots)
+    }
+    if request.opens_files.is_empty() && request.closes_files.is_empty() || request.is_from_editor && new_files.is_empty() { return }
     s.finish_loading(mut g)?
     let retained: Set<str> = Set.new()
     for name in new_files {
         let home = s.search_upwards(mut g, name, ts.path_key(name, s.case_sensitive), false, mut retained)?
-        if home.is_none() && !needs_no_config(name) { fail client_error("failed to $verb snapshot: no project found for opened file: $name") }
+        if home.is_none() && !request.is_from_editor && !needs_no_config(name) { fail client_error("failed to $verb snapshot: no project found for opened file: $name") }
     }
     s.clean_up(mut g, next, move retained)?
 }

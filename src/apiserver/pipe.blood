@@ -1,33 +1,84 @@
-// `--pipe`: a socket for one client, where the standard streams would be: internal/ipc/transport_unix.go.
+// Sockets for `--pipe` and for the API sessions of the language server: internal/ipc/transport_unix.go.
 namespace ts.apiserver
 
 const AF_UNIX: i32 = 1
 const SOCK_STREAM: i32 = 1
 /// The room that Linux has for the path of a socket, with a zero at the end.
 const SOCKET_PATH_SIZE: u64 = 108
-const FAILED: str = "failed to create pipe transport"
+/// A socket at the file `socket` in a directory that only this user can enter. It waits for one client.
+struct Listener { socket: i32, directory: str }
 
-/// Makes `directory`, which must be new and which only this user can enter, and waits for a client at the file `socket` in it.
-/// Returns the connection. The socket is gone from the disk then.
-fn wait_for_client(directory: str) -> i32 needs { std.sys.Fs, std.os.Libc } fails { ConnectionError } {
-    std.sys.Fs.create_dir_mode(directory, 0o700) catch { e =>
-        fail ConnectionError { message: "$FAILED: create private socket directory: ${ts.vfs.io_error("mkdir", directory, e).message}" }
+fn Listener.path(l: Listener) -> str { "${l.directory}/socket" }
+
+/// Makes `directory`, which must be new, or one for temporary files when it's "", and a socket in it.
+fn open_listener(directory: str) -> Listener needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { ConnectionError } {
+    let l = Listener { socket: -1, directory: if directory == "" { make_temporary_directory()? } else { directory.clone() } }
+    if directory != "" {
+        std.sys.Fs.create_dir_mode(directory, 0o700) catch { e =>
+            fail ConnectionError { message: "create private socket directory: ${ts.vfs.io_error("mkdir", directory, e).message}" }
+        }
     }
-    defer { std.sys.Fs.remove(directory) ?? () }
-    let path = "$directory/socket"
-    if path.len() >= SOCKET_PATH_SIZE {
-        fail ConnectionError { message: "$FAILED: listen on private socket: listen unix $path: bind: invalid argument" }
+    let path = l.path()
+    let opened = try open_socket(path)
+    match opened {
+        .Ok(socket) => l.socket = socket
+        .Err(why) => {
+            l.close()
+            fail ConnectionError { message: "listen on private socket: listen unix $path: bind: ${why.message}" }
+        }
     }
-    let listener = std.os.Libc.socket(AF_UNIX, SOCK_STREAM, 0) catch { e => fail ConnectionError { message: "$FAILED: socket: error ${e.code}" } }
-    defer ts.lsp.close_fd(listener)
-    let _ = std.os.Libc.bind(listener, address_of_socket(path), (path.len() + 3).to_u32()) catch { e =>
-        fail ConnectionError { message: "$FAILED: listen on private socket: listen unix $path: bind: error ${e.code}" }
+    l
+}
+
+/// `os.MkdirTemp`
+fn make_temporary_directory() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { ConnectionError } {
+    let parent = std.sys.Env.var("TMPDIR") ?? ""
+    if parent == "" { parent = "/tmp" }
+    let start = std.sys.Clock.wall().ns
+    let attempt: i64 = 0
+    loop {
+        let directory = ts.combine_paths(parent, "typescript-api-${start + attempt}")
+        let made = try std.sys.Fs.create_dir_mode(directory, 0o700)
+        if made is .Ok(_) { return directory }
+        attempt += 1
+        if attempt == 100 && made is .Err(e) {
+            fail ConnectionError { message: "create private socket directory: ${ts.vfs.io_error("mkdir", directory, e).message}" }
+        }
     }
-    defer { std.sys.Fs.remove(path) ?? () }
-    let _ = std.os.Libc.listen(listener, 1) catch { e => fail ConnectionError { message: "$FAILED: listen: error ${e.code}" } }
+}
+
+fn open_socket(path: str) -> i32 needs { std.sys.Fs, std.os.Libc } fails { ConnectionError } {
+    if path.len() >= SOCKET_PATH_SIZE { fail ConnectionError { message: "invalid argument" } }
+    let socket = std.os.Libc.socket(AF_UNIX, SOCK_STREAM, 0) catch { e => fail ConnectionError { message: "error ${e.code}" } }
+    let bound = try std.os.Libc.bind(socket, address_of_socket(path), (path.len() + 3).to_u32())
+    if bound is .Ok(_) {
+        let listens = try std.os.Libc.listen(socket, 1)
+        if listens is .Ok(_) { return socket }
+    }
+    ts.lsp.close_fd(socket)
+    fail ConnectionError { message: if bound is .Err(e) { "error ${e.code}" } else { "the socket can't listen" } }
+}
+
+/// Waits for the client. Returns the connection.
+fn Listener.accept(l: Listener) -> i32 needs { std.os.Libc } fails { ConnectionError } {
     let from = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] }
     let size = std.os.SockLen { len: 128 }
-    std.os.Libc.accept(listener, mut from, mut size) catch { e => fail ConnectionError { message: "failed to accept connection: error ${e.code}" } }
+    std.os.Libc.accept(l.socket, mut from, mut size) catch { e => fail ConnectionError { message: "failed to accept connection: error ${e.code}" } }
+}
+
+/// Stops waiting, and takes the socket off the disk.
+fn Listener.close(l: Listener) needs { std.sys.Fs, std.os.Libc } {
+    if l.socket >= 0 { ts.lsp.close_fd(l.socket) }
+    std.sys.Fs.remove(l.path()) ?? ()
+    std.sys.Fs.remove(l.directory) ?? ()
+}
+
+/// The connection of the one client of `--pipe`.
+fn wait_for_client(directory: str) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { ConnectionError } {
+    let l = open_listener(directory) catch { e => fail ConnectionError { message: "failed to create pipe transport: ${e.message}" } }
+    let accepted = try l.accept()
+    l.close()
+    accepted?
 }
 
 /// A `struct sockaddr_un` of Linux in the place that Blood has for all kinds of addresses. The path begins at the third byte.

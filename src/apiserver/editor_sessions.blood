@@ -1,0 +1,480 @@
+// API sessions of the language server: handleInitializeAPISession in internal/lsp/server.go, and getCurrentLanguageServerSnapshot in
+// internal/api/session.go.
+//
+// One process serves all sessions, because each of them sees what the others opened in the editor's state. The language server forks itself
+// for the first session, and passes on every request for another. Before a session gets the editor's state, this process asks the
+// server what the user has done. So it misses no edit that the server knows of, and an edit costs nothing until somebody asks.
+namespace ts.apiserver
+
+/// The editor's state, which all sessions share.
+struct EditorState {
+    /// From and to the language server.
+    from: ts.lsp.FrameReader
+    to: i32
+    /// Requests for sessions that came while this waited for an answer.
+    waiting: Vec<std.bytes.Bytes> = []
+    last_session: u64 = 0
+    /// What the user has open, by path key.
+    documents: Map<str, EditorDocument> = Map.new()
+    /// The marks of the texts that files had on the disk when the server last said that they had changed, by path key.
+    on_disk: Map<str, u64> = Map.new()
+    /// How many sessions have a project or a file open, by id and by path key.
+    project_holds: Map<str, u32> = Map.new()
+    file_holds: Map<str, u32> = Map.new()
+    snapshot: Snapshot = Snapshot {}
+    /// Whether changes were lost, so that every project counts as changed.
+    lost_changes: bool = false
+    /// The file whose project the reference has brought up to date since the last answer, or "".
+    behind: str = ""
+    /// The projects whose imports the reference has ready, by id, with the path key of the file that has changed since, "", or `SEVERAL`.
+    prepared: Map<str, str> = Map.new()
+}
+
+struct EditorDocument { name: str, text: str, mark: str, script_kind: u32 }
+
+/// More than one file has changed.
+const SEVERAL: str = "*"
+/// For messages like "failed to update language server snapshot".
+const EDITOR_VERB: str = "update language server"
+
+struct EditorSession {
+    /// Where the client will connect, until it has.
+    listener: Option<Listener> = .None
+    line: Line
+    held: ClientHoldings = ClientHoldings {}
+}
+
+fn EditorSession.socket(one: EditorSession) -> i32 { if one.listener is .Some(l) { l.socket } else { one.line.connection.input } }
+
+/// Serves the sessions that the language server asks for, until it ends.
+///
+/// Nothing here may start a task: a forked project has only the thread that forked it.
+pub fn serve_editor_sessions(p: ts.lsp.SessionsProcess, current_directory: str)
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    let s = Session {
+        current_directory: current_directory.clone(), case_sensitive: p.case_sensitive, json_only: true, runs_external_code: p.runs_external_code, times: Timing { enabled: false },
+        editor: .Some(EditorState { from: ts.lsp.FrameReader.new(p.from), to: p.to }), sockets: [p.from, p.to],
+    }
+    // The same layers as in `serve`, so that nothing is compiled twice.
+    provide { Client.Connected(true, -1, -1) } { provide { ClientFiles(FileCallbacks {}) } { s.serve_sessions() } }
+}
+
+fn Session.serve_sessions(mut s: Session)
+    needs { Client, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    let sessions: Vec<EditorSession> = []
+    loop {
+        let .Some(e) = std.mem.take(mut s.editor) else { break }
+        let requests = std.mem.take(mut e.waiting)
+        while e.from.next() is .Message(body) { requests.push(move body) }
+        for body in requests { s.start_session(mut e, mut sessions, body) }
+        let fds: Vec<i32> = [e.from.fd]
+        for one in sessions { fds.push(one.socket()) }
+        let ready = ts.lsp.wait_for_input(fds)
+        let is_over = ready.contains(0) && !e.from.fill()
+        s.editor = .Some(move e)
+        if is_over { break }
+        // From the end, so that the rows of the others stay.
+        ready.sort()
+        ready.reverse()
+        for i in ready {
+            if i == 0 || s.serve_session(mut sessions[i - 1]) { continue }
+            let one = sessions.remove(i - 1) ?? continue
+            s.end_session(move one)
+            // The next session brings the state together again. Until then its programs would only take memory.
+            if sessions.is_empty() { s.forget_editor() }
+        }
+    }
+    for one in sessions { if one.listener is .Some(l) { l.close() } }
+    for i in 0..s.workers.len() { s.stop_worker(i) }
+}
+
+/// Makes the socket for a session, and tells the client of the language server where it is.
+fn Session.start_session(mut s: Session, mut e: EditorState, mut sessions: Vec<EditorSession>, body: [u8])
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock }
+{
+    e.last_session += 1
+    let id = std.text.from_utf8_lossy(ts.lsp.field(body, "id") ?? b"")
+    let made = try open_listener(ts.lsp.string_at(body, "params.pipe") ?? "")
+    let answer = match move made {
+        .Ok(l) => {
+            let w = ts.lsp.JsonWriter.new()
+            w.open('{')
+            w.string_field("sessionId", "api-session-${e.last_session}")
+            w.string_field("pipe", l.path())
+            w.close('}')
+            s.sockets.push(l.socket)
+            sessions.push(EditorSession { listener: .Some(move l), line: Line.new(true, -1, -1) })
+            ts.lsp.result_message(id, w.out)
+        }
+        .Err(why) => ts.lsp.error_message(id, .InternalError, "failed to create API transport: ${why.message}")
+    }
+    let _ = ts.lsp.write_frame(e.to, answer)
+}
+
+/// Lets the client in, or answers the requests that have arrived. Returns false when the session is over.
+fn Session.serve_session(mut s: Session, mut one: EditorSession) -> bool
+    needs { Client, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    if std.mem.take(mut one.listener) is .Some(l) {
+        let accepted = try l.accept()
+        s.sockets.retain { fd => fd != l.socket }
+        l.close()
+        let .Ok(socket) = accepted else { return false }
+        s.sockets.push(socket)
+        one.line = Line.new(true, socket, socket)
+        return true
+    }
+    if !one.line.connection.frames.fill() { return false }
+    loop {
+        let read = one.line.arrived() catch { _ => return false }
+        let .Some(m) = read else { return true }
+        if m.kind != .Request { continue }
+        let idle = Client.exchange(std.mem.replace(mut one.line, Line.new(true, -1, -1)))
+        s.held = std.mem.take(mut one.held)
+        let goes_on = s.answer_message(m)
+        one.held = std.mem.take(mut s.held)
+        one.line = Client.exchange(move idle)
+        if !goes_on { return false }
+    }
+}
+
+/// Releases all that a session holds, and closes in the editor's state what it opened there: `Close` and `releaseLanguageServerRefs`.
+fn Session.end_session(mut s: Session, move one: EditorSession)
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    let EditorSession { line, held, .. } = move one
+    let socket = line.connection.input
+    if socket >= 0 {
+        s.sockets.retain { fd => fd != socket }
+        ts.lsp.close_fd(socket)
+    }
+    s.held = move held
+    if std.mem.take(mut s.editor) is .Some(e) {
+        if !s.held.open_projects.is_empty() || !s.held.open_files.is_empty() || !s.held.programs.is_empty() {
+            let request = SnapshotRequest {
+                closes: s.held.open_projects.clone(), closes_files: s.held.open_files.items_view().to_vec(), removes: s.held.programs.clone(),
+            }
+            let caught_up = try s.catch_up_with_editor(mut e)
+            if caught_up is .Ok(_) { let _ = try s.change_editor_state(mut e, move request) }
+        }
+        s.editor = .Some(move e)
+    }
+    let gone = std.mem.take(mut s.held)
+    for snapshot in gone.snapshots.values() { for p in snapshot.projects { s.let_go(p.worker) } }
+    for worker in gone.builds.values() { s.stop_worker(worker) }
+}
+
+/// Ends the processes of the editor's state.
+fn Session.forget_editor(mut s: Session) needs { std.os.Libc, std.test.TrapChild } {
+    let .Some(e) = std.mem.take(mut s.editor) else { return }
+    s.adopt(mut e, Snapshot {})
+    e.documents = Map.new()
+    e.prepared = Map.new()
+    e.on_disk = Map.new()
+    e.behind = ""
+    e.lost_changes = false
+    s.editor = .Some(move e)
+}
+
+// ---- The editor's state
+
+/// `handleGetCurrentLanguageServerSnapshot`
+fn Session.current_editor_snapshot(mut s: Session, params: [u8]) -> std.bytes.Bytes
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
+    let .Some(e) = std.mem.take(mut s.editor) else {
+        fail client_error("getCurrentLanguageServerSnapshot requires an LSP-connected API session")
+    }
+    let answer = try s.snapshot_of_editor(mut e, params)
+    s.editor = .Some(move e)
+    answer?
+}
+
+fn Session.snapshot_of_editor(mut s: Session, mut e: EditorState, params: [u8]) -> std.bytes.Bytes
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
+    let base = (ts.lsp.number_at(params, "baseSnapshot") ?? 0).to_u64()
+    let earlier: Vec<SnapshotProject> = []
+    if base != 0 {
+        let .Some(b) = s.held.snapshots.get_view(base) else { fail client_error("snapshot $base not found") }
+        earlier = b.projects.clone()
+    }
+    let changes = ts.lsp.field(params, "changes") ?? b"{}"
+    let request = s.snapshot_request(changes)?
+    // Only snapshots of the session's own can have it.
+    request.prepares = .None
+    for r in request.reconfigures {
+        if !s.held.programs.contains(r.id) { fail client_error("synthetic program is not owned by this API session: ${r.id}") }
+    }
+    let removes: Set<str> = Set.new()
+    for id in request.removes.items_view() { if s.held.programs.contains(id) { removes.insert(id.clone()) } }
+    request.removes = move removes
+    s.catch_up_with_editor(mut e)?
+    s.last_snapshot += 1
+    let number = s.last_snapshot
+    let done = s.change_editor_state(mut e, move request)?
+    if ts.lsp.field(changes, "createPrograms").is_none() { done.created = .None }
+    if ts.lsp.field(changes, "openFiles").is_none() { done.opened = .None }
+    let made = e.snapshot.clone()
+    for p in made.projects { s.workers[p.worker].snapshots += 1 }
+    e.mark_foreign(s.held, mut made)
+    let answer = s.snapshot_answer(number, made, earlier, base != 0, done)
+    s.held.snapshots.insert(number, move made)
+    answer
+}
+
+/// Has a session change the editor's state. When this fails, nothing has changed.
+fn Session.change_editor_state(mut s: Session, mut e: EditorState, move request: SnapshotRequest) -> Operation
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
+    let opens = request.opens.keys_view().to_vec()
+    let closes = request.closes.clone()
+    let opens_files: Vec<str> = []
+    for name in request.opens_files { opens_files.push(ts.path_key(name, s.case_sensitive)) }
+    let closes_files = request.closes_files.clone()
+    let removes = request.removes.clone()
+    let next = e.snapshot.clone()
+    e.mark_foreign(s.held, mut next)
+    let done = s.fill_snapshot(mut next, e.snapshot.projects, move request, FileChanges {}, EDITOR_VERB)?
+    s.note_new_programs(mut e, next)
+    s.adopt(mut e, move next)
+    for id in closes.items_view() { if s.held.open_projects.remove(id) { drop_hold(mut e.project_holds, id) } }
+    for id in opens { if s.held.open_projects.insert(id.clone()) { add_hold(mut e.project_holds, id) } }
+    for path in closes_files { if s.held.open_files.remove(path) { drop_hold(mut e.file_holds, path) } }
+    for path in opens_files { if s.held.open_files.insert(path.clone()) { add_hold(mut e.file_holds, path) } }
+    for id in removes.items_view() { let _ = s.held.programs.remove(id) }
+    if done.created is .Some(ids) { for id in ids { s.held.programs.insert(id.clone()) } }
+    done
+}
+
+/// Has the shared state be `next`, whose processes are held already.
+fn Session.adopt(mut s: Session, mut e: EditorState, move next: Snapshot) needs { std.os.Libc, std.test.TrapChild } {
+    let before = std.mem.replace(mut e.snapshot, move next)
+    for p in before.projects { s.let_go(p.worker) }
+}
+
+fn add_hold(mut holds: Map<str, u32>, key: str) { holds.insert(key.clone(), (holds.lookup(key) ?? 0) + 1) }
+
+fn drop_hold(mut holds: Map<str, u32>, key: str) {
+    let left = (holds.lookup(key) ?? 1) - 1
+    if left == 0 { let _ = holds.remove(key) } else { holds.insert(key.clone(), left) }
+}
+
+/// Notes what a session can't close, because the user has it open, or another session.
+fn EditorState.mark_foreign(e: EditorState, held: ClientHoldings, mut next: Snapshot) {
+    let projects: Set<str> = Set.new()
+    for id in e.project_holds.keys_view() {
+        if (e.project_holds.lookup(id) ?? 0) > ts.bool_u32(held.open_projects.contains(id)) { projects.insert(id.clone()) }
+    }
+    let files: Set<str> = Set.new()
+    for path in e.documents.keys_view() { files.insert(path.clone()) }
+    for path in e.file_holds.keys_view() {
+        if (e.file_holds.lookup(path) ?? 0) > ts.bool_u32(held.open_files.contains(path)) { files.insert(path.clone()) }
+    }
+    next.foreign_projects = move projects
+    next.foreign_files = move files
+}
+
+/// Asks the language server what the user has done since the last time. Nothing when it's gone.
+fn EditorState.ask(mut e: EditorState) -> Option<std.bytes.Bytes> needs { std.os.Libc } {
+    let w = ts.lsp.JsonWriter.new()
+    w.open('{')
+    w.key("marks")
+    w.open('{')
+    for path in e.documents.keys_view() { if e.documents.get_view(path) is .Some(d) { w.string_field(escaped(path), d.mark) } }
+    w.close('}')
+    w.close('}')
+    if !ts.lsp.write_frame(e.to, ts.lsp.call_message("1", "editorState", w.out)) { return .None }
+    loop {
+        match e.from.next() {
+            .Message(body) => {
+                if ts.lsp.string_at(body, "method").is_none() { return .Some(copy_field(body, "result")) }
+                e.waiting.push(move body)
+            }
+            .Partial => { if !e.from.fill() { return .None } }
+            .Broken => return .None
+        }
+    }
+}
+
+/// Brings the shared state up to date with the editor. As in the reference, an edit only makes its project dirty. The project gets a
+/// new program when the user opens a file of it, or the editor asks about one.
+fn Session.catch_up_with_editor(mut s: Session, mut e: EditorState)
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
+    let .Some(said) = e.ask() else { fail RequestError { message: "tsb: the language server is gone" } }
+    ts.vfs.Fs.clear_cache()
+    for state in ts.lsp.elements(ts.lsp.field(said, "states") ?? b"[]") { s.take_in(mut e, state)? }
+}
+
+/// Takes in a state of the editor: its open documents, and what happened before it.
+fn Session.take_in(mut s: Session, mut e: EditorState, said: [u8])
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
+    let behind = std.mem.take(mut e.behind)
+    if behind != "" {
+        let next = e.snapshot.clone()
+        let _ = s.fill_snapshot(mut next, e.snapshot.projects, SnapshotRequest { is_from_editor: true, asks: [move behind] }, FileChanges {}, EDITOR_VERB)?
+        s.adopt(mut e, move next)
+    }
+    let changes = FileChanges {
+        changes_all: e.lost_changes || ts.lsp.true_at(said, "changesAll"), changed: texts_at(said, "changed"), created: texts_at(said, "created"),
+        deleted: texts_at(said, "deleted"),
+    }
+    let edited: Vec<str> = []
+    // Files that the user opened or closed don't count, also when their text is another one than on the disk.
+    let others = changes.changed.len()
+    changes.changed.retain({ name => e.is_news(name, s.case_sensitive, mut changes.certain) })
+    let same: Vec<str> = []
+    changes.created.retain({ name => e.is_news(name, s.case_sensitive, mut same) })
+    for name in changes.deleted { let _ = e.on_disk.remove(ts.path_key(name, s.case_sensitive)) }
+    let request = SnapshotRequest { is_from_editor: true }
+    let next = e.snapshot.clone()
+    let documents: Map<str, EditorDocument> = Map.new()
+    for json in ts.lsp.elements(ts.lsp.field(said, "documents") ?? b"[]") {
+        let name = ts.lsp.string_at(json, "name") ?? ""
+        let path = ts.path_key(name, s.case_sensitive)
+        let known = e.documents.remove(path)
+        if known is .None {
+            request.opens_files.push(name.clone())
+            let _ = e.on_disk.remove(path)
+            // Also when it's on the disk: it can have come there after the projects listed their files. This does nothing to one that has it.
+            changes.created.push(name.clone())
+            if ts.vfs.Fs.file_exists(name) { changes.changed.push(name.clone()) }
+        }
+        let script_kind = (ts.lsp.number_at(json, "scriptKind") ?? 0).to_u32()
+        if ts.lsp.string_at(json, "text") is .Some(text) {
+            if known.is_some() {
+                edited.push(name.clone())
+                changes.changed.push(name.clone())
+                changes.certain.push(name.clone())
+            }
+            documents.insert(path, EditorDocument { name, mark: ts.lsp.string_at(json, "mark") ?? "", text, script_kind })
+        } else if known is .Some(d) {
+            documents.insert(path, move d)
+        }
+    }
+    // The rest is closed, and the disk has the text now.
+    for path in e.documents.keys_view() {
+        let .Some(d) = e.documents.get_view(path) else { continue }
+        match ts.vfs.Fs.read_file(d.name) {
+            .Some(text) => {
+                e.on_disk.insert(path.clone(), ts.vfs.text_mark(text))
+                if text != d.text {
+                    changes.changed.push(d.name.clone())
+                    changes.certain.push(d.name.clone())
+                }
+            }
+            .None => changes.deleted.push(d.name.clone())
+        }
+        request.closed_in_editor.insert(path.clone())
+    }
+    e.documents = move documents
+    for path in e.documents.keys_view() {
+        let .Some(d) = e.documents.get_view(path) else { continue }
+        if changes.created.any({ c => is_config_above(c, path, s.case_sensitive) }) || changes.deleted.any({ c => is_config_above(c, path, s.case_sensitive) }) {
+            request.rehomes.push(d.name.clone())
+        }
+    }
+    next.open_files.retain { path, _ => e.documents.contains(path) || e.file_holds.contains(path) }
+    request.asks = request.opens_files.clone()
+    for name in texts_at(said, "asked") { if !request.asks.contains(name) { request.asks.push(name.clone()) } }
+    request.asks_all = ts.lsp.true_at(said, "askedAll")
+    let preferences = std.text.from_utf8_lossy(ts.lsp.field(said, "preferences") ?? b"")
+    if changes.is_empty() && request.closed_in_editor.is_empty() && request.asks.is_empty() && !request.asks_all && preferences == next.preferences { return }
+    next.preferences = move preferences
+    next.documents = e.open_files(s.current_directory, s.case_sensitive)?
+    s.forget_prepared(mut e, changes)
+    e.lost_changes = true
+    let _ = s.fill_snapshot(mut next, e.snapshot.projects, move request, changes, EDITOR_VERB)?
+    e.lost_changes = false
+    s.note_new_programs(mut e, next)
+    s.adopt(mut e, move next)
+    if edited.len() == 1 && others == 0 { s.prepare_in_background(mut e, edited[0])? }
+}
+
+/// Whether a file has another text on the disk than when the server last said that it had changed: `markDirtyFiles`. It's one of the `certain`
+/// changes then. The first time only the projects can tell.
+fn EditorState.is_news(mut e: EditorState, name: str, case_sensitive: bool, mut certain: Vec<str>) -> bool needs { ts.vfs.Fs } {
+    let path = ts.path_key(name, case_sensitive)
+    let mark = if ts.vfs.Fs.read_file(name) is .Some(text) { ts.vfs.text_mark(text) } else { 0 }
+    let before = e.on_disk.lookup(path)
+    e.on_disk.insert(path, mark)
+    if before is .Some(m) && m != mark { certain.push(name.clone()) }
+    before != .Some(mark)
+}
+
+/// Whether a file of this name decides which project the files below its directory belong to.
+fn is_config_above(name: str, path: str, case_sensitive: bool) -> bool {
+    let key = ts.path_key(name, case_sensitive)
+    ts.get_base_file_name(key) is "tsconfig.json" | "jsconfig.json" && ts.contains_path(ts.get_directory_path(key), path, true)
+}
+
+/// What the user has open, on top of the disk.
+fn EditorState.open_files(e: EditorState, current_directory: str, case_sensitive: bool) -> Option<ts.vfs.RequestFiles> fails { RequestError } {
+    if e.documents.is_empty() { return .None }
+    let request = ts.vfs.FilesRequest { is_layer: true }
+    for path in e.documents.keys_view() {
+        let .Some(d) = e.documents.get_view(path) else { continue }
+        if ts.vfs.is_bundled(d.name) { continue }
+        request.files.push((d.name.clone(), d.text.clone()))
+        if d.script_kind != ts.ScriptKindUnknown { request.script_kinds.push((d.name.clone(), d.script_kind)) }
+    }
+    let files = ts.vfs.RequestFiles.new(move request, current_directory, case_sensitive) catch { why => fail RequestError { message: why.message } }
+    .Some(files)
+}
+
+fn texts_at(json: [u8], path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for text in ts.lsp.elements(ts.lsp.field(json, path) ?? b"[]") { out.push(text_of_json(text) ?? "") }
+    out
+}
+
+/// `markFilesDirty` of the registry for auto-imports.
+fn Session.forget_prepared(mut s: Session, mut e: EditorState, changes: FileChanges)
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    if changes.changes_all { e.prepared = Map.new() }
+    if e.prepared.is_empty() { return }
+    let paths: Vec<str> = []
+    for names in [changes.changed.clone(), changes.created.clone(), changes.deleted.clone()] {
+        for name in names { paths.push(ts.path_key(name, s.case_sensitive)) }
+    }
+    for p in e.snapshot.projects.clone() {
+        let .Some(other) = e.prepared.get_cloned(p.id) else { continue }
+        for path in paths {
+            if other == path || (s.inclusion(p.worker, path) ?? NOT_IN) == NOT_IN { continue }
+            other = if other == "" { path.clone() } else { SEVERAL.clone() }
+        }
+        e.prepared.insert(p.id.clone(), move other)
+    }
+}
+
+/// The imports of a project are no longer ready when it has another program in `next`, unless only the text of one file changed: `RebuiltPrograms`.
+fn Session.note_new_programs(mut s: Session, mut e: EditorState, next: Snapshot)
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    for p in e.snapshot.projects.clone() {
+        if !e.prepared.contains(p.id) { continue }
+        for now in next.projects {
+            if now.id != p.id || now.worker == p.worker || now.changed_file != "" && !s.has_other_files(p.worker, now.worker) { continue }
+            let _ = e.prepared.remove(p.id)
+        }
+    }
+}
+
+/// After the edit of one open file, the reference makes its imports ready in the background, unless they are. That also gives its
+/// project a new program, which the next snapshot has: `warmAutoImportCache`.
+fn Session.prepare_in_background(mut s: Session, mut e: EditorState, name: str)
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
+    let path = ts.path_key(name, s.case_sensitive)
+    if !e.documents.contains(path) { return }
+    let g = Gathering { projects: e.snapshot.projects.clone(), files: e.snapshot.all_files(), verb: EDITOR_VERB.clone() }
+    let .Some(p) = s.find_project(mut g, name, true)? else { return }
+    if e.prepared.get_cloned(p.id) is .Some(other) && (other == "" || other == path) { return }
+    e.prepared.insert(p.id.clone(), "")
+    if p.is_dirty { e.behind = name.clone() }
+}

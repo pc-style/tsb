@@ -1,0 +1,234 @@
+// API sessions, as the language server sees them. One process has them all: see editor_sessions.blood in `ts.apiserver`. It asks here what
+// the user has done, whenever a session wants the editor's state.
+namespace ts.lsp
+
+const INITIALIZE_API_SESSION: str = "custom/initializeAPISession"
+
+/// What the process of the sessions has to know.
+@derive(Copy)
+pub struct SessionsProcess {
+    /// Where it hears from the language server, and where it answers.
+    pub from: i32
+    pub to: i32
+    pub case_sensitive: bool
+    pub runs_external_code: bool
+}
+
+/// The process of the sessions, and what has happened since it last asked.
+///
+/// The reference brings a project up to date when the client asks about one of its files. Edits only make it dirty. So the process needs two
+/// states: the one of the client's last question, and the one of now.
+pub struct ApiSessions {
+    pid: i32 = 0
+    to: i32 = -1
+    from: FrameReader
+    alive: bool = false
+    /// Set in the new process, which is a copy of the language server until `serve` returns.
+    becomes: Option<SessionsProcess> = .None
+    /// The ids of the client's requests for sessions that the process hasn't answered yet. It answers them in order.
+    unanswered: Vec<str> = []
+    /// The client's last question, unless the process knows of it.
+    question: Option<LastQuestion> = .None
+    /// What has changed on the disk since then.
+    changes: DiskChanges = DiskChanges {}
+    /// The settings as the client sent them, by section, or "".
+    settings: str = ""
+}
+
+struct LastQuestion {
+    /// The files that this and earlier questions were about.
+    files: Vec<str> = []
+    /// Whether one was about all projects.
+    is_about_all: bool = false
+    /// What had changed on the disk by then.
+    changes: DiskChanges = DiskChanges {}
+    /// The documents that the client has changed or closed since, as they were, by path key.
+    replaced: Map<str, Document> = Map.new()
+}
+
+/// Names of files.
+@derive(Default)
+struct DiskChanges { changed: Vec<str> = [], created: Vec<str> = [], deleted: Vec<str> = [] }
+
+fn ApiSessions.new() -> ApiSessions { ApiSessions { from: FrameReader.new(-1) } }
+
+/// Why the parameters of `custom/initializeAPISession` are wrong, in the reference's words, or nothing.
+fn api_session_problem(params: [u8]) -> Option<str> {
+    if params.is_empty() || !(params[0] is '{' | '[') { return .Some("params must be an object or array") }
+    if params[0] == '[' { return .Some("json: cannot unmarshal into Go lsproto.InitializeAPISessionParams: expected object start, but encountered [") }
+    for (name, value) in members(params) {
+        if name != "pipe" || value.starts_with("\"") { continue }
+        if value == "null" {
+            return .Some("json: cannot unmarshal into Go lsproto.InitializeAPISessionParams within \"/pipe\": null value is not allowed for field \"pipe\"")
+        }
+        let kind = match value.byte(0) {
+            '{' => "object"
+            '[' => "array"
+            't' | 'f' => "boolean"
+            _ => "number"
+        }
+        return .Some("json: cannot unmarshal JSON $kind into Go string within \"/pipe\"")
+    }
+    .None
+}
+
+/// Passes a request for a session on. The answer comes from the process. `others` are descriptors that a new process must close. This returns
+/// in that process too: see `becomes`.
+fn ApiSessions.open(mut a: ApiSessions, m: Message, others: [i32], d: Documents, client: Client)
+    needs { std.os.Libc, std.test.TrapChild }
+{
+    if !a.alive {
+        a.start(others, d.case_sensitive, client.allows_external_code)
+        if a.becomes.is_some() { return }
+        // The reference has loaded their projects.
+        for o in d.open { a.note_question(o.file_name) }
+    }
+    a.unanswered.push(m.id.clone())
+    // When writing fails, `hear` finds that the process has ended.
+    if a.alive { let _ = write_frame(a.to, m.body) } else { a.refuse_unanswered() }
+}
+
+fn ApiSessions.start(mut a: ApiSessions, others: [i32], case_sensitive: bool, runs_external_code: bool)
+    needs { std.os.Libc, std.test.TrapChild }
+{
+    let down = std.sys.PipePair { read: -1, write: -1 }
+    let up = std.sys.PipePair { read: -1, write: -1 }
+    std.test.TrapChild.pipe(mut down) ?? 0
+    std.test.TrapChild.pipe(mut up) ?? 0
+    for fd in [down.read, down.write, up.read, up.write] { close_on_exec(fd) }
+    let pid = std.test.TrapChild.fork() ?? -1
+    if pid == 0 {
+        for fd in others { close_fd(fd) }
+        close_fd(down.write)
+        close_fd(up.read)
+        a.becomes = .Some(SessionsProcess { from: down.read, to: up.write, case_sensitive, runs_external_code })
+        return
+    }
+    close_fd(down.read)
+    close_fd(up.write)
+    a.pid = pid
+    a.to = down.write
+    a.from = FrameReader.new(up.read)
+    a.alive = pid > 0
+}
+
+fn ApiSessions.refuse_unanswered(mut a: ApiSessions) needs { std.os.Libc } {
+    for id in std.mem.take(mut a.unanswered) { let _ = write_frame(1, error_message(id, .InternalError, "tsb: the process of the API sessions stopped")) }
+}
+
+/// Ends all sessions: `closeAPISessions`.
+fn ApiSessions.stop(mut a: ApiSessions) needs { std.os.Libc, std.test.TrapChild } {
+    if !a.alive { return }
+    a.alive = false
+    a.refuse_unanswered()
+    close_fd(a.to)
+    close_fd(a.from.fd)
+    let _ = std.test.wait_status(a.pid) ?? 0
+}
+
+/// Takes in what the process says: a question, or an answer for the client. `d` has the documents as the client last left them.
+fn ApiSessions.hear(mut a: ApiSessions, d: Documents) needs { std.os.Libc, std.test.TrapChild } {
+    if !a.from.fill() { return a.stop() }
+    while a.from.next() is .Message(body) {
+        if string_at(body, "method").is_none() {
+            let _ = a.unanswered.remove(0) ?? ""
+            let _ = write_frame(1, body)
+            continue
+        }
+        let id = std.text.from_utf8_lossy(field(body, "id") ?? b"")
+        let _ = write_frame(a.to, result_message(id, a.editor_state(d, field(body, "params.marks") ?? b"{}")))
+    }
+}
+
+/// What the user has done since the process last asked, in one or two states. An open document comes with its text unless its mark is among
+/// the known ones.
+fn ApiSessions.editor_state(mut a: ApiSessions, d: Documents, known: [u8]) -> std.bytes.Bytes {
+    let marks: Map<str, str> = Map.new()
+    for (path, mark) in members(known) { marks.insert(path.clone(), string_at("{\"mark\":$mark}", "mark") ?? "") }
+    let w = JsonWriter.new()
+    w.open('{')
+    w.key("states")
+    w.open('[')
+    if std.mem.take(mut a.question) is .Some(q) {
+        w.open('{')
+        w.key("documents")
+        w.open('[')
+        for o in q.replaced.values() { push_document(mut w, o, mut marks) }
+        for o in d.open { if !q.replaced.contains(o.path) { push_document(mut w, o, mut marks) } }
+        w.close(']')
+        w.push_strings("asked", q.files)
+        if q.is_about_all { w.raw_field("askedAll", "true") }
+        a.push_changes(mut w, q.changes)
+        w.close('}')
+    }
+    w.open('{')
+    w.key("documents")
+    w.open('[')
+    for o in d.open { push_document(mut w, o, mut marks) }
+    w.close(']')
+    a.push_changes(mut w, std.mem.take(mut a.changes))
+    w.close('}')
+    w.close(']')
+    w.close('}')
+    move w.out
+}
+
+/// Every edit gives a document another mark, also one that leaves the text as it is.
+fn push_document(mut w: JsonWriter, o: Document, mut marks: Map<str, str>) {
+    let mark = "${o.version}:${ts.vfs.text_mark(o.text)}"
+    w.open('{')
+    w.string_field("name", o.file_name)
+    w.number_field("scriptKind", o.script_kind.to_i64())
+    w.string_field("mark", mark)
+    if marks.get_cloned(o.path) != .Some(mark.clone()) { w.string_field("text", o.text) }
+    w.close('}')
+    marks.insert(o.path.clone(), mark)
+}
+
+fn ApiSessions.push_changes(a: ApiSessions, mut w: JsonWriter, c: DiskChanges) {
+    w.push_strings("changed", c.changed)
+    w.push_strings("created", c.created)
+    w.push_strings("deleted", c.deleted)
+    if a.settings != "" { w.raw_field("preferences", "{\"sections\":${a.settings}}") }
+}
+
+/// Notes files that changed on the disk, apart from open ones. Nothing is kept while nobody will ask.
+fn ApiSessions.note_changes(mut a: ApiSessions, m: Message, d: Documents) {
+    if !a.alive { return }
+    for change in changes_on_disk(m) {
+        if d.find(ts.path_key(change.file_name, d.case_sensitive)).is_some() { continue }
+        let name = change.file_name.clone()
+        if change.is_gone { a.changes.deleted.push(move name) }
+        else if change.has_come_or_gone { a.changes.created.push(move name) }
+        else { a.changes.changed.push(move name) }
+    }
+}
+
+/// Notes that the client asked about a file, or about all projects if the name is "". To open a file is such a question too.
+fn ApiSessions.note_question(mut a: ApiSessions, file_name: str) {
+    if !a.alive { return }
+    let q = std.mem.take(mut a.question) ?? LastQuestion {}
+    if file_name == "" { q.is_about_all = true } else if !q.files.contains(file_name) { q.files.push(file_name.clone()) }
+    let changes = std.mem.take(mut a.changes)
+    q.changes.changed.append_move(changes.changed)
+    q.changes.created.append_move(changes.created)
+    q.changes.deleted.append_move(changes.deleted)
+    q.replaced = Map.new()
+    a.question = .Some(move q)
+}
+
+/// Keeps a document that the client is about to change or close as it was at the last question.
+fn ApiSessions.keep(mut a: ApiSessions, d: Documents, path: str) {
+    let .Some(q) = std.mem.take(mut a.question) else { return }
+    if !q.replaced.contains(path) && d.find(path) is .Some(i) { q.replaced.insert(path.clone(), d.open[i].clone()) }
+    a.question = .Some(move q)
+}
+
+/// Keeps the client's settings from a list with one object for each of `SETTINGS_SECTIONS`.
+fn ApiSessions.take_settings(mut a: ApiSessions, sections: [str]) {
+    let w = JsonWriter.new()
+    w.open('{')
+    for i in 0..std.num.min(sections.len(), SETTINGS_SECTIONS.len()) { w.raw_field(SETTINGS_SECTIONS[i], sections[i]) }
+    w.close('}')
+    a.settings = w.out.into_str_lossy()
+}

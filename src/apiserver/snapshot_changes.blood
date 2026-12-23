@@ -32,6 +32,16 @@ struct SnapshotRequest {
     /// The projects whose programs must be up to date.
     wanted: Set<str> = Set.new()
     wants_all: bool = false
+    /// Whether the user opened the files in the editor. Such a file may be in no project.
+    is_from_editor: bool = false
+    /// The files that the user asked something about, whose projects must be up to date: `Documents` of a `ResourceRequest`.
+    asks: Vec<str> = []
+    /// Whether the user asked about all projects, with those that they refer to: `ProjectTree`.
+    asks_all: bool = false
+    /// The user's open files that may have another project, because a config file came or went.
+    rehomes: Vec<str> = []
+    /// The path keys of the files that the user closed.
+    closed_in_editor: Set<str> = Set.new()
 }
 
 fn is_synthetic_id(id: str) -> bool {
@@ -120,7 +130,7 @@ fn Session.described_config(s: Session, p: [u8]) -> ts.ParsedCommandLine fails {
 fn Session.resolver_for(s: Session, p: [u8]) -> Option<ClientResolver> fails { RequestError } {
     let id = (ts.lsp.number_at(p, "options.moduleResolver") ?? 0).to_u64()
     if id == 0 { return .None }
-    let .Some(resolver) = s.resolvers.get_view(id) else { fail client_error("module resolver $id not found") }
+    let .Some(resolver) = s.held.resolvers.get_view(id) else { fail client_error("module resolver $id not found") }
     .Some(resolver.to_owned())
 }
 
@@ -133,6 +143,8 @@ struct FileChanges {
     changed: Vec<str> = []
     created: Vec<str> = []
     deleted: Vec<str> = []
+    /// Those of the `changed` ones that count even if their text is what it was.
+    certain: Vec<str> = []
 }
 
 fn FileChanges.is_empty(c: FileChanges) -> bool { !c.changes_all && c.changed.is_empty() && c.created.is_empty() && c.deleted.is_empty() }
@@ -227,7 +239,7 @@ fn Session.requested_files(s: Session, json: [u8], base: Option<ts.vfs.RequestFi
             fail client_error("api: client error: only a layer or full filesystem can be applied on top of a snapshot filesystem")
         }
         let number = (ts.lsp.number_at(json, "snapshot") ?? 0).to_u64()
-        let .Some(source) = s.snapshots.get_view(number) else { fail client_error("api: client error: snapshot $number not found") }
+        let .Some(source) = s.held.snapshots.get_view(number) else { fail client_error("api: client error: snapshot $number not found") }
         let below = base.clone()
         if source.files is .Some(f) {
             s.note_request(f.as_request(), base, mut changes)
@@ -269,7 +281,7 @@ fn Session.update_snapshot(mut s: Session, params: [u8]) -> std.bytes.Bytes
     needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
 {
     let number = (ts.lsp.number_at(params, "snapshot") ?? 0).to_u64()
-    if !s.snapshots.contains(number) { fail client_error("snapshot $number not found") }
+    if !s.held.snapshots.contains(number) { fail client_error("snapshot $number not found") }
     s.make_snapshot(.Some(number), ts.lsp.field(params, "changes") ?? b"{}")?
 }
 
@@ -284,13 +296,23 @@ fn Session.make_snapshot(mut s: Session, base: Option<u64>, changes: [u8]) -> st
     let earlier: Vec<SnapshotProject> = []
     let next = Snapshot {}
     let requested = ts.lsp.field(changes, "fileSystem")
-    if base is .Some(number) && s.snapshots.get_view(number) is .Some(b) {
+    if base is .Some(number) && s.held.snapshots.get_view(number) is .Some(b) {
         earlier = b.projects.clone()
         next.open_projects = b.open_projects.clone()
         next.open_files = b.open_files.clone()
+        next.foreign_projects = b.foreign_projects.clone()
+        next.foreign_files = b.foreign_files.clone()
         next.preferences = b.preferences.clone()
-        next.files = if requested is .Some(json) { s.requested_files(json, b.files, mut changed)? }
-            else { b.files.clone() }
+        next.documents = b.documents.clone()
+        next.files = b.files.clone()
+        if requested is .Some(json) {
+            next.files = s.requested_files(json, b.all_files(), mut changed)?
+            if b.documents.is_some() {
+                // That was to find out what changes.
+                let known = FileChanges {}
+                next.files = s.requested_files(json, b.files, mut known)?
+            }
+        }
     } else if requested is .Some(json) {
         next.files = s.requested_files(json, .None, mut changed)?
     }
@@ -299,8 +321,23 @@ fn Session.make_snapshot(mut s: Session, base: Option<u64>, changes: [u8]) -> st
     // The number is taken even if this fails.
     s.last_snapshot += 1
     let number = s.last_snapshot
-    let projects = earlier.clone()
-    s.mark_dirty(mut projects, changed, next.files)
+    let done = s.fill_snapshot(mut next, earlier, move request, changed, verb)?
+    if ts.lsp.field(changes, "createPrograms").is_none() { done.created = .None }
+    if ts.lsp.field(changes, "openFiles").is_none() { done.opened = .None }
+    let answer = s.snapshot_answer(number, next, earlier, base.is_some(), done)
+    s.held.snapshots.insert(number, move next)
+    answer
+}
+
+/// Makes the projects of `next` out of the `earlier` ones, after files have `changed` and as `request` wants, and holds their processes.
+fn Session.fill_snapshot(
+    mut s: Session, mut next: Snapshot, earlier: [SnapshotProject], move request: SnapshotRequest, changed: FileChanges, verb: str,
+) -> Operation
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
+    let projects = earlier.to_vec()
+    let files = next.all_files()
+    s.mark_dirty(mut projects, changed, files)
 
     for i in 0..projects.len() { projects[i].is_prepared = false }
 
@@ -312,19 +349,14 @@ fn Session.make_snapshot(mut s: Session, base: Option<u64>, changes: [u8]) -> st
     }
     projects.retain({ p => !request.removes.contains(p.id) })
 
-    let g = Gathering { projects: move projects, files: std.mem.take(mut next.files), verb: verb.clone() }
+    let g = Gathering { projects: move projects, files, verb: verb.clone() }
     let gathered = try s.gather(mut g, mut next, move request, verb)
     for worker in g.started { if gathered is .Err(_) || !g.projects.any({ p => p.worker == worker }) { s.stop_worker(worker) } }
     let done = gathered?
-    let Gathering { projects, files, .. } = move g
+    let Gathering { projects, .. } = move g
     for p in projects { s.workers[p.worker].snapshots += 1 }
     next.projects = move projects
-    next.files = move files
-    if ts.lsp.field(changes, "createPrograms").is_none() { done.created = .None }
-    if ts.lsp.field(changes, "openFiles").is_none() { done.opened = .None }
-    let answer = s.snapshot_answer(number, next, earlier, base.is_some(), done)
-    s.snapshots.insert(number, move next)
-    answer
+    done
 }
 
 /// What the client learns about what it asked for: the ids of the programs that it described, and of the project of each file that it opened.
@@ -335,7 +367,7 @@ fn Session.gather(mut s: Session, mut g: Gathering, mut next: Snapshot, move req
     needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
 {
     let closing: Set<str> = Set.new()
-    for id in request.closes.clone().items() { if next.open_projects.remove(id) { closing.insert(id.clone()) } }
+    for id in request.closes.clone().items() { if !next.foreign_projects.contains(id) && next.open_projects.remove(id) { closing.insert(id.clone()) } }
     let ids = request.opens.keys_view().to_vec()
     ids.sort()
     for id in ids {
@@ -349,11 +381,13 @@ fn Session.gather(mut s: Session, mut g: Gathering, mut next: Snapshot, move req
             g.projects.push(SnapshotProject { id: id.clone(), handle, worker })
         }
     }
-    for path in request.closes_files { let _ = next.open_files.remove(path) }
+    for path in request.closes_files { if !next.foreign_files.contains(path) { let _ = next.open_files.remove(path) } }
     let new_files: Vec<str> = []
     for name in request.opens_files {
         let path = ts.path_key(name, s.case_sensitive)
-        if !next.open_files.contains(path) { new_files.push(name.clone()) }
+        // When only another session of the editor has it open, the reference looks for its project again.
+        let is_open = if next.documents is .Some(d) { d.has_file(name) || s.held.open_files.contains(path) } else { next.open_files.contains(path) }
+        if request.is_from_editor || !is_open { new_files.push(name.clone()) }
         next.open_files.insert(path, name.clone())
     }
     s.gather_for_files(mut g, next, request, new_files, move closing, verb)?
@@ -377,10 +411,12 @@ fn Session.gather(mut s: Session, mut g: Gathering, mut next: Snapshot, move req
         g.projects[row].is_dirty = false
         g.start(worker)
     }
-    for name in request.opens_files {
+    for name in if request.is_from_editor { [] } else { request.opens_files.clone() } {
         s.request_file(mut g, next, name)?
         if s.find_project(mut g, name, true)?.is_none() { fail client_error("failed to $verb snapshot: no project found for opened file: $name") }
     }
+    for name in request.asks { s.request_file(mut g, next, name)? }
+    if request.asks_all { s.request_project_trees(mut g, next)? }
     let i: u64 = 0
     while i < g.projects.len() {
         let wanted = request.wants_all || request.wanted.contains(g.projects[i].id)
@@ -402,7 +438,7 @@ fn Session.mark_dirty(mut s: Session, mut projects: Vec<SnapshotProject>, change
     if changes.is_empty() || projects.is_empty() { return }
     if changes.changes_all || changes.changed.len() + changes.created.len() + changes.deleted.len() > EXCESSIVE_CHANGES {
         for i in 0..projects.len() {
-            projects[i].is_dirty = true
+            projects[i].note_change("", "")
             projects[i].is_config_dirty = true
         }
         return
@@ -413,10 +449,19 @@ fn Session.mark_dirty(mut s: Session, mut projects: Vec<SnapshotProject>, change
         .None => s.note_changes(mut projects, changes, files)
     }
     for i in 0..projects.len() {
-        let worker = projects[i].worker
-        if projects[i].is_dirty || !s.workers[worker].alive || !s.workers[worker].connection.write_request("concerns", question) { continue }
-        let heard = try s.hear(worker)
-        projects[i].is_dirty = heard is .Ok(answer) && answer.len() == 4
+        let p = projects[i].clone()
+        if p.is_dirty && p.changed_file == "" || !s.workers[p.worker].alive { continue }
+        let w = ts.lsp.JsonWriter.new()
+        w.open('{')
+        if p.is_dirty {
+            w.string_field("file", p.changed_file)
+            w.string_field("mark", p.changed_mark)
+        }
+        w.raw_field("changes", question)
+        w.close('}')
+        if !s.workers[p.worker].connection.write_request("concerns", w.out) { continue }
+        let heard = try s.hear(p.worker)
+        if heard is .Ok(answer) && ts.lsp.string_at(answer, "file") is .Some(file) { projects[i].note_change(file, ts.lsp.string_at(answer, "mark") ?? "") }
     }
 }
 
@@ -426,12 +471,13 @@ fn Session.note_changes(s: Session, mut projects: Vec<SnapshotProject>, changes:
 {
     for i in 0..projects.len() {
         if projects[i].is_config_dirty || !s.config_concerns(projects[i].worker, changes) { continue }
-        projects[i].is_dirty = true
+        if !projects[i].is_dirty || projects[i].changed_file != "" { projects[i].note_change("", "") }
         projects[i].is_config_dirty = true
     }
     let w = ts.lsp.JsonWriter.new()
     w.open('{')
     s.push_changed_paths(mut w, "changed", changes.changed, files)
+    s.push_changed_paths(mut w, "certain", changes.certain, files)
     s.push_changed_paths(mut w, "created", changes.created, files)
     s.push_changed_paths(mut w, "deleted", changes.deleted, files)
     w.close('}')
@@ -559,7 +605,7 @@ fn Session.snapshot_answer(
     w.key("projects")
     w.open('[')
     for p in made.projects {
-        if earlier.any({ e => e.id == p.id && e.handle == p.handle && e.worker == p.worker && e.is_dirty == p.is_dirty && e.has_roots_of(p) }) { continue }
+        if earlier.any({ e => e.id == p.id && e.handle == p.handle && e.worker == p.worker && e.is_dirty == p.is_dirty && e.changes == p.changes && e.has_roots_of(p) }) { continue }
         s.push_project(mut w, p)
     }
     w.close(']')
@@ -600,13 +646,6 @@ fn Session.snapshot_answer(
     w.close('}')
     w.close('}')
     move w.out
-}
-
-fn ts.lsp.JsonWriter.push_strings(mut w: ts.lsp.JsonWriter, name: str, texts: [str]) {
-    w.key(name)
-    w.open('[')
-    for t in texts { w.string(t) }
-    w.close(']')
 }
 
 /// A name for `JsonWriter.key`, which writes it as it is.

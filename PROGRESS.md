@@ -58,8 +58,7 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
   speed of control flow (79ba6a9) and of symbols and names (bf0e2bf) is done, and so are config, command line and `--watch` on Linux.
 - 17: giving back the memory of files that nobody imports once they are checked, which saves tsrs 700 MB on VS Code.
 - 20: listing the properties of unions and intersections, and `some_property_reduces_to_never`, trpc first. Reducing intersections is done (88f799a).
-- 21: `custom/initializeAPISession`, which lets editor extensions use the API, then the speed of snapshot updates and builds in `--api`, which take up
-  to twice as long as in tsc. Then code that nothing calls in `src/ls`.
+- 21: the speed of snapshot updates in `--api`. Then code that nothing calls in `src/ls`.
 - 22: which tables the data cache misses on query-core and hono-spec are in: 1.48 and 1.34 times those of tsrs, with equal and 1.06 times the
   instructions. effect is below tsrs in instructions (a094a4e).
 - 23: nothing at the moment. BOLT saves less than 2% and stays out (975d409). The release build records two profiles (0f839ec).
@@ -191,13 +190,21 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   `tsc`, and no place in `tsb`. `tsb` takes about twice as long to update snapshots and to build, because each project has a process of its
   own.
 
+- Connections that extensions open to `tsb --lsp` with `custom/initializeAPISession`: their snapshots have the editor's projects in
+  processes of their own, so a project takes its memory twice while an extension uses it. As in `tsc`, a snapshot has the text of the user's
+  last question about a project, and calls the project dirty after later edits. `tsb` loads that state when an extension asks for it, so
+  files that aren't open have the text that is on the disk by then, and two projects that the user asked about with an edit in between both
+  have the newer text. `tsc` also takes in the edits 500 ms after the user closed a file, so a project that is still dirty can have another
+  one of its earlier states then. `tsc` can list a project that it hasn't loaded and then answer "project has no program", where `tsb`
+  loads it. The socket has mode 755 instead of 600, in a directory that only the user can enter. Check:
+  `node tests/lsp/api_sessions.mjs --seeds 1,2,3`.
+
 ## Missing
 
 - The language server doesn't download type packages for JavaScript files (`js/ts.tsserver.automaticTypeAcquisition.enabled`, on by
   default). `tsc` runs `npm` for them, so names of an untyped package get types there and stay `any` in `tsb`.
 - `--api`, the server that the npm package `typescript` talks to, refuses three requests by name: `startCPUProfile`,
-  `stopCPUProfile` and `saveHeapProfile`. `tsb --lsp` doesn't open a connection for them with `custom/initializeAPISession`. `ts.api` is
-  a library for Blood programs and doesn't replace the server.
+  `stopCPUProfile` and `saveHeapProfile`. `ts.api` is a library for Blood programs and doesn't replace the server.
 - After a change of settings in the editor, inlay hints and code lenses stay old until the editor asks again. `tsb` doesn't notice a
   package that is installed outside the workspace, where it looked for a name before and didn't find it. `tests/lsp/findings/` has the
   steps for other differences from `tsc --lsp`.

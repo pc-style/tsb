@@ -17,26 +17,16 @@ pub struct Session {
     case_sensitive: bool
     /// Trees go to the client as base64 in JSON, because its protocol has no room for bytes.
     json_only: bool
-    /// The files that the client holds outside of any project, by number.
-    files: Map<u64, HeldFile> = Map.new()
-    /// The numbers of the files that the client's leases are for.
-    leases: Map<u64, u64> = Map.new()
-    /// How many leases each file has.
-    lease_counts: Map<u64, u32> = Map.new()
+    /// What the client holds whose request this answers.
+    held: ClientHoldings = ClientHoldings {}
     next_lease_id: u64 = 1
-    /// The snapshots that the client holds, by number.
-    snapshots: Map<u64, Snapshot> = Map.new()
     last_snapshot: u64 = 0
     workers: Vec<Worker> = []
     /// The number of the last project that was opened.
     last_project: u64 = 0
     /// Parsed when the first project opens.
     libs: Option<ts.ParsedLibs> = .None
-    /// The answers of batches that didn't fit into one message, by the token that asks for them.
-    batch_rests: Map<str, Vec<str>> = Map.new()
     last_batch_rest: u64 = 0
-    /// The module resolvers that the client holds, by number.
-    resolvers: Map<u64, ClientResolver> = Map.new()
     last_resolver: u64 = 0
     /// The programs that are being loaded and ask the client where names lead, by the numbers that it hears of them.
     in_progress: Map<u64, ProgramInProgress> = Map.new()
@@ -47,9 +37,34 @@ pub struct Session {
     /// The row of the helper's process, once there is one, and the numbers of the files that it has for printing.
     helper: Option<u64> = .None
     kept_originals: Set<u64> = Set.new()
-    /// The rows of the processes that build for the client, by the number that it has for each.
-    builds: Map<u64, u64> = Map.new()
     last_build: u64 = 0
+    /// The state of the editor, in the process that serves its API sessions.
+    editor: Option<EditorState> = .None
+    /// The descriptors that a new process must close, because the other end waits for the last one to go.
+    sockets: Vec<i32> = []
+}
+
+/// What one client holds until it releases it or goes. Numbers are never given out twice, not even to different clients.
+@derive(Default)
+struct ClientHoldings {
+    /// The files that it holds outside of any project, by number.
+    files: Map<u64, HeldFile> = Map.new()
+    /// The numbers of the files that its leases are for.
+    leases: Map<u64, u64> = Map.new()
+    /// How many leases each file has.
+    lease_counts: Map<u64, u32> = Map.new()
+    /// The snapshots, by number.
+    snapshots: Map<u64, Snapshot> = Map.new()
+    /// The answers of batches that didn't fit into one message, by the token that asks for them.
+    batch_rests: Map<str, Vec<str>> = Map.new()
+    /// The module resolvers, by number.
+    resolvers: Map<u64, ClientResolver> = Map.new()
+    /// The rows of the processes that build for it, by the number that it has for each.
+    builds: Map<u64, u64> = Map.new()
+    /// What it opened or made in the editor's state: the ids of projects, the path keys of files, and the ids of programs.
+    open_projects: Set<str> = Set.new()
+    open_files: Set<str> = Set.new()
+    programs: Set<str> = Set.new()
 }
 
 /// The process that loads a program, and the files that the client supplied for it.
@@ -105,15 +120,14 @@ fn Session.handle(mut s: Session, method: str, params: [u8]) -> std.bytes.Bytes
         "releaseSourceFile" => {
             let lease = (ts.lsp.number_at(params, "lease") ?? 0).to_u64()
             if lease == 0 { fail client_error("empty source file lease") }
-            let .Some(id) = s.leases.remove(lease) else { fail client_error("source file lease $lease not found") }
+            let .Some(id) = s.held.leases.remove(lease) else { fail client_error("source file lease $lease not found") }
             s.unlease(id)
             bytes_of("true")
         }
         "createSnapshot" => s.create_snapshot(params)?
         "updateSnapshot" => s.update_snapshot(params)?
         "getDefaultProjectForFile" => s.answer_default_project(params)?
-        // `tsc --lsp` makes such sessions, and tsb doesn't.
-        "getCurrentLanguageServerSnapshot" => fail client_error("getCurrentLanguageServerSnapshot requires an LSP-connected API session")
+        "getCurrentLanguageServerSnapshot" => s.current_editor_snapshot(params)?
         "release" => s.release_snapshot(params)?
         _ => {
             if is_build_method(method) { return s.answer_build_method(method, params)? }
@@ -160,7 +174,7 @@ fn Session.answer_batch(mut s: Session, params: [u8]) -> std.bytes.Bytes
     let max = if given <= 0 { MAX_PAGE_BYTES } else { given.to_u64() }
     let token = ts.lsp.string_at(params, "continuationToken") ?? ""
     if !token.is_empty() {
-        let .Some(rest) = s.batch_rests.remove(token) else { fail client_error("invalid batch continuation token") }
+        let .Some(rest) = s.held.batch_rests.remove(token) else { fail client_error("invalid batch continuation token") }
         return s.batch_page(move rest, max)
     }
     let answers: Vec<str> = []
@@ -211,7 +225,7 @@ fn Session.batch_page(mut s: Session, move answers: Vec<str>, max: u64) -> std.b
     w.close(']')
     if !token.is_empty() {
         w.string_field("continuationToken", token)
-        s.batch_rests.insert(token, answers.slice(n, answers.len()))
+        s.held.batch_rests.insert(token, answers.slice(n, answers.len()))
     }
     w.close('}')
     move w.out
@@ -255,7 +269,7 @@ fn Session.create_source_file(mut s: Session, params: [u8], move text: str) -> s
     let parsed = ts.bind_source_file(ts.parse_source_file(move name, move path, move text, kind, options, true))
     let id = file_id(parsed.file, options)
     let tree = encode_source_file(parsed.ast, parsed.file, options)
-    if !s.files.contains(id) { s.files.insert(id, HeldFile.of(move parsed, options)) }
+    if !s.held.files.contains(id) { s.held.files.insert(id, HeldFile.of(move parsed, options)) }
     set_file_id(mut tree.bytes, id)
     set_lease_id(mut tree.bytes, s.lease(id))
     move tree.bytes
@@ -266,11 +280,11 @@ fn Session.cached_source_file(mut s: Session, params: [u8]) -> std.bytes.Bytes
     needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
 {
     let id = file_id_of_descriptor(ts.lsp.field(params, "file") ?? b"")?
-    let .Some(held) = s.files.remove(id) else { return s.ask_owner("treeOfFile", "$id")? }
+    let .Some(held) = s.held.files.remove(id) else { return s.ask_owner("treeOfFile", "$id")? }
     let HeldFile { parts, files, handles } = move held
     let ast = ts.Ast.from_parts(move parts)
     let tree = encode_source_file(ast, files[0], handles.options[0])
-    s.files.insert(id, HeldFile { parts: ts.Ast.into_parts(move ast), files, handles })
+    s.held.files.insert(id, HeldFile { parts: ts.Ast.into_parts(move ast), files, handles })
     set_file_id(mut tree.bytes, id)
     move tree.bytes
 }
@@ -282,11 +296,11 @@ fn Session.answer_symbol_method(mut s: Session, method: str, params: [u8]) -> st
     if (ts.lsp.number_at(params, "symbol.kind") ?? 0) != 0 { return s.ask_project(method, params)? }
     let descriptor = ts.lsp.field(params, if method == "getSymbolOfDeclaration" { "file" } else { "symbol.file" }) ?? b""
     let id = file_id_of_descriptor(descriptor)?
-    let .Some(held) = s.files.remove(id) else { return s.ask_owner(method, params)? }
+    let .Some(held) = s.held.files.remove(id) else { return s.ask_owner(method, params)? }
     let HeldFile { parts, files, handles } = move held
     let ast = ts.Ast.from_parts(move parts)
     let answer = try handles.answer_symbol_method(ast, files, 0, method, params)
-    s.files.insert(id, HeldFile { parts: ts.Ast.into_parts(move ast), files, handles })
+    s.held.files.insert(id, HeldFile { parts: ts.Ast.into_parts(move ast), files, handles })
     answer?
 }
 
@@ -296,14 +310,14 @@ fn Session.retain_source_file(mut s: Session, params: [u8]) -> std.bytes.Bytes
 {
     let descriptor = ts.lsp.field(params, "file") ?? b""
     let id = file_id_of_descriptor(descriptor)?
-    if !s.files.contains(id) {
+    if !s.held.files.contains(id) {
         let text = s.ask_owner("textOfFile", "$id")?.into_str_lossy()
         let options = module_options_of_descriptor(descriptor)
         let name = ts.lsp.string_at(descriptor, "fileName") ?? ""
         let path = ts.lsp.string_at(descriptor, "path") ?? ""
         let kind = (ts.lsp.number_at(descriptor, "scriptKind") ?? 0).to_u32()
         let parsed = ts.bind_source_file(ts.parse_source_file(move name, move path, move text, kind, options, true))
-        s.files.insert(id, HeldFile.of(move parsed, options))
+        s.held.files.insert(id, HeldFile.of(move parsed, options))
     }
     let w = ts.lsp.JsonWriter.new()
     w.open('{')
@@ -316,19 +330,19 @@ fn Session.retain_source_file(mut s: Session, params: [u8]) -> std.bytes.Bytes
 fn Session.lease(mut s: Session, id: u64) -> u64 {
     let lease = s.next_lease_id
     s.next_lease_id += 1
-    s.leases.insert(lease, id)
-    s.lease_counts.insert(id, (s.lease_counts.lookup(id) ?? 0) + 1)
+    s.held.leases.insert(lease, id)
+    s.held.lease_counts.insert(id, (s.held.lease_counts.lookup(id) ?? 0) + 1)
     lease
 }
 
 fn Session.unlease(mut s: Session, id: u64) needs { std.os.Libc, std.test.TrapChild } {
-    let left = (s.lease_counts.lookup(id) ?? 1) - 1
+    let left = (s.held.lease_counts.lookup(id) ?? 1) - 1
     if left != 0 {
-        s.lease_counts.insert(id, left)
+        s.held.lease_counts.insert(id, left)
         return
     }
-    let _ = s.lease_counts.remove(id)
-    let _ = s.files.remove(id)
+    let _ = s.held.lease_counts.remove(id)
+    let _ = s.held.files.remove(id)
     s.forget_originals()
 }
 
