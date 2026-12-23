@@ -11,6 +11,10 @@ pub const CONTAINS_FILE: str = "$/containsFile"
 pub const STOP_REQUEST: str = "$/stopRequest"
 /// Tells the project of files without a config file which files it has.
 pub const SET_ROOTS: str = "$/setRoots"
+/// A project tells the server its config file's errors, as the parameters of `textDocument/publishDiagnostics`.
+pub const PROJECT_ERRORS: str = "$/projectErrors"
+/// A project tells the server the paths of the open files that its program has.
+pub const OPEN_FILES: str = "$/openFiles"
 pub const WILL_RENAME_FILES: str = "workspace/willRenameFiles"
 
 pub struct Project {
@@ -26,8 +30,10 @@ pub struct Project {
     /// The options of files without a config file.
     pub inferred: ts.CompilerOptions
     parsed: ts.ParsedFiles = ts.ParsedFiles {}
-    /// The last diagnostics about the config file that the client got.
+    /// What the server was last told: the errors about the config file, the open files and what to watch.
     published: str = ""
+    told_open_files: str = "[]"
+    told_watched: str = "[]"
     /// Something changed since the program was loaded, so that it must be loaded again.
     stale: bool = false
     /// The config file, or anything else on disk, may have changed as well.
@@ -93,7 +99,7 @@ pub fn Project.answer_messages(mut p: Project, libs: view ts.ParsedLibs, message
     let config_files = ts.DiagFileList {}
     let config = p.parse_config(mut config_files)
     p.documents.were_listed = true
-    let next = p.next_request(messages, interrupt, .None) ?? return
+    let next = p.next_request(messages, interrupt, .None, output) ?? return
     let kept = ts.KeptProgram { is_wanted: true }
     loop {
         if p.config_is_stale {
@@ -150,6 +156,8 @@ fn Project.serve(
             if p.client.push_diagnostics && p.config_name != "" {
                 p.publish(ts.ls.diagnostics_in_original(loaded.program, ts.ls.get_project_diagnostics(loaded, reported), false), reported, output)
             }
+            p.tell_open_files(loaded.program, output)
+            p.tell_watched(loaded.program, config, output)
             // Some types print differently after a checker has done something else, so diagnostics have one of their own, as in the
             // reference's `checkerPool`.
             let c = ts.Checker.interruptible(loaded.program, interrupt)
@@ -162,7 +170,7 @@ fn Project.serve(
                 if !write_frame(output, answer) { return false }
                 if c.was_canceled { c = ts.Checker.interruptible(loaded.program, interrupt) }
                 if for_diagnostics.was_canceled { for_diagnostics = ts.Checker.interruptible(loaded.program, interrupt) }
-                next = p.next_request(messages, interrupt, .Some(loaded.program)) ?? return false
+                next = p.next_request(messages, interrupt, .Some(loaded.program), output) ?? return false
             }
             if !p.replace_edited_files(mut loaded) { break }
         }
@@ -192,8 +200,8 @@ fn Project.text_of(p: Project, path: str, file_name: str) -> Option<str> needs {
 
 /// Takes in messages up to the next request. `.None` when the server is gone.
 fn Project.next_request(
-    mut p: Project, messages: view std.sync.Channel<Message>, interrupt: view ts.Interrupt, program: Option<view ts.Program>,
-) -> Option<Message> needs { ts.vfs.Fs, ts.contentmapper.Tools } {
+    mut p: Project, messages: view std.sync.Channel<Message>, interrupt: view ts.Interrupt, program: Option<view ts.Program>, output: i32,
+) -> Option<Message> needs { std.os.Libc, ts.vfs.Fs, ts.contentmapper.Tools } {
     loop {
         let m = try { messages.recv()? } catch { std.sync.ChannelClosed { .. } => return .None }
         if !m.id.is_empty() {
@@ -201,7 +209,21 @@ fn Project.next_request(
             return .Some(m)
         }
         p.notice(m, program)
+        if program is .Some(known) { p.tell_open_files(known, output) }
     }
+}
+
+/// Errors about a config file are shown while an open file is in its project, which another file's request may have loaded.
+fn Project.tell_open_files(mut p: Project, program: view ts.Program, output: i32) needs { std.os.Libc } {
+    if !p.client.push_diagnostics || p.config_name == "" { return }
+    let w = JsonWriter.new()
+    w.open('[')
+    for d in p.documents.open { if program.get_source_file_by_path(d.path).is_some() { w.string(d.path) } }
+    w.close(']')
+    let files = w.out.into_str_lossy()
+    if files == p.told_open_files { return }
+    let _ = write_frame(output, call_message("", OPEN_FILES, files))
+    p.told_open_files = move files
 }
 
 fn Project.notice(mut p: Project, m: Message, program: Option<view ts.Program>) needs { ts.vfs.Fs, ts.contentmapper.Tools } {
@@ -212,7 +234,10 @@ fn Project.notice(mut p: Project, m: Message, program: Option<view ts.Program>) 
                 p.stale = true
                 p.config_is_stale = true
             }
-            for change in changes_on_disk(m) { p.notice_change_on_disk(change, program) }
+            for change in changes_on_disk(m) {
+                if program is .Some(known) && !p.may_matter(change, known) { continue }
+                p.notice_change_on_disk(change, program)
+            }
         }
         "workspace/didChangeConfiguration" => {
             let before = ts.canonical_locale(p.client.locale)
@@ -287,12 +312,13 @@ fn Project.notice_text(mut p: Project, program: ts.Program, id: ts.FileId) -> bo
 }
 
 /// What happened to a file on disk, whether or not it is open.
-struct ChangeOnDisk { file_name: str, has_come_or_gone: bool }
+struct ChangeOnDisk { file_name: str, has_come_or_gone: bool, is_gone: bool }
 
 fn changes_on_disk(m: Message) -> Vec<ChangeOnDisk> {
     let out: Vec<ChangeOnDisk> = []
     for change in elements(field(m.params(), "changes") ?? b"[]") {
-        out.push(ChangeOnDisk { file_name: file_name_of_uri(string_at(change, "uri") ?? ""), has_come_or_gone: number_at(change, "type") != .Some(2) })
+        let kind = number_at(change, "type")
+        out.push(ChangeOnDisk { file_name: file_name_of_uri(string_at(change, "uri") ?? ""), has_come_or_gone: kind != .Some(2), is_gone: kind == .Some(3) })
     }
     out
 }
@@ -361,7 +387,7 @@ fn Project.publish(mut p: Project, diagnostics: [ts.Diagnostic], files: ts.Repor
     w.close('}')
     let params = w.out.into_str_lossy()
     if params == p.published { return }
-    let _ = write_frame(output, call_message("", "textDocument/publishDiagnostics", params))
+    let _ = write_frame(output, call_message("", PROJECT_ERRORS, params))
     p.published = move params
 }
 

@@ -1,0 +1,232 @@
+// Which files the client is asked to watch, and which of their changes matter: internal/project/watch.go, and
+// `expandAndFilterWatchEvents` in internal/project/snapshotfs.go.
+namespace ts.lsp
+
+/// A project tells the server what to watch outside the workspace: a list of the protocol's `FileSystemWatcher`.
+pub const WATCHED: str = "$/watched"
+const CHANGED_FILES: str = "workspace/didChangeWatchedFiles"
+
+/// What a project wants to be watched, each as JSON.
+struct ProjectWatchers { config_name: str, watchers: Vec<str> }
+
+/// What the client watches, and the id of the registration.
+struct Registration { watcher: str, id: str }
+
+// ---- In a project
+
+/// Creating, changing and deleting.
+fn watcher_of_pattern(pattern: str) -> str {
+    let w = JsonWriter.new()
+    w.open('{')
+    w.string_field("globPattern", pattern)
+    w.number_field("kind", 7)
+    w.close('}')
+    w.out.into_str_lossy()
+}
+
+fn watcher_of_directory(uri: str) -> str {
+    let w = JsonWriter.new()
+    w.open('{')
+    w.key("globPattern")
+    w.open('{')
+    w.string_field("baseUri", uri)
+    w.string_field("pattern", "**/*")
+    w.close('}')
+    w.number_field("kind", 7)
+    w.close('}')
+    w.out.into_str_lossy()
+}
+
+/// The directories that the client has open.
+fn workspace_directories(client: Client, current_directory: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in client.folders { out.push(f.path.clone()) }
+    if out.is_empty() { out.push(current_directory.clone()) }
+    out
+}
+
+/// Tells the server what the program has outside the workspace, when that has changed: `createResolutionLookupGlobMapper` and
+/// `updateRootFilesWatch`. The reference also watches where files were looked for and not found.
+fn Project.tell_watched(mut p: Project, program: view ts.Program, config: ts.ParsedCommandLine, output: i32) needs { std.os.Libc } {
+    if !true_at(p.client.capabilities, "workspace.didChangeWatchedFiles.dynamicRegistration") { return }
+    let case_sensitive = p.documents.case_sensitive
+    let workspace = workspace_directories(p.client, p.base_directory)
+    let directories: Set<str> = Set.new()
+    for f in program.files { if !ts.vfs.is_bundled(f.file_name) { directories.insert(ts.get_directory_path(f.file_name)) } }
+    for d in config.wildcard_directories() { directories.insert(d.path.clone()) }
+    for r in config.project_references ?? [] { directories.insert(ts.get_directory_path(ts.resolve_project_reference_path(r))) }
+    let own = if p.config_name == "" { "" } else { ts.get_directory_path(p.config_name) }
+    if own != "" { directories.insert(own.clone()) }
+
+    let patterns: Vec<str> = []
+    let elsewhere: Vec<str> = []
+    for directory in directories.items_view() {
+        if workspace.any({ w => ts.contains_path(w, directory, case_sensitive) }) { continue }
+        if own != "" && ts.contains_path(own, directory, case_sensitive) { patterns.push("$own/**/*") }
+        else if modules_directory_of(directory) is .Some(modules) { patterns.push("$modules/**/*") }
+        else { elsewhere.push(directory.clone()) }
+    }
+    for name in config.extended_source_files() {
+        if !workspace.any({ w => ts.contains_path(w, name, case_sensitive) }) { patterns.push(name.clone()) }
+    }
+    let is_relative = true_at(p.client.capabilities, "workspace.didChangeWatchedFiles.relativePatternSupport")
+    let watchers: Vec<str> = []
+    for pattern in patterns { watchers.push(watcher_of_pattern(pattern)) }
+    for directory in common_parent_directories(elsewhere, case_sensitive) {
+        watchers.push(if is_relative { watcher_of_directory(p.documents.uri_of(directory)) } else { watcher_of_pattern("$directory/**/*") })
+    }
+    watchers.sort_by { a, b => a.cmp(b) }
+    let w = JsonWriter.new()
+    w.open('[')
+    for i in 0..watchers.len() { if i == 0 || watchers[i] != watchers[i - 1] { w.raw(watchers[i]) } }
+    w.close(']')
+    let list = w.out.into_str_lossy()
+    if list == p.told_watched { return }
+    let _ = write_frame(output, call_message("", WATCHED, list))
+    p.told_watched = move list
+}
+
+/// The first `node_modules` directory on the way to a directory.
+fn modules_directory_of(directory: str) -> Option<str> {
+    let at = "$directory/".find("/node_modules/") ?? return .None
+    .Some(directory[..at + "/node_modules".len()].clone())
+}
+
+/// The directories that have all the others in them, but none that has all of the disk or of a user's home: `GetCommonParentDirectories`.
+fn common_parent_directories(directories: [str], case_sensitive: bool) -> Vec<str> {
+    let groups: Vec<Vec<str>> = []
+    for directory in directories {
+        // Clients shouldn't watch other machines.
+        if directory.starts_with("//") { continue }
+        let parts = path_parts_for_watching(directory)
+        if parts.len() >= 2 { groups.push(parts) }
+    }
+    let out: Vec<str> = []
+    for parts in common_parents(groups, 2, case_sensitive) { out.push(ts.get_path_from_path_components(parts)) }
+    out
+}
+
+/// The parts of a path. A user's home counts as the root: `getPathComponentsForWatching`.
+fn path_parts_for_watching(directory: str) -> Vec<str> {
+    let parts = ts.reduce_path_components(ts.get_path_components(directory))
+    if parts.len() < 2 || parts[1] != "home" && ts.path_key(parts[1], false) != "users" { return parts }
+    let kept = std.num.min(3, parts.len())
+    let out: Vec<str> = [ts.get_path_from_path_components(parts[..kept])]
+    for i in kept..parts.len() { out.push(parts[i].clone()) }
+    out
+}
+
+/// What all paths start with. When that has fewer than `least` parts, there is one for each part that follows: `getCommonParentsWorker`.
+fn common_parents(groups: [Vec<str>], least: u64, case_sensitive: bool) -> Vec<Vec<str>> {
+    if groups.is_empty() { return [] }
+    let depth = groups[0].len()
+    for g in groups { depth = std.num.min(depth, g.len()) }
+    for at in 0..depth {
+        let names: Vec<str> = []
+        for g in groups {
+            let name = ts.path_key(g[at], case_sensitive)
+            if !names.contains(name) { names.push(name) }
+        }
+        if names.len() == 1 { continue }
+        if at >= least { return [groups[0][..at].to_vec()] }
+        names.sort_by { a, b => a.cmp(b) }
+        let out: Vec<Vec<str>> = []
+        for name in names {
+            let head: Vec<str> = []
+            let tails: Vec<Vec<str>> = []
+            for g in groups {
+                if ts.path_key(g[at], case_sensitive) != name { continue }
+                head = g[..at + 1].to_vec()
+                tails.push(g[at + 1..].to_vec())
+            }
+            for tail in common_parents(tails, least - (at + 1), case_sensitive) {
+                let whole = head.clone()
+                whole.append_cloned(tail)
+                out.push(whole)
+            }
+        }
+        return out
+    }
+    [groups[0][..depth].to_vec()]
+}
+
+/// Whether a change that the server passed on can matter to the program. Only the project knows which directories it read.
+fn Project.may_matter(p: Project, change: ChangeOnDisk, program: view ts.Program) -> bool {
+    let file_name = change.file_name
+    if !change.is_gone || is_script(file_name) || file_name.ends_with(".json") || "$file_name/".contains("/node_modules/") { return true }
+    let path = ts.path_key(file_name, p.documents.case_sensitive)
+    for f in program.files { if f.path == path || is_below(f.path, path) { return true } }
+    false
+}
+
+fn is_below(path: str, directory: str) -> bool {
+    path.len() > directory.len() && path.byte(directory.len()) == '/' && path.starts_with(directory)
+}
+
+// ---- In the server
+
+/// Asks the client to watch what the projects need, and to stop watching what none of them needs any more.
+fn Server.update_watching(mut s: Server) needs { std.os.Libc } {
+    if !s.watching_is_old || !true_at(s.client.capabilities, "workspace.didChangeWatchedFiles.dynamicRegistration") { return }
+    s.watching_is_old = false
+    let wanted: Vec<str> = []
+    for directory in workspace_directories(s.client, s.current_directory) { wanted.push(watcher_of_pattern("$directory/**/*")) }
+    for p in s.watched {
+        if !s.is_loaded(p.config_name) && !s.is_home(p.config_name) { continue }
+        for w in p.watchers { if !wanted.contains(w) { wanted.push(w.clone()) } }
+    }
+    let kept: Vec<Registration> = []
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    let known = std.mem.take(mut s.registrations)
+    for r in move known {
+        if wanted.contains(r.watcher) { kept.push(r) } else { removed.push("{\"id\":\"${r.id}\",\"method\":\"$CHANGED_FILES\"}") }
+    }
+    for watcher in wanted {
+        if kept.any({ r => r.watcher == watcher }) { continue }
+        let id = "typescript-file-watch-${s.next_id}"
+        s.next_id += 1
+        added.push("{\"id\":\"$id\",\"method\":\"$CHANGED_FILES\",\"registerOptions\":{\"watchers\":[$watcher]}}")
+        kept.push(Registration { watcher: watcher.clone(), id })
+    }
+    s.registrations = move kept
+    if !added.is_empty() { s.ask_client("client/registerCapability", "{\"registrations\":[${std.text.join(added, ",")}]}") }
+    // The protocol spells it this way.
+    if !removed.is_empty() { s.ask_client("client/unregisterCapability", "{\"unregisterations\":[${std.text.join(removed, ",")}]}") }
+}
+
+/// The changes that can matter, as the client sent them. Open files have their text from the client.
+fn Server.changes_that_matter(s: Server, params: [u8]) -> Vec<str> needs { ts.vfs.Fs } {
+    let out: Vec<str> = []
+    for change in elements(field(params, "changes") ?? b"[]") {
+        let file_name = file_name_of_uri(string_at(change, "uri") ?? "")
+        let path = ts.path_key(file_name, s.documents.case_sensitive)
+        let is_open = s.documents.find(path).is_some()
+        let matters = match number_at(change, "type") ?? 0 {
+            _ if s.mapper_registrations.read_files.contains(path) => true,
+            // A directory can come with files in it.
+            1 => !is_open && (s.is_source(file_name) || ts.vfs.Fs.directory_exists(file_name)),
+            2 => !is_open && s.is_source(file_name),
+            _ => true,
+        }
+        if matters { out.push(change.clone()) }
+    }
+    out
+}
+
+fn Server.is_source(s: Server, file_name: str) -> bool {
+    is_script(file_name) || file_name.ends_with(".json") || s.mapped_extensions.any { e => file_name.ends_with(e) }
+        || ts.file_extension_is_one_of(file_name, s.client.contributions.extensions)
+}
+
+/// Whether a change can give files other projects. Deleting something that isn't a source only does when it was a directory with some.
+fn Server.may_move_files(s: Server, change: str) -> bool {
+    let file_name = file_name_of_uri(string_at(change, "uri") ?? "")
+    if number_at(change, "type") != .Some(3) || s.is_source(file_name) { return true }
+    let path = ts.path_key(file_name, s.documents.case_sensitive)
+    if s.documents.open.any({ d => is_below(d.path, path) }) { return true }
+    let found = false
+    s.configs.for_each { name, _ => if is_below(ts.path_key(name, s.documents.case_sensitive), path) { found = true } }
+    s.root_files.for_each { _, files => for f in files.items_view() { if is_below(f, path) { found = true } } }
+    found
+}

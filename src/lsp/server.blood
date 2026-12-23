@@ -33,6 +33,11 @@ struct Worker {
     running_uri: str = ""
     /// The client has its answer already: it canceled the request.
     dropped: bool = false
+    /// What the project said about its config file: the parameters of `textDocument/publishDiagnostics`, and what the client shows.
+    errors: str = ""
+    shown_errors: str = ""
+    /// The paths of the open files that its program has.
+    open_files: Vec<str> = []
     /// The answer to `CONTAINS_FILE`.
     contains: Option<Inclusion> = .None
     /// The parameters of its last `CONTENT_MAPPERS`.
@@ -64,6 +69,14 @@ pub struct Server {
     asked_for_homes: Vec<str> = []
     /// The projects that `refresh_homes` has asked since the last edit.
     asked_since_edit: Vec<str> = []
+    /// The path of the file that was just opened, or "" after anything else. Errors of only its own project count for it.
+    newest_file: str = ""
+    /// The extensions that config files leave to content mappers.
+    mapped_extensions: Vec<str> = []
+    watched: Vec<ProjectWatchers> = []
+    registrations: Vec<Registration> = []
+    /// `watched` or what is loaded has changed since the client was asked to watch.
+    watching_is_old: bool = false
     searches: Vec<Search> = []
     /// What the projects said since `continue_searches` last ran.
     search_answers: Vec<SearchAnswer> = []
@@ -97,6 +110,8 @@ pub fn serve(current_directory: str, inferred: ts.CompilerOptions = inferred_opt
             }
         }
         s.continue_searches(libs)
+        s.show_errors()
+        s.update_watching()
         let fds: Vec<i32> = [0]
         let watched: Vec<u64> = []
         for i in 0..s.workers.len() {
@@ -142,7 +157,7 @@ fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.Parse
     let params = m.params()
     match m.method {
         "initialized" => {
-            s.register_for_changes()
+            s.watching_is_old = true
             s.ask_for_settings()
         }
         "workspace/didChangeConfiguration" => {
@@ -162,6 +177,7 @@ fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.Parse
             let file_name = file_name_of_uri(string_at(params, "textDocument.uri") ?? "")
             if event is .None | .Saved { return }
             s.asked_since_edit = []
+            s.newest_file = ""
             if event == .Changed { s.give_up_outdated(string_at(params, "textDocument.uri") ?? "") }
             if file_name.ends_with(".json") {
                 s.forget_configs()
@@ -179,18 +195,23 @@ fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.Parse
             // The reference loads whatever it knows of to find the file.
             if s.homes.get_cloned(path) == .Some("") {
                 for (above, _) in s.configs_above_open_files() { if !s.is_loaded(above) { s.loaded.push(above.clone()) } }
-            }
+            } else { s.newest_file = path }
         }
         "custom/setContentMapperContributions" => s.set_contributions(m, libs),
         "workspace/didChangeWatchedFiles" => {
             // The text of a script can only change which files a project includes, as an edit in the editor does.
-            if !changes_on_disk(m).all({ c => c.is_new_text() }) {
-                ts.vfs.Fs.clear_cache()
+            let is_only_text = changes_on_disk(m).all({ c => c.is_new_text() })
+            if !is_only_text { ts.vfs.Fs.clear_cache() }
+            let changes = s.changes_that_matter(params)
+            if changes.is_empty() { return }
+            if !is_only_text && changes.any({ change => s.may_move_files(change) }) {
                 s.forget_configs()
                 s.homes.clear()
             }
             s.asked_since_edit = []
-            s.tell_all(m)
+            s.newest_file = ""
+            let body = call_message("", m.method, "{\"changes\":[${std.text.join(changes, ",")}]}")
+            s.tell_all(Message { id: "", method: m.method.clone(), body })
         }
         _ => {
             if m.id.is_empty() { return }
@@ -239,15 +260,6 @@ fn Server.initialize(mut s: Server, m: Message) needs { std.os.Libc } {
     w.close('}')
     w.close('}')
     s.send(result_message(m.id, w.out))
-}
-
-fn Server.register_for_changes(mut s: Server) needs { std.os.Libc } {
-    if !true_at(s.client.capabilities, "workspace.didChangeWatchedFiles.dynamicRegistration") { return }
-    let id = "\"ts${s.next_id}\""
-    s.next_id += 1
-    let watchers = "[{\"globPattern\":\"**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs,json}\"}]"
-    let registration = "{\"id\":\"typescript-file-watch-id\",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":$watchers}}"
-    s.send(call_message(id, "client/registerCapability", "{\"registrations\":[$registration]}"))
 }
 
 /// Nothing else is answered before the settings are here, as in the reference.
@@ -360,6 +372,53 @@ fn Server.pump(mut s: Server, i: u64) needs { std.os.Libc } {
     }
 }
 
+/// Takes in what a project says on its own.
+fn Server.take_notice(mut s: Server, i: u64, body: [u8]) {
+    let method = string_at(body, "method") ?? ""
+    let params = field(body, "params") ?? b"[]"
+    if method == PROJECT_ERRORS { s.workers[i].errors = std.text.from_utf8_lossy(params) }
+    if method == OPEN_FILES {
+        s.workers[i].open_files = []
+        for path in elements(params) { s.workers[i].open_files.push(std.json.Cursor.new(path).as_str() ?? continue) }
+    }
+    if method == WATCHED {
+        let config_name = s.workers[i].config_name.clone()
+        s.watched.retain { p => p.config_name != config_name }
+        let watchers: Vec<str> = []
+        for w in elements(params) { watchers.push(w.clone()) }
+        s.watched.push(ProjectWatchers { config_name, watchers })
+        s.watching_is_old = true
+    }
+}
+
+/// Shows the errors about the config files of projects that have an open file, and takes back others: `publishProgramDiagnostics`.
+fn Server.show_errors(mut s: Server) needs { std.os.Libc } {
+    for i in 0..s.workers.len() {
+        let errors = if s.has_open_file(s.workers[i]) { s.workers[i].errors.clone() } else { "" }
+        if errors == s.workers[i].shown_errors { continue }
+        if errors == "" { s.take_back_errors(s.workers[i].config_name) } else { s.send(call_message("", "textDocument/publishDiagnostics", errors)) }
+        s.workers[i].shown_errors = move errors
+    }
+}
+
+/// `GetOpenConfiguredProjects`
+fn Server.has_open_file(s: Server, w: Worker) -> bool {
+    if w.config_name == "" || !s.is_loaded(w.config_name) { return false }
+    s.documents.open.any { d =>
+        s.homes.get_cloned(d.path) == .Some(w.config_name.clone()) || d.path != s.newest_file && w.open_files.contains(d.path)
+    }
+}
+
+fn Server.take_back_errors(s: Server, config_name: str) needs { std.os.Libc } {
+    let w = JsonWriter.new()
+    w.open('{')
+    w.string_field("uri", s.documents.uri_of(config_name))
+    w.key("diagnostics")
+    w.raw("[]")
+    w.close('}')
+    s.send(call_message("", "textDocument/publishDiagnostics", w.out))
+}
+
 /// Passes on what a project has written, and gives it more to do.
 fn Server.hear(mut s: Server, i: u64, libs: view ts.ParsedLibs)
     needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
@@ -369,11 +428,10 @@ fn Server.hear(mut s: Server, i: u64, libs: view ts.ParsedLibs)
     while s.workers[i].from.next() is .Message(body) {
         let id = std.text.from_utf8_lossy(field(body, "id") ?? b"")
         if id.is_empty() {
-            if string_at(body, "method") == .Some(CONTENT_MAPPERS) {
+            if string_at(body, "method") != .Some(CONTENT_MAPPERS) { s.take_notice(i, body) }
+            else {
                 s.workers[i].content_mappers = std.text.from_utf8_lossy(field(body, "params") ?? b"{}")
                 s.update_content_mappers()
-            } else {
-                s.send(body)
             }
             continue
         }
@@ -518,18 +576,14 @@ fn Server.unload_unused(mut s: Server) needs { std.os.Libc, std.test.TrapChild, 
         next += 1
     }
     s.loaded.retain { name => kept.contains(name) }
+    s.watching_is_old = true
     for i in 0..s.workers.len() {
         if !s.workers[i].alive || !s.workers[i].running.is_empty() || !s.workers[i].queue.is_empty() { continue }
         if s.is_loaded(s.workers[i].config_name) || s.is_home(s.workers[i].config_name) { continue }
         s.stop(i)
-        if s.workers[i].config_name != "" && s.client.push_diagnostics {
-            let w = JsonWriter.new()
-            w.open('{')
-            w.string_field("uri", s.documents.uri_of(s.workers[i].config_name))
-            w.key("diagnostics")
-            w.raw("[]")
-            w.close('}')
-            s.send(call_message("", "textDocument/publishDiagnostics", w.out))
-        }
+        if s.workers[i].shown_errors != "" { s.take_back_errors(s.workers[i].config_name) }
+        s.workers[i].shown_errors = ""
+        s.workers[i].errors = ""
+        s.workers[i].open_files = []
     }
 }
