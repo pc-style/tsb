@@ -67,8 +67,8 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 27: the speed of relations.
 - 28: smaller hot code, for fewer instruction cache misses. Member resolution (a1cfe43), unions and intersections (7fcfaa1) are done.
 - 29: the memory of the checkers' rows and link tables.
-- 31: the memory of `U64Map`, spare capacity, and tables that are emptied but not freed.
-- 32: letting edits through while a search runs. Since dc6e858 a completion can wait 11 s for a search that goes through many projects.
+- 31: loading with several threads, which gains 2x on trpc where tsrs gains 3.5x. The memory of `U64Map`, `KeyTable` and `ListPool` is done (e8a2760).
+- 32: memory of the language server on VS Code. Edits no longer wait for a search in other projects (49a01fe).
 
 macOS and Windows wait: testing on a Mac needs a machine that costs money.
 

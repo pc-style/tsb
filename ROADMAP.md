@@ -45,7 +45,8 @@ row says otherwise:
 | Indexed and property access | 26 | 161, 178 | 97, 96 | 614, 619 |
 | Start, loading files, output | 15b | 131, 51 | 508, 257 | 362, 145 |
 | Instruction fetch: the build; the code | 23; 28 | | | |
-| Memory: huge pages; `U64Map` and spare capacity; rows; columns | 07; 31; 29; 08 | | | |
+| Loading with several threads | 31 | | | |
+| Memory: huge pages; rows; columns | 07; 29; 08 | | | |
 | `-b` | 01 | | | |
 | `--incremental` | 17 | | | |
 | Writing files: what building adds to a check, at 57d3222 | 24 | 1611, 2266 | | |
