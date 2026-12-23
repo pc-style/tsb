@@ -227,6 +227,40 @@ Bounds, address and which store are the price of handles, and 41% of the gap. Re
 
 These are instructions, not time. A check that never fails is predicted well, so it costs less time than its share here.
 
+## BOLT doesn't pay for tsb
+
+tsrs runs its Linux binaries through BOLT, which moves the code that runs often together after linking. By its notes that saves 1 to 4%
+of the time. **For tsb it saves 1 to 2% with one checker and nothing with four, so `tools/release.sh` leaves it out.** The limit for
+keeping it was 2% on zod and trpc, with one checker and with four, and no loss anywhere.
+
+Measured on 23 December 2026 at 0f839ec with BOLT 19, on 4 logical CPUs. Each value is the median of 150 paired rounds, with its 95% range.
+The control is the release build linked with the flags that BOLT needs, but not rewritten.
+
+| | BOLT / release build | BOLT / control |
+|---|---:|---:|
+| zod, one checker, CPU time | 0.977 (0.966 to 0.987) | 0.990 (0.981 to 1.001) |
+| trpc, one checker, CPU time | 0.984 (0.975 to 0.993) | 0.983 (0.978 to 0.991) |
+| zod, four checkers, wall time | 1.015 (1.001 to 1.031) | not compared |
+| trpc, four checkers, wall time | 1.004 (0.983 to 1.023) | not compared |
+
+The control has the same machine code at other addresses. In 40 rounds it took 1.6% less time than the release build on zod and 1.4% more on
+trpc, so a difference of that size says nothing about BOLT.
+
+BOLT finds little left to improve, probably because the build's second profile already orders the code by how it runs. In valgrind's
+simulation:
+
+| | instruction cache misses | mispredicted branches | instructions |
+|---|---:|---:|---:|
+| zod | 121.6 to 118.3 M | 74.3 to 69.2 M | 4,977 to 4,970 M |
+| trpc | 82.9 to 80.2 M | 60.8 to 57.7 M | 3,985 to 3,978 M |
+
+The binary grows from 25 to 37 MB. The rewritten tsb was only timed, and never ran the test suite.
+
+To try it again, link with `-Wl,--emit-relocs -Wl,-z,separate-loadable-segments`. Without the second flag, BOLT 19 writes `.init_array` and
+`.fini_array` to the wrong place in the file, and tsb crashes when it starts. Call `/usr/lib/llvm-19/bin/llvm-bolt` by that path, or it doesn't
+find its runtime library. Record with `--instrument` on the programs of `tools/release.sh`, and rewrite with `--reorder-blocks=ext-tsp
+--reorder-functions=cdsort --split-functions --split-all-cold --split-eh --icf=1 --use-gnu-stack`, the main options of tsrs.
+
 ## How to repeat it
 
 `tools/profile/compare.py` reads the counts. It needs `~/ref/ts` and the source of tsrs.
