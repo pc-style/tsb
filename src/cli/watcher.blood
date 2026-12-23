@@ -1,0 +1,272 @@
+// `tsc --watch`: internal/execute/watcher.go.
+//
+// Every build loads the whole program. What makes the second one fast is that it takes over the trees of the files that didn't
+// change, and what the first one found out about files that aren't affected. The reference also has a way to exchange a single
+// file of a program, which prints the same.
+namespace ts.cli
+
+pub struct Watcher {
+    sys: System
+    reporter: Reporter
+    /// For what the watcher itself has to say.
+    status: Reporter
+    clears_screen: bool
+    /// What the command line says, which goes over what the config file says.
+    command_options: ts.CompilerOptions
+    command_raw: ts.ConfigObject
+    /// "" when the command line names the files.
+    config_file_name: str
+    config: ts.ParsedCommandLine
+    /// The texts that errors in the config files point into.
+    config_files: ts.DiagFileList
+    /// The config file and those that it extends, with their times at the last build.
+    config_file_paths: Vec<str> = []
+    config_times: Map<str, std.time.Timestamp> = Map.new()
+    config_modified: bool = false
+    config_has_errors: bool = false
+    /// What the last build found out. The program itself is gone.
+    snapshot: Option<ts.incremental.Snapshot> = .None
+    /// Which files it checked. For tests.
+    program_state: std.bytes.Bytes = std.bytes.Bytes.new()
+    parsed: ts.ParsedFiles = ts.ParsedFiles {}
+    /// The path keys of everything that the last build looked at, and of the directories above.
+    seen_files: Set<str> = Set.new()
+    seen_directories: Set<str> = Set.new()
+    /// The path keys of the outputs, whose changes are no news.
+    emitted_files: Set<str> = Set.new()
+    directories: Vec<ts.vfs.WatchedDirectory> = []
+}
+
+/// Builds for the first time: `createWatcher` and `Watcher.start`.
+fn start_watcher(
+    move config: ts.ParsedCommandLine, config_file_name: str, move files: ts.DiagFileList, move command_options: ts.CompilerOptions,
+    move command_raw: ts.ConfigObject, sys: System, move reporter: Reporter, move times: CompileTimes, mut out: std.bytes.Bytes,
+) -> Watcher needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs } {
+    let status = Reporter.new(config.options, sys, reporter.json)
+    let w = Watcher {
+        sys: sys.clone(), reporter, status, clears_screen: clears_screen(config.options), command_options, command_raw,
+        config_file_name: config_file_name.clone(), config, config_files: files,
+    }
+    if config_file_name != "" { w.note_config_files() }
+    let earlier = Earlier { snapshot: read_last_build(w.config, w.sys, mut times) }
+    w.report_status(.Starting_compilation_in_watch_mode, [], mut out)
+    w.build(earlier, times, mut out)
+    w
+}
+
+/// What has to be watched now for `do_cycle`, sorted by path.
+pub fn Watcher.watched_directories(w: Watcher) -> [ts.vfs.WatchedDirectory] { w.directories }
+
+/// Builds again if any of the changes matters.
+pub fn Watcher.do_cycle(mut w: Watcher, changes: ts.vfs.Changes, mut out: std.bytes.Bytes)
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs }
+{
+    ts.vfs.Fs.clear_cache()
+    if w.recheck_tsconfig(w.content_mapper_manifest_changed(changes), mut out) { return }
+    if !changes.overflow && !w.config_modified && !changes.list.any({ c => w.is_relevant(c) }) {
+        out.push_bytes(w.program_state.view_of())
+        return
+    }
+    w.report_status(.File_change_detected_Starting_incremental_compilation, [], mut out)
+    w.build(Earlier { snapshot: std.mem.take(mut w.snapshot) }, CompileTimes { start: std.sys.Clock.now() }, mut out)
+}
+
+fn Watcher.report_status(w: Watcher, msg: ts.Msg, move args: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Clock } {
+    w.status.report_watch_status(msg, move args, w.clears_screen, mut out)
+}
+
+// ---- The config file
+
+fn Watcher.note_config_files(mut w: Watcher) {
+    w.config_file_paths = [w.config_file_name.clone()]
+    w.config_file_paths.append_move(w.config.extended_source_files())
+}
+
+/// The times of the config files.
+fn Watcher.read_config_times(w: Watcher) -> Map<str, std.time.Timestamp> needs { ts.vfs.Fs } {
+    let out: Map<str, std.time.Timestamp> = Map.new()
+    for path in w.config_file_paths { if ts.vfs.Fs.stat(path) is .Some(info) { out.insert(path.clone(), info.modified) } }
+    out
+}
+
+/// Reads the config file again if it's another one than at the last build. Returns whether it can't be read.
+fn Watcher.recheck_tsconfig(mut w: Watcher, force: bool, mut out: std.bytes.Bytes) -> bool needs { std.sys.Clock, ts.vfs.Fs } {
+    if w.config_file_name == "" { return false }
+    if !force && !w.config_has_errors {
+        let now = w.read_config_times()
+        if w.config_file_paths.all({ path => now.lookup(path) == w.config_times.lookup(path) }) { return false }
+    }
+    let files = ts.DiagFileList {}
+    let config = ts.get_parsed_command_line_of_config_file(w.config_file_name, w.command_options, w.command_raw, mut files) catch {
+        unreadable => {
+            w.reporter.report(files, [unreadable], mut out)
+            w.config_has_errors = true
+            w.report_status(.Found_1_error_Watching_for_file_changes, [], mut out)
+            return true
+        }
+    }
+    if w.config_has_errors || !w.config.asks_for_the_same(config) { w.config_modified = true }
+    w.config_has_errors = false
+    w.config = move config
+    w.config_files = move files
+    w.note_config_files()
+    false
+}
+
+/// The package.json files that say how content mappers are started.
+fn Watcher.content_mapper_manifests(w: Watcher) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in w.config.content_mappers {
+        if !m.package_directory.is_empty() { out.push(ts.resolve_in_directory(m.package_directory, "package.json")) }
+    }
+    out
+}
+
+fn Watcher.key(w: Watcher, path: str) -> str from {} { ts.path_key(path, w.config.case_sensitive) }
+
+fn Watcher.content_mapper_manifest_changed(w: Watcher, changes: ts.vfs.Changes) -> bool {
+    w.content_mapper_manifests().any({ path => changes.list.any({ c => w.key(c.path) == w.key(path) }) })
+}
+
+// ---- Changes
+
+/// Whether the change could lead to another program: `filterRelevantChanges`.
+fn Watcher.is_relevant(w: Watcher, c: ts.vfs.Change) -> bool needs { ts.vfs.Fs } {
+    let key = w.key(c.path)
+    if w.seen_files.contains(key) { return true }
+    // An event doesn't say whether it was a directory, which may be gone by now.
+    if w.seen_directories.contains(key) || ts.vfs.Fs.directory_exists(c.path) {
+        return w.directories.any({ d => ts.contains_rooted_path(d.path, c.path, w.config.case_sensitive) })
+            && (w.seen_directories.contains(key) || !w.config.is_excluded_directory(c.path))
+    }
+    if w.config.config_file.is_none() || w.emitted_files.contains(key) || !w.has_supported_extension(key) { return false }
+    w.config.possibly_matches_file_name(c.path)
+}
+
+fn Watcher.has_supported_extension(w: Watcher, key: str) -> bool {
+    let options: view ts.CompilerOptions = w.config.options
+    if options.get_resolve_json_module() && ts.file_extension_is(key, ts.EXTENSION_JSON) { return true }
+    ts.get_supported_extensions(options, ts.contentmapper.extensions_of(w.config.content_mappers)).any({ group =>
+        group.any({ e => ts.file_extension_is(key, w.key(e)) })
+    })
+}
+
+// ---- Building
+
+fn Watcher.build(mut w: Watcher, move earlier: Earlier, move times: CompileTimes, mut out: std.bytes.Bytes)
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs }
+{
+    w.sys.flush(mut out)
+    if !w.config.wildcard_directories().is_empty() { w.config.reload_file_names() }
+    let files = w.config_files.clone()
+    let seen: Shared<Mutex<Set<str>>> = Shared.new_mutex(Set.new())
+    earlier.parsed = std.mem.take(mut w.parsed)
+    let c = provide { ts.vfs.Fs.Tracking(seen.share()), ts.module.Cache.Live } {
+        compile(w.config.clone(), mut files, .None, earlier, w.sys, w.reporter, times, mut out)
+    }
+    w.parsed = move earlier.parsed
+    w.parsed.add(std.mem.take(mut c.loaded.parsed))
+    w.note_emitted_files(c)
+
+    let paths = Shared.with_mutex(seen) { mut s => std.mem.take(mut s) }.items()
+    Shared.release_mutex(move seen)
+    for d in w.config.wildcard_directories() { paths.push(d.path.clone()) }
+    paths.append_cloned(w.config_file_paths)
+    paths.append_move(w.content_mapper_manifests())
+    paths.sort()
+    w.note_seen_files(paths)
+    w.config_times = w.read_config_times()
+    w.directories = w.compute_desired_watches(paths, c.loaded.program)
+    w.config_modified = false
+
+    w.program_state.clear()
+    c.describe_for_tests(w.sys, mut w.program_state)
+    let count = c.errors.len()
+    w.snapshot = move c.snapshot
+    if count == 1 { w.report_status(.Found_1_error_Watching_for_file_changes, [], mut out) }
+    else { w.report_status(.Found_0_errors_Watching_for_file_changes, ["$count"], mut out) }
+    out.push_bytes(w.program_state.view_of())
+}
+
+fn Watcher.note_seen_files(mut w: Watcher, paths: Vec<str>) {
+    w.seen_files = Set.new()
+    w.seen_directories = Set.new()
+    for path in paths {
+        let at = w.key(path)
+        w.seen_files.insert(at.clone())
+        loop {
+            at = ts.get_directory_path(at)
+            if !w.seen_directories.insert(at.clone()) { break }
+        }
+    }
+}
+
+/// Adds what the build wrote, and drops the outputs that this program doesn't have: `pruneEmittedFiles`.
+fn Watcher.note_emitted_files(mut w: Watcher, c: Compiled) needs { ts.vfs.Fs } {
+    let p: view ts.Program = c.loaded.program
+    let is_first = w.seen_files.is_empty()
+    let kept: Set<str> = Set.new()
+    let build_info = w.key(ts.get_build_info_file_name(p.options, w.config.case_sensitive))
+    if w.emitted_files.contains(build_info) { kept.insert(build_info) }
+    if !p.options.no_emit.is_true() {
+        let directory = w.config.common_source_directory()
+        for i in 0..p.files.len().to_u32() {
+            if !p.source_file_may_be_emitted(ts.FileId { i }) { continue }
+            let o = ts.get_output_paths_for(p.files[i].file_name, p.options, directory, w.config.case_sensitive, ts.ForceEmitPaths {})
+            // The last command left this one, if it remembers its text.
+            let was_emitted = if c.snapshot is .Some(s) { s.files[i].emit_signature.is_some() } else { false }
+            if is_first && was_emitted && ts.vfs.Fs.file_exists(o.declaration_file_path) { kept.insert(w.key(o.declaration_file_path)) }
+            for path in [o.js_file_path, o.source_map_file_path, o.declaration_file_path, o.declaration_map_path] {
+                if w.emitted_files.contains(w.key(path)) { kept.insert(w.key(path)) }
+            }
+        }
+    }
+    for path in c.emitted.emitted_files { kept.insert(w.key(path)) }
+    w.emitted_files = move kept
+}
+
+/// `seen` has the paths that the build looked at.
+fn Watcher.compute_desired_watches(w: Watcher, seen: Vec<str>, p: ts.Program) -> Vec<ts.vfs.WatchedDirectory> needs { ts.vfs.Fs } {
+    let wanted = DirWatchSet { case_sensitive: w.config.case_sensitive }
+    let has_config = w.config.config_file.is_some()
+    for d in w.config.wildcard_directories() { wanted.set(ts.vfs.Fs.realpath(d.path), d.recursive) }
+    if !has_config { wanted.set(ts.vfs.Fs.realpath(w.config.base_directory), false) }
+    for path in w.config_file_paths { wanted.set(ts.get_directory_path(ts.vfs.Fs.realpath(path)), false) }
+    let roots: Set<str> = Set.new()
+    for name in w.config.file_names {
+        roots.insert(w.key(name))
+        if !has_config { wanted.set(ts.get_directory_path(ts.vfs.Fs.realpath(name)), false) }
+    }
+    let covered = wanted.resolved()
+    for path in seen {
+        let directory = ts.get_directory_path(path)
+        if covered.covered(directory) { continue }
+        // Most of these are places where a module could have been. Only for the files themselves is every directory watched.
+        let key = w.key(path)
+        if roots.contains(key) || can_watch_directory(directory) || p.get_source_file_by_path(key).is_some() { covered.set(directory, false) }
+    }
+    covered.resolved().sorted()
+}
+
+/// Builds again after each change, until the process is stopped: `RunLoop`.
+pub fn Watcher.run_loop(mut w: Watcher, mut out: std.bytes.Bytes)
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.vfs.Watches } fails { ts.vfs.Error }
+{
+    let has_failed = false
+    while true {
+        let is_watched = try {
+            ts.vfs.Watches.watch(w.watched_directories())?
+            true
+        } catch { e => {
+            out.push_str("${e.message}\n")
+            false
+        } }
+        // Only now, so that whoever reads that the command is watching can rely on it.
+        w.sys.flush(mut out)
+        let changes = ts.vfs.Watches.wait()?
+        // Something may have changed in the directories that couldn't be watched.
+        if has_failed { changes.overflow = true }
+        has_failed = !is_watched
+        w.do_cycle(changes, mut out)
+    }
+}
