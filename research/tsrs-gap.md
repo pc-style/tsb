@@ -50,33 +50,38 @@ The rest of this page is about bcf4a34.
 
 | part | tsb | tsrs | gap | skipped | price | price ratio |
 |---|---:|---:|---:|---:|---:|---:|
-| member resolution | 2999 | 1030 | 1969 | 786 | 1183 | 1.65 |
-| symbols, names | 1351 | 321 | 1030 | 65 | 966 | 3.51 |
-| instantiation | 2024 | 1018 | 1006 | 63 | 943 | 1.87 |
-| relations | 1418 | 889 | 529 | 141 | 387 | 1.38 |
-| unions, intersections | 612 | 188 | 424 | 10 | 414 | 3.09 |
-| indexed and property access | 543 | 190 | 353 | 91 | 262 | 1.93 |
-| expressions | 545 | 218 | 327 | 26 | 301 | 2.23 |
-| inference | 503 | 180 | 323 | 106 | 217 | 1.76 |
+| member resolution | 2793 | 1058 | 1736 | 796 | 939 | 1.51 |
+| symbols, names | 1440 | 315 | 1125 | 60 | 1065 | 3.84 |
+| instantiation | 1907 | 981 | 926 | 56 | 871 | 1.84 |
+| unions, intersections | 684 | 192 | 491 | 10 | 481 | 3.37 |
+| relations | 1372 | 884 | 488 | 142 | 346 | 1.34 |
+| expressions | 566 | 207 | 359 | 26 | 332 | 2.42 |
+| indexed and property access | 493 | 184 | 309 | 90 | 219 | 1.80 |
 | parse | 705 | 405 | 300 | 0 | 300 | 1.74 |
-| sorting, comparing | 363 | 79 | 284 | 32 | 252 | 3.27 |
-| startup, files, output | 277 | 51 | 225 | 0 | 225 | 5.40 |
-| control flow | 351 | 175 | 176 | 0 | 177 | 2.01 |
-| conditional types | 279 | 140 | 140 | 1 | 139 | 1.99 |
+| sorting, comparing | 379 | 83 | 296 | 32 | 264 | 3.29 |
+| inference | 453 | 189 | 264 | 114 | 150 | 1.49 |
+| other checker functions | 324 | 82 | 241 | 0 | 241 | 3.90 |
+| startup, files, output | 275 | 51 | 224 | 0 | 224 | 5.37 |
+| control flow | 351 | 175 | 176 | 0 | 176 | 2.01 |
+| conditional types | 274 | 142 | 132 | 1 | 131 | 1.92 |
 | bind | 384 | 259 | 125 | 0 | 125 | 1.48 |
-| contextual types | 246 | 133 | 113 | 2 | 110 | 1.81 |
-| statements, declarations | 198 | 91 | 106 | 0 | 106 | 2.16 |
-| signatures | 136 | 85 | 52 | 3 | 48 | 1.55 |
-| calls, overloads | 268 | 224 | 45 | 1 | 44 | 1.19 |
-| type nodes, declared types | 231 | 208 | 23 | 32 | -9 | 0.96 |
-| printing, errors, services | 69 | 51 | 19 | 0 | 19 | 1.36 |
-| other checker functions | 42 | 78 | -36 | 3 | -39 | 0.52 |
-| total | 13547 | 6013 | 7534 | 1364 | 6170 | 1.84 |
+| type nodes, declared types | 321 | 197 | 124 | 30 | 94 | 1.41 |
+| contextual types | 231 | 139 | 92 | 3 | 89 | 1.63 |
+| statements, declarations | 174 | 93 | 81 | 0 | 81 | 1.88 |
+| signatures | 115 | 86 | 29 | 3 | 26 | 1.29 |
+| printing, errors, services | 64 | 50 | 14 | 0 | 14 | 1.28 |
+| calls, overloads | 242 | 239 | 2 | 1 | 1 | 1.00 |
+| total | 13545 | 6013 | 7532 | 1364 | 6168 | 1.84 |
 
 The totals for trpc: tsb 8,566, tsrs 4,424, gap 4,142, of which 237 are skipped and 3,904 are price.
 
 A helper's cost counts for the functions that call it, so a row has its share of allocation, hashing and copying. The totals are
 exact. A row can be off by some 70 million, because the ports split functions differently and share names such as `add`.
+
+**Compare rows only after `tools/profile/inlined.py`, and check a gain against the total.** A count charges inlined code to the
+function it ended up in. Marking a function `@inline` then empties its own row and fills those of its callers: one change took
+389 million from the row of member resolution, but only 109 from the check. The script gives each instruction back to the function
+it was written in, in both compilers. Without it, rows of this table were off by up to 282 million.
 
 ## What tsrs leaves out
 
@@ -210,17 +215,22 @@ CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFI
 
 # Counts, from the root of tsb
 count=tools/profile/count.sh
-for b in tsb tsrs tsb-calls tsrs-calls; do $count ~/prof/$b zod ~/prof/$b-zod.cg; done
+for b in tsb-calls tsrs-calls; do $count ~/prof/$b zod ~/prof/$b-zod.cg; done
+
+# The parts, with inlined code counted for the function it was written in. Needs llvm-symbolizer (apt-get install llvm).
+export VALGRIND_OPTS=--dump-instr=yes
+for b in tsb tsrs; do $count ~/prof/$b zod ~/prof/ins-$b.cg; done
 AB_LAYOUT=1 AB_EXPORTS=1 TSRS_FLOW_MEMO=0 TSRS_INFER_MEMO=0 TSRS_UNION_CACHE=0 TSRS_IA_MEMO=0 \
-  $count ~/prof/tsrs-switches zod ~/prof/tsrs-off-zod.cg
+  $count ~/prof/tsrs-switches zod ~/prof/ins-tsrs-switches.cg
+for b in tsb tsrs tsrs-switches; do python3 -I tools/profile/inlined.py ~/prof/ins-$b.cg ~/prof/$b ~/prof/in-$b.cg; done
+unset VALGRIND_OPTS
 
 compare="python3 -I tools/profile/compare.py"
-$compare parts ~/prof/tsb-zod.cg ~/prof/tsrs-zod.cg ~/prof/tsrs-off-zod.cg
+$compare parts ~/prof/in-tsb.cg ~/prof/in-tsrs.cg ~/prof/in-tsrs-switches.cg
 $compare calls ~/prof/tsb-calls-zod.cg ~/prof/tsrs-calls-zod.cg 40
 $compare callers ~/prof/tsb-calls-zod.cg ~/prof/tsrs-calls-zod.cg get_members_of_symbol
 
 # What the instructions are for: of one call of some functions, of everything, and of each instruction of one function
-for b in tsb tsrs; do VALGRIND_OPTS=--dump-instr=yes $count ~/prof/$b zod ~/prof/ins-$b.cg; done
 python3 -I tools/profile/causes.py compare ~/prof/ins-tsb.cg ~/prof/tsb ~/prof/ins-tsrs.cg ~/prof/tsrs get_type_arguments is_weak_type
 python3 -I tools/profile/causes.py all ~/prof/ins-tsb.cg ~/prof/tsb
 python3 -I tools/profile/causes.py show ~/prof/ins-tsb.cg ~/prof/tsb get_type_arguments

@@ -6,8 +6,10 @@
   compare.py calls TSB TSRS [N]                          the N functions that tsb calls more often, by the reference's names
   compare.py callers TSB TSRS NAME...                    who calls a function in each compiler
 
-The arguments are callgrind files from count.sh. `calls` and `callers` need builds that inline nothing. research/tsrs-gap.md has the
-commands for every build. TSRS is the folder of tsrs's source, for lines that the compiler inlined; by default ~/ref/tsrs-src/tsrs.
+The arguments are callgrind files from count.sh. For `parts` and `functions`, pass them through inlined.py first: otherwise a function
+that gets inlined seems to be free, and the parts of its callers seem to cost more. `calls` and `callers` need builds that inline
+nothing. research/tsrs-gap.md has the commands for every build. TSRS is the folder of tsrs's source, for lines that the compiler
+inlined; by default ~/ref/tsrs-src/tsrs.
 """
 import bisect, collections, glob, os, re, sys
 from pathlib import Path
