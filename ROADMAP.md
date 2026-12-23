@@ -21,7 +21,10 @@ BENCHMARKS.md have the measured results.
 - [ ] Less work for each comparison of types. tsrs, the Rust port, checks 1.5 to 2.5 times faster than `tsb`. On zod, 36% of the
       time goes to comparing types and 16% to conditional types, and no single function takes more than 3%, so faster helpers
       won't be enough.
-- [ ] Build projects that don't depend on each other at the same time with `-b`. Check: the solution in BENCHMARKS.md.
+- [x] Build projects that don't depend on each other at the same time with `-b`. 16 small projects take 1.57 s instead of 2.67 on
+      4 CPUs. The TypeScript 5.9 solution is nearly a chain and gains nothing, on 4 CPUs or on 16.
+- [ ] Less memory and CPU time for `-b`. Check: the TypeScript 5.9 solution on 16 CPUs, 490 MiB and 7.8 s of CPU time at c4c4a78,
+      where tsrs takes 168 MiB and 3.9 s.
 - [ ] Less memory with several checkers. Check: effect, 1.1 GB on 16 cores at 69256bc, against 1.0 GB on one thread.
 
 ## 2. Editors
@@ -33,11 +36,16 @@ BENCHMARKS.md have the measured results.
       actions (554), formatting (253), completions that import a name (143) and source definition (91). Check:
       `tests/conformance/editor/failing.txt`, which should end up with only the tests that look inside the reference's server.
 
-## 3. Other systems
+## 3. JavaScript tools
+
+- [ ] The `--api` server, which the npm package `typescript` talks to. Check: the same program on that package's client gets the same
+      answers from `tsc` and `tsb`, and the two `api` baselines pass.
+
+## 4. Other systems
 
 - [ ] macOS and Windows: `--watch`, file names, and the test suite.
 
-## 4. Upkeep
+## 5. Upkeep
 
 - [ ] Remove code that nothing calls. `blood lint` lists it.
 - [ ] Check the rules for what an edit makes stale with a model, using Blood's `verify` package. So far only runs beside `tsc` and

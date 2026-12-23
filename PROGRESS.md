@@ -43,11 +43,11 @@ error and needs a message to go on.
 A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-23T12:20Z; the others are done:
 
 - Lead: the speed of checking against tsrs, in `src/check`.
-- 01: `-b` building several projects at once, then memory with several checkers.
+- 01: memory and CPU time of `-b`, and memory with several checkers.
 - 07: what loading keeps in memory, and loading speed.
 - 18: TypeScript's own editor tests. `tests/conformance/editor/failing.txt` lists those that don't pass, by group.
 - 20: edits that change imports.
-- 21: removing code that nothing calls, now in `src/check`.
+- 21: the `--api` server. Then code that nothing calls in `src/ls`, once the editor threads are done.
 - 25: content mappers in the language server, and their other gaps.
 - 32: a model of what an edit makes stale, and a review of `--watch` and content mappers.
 - The groups of failing editor tests:
@@ -140,6 +140,7 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   request that is under way and content mappers are missing too, and a new import loads the whole program again.
 - TypeScript's `lsp`, `api`, `astnav` and `project` baselines, 14 files, aren't run. The editor tests (`fourslash`) are: see
   `tests/conformance/editor/README.md`.
+- `--api`, the server that the npm package `typescript` talks to. `ts.api` is a library for Blood programs and doesn't replace it.
 - `--watch` works on Linux only. Nothing has run on macOS or Windows.
 - `TS_WATCH_DEBUG` and `TS_CONTENT_MAPPER_DEBUG`.
 - `ts.api` never starts a content mapper.
