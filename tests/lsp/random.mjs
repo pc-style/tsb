@@ -14,7 +14,8 @@
 //                because every one that an earlier question has loaded counts.
 // Not reported: `reference`, when only the running reference differs from a new one; and `undecided`, when several sessions of the
 // reference don't agree, because the order in which it goes through files is random, or when a question that goes through several
-// projects gets the same answer from both once they have brought all projects up to date.
+// projects gets the same answer from both once they have brought all projects up to date; and `left out`, when tsb writes that a part
+// of its answer isn't there yet.
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -138,10 +139,12 @@ async function judge(workspace, steps, refs = 1) {
             else { const messages = workspace.apply(step); for (const s of running) s.tell(messages); await breath(); }
         }
         all.push(...await servers());
+        const written = all.map(s => s.client.stderr.length);
         const [ours, ...rest] = await Promise.all(all.map(s => s.ask(last))), theirs = rest.slice(0, refs), [newOurs, ...newTheirs] = rest.slice(refs);
         const answers = { tsb: ours, "new tsb": newOurs, reference: theirs[0], "new reference": newTheirs[0] };
         const agree = (a, list) => list.some(b => same(last, a, b)), areSure = list => list.every(a => same(last, a, list[0]));
         if (ours === undefined) return { answers };
+        if (all.some((s, i) => s.isOurs && s.client.stderr.includes("todo.blood", written[i]))) return { verdict: "left out", answers };
         const verdict = same(last, ours, newOurs)
             ? agree(ours, theirs) ? undefined : agree(ours, newTheirs) ? "reference" : areSure([...theirs, ...newTheirs]) ? "wrong" : "undecided"
             : !agree(newOurs, newTheirs) ? areSure(newTheirs) ? "wrong" : "undecided" : agree(ours, theirs) ? "stale-both" : "stale";
@@ -276,7 +279,7 @@ if (flags.has("--replay")) {
         for (const { steps } of [...found.values()].slice(0, +options.most)) {
             const kind = steps.at(-1).kind, first = await judge(workspace, steps, +options.refs);
             const count = verdict => { counts[`${verdict} ${kind}`] = (counts[`${verdict} ${kind}`] ?? 0) + 1; };
-            if (!first.verdict || first.verdict === "undecided" || first.verdict === "reference") {
+            if (!["wrong", "stale", "stale-both"].includes(first.verdict)) {
                 count(first.verdict ?? "gone");
                 console.log(`  ${first.verdict ?? "gone"} when repeated: ${describe(steps.at(-1))}`);
                 continue;
