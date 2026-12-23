@@ -146,8 +146,9 @@ for name, d in defs.items():
         kind_roles[x] = [roles[(name, f)] for f, c, _ in fields if c in CHILD]
     factories.append((name, ks, [(f, c) for f, c, fac in listed if fac], len(ks) > 1, flags_mask))
 
-# What makes a file a module, on its node so that node predicates can tell. The binder copies them from `SourceFile`.
-layouts["SourceFile"] += [("ExternalModuleIndicator", "P"), ("CommonJSModuleIndicator", "P")]
+# What makes a file a module and the file's path, on its node so that functions with only a node can tell. The binder
+# copies them from `SourceFile`.
+layouts["SourceFile"] += [("ExternalModuleIndicator", "P"), ("CommonJSModuleIndicator", "P"), ("FilePath", "A")]
 
 # What the reference's accessor answers for kinds that keep the value in another field.
 FALLBACK = {
