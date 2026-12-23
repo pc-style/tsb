@@ -41,6 +41,44 @@ The types and instantiations equal tsc's. This is one count of each program, sor
 **On effect, unions and relations are 2,184 of the 3,575 million.** Instantiation is below tsrs on zod and trpc, and above it on effect:
 there `some_property_reduces_to_never` takes 452 million where tsrs takes 136.
 
+## What only shows on effect
+
+effect has 1.9 times the types of zod and 2.8 times the instantiations, and took 3.6 times the instructions at ae9b41f. **It is work that zod
+hardly has, and not memory that gets slower.** The lookups that wait for memory take a smaller share of the time than on zod:
+
+| share of the samples | zod | effect |
+|---|---:|---:|
+| `U64Map.get` | 8.9% | 6.5% |
+| `ListPool.settle` | 5.9% | 5.0% |
+| `KeyTable.intern` | 2.1% | 1.4% |
+
+That is one run each with `perf record -e cpu-clock:u -F 2000`, one thread, 4,002 and 12,846 samples, on an orb with 4 CPUs (Xeon, 2.6 GHz).
+In a simulated second-level cache of 1.25 MB, tsb misses 41 million times on effect and tsrs 34 million.
+
+These functions grew much faster than the project. In millions of instructions at ae9b41f:
+
+| function | zod | effect | tsrs on effect |
+|---|---:|---:|---:|
+| `infer_from_literal_parts_to_template_literal`: a string literal is compared with each template of a union | 0 | 501 | 24 |
+| `some_property_reduces_to_never`: names that several types of an intersection have | 98 | 456 | 136 |
+| `compare_types`, to sort unions | 41 | 363 | 87 |
+
+The second takes 237 since 88f799a. A smaller one: the caches of active mappers take 732,000 entries past the 16 that they keep in a list,
+on zod 9,000.
+
+**Placing new lists side by side in the table of `ListPool` gained too little to keep.** Their largest item chose the place, because it is
+mostly new too. In one sampled run of effect each, the table's own time fell from about 345 to 263 ms. But of the whole checks, only zod
+with four checkers was faster in both rounds. Change of the median of 8 to 30 alternating pairs in each round, against 672bd86, where
+runs vary by about 5%:
+
+| wall time | one checker | four checkers |
+|---|---|---|
+| zod | -0.7%, +2.7% | -3.0%, -5.1% |
+| trpc | -1.3%, -0.4% | -1.1%, 0% |
+| effect | 0%, -4.4% | +3.0%, 0% |
+
+zod needed 1.3% more instructions, and in a benchmark of lists that share their largest item, interning took about 20% longer.
+
 The rest of this page is about bcf4a34.
 
 ## zod at bcf4a34, in millions of instructions
