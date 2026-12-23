@@ -9,6 +9,10 @@ the 15 projects in our benchmarks, on VS Code (12,834 files), and on 371 npm pac
 same as well. [COMPATIBILITY.md](COMPATIBILITY.md) has the results of TypeScript's own test suite, with every test in the total,
 and [PROGRESS.md](PROGRESS.md) lists what is missing or different.
 
+On 15 projects and VS Code it checks 1.3 to 2.8 times as fast as `tsc`, which is Microsoft's compiler in Go. tsrs, a port of the same
+compiler to Rust, is faster still: up to 2.1 times as fast as `tsb` when checking. [BENCHMARKS.md](BENCHMARKS.md) has every
+measurement and how to repeat it.
+
 One of the errors in [examples/mistakes](examples/mistakes/orders.ts):
 
 ```
@@ -39,7 +43,7 @@ With `--symbols`, a crash report names the functions that led to it; `strip -S` 
 doesn't need. The binary needs nothing else: TypeScript's library declarations are inside it. It takes the same command line as `tsc`: `build/tsb -p PROJECT`, or `build/tsb FILE.ts`. [examples/](examples)
 has small projects to try, and a linter and a codemod written with tsb as a library.
 
-`tools/release.sh` builds a faster binary, and takes about four times as long. It records an instrumented tsb while that compiles
+`tools/release.sh` builds the faster binary that the benchmarks use, and takes about four times as long. It records an instrumented tsb while that compiles
 TypeScript's own source and tests, and builds again with the profile. It needs the source that `tools/swarm/setup.sh` installs, and
 `llvm-profdata` (`sudo apt-get install llvm`).
 

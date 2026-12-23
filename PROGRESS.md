@@ -7,7 +7,9 @@ ROADMAP.md has the order of the remaining work, and COMPATIBILITY.md has the mea
 - `tsb` does what the `tsc` command does: it checks types with several checkers at once, writes JavaScript, declarations and
   source maps, and runs `-b`, `--incremental`, `--watch`, `--generateTrace` and content mappers. `--lsp` serves editors, and
   `ts.api` is a library for linters and codemods. "Missing" below has what isn't there.
-- COMPATIBILITY.md has the results of TypeScript's own tests, and BENCHMARKS.md the times.
+- COMPATIBILITY.md has the results of TypeScript's own tests: no case fails, and the only ones without an answer need something that
+  `tsc`'s own binary can't tell us either. BENCHMARKS.md has the times: faster than `tsc` on every project, slower than tsrs on most.
+- The binaries that were timed are from 69256bc. Later commits add `--generateTrace` and fix three rare differences in output.
 - What else we compared with `tsc` 7.1.2, all on December 23:
 
 | Compared | Result |
