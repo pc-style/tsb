@@ -1,0 +1,414 @@
+// The keywords that belong to the one at a position: the syntactic part of internal/ls/documenthighlights.go.
+namespace ts.ls
+
+/// A place to highlight, by byte offsets; `write` when it changes what it names.
+@derive(Copy)
+pub struct DocumentHighlight { pub pos: u32, pub end: u32, pub write: bool = false }
+
+fn highlight(a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> DocumentHighlight {
+    DocumentHighlight { pos: get_start_of_node(a, file, node, false), end: a.end(node) }
+}
+
+/// The opening and closing element when `node` is the name in one of them, and nothing else is to be highlighted.
+pub fn get_jsx_document_highlights(a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> Option<Vec<DocumentHighlight>> {
+    let parent = a.parent(node)
+    if !a.is_jsx_closing_element(parent) && !(a.is_jsx_opening_element(parent) && a.tag_name(parent) == node) { return .None }
+    let highlights: Vec<DocumentHighlight> = []
+    let element = a.parent(parent)
+    if a.is_jsx_element(element) {
+        for n in [a.opening_element(element), a.closing_element(element)] { if n.some() { highlights.push(highlight(a, file, n)) } }
+    }
+    .Some(highlights)
+}
+
+/// The keywords that work together with the keyword `node`, for when it refers to nothing.
+pub fn get_syntactic_document_highlights(mut a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> Vec<DocumentHighlight> {
+    let parent = a.parent(node)
+    let kind = a.kind(node)
+    let nodes: Vec<ts.Node> = match kind {
+        .IfKeyword | .ElseKeyword => {
+            return if a.is_if_statement(parent) { get_if_else_occurrences(mut a, file, parent) } else { [] }
+        }
+        .ReturnKeyword if a.is_return_statement(parent) => get_return_occurrences(mut a, file, parent),
+        .ThrowKeyword if a.is_throw_statement(parent) => get_throw_occurrences(mut a, file, parent),
+        .TryKeyword | .CatchKeyword | .FinallyKeyword => {
+            let statement = if kind is .CatchKeyword { a.parent(parent) } else { parent }
+            if a.is_try_statement(statement) { get_try_catch_finally_occurrences(mut a, file, statement) } else { [] }
+        }
+        .SwitchKeyword if a.is_switch_statement(parent) => get_switch_case_default_occurrences(mut a, file, parent),
+        .CaseKeyword | .DefaultKeyword => {
+            let statement = a.parent(a.parent(parent))
+            if a.kind(parent) is .DefaultClause | .CaseClause && a.is_switch_statement(statement) { get_switch_case_default_occurrences(mut a, file, statement) } else { [] }
+        }
+        .BreakKeyword | .ContinueKeyword if a.is_break_or_continue_statement(parent) => {
+            get_break_or_continue_statement_occurrences(mut a, file, parent)
+        }
+        .ForKeyword | .WhileKeyword | .DoKeyword if a.is_iteration_statement(parent, true) => {
+            get_loop_break_continue_occurrences(mut a, file, parent)
+        }
+        .ConstructorKeyword if a.is_constructor_declaration(parent) => get_from_all_declarations(mut a, file, parent, false),
+        .GetKeyword | .SetKeyword if a.is_accessor(parent) => get_from_all_declarations(mut a, file, parent, true),
+        .AwaitKeyword if a.is_await_expression(parent) => get_async_and_await_occurrences(mut a, file, parent),
+        .AsyncKeyword => get_async_and_await_occurrences(mut a, file, node),
+        .YieldKeyword => get_yield_occurrences(mut a, file, node),
+        .InKeyword | .OutKeyword => [],
+        _ if ts.is_modifier_kind(kind) && (a.is_declaration(parent) || a.is_variable_statement(parent)) => {
+            get_modifier_occurrences(a, kind, parent)
+        }
+        _ => [],
+    }
+    let highlights: Vec<DocumentHighlight> = []
+    for n in nodes { highlights.push(highlight(a, file, n)) }
+    highlights
+}
+
+/// The keywords of all declarations of the accessor or constructor `declaration`.
+fn get_from_all_declarations(mut a: ts.Ast, file: ts.SourceFile, declaration: ts.Node, accessors: bool) -> Vec<ts.Node> {
+    let keywords: Vec<ts.Node> = []
+    let symbol = a.symbol(declaration)
+    if symbol.nil() { return keywords }
+    let declarations = a.sym_declarations(symbol)
+    for i in 0..a.len(declarations) {
+        let d = a.at(declarations, i)
+        if !(if accessors { a.is_accessor(d) } else { a.is_constructor_declaration(d) }) { continue }
+        for c in get_children_from_non_jsdoc_node(mut a, file, d) {
+            if if accessors { a.kind(c) is .GetKeyword | .SetKeyword } else { a.kind(c) is .ConstructorKeyword } {
+                keywords.push(c)
+                break
+            }
+        }
+    }
+    keywords
+}
+
+fn get_if_else_occurrences(mut a: ts.Ast, file: ts.SourceFile, if_statement: ts.Node) -> Vec<DocumentHighlight> {
+    let keywords = get_if_else_keywords(mut a, file, if_statement)
+    let text: [u8] = file.text
+    let highlights: Vec<DocumentHighlight> = []
+    // We'd like to highlight else/ifs together if they are only separated by whitespace
+    // (i.e. the keywords are separated by no comments, no newlines).
+    let i: u64 = 0
+    while i < keywords.len() {
+        let keyword = keywords[i]
+        i += 1
+        if a.kind(keyword) is .ElseKeyword && i < keywords.len() {
+            let if_keyword = keywords[i]  // this *should* always be an 'if' keyword.
+            let from = a.end(keyword)
+            let to = get_start_of_node(a, file, if_keyword, false)
+            while from < to && ts.is_white_space_single_line(text[from.to_u64()].to_u32()) { from += 1 }
+            if from >= to {
+                highlights.push(DocumentHighlight { pos: ts.skip_trivia(file.text, a.pos(keyword)), end: a.end(if_keyword) })
+                i += 1  // skip the next keyword
+                continue
+            }
+        }
+        // Ordinary case: just highlight the keyword.
+        highlights.push(highlight(a, file, keyword))
+    }
+    highlights
+}
+
+fn get_if_else_keywords(mut a: ts.Ast, file: ts.SourceFile, if_statement: ts.Node) -> Vec<ts.Node> {
+    // Traverse upwards through all parent if-statements linked by their else-branches.
+    let statement = if_statement
+    while a.is_if_statement(a.parent(statement)) && a.else_statement(a.parent(statement)) == statement { statement = a.parent(statement) }
+    // Traverse back down through the else branches, aggregating if/else keywords of if-statements.
+    let keywords: Vec<ts.Node> = []
+    loop {
+        let children = get_children_from_non_jsdoc_node(mut a, file, statement)
+        if !children.is_empty() && a.kind(children[0]) is .IfKeyword { keywords.push(children[0]) }
+        push_last_of_kind(mut keywords, a, children, .ElseKeyword)
+        statement = a.else_statement(statement)
+        if !a.is_if_statement(statement) { return keywords }
+    }
+}
+
+fn push_last_of_kind(mut out: Vec<ts.Node>, a: ts.Ast, children: [ts.Node], kind: ts.Kind) {
+    let i = children.len()
+    while i > 0 {
+        i -= 1
+        if a.kind(children[i]) == kind {
+            out.push(children[i])
+            return
+        }
+    }
+}
+
+/// Adds the keyword of `kind` in each of the `statements` that has it.
+fn push_keywords(mut out: Vec<ts.Node>, mut a: ts.Ast, file: ts.SourceFile, statements: [ts.Node], kind: ts.Kind) {
+    for i in 0..statements.len() {
+        let keyword = find_child_of_kind(mut a, file, statements[i], kind)
+        if keyword.some() { out.push(keyword) }
+    }
+}
+
+fn return_statements(a: ts.Ast, body: ts.Node) -> Vec<ts.Node> {
+    let out: Vec<ts.Node> = []
+    a.for_each_return_statement(body, { statement =>
+        out.push(statement)
+        false
+    })
+    out
+}
+
+fn get_return_occurrences(mut a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> Vec<ts.Node> {
+    let keywords: Vec<ts.Node> = []
+    let func = a.parent(node)
+    while func.some() && !a.is_function_like(func) { func = a.parent(func) }
+    if func.nil() || a.body(func).nil() { return keywords }
+    let body = a.body(func)
+    push_keywords(mut keywords, mut a, file, return_statements(a, body), .ReturnKeyword)
+    // Get all throw statements not in a try block
+    let throws: Vec<ts.Node> = []
+    aggregate_owned_throw_statements(mut throws, a, body)
+    push_keywords(mut keywords, mut a, file, throws, .ThrowKeyword)
+    keywords
+}
+
+fn aggregate_owned_throw_statements(mut out: Vec<ts.Node>, a: ts.Ast, node: ts.Node) {
+    if a.is_throw_statement(node) {
+        out.push(node)
+    } else if a.is_try_statement(node) {
+        // Exceptions thrown within a try block lacking a catch clause are "owned" in the current context.
+        let caught = a.catch_clause(node)
+        let owner = if caught.some() { caught } else { a.try_block(node) }
+        if owner.some() { aggregate_owned_throw_statements(mut out, a, owner) }
+        if a.finally_block(node).some() { aggregate_owned_throw_statements(mut out, a, a.finally_block(node)) }
+    } else if !a.is_function_like(node) {
+        // Do not cross function boundaries.
+        let it = a.child_cursor(node)
+        loop {
+            let child = a.next_child(mut it)
+            if child.nil() { return }
+            aggregate_owned_throw_statements(mut out, a, child)
+        }
+    }
+}
+
+fn get_throw_occurrences(mut a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> Vec<ts.Node> {
+    let keywords: Vec<ts.Node> = []
+    let owner = get_throw_statement_owner(a, node)
+    if owner.nil() { return keywords }
+    // Aggregate all throw statements "owned" by this owner.
+    let throws: Vec<ts.Node> = []
+    aggregate_owned_throw_statements(mut throws, a, owner)
+    push_keywords(mut keywords, mut a, file, throws, .ThrowKeyword)
+    // If the "owner" is a function, then we equate 'return' and 'throw' statements in their
+    // ability to "jump out" of the function, and include occurrences for both
+    if a.is_function_block(owner) { push_keywords(mut keywords, mut a, file, return_statements(a, owner), .ReturnKeyword) }
+    keywords
+}
+
+/// The nearest ancestor of a throw statement that is a try block (whose try statement has a catch clause), function block or
+/// source file, or nil.
+fn get_throw_statement_owner(a: ts.Ast, throw_statement: ts.Node) -> ts.Node {
+    let child = throw_statement
+    while a.parent(child).some() {
+        let parent = a.parent(child)
+        if a.is_function_block(parent) || a.is_source_file(parent) { return parent }
+        // A throw-statement is only owned by a try-statement if the try-statement has
+        // a catch clause, and if the throw-statement occurs within the try block.
+        if a.is_try_statement(parent) && a.try_block(parent) == child && a.catch_clause(parent).some() { return child }
+        child = parent
+    }
+    ts.NIL
+}
+
+fn get_try_catch_finally_occurrences(mut a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> Vec<ts.Node> {
+    let keywords: Vec<ts.Node> = []
+    let token = get_first_token(mut a, file, node)
+    if token.some() && a.kind(token) is .TryKeyword { keywords.push(token) }
+    if a.catch_clause(node).some() { push_keywords(mut keywords, mut a, file, [node], .CatchKeyword) }
+    if a.finally_block(node).some() { push_keywords(mut keywords, mut a, file, [node], .FinallyKeyword) }
+    keywords
+}
+
+fn get_switch_case_default_occurrences(mut a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> Vec<ts.Node> {
+    let keywords: Vec<ts.Node> = []
+    let token = get_first_token(mut a, file, node)
+    if a.kind(token) is .SwitchKeyword { keywords.push(token) }
+    let clauses = a.clauses(a.case_block(node))
+    for i in 0..a.len(clauses) {
+        let clause = a.at(clauses, i)
+        let clause_token = get_first_token(mut a, file, clause)
+        if a.kind(clause_token) is .CaseKeyword | .DefaultKeyword { keywords.push(clause_token) }
+        let statements: Vec<ts.Node> = []
+        aggregate_all_break_and_continue_statements(mut statements, a, clause)
+        for s in statements {
+            if a.is_break_statement(s) && get_break_or_continue_owner(a, s) == node { keywords.push(get_first_token(mut a, file, s)) }
+        }
+    }
+    keywords
+}
+
+fn aggregate_all_break_and_continue_statements(mut out: Vec<ts.Node>, a: ts.Ast, node: ts.Node) {
+    if a.is_break_or_continue_statement(node) {
+        out.push(node)
+    } else if !a.is_function_like(node) {
+        let it = a.child_cursor(node)
+        loop {
+            let child = a.next_child(mut it)
+            if child.nil() { return }
+            aggregate_all_break_and_continue_statements(mut out, a, child)
+        }
+    }
+}
+
+/// The loop or switch that a `break` or `continue` leaves or goes on with, or nil.
+fn get_break_or_continue_owner(a: ts.Ast, statement: ts.Node) -> ts.Node {
+    let node = statement
+    while node.some() {
+        let breakable = match a.kind(node) {
+            .SwitchStatement => !a.is_continue_statement(statement),
+            .ForStatement | .ForInStatement | .ForOfStatement | .WhileStatement | .DoStatement => true,
+            // Don't cross function boundaries.
+            _ if a.is_function_like(node) => return ts.NIL,
+            _ => false,
+        }
+        // If the statement is labeled, check if the node is labeled by the statement's label.
+        if breakable && (a.label(statement).nil() || is_labeled_by(a, node, a.text(a.label(statement)))) { return node }
+        node = a.parent(node)
+    }
+    ts.NIL
+}
+
+/// Whether the statement `node` is preceded by the label.
+fn is_labeled_by(a: ts.Ast, node: ts.Node, label_name: ts.Atom) -> bool {
+    let owner = a.parent(node)
+    while a.is_labeled_statement(owner) {
+        if a.text(a.label(owner)) == label_name { return true }
+        owner = a.parent(owner)
+    }
+    false
+}
+
+fn get_break_or_continue_statement_occurrences(mut a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> Vec<ts.Node> {
+    let owner = get_break_or_continue_owner(a, node)
+    if owner.nil() { return [] }
+    if a.is_switch_statement(owner) { return get_switch_case_default_occurrences(mut a, file, owner) }
+    get_loop_break_continue_occurrences(mut a, file, owner)
+}
+
+fn get_loop_break_continue_occurrences(mut a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> Vec<ts.Node> {
+    let keywords: Vec<ts.Node> = []
+    let token = get_first_token(mut a, file, node)
+    if a.kind(token) is .ForKeyword | .DoKeyword | .WhileKeyword {
+        keywords.push(token)
+        if a.is_do_statement(node) {
+            let children = get_children_from_non_jsdoc_node(mut a, file, node)
+            push_last_of_kind(mut keywords, a, children, .WhileKeyword)
+        }
+    }
+    let statements: Vec<ts.Node> = []
+    aggregate_all_break_and_continue_statements(mut statements, a, node)
+    for s in statements {
+        let keyword = get_first_token(mut a, file, s)
+        if get_break_or_continue_owner(a, s) == node && a.kind(keyword) is .BreakKeyword | .ContinueKeyword { keywords.push(keyword) }
+    }
+    keywords
+}
+
+fn get_async_and_await_occurrences(mut a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> Vec<ts.Node> {
+    let keywords: Vec<ts.Node> = []
+    let func = a.get_containing_function(node)
+    if func.nil() { return keywords }
+    let modifiers = a.modifiers(func)
+    for i in 0..a.len(modifiers) { if a.kind(a.at(modifiers, i)) is .AsyncKeyword { keywords.push(a.at(modifiers, i)) } }
+    push_expression_keywords(mut keywords, mut a, file, func, .AwaitExpression, .AwaitKeyword)
+    keywords
+}
+
+fn get_yield_occurrences(mut a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> Vec<ts.Node> {
+    let keywords: Vec<ts.Node> = []
+    let func = a.parent(node)
+    while func.some() && !a.is_function_like(func) { func = a.parent(func) }
+    if func.some() { push_expression_keywords(mut keywords, mut a, file, func, .YieldExpression, .YieldKeyword) }
+    keywords
+}
+
+/// Adds the `keyword` of every expression of `kind` in `func` that isn't in another function, class or type.
+fn push_expression_keywords(
+    mut out: Vec<ts.Node>, mut a: ts.Ast, file: ts.SourceFile, func: ts.Node, kind: ts.Kind, keyword: ts.Kind,
+) {
+    let expressions: Vec<ts.Node> = []
+    let it = a.child_cursor(func)
+    loop {
+        let child = a.next_child(mut it)
+        if child.nil() { break }
+        traverse_without_crossing_function(mut expressions, a, child, kind)
+    }
+    for e in expressions {
+        let token = get_first_token(mut a, file, e)
+        if a.kind(token) == keyword { out.push(token) }
+    }
+}
+
+fn traverse_without_crossing_function(mut out: Vec<ts.Node>, a: ts.Ast, node: ts.Node, kind: ts.Kind) {
+    if a.kind(node) == kind { out.push(node) }
+    if a.is_function_like(node) || a.is_class_like(node) || a.is_type_node(node)
+        || a.kind(node) is .InterfaceDeclaration | .ModuleDeclaration | .TypeAliasDeclaration { return }
+    let it = a.child_cursor(node)
+    loop {
+        let child = a.next_child(mut it)
+        if child.nil() { return }
+        traverse_without_crossing_function(mut out, a, child, kind)
+    }
+}
+
+/// The modifiers of `kind` on `declaration` and on what can share it.
+fn get_modifier_occurrences(a: ts.Ast, kind: ts.Kind, declaration: ts.Node) -> Vec<ts.Node> {
+    let out: Vec<ts.Node> = []
+    for n in get_nodes_to_search_for_modifier(a, declaration, ts.modifier_to_flag(kind)) {
+        let modifiers = a.modifiers(n)
+        for i in 0..a.len(modifiers) {
+            if a.kind(a.at(modifiers, i)) == kind {
+                out.push(a.at(modifiers, i))
+                break
+            }
+        }
+    }
+    out
+}
+
+fn push_list(mut out: Vec<ts.Node>, a: ts.Ast, list: ts.NodeList) { for i in 0..a.len(list) { out.push(a.at(list, i)) } }
+
+fn get_nodes_to_search_for_modifier(a: ts.Ast, declaration: ts.Node, modifier_flag: u32) -> Vec<ts.Node> {
+    let out: Vec<ts.Node> = []
+    let container = a.parent(declaration)
+    // Types of node whose children might have modifiers.
+    match a.kind(container) {
+        .ModuleBlock | .SourceFile | .Block | .CaseClause | .DefaultClause => {
+            // Container is either a class declaration or the declaration is a classDeclaration
+            if modifier_flag & ts.ModifierFlagsAbstract != 0 && a.is_class_declaration(declaration) {
+                push_list(mut out, a, a.members(declaration))
+                out.push(declaration)
+            } else {
+                push_list(mut out, a, a.statements(container))
+            }
+        }
+        .Constructor | .MethodDeclaration | .FunctionDeclaration => {
+            // Parameters and, if inside a class, also class members
+            push_list(mut out, a, a.parameters(container))
+            if a.is_class_like(a.parent(container)) { push_list(mut out, a, a.members(a.parent(container))) }
+        }
+        .ClassDeclaration | .ClassExpression | .InterfaceDeclaration | .TypeLiteral => {
+            let members = a.members(container)
+            push_list(mut out, a, members)
+            // If we're an accessibility modifier, we're in an instance member and should search
+            // the constructor's parameter list for instance members as well.
+            if modifier_flag & (ts.ModifierFlagsAccessibilityModifier | ts.ModifierFlagsReadonly) != 0 {
+                for i in 0..a.len(members) {
+                    if a.is_constructor_declaration(a.at(members, i)) {
+                        push_list(mut out, a, a.parameters(a.at(members, i)))
+                        break
+                    }
+                }
+            } else if modifier_flag & ts.ModifierFlagsAbstract != 0 {
+                out.push(container)
+            }
+        }
+        // Syntactically invalid positions or unsupported containers
+        _ => {}
+    }
+    out
+}

@@ -1,0 +1,185 @@
+// The ranges that a selection grows through: internal/ls/selectionranges.go.
+namespace ts.ls
+
+/// The most ranges that are kept, the whole file included.
+const MAX_SELECTION_RANGE_DEPTH: u64 = 1000
+
+/// The ranges around `pos` that a selection grows to, as start and end offsets, the broadest first.
+pub fn get_smart_selection_range(mut a: ts.Ast, file: ts.SourceFile, pos: u32) -> Vec<(u32, u32)> {
+    let s = Selection { pos, ranges: [(0, file.text.len().to_u32())] }
+    let current = file.node
+    while current.some() {
+        let next = ts.NIL
+        let it = visit_every_child(a, current)
+        loop {
+            let v = it.next(a)
+            if v.done() { break }
+            if v.list.nil() {
+                s.visit(mut a, file, v.node, current, mut next)
+                continue
+            }
+            let count = a.len(v.list)
+            // The reference has no range for a list of modifiers.
+            if count > 0 && !(a.kind(current) is .VariableDeclarationList | .TemplateExpression) && v.list != a.modifiers(current) {
+                let start = get_start_of_node(a, file, a.at(v.list, 0), false)
+                let end = a.end(a.at(v.list, count - 1))
+                if start <= pos && pos < end { s.push(start, end) }
+            }
+            for i in 0..count { s.visit(mut a, file, a.at(v.list, i), current, mut next) }
+        }
+        current = next
+    }
+    // Traversal discovers ranges from broadest to most specific, so retain the newest ranges nearest to the cursor
+    if s.ranges.len() <= MAX_SELECTION_RANGE_DEPTH { return s.ranges }
+    let kept: Vec<(u32, u32)> = [s.ranges[0]]
+    for i in s.ranges.len() - (MAX_SELECTION_RANGE_DEPTH - 1)..s.ranges.len() { kept.push(s.ranges[i]) }
+    kept
+}
+
+struct Selection { pos: u32, ranges: Vec<(u32, u32)> }
+
+fn Selection.push(mut s: Selection, start: u32, end: u32) {
+    if start == end || s.pos < start || s.pos > end || s.ranges[s.ranges.len() - 1] == (start, end) { return }
+    s.ranges.push((start, end))
+}
+
+/// Adds the ranges of `node`, a child of `parent`, and makes it `next` if it has the position; does nothing after that.
+fn Selection.visit(mut s: Selection, mut a: ts.Ast, file: ts.SourceFile, node: ts.Node, parent: ts.Node, mut next: ts.Node) {
+    if next.some() { return }
+    let text: [u8] = file.text
+    let comments = ts.get_trailing_comment_ranges(text, a.end(node))
+    if !comments.is_empty() && comments[0].kind is .SingleLineCommentTrivia {
+        let start = comments[0].pos
+        let end = comments[0].end
+        s.push(start, end)
+        while start < end && text[start.to_u64()] == '/' { start += 1 }
+        s.push(start, end)
+    }
+    if get_start_of_node(a, file, node, true) > s.pos || s.pos >= a.end(node) { return }
+    next = node
+
+    let start = get_start_of_node(a, file, node, false)
+    let end = a.end(node)
+    // Add range for multi-line function bodies before skipping the block
+    if a.is_block(node) && a.is_function_like_declaration(parent) && !on_same_line(file, start, end) { s.push(start, end) }
+    // Synthesize a stop for '${ ... }' since '${' and '}' actually belong to siblings.
+    if a.is_template_span(parent) && a.literal(parent).some() && a.pos(node) >= 2 {
+        // The '${' is 2 characters before the expression start, and the '}' is the first character of the template literal
+        // (middle or tail).
+        let span_end = get_start_of_node(a, file, a.literal(parent), false) + 1
+        if span_end.to_u64() <= text.len() && a.pos(node) - 2 < span_end { s.push(a.pos(node) - 2, span_end) }
+    }
+    if should_skip_node(a, node, parent) { return }
+    s.push(start, end)
+    if a.is_mapped_type_node(node) { s.visit_mapped_type(mut a, file, node) }
+    // String literals should have a stop both inside and outside their quotes. An unterminated one may have no content.
+    if a.kind(node) is .StringLiteral | .TemplateExpression | .NoSubstitutionTemplateLiteral && start + 2 < end { s.push(start + 1, end - 1) }
+}
+
+fn should_skip_node(a: ts.Ast, node: ts.Node, parent: ts.Node) -> bool {
+    match a.kind(node) {
+        .Block | .TemplateSpan | .TemplateHead | .TemplateTail | .JSDocTypeExpression | .JSDocSignature | .JSDocTypeLiteral => true,
+        .VariableDeclarationList => a.is_variable_statement(parent),
+        // Skip lone variable declarations
+        .VariableDeclaration => a.is_variable_declaration_list(parent) && a.len(a.declarations(parent)) == 1,
+        _ => false,
+    }
+}
+
+/// What a stop inside a mapped type is made of.
+@derive(Copy, Eq)
+enum PartKind {
+    /// One child of the mapped type.
+    Child
+    /// Children that go together: `-/+readonly`, `-/+?`, or the type parameter with its brackets.
+    Group
+    /// Everything before or after the colon.
+    Side
+    /// Everything between the braces.
+    Inside
+}
+
+/// The children `from..to` of a mapped type.
+@derive(Copy)
+struct Part { kind: PartKind, from: u64, to: u64 }
+
+fn Selection.visit_mapped_type(mut s: Selection, mut a: ts.Ast, file: ts.SourceFile, node: ts.Node) {
+    let children = get_children_from_non_jsdoc_node(mut a, file, node)
+    let n = children.len()
+    let whole = n < 2 || !(a.kind(children[0]) is .OpenBraceToken) || !(a.kind(children[n - 1]) is .CloseBraceToken)
+    let parts: Vec<Part> = []
+    if whole {
+        for i in 0..n { parts.push(Part { kind: .Child, from: i, to: i + 1 }) }
+    } else {
+        parts = [
+            Part { kind: .Child, from: 0, to: 1 }, Part { kind: .Inside, from: 1, to: n - 1 },
+            Part { kind: .Child, from: n - 1, to: n },
+        ]
+    }
+    loop {
+        let found: Option<Part> = .None
+        for part in parts {
+            let start = get_start_of_node(a, file, children[part.from], true)
+            if start > s.pos { break }
+            let end = a.end(children[part.to - 1])
+            if s.position_should_snap_to(mut a, file, end) {
+                s.push(start, end)
+                found = .Some(part)
+                break
+            }
+        }
+        let .Some(part) = found else { return }
+        parts = match part.kind {
+            .Child => return,
+            .Group => children_between(part.from, part.to),
+            .Side => mapped_type_groups(a, node, children, part.from, part.to),
+            .Inside => mapped_type_sides(a, mapped_type_groups(a, node, children, part.from, part.to), children),
+        }
+    }
+}
+
+fn Selection.position_should_snap_to(s: Selection, mut a: ts.Ast, file: ts.SourceFile, end: u32) -> bool {
+    if s.pos != end { return s.pos < end }
+    let touching = get_touching_property_name(mut a, file, s.pos)
+    touching.some() && a.pos(touching) < end
+}
+
+fn children_between(from: u64, to: u64) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for i in from..to { out.push(Part { kind: .Child, from: i, to: i + 1 }) }
+    out
+}
+
+/// The children with those that go together in one part, even when that is a single one.
+fn mapped_type_groups(a: ts.Ast, mapped_type: ts.Node, children: [ts.Node], from: u64, to: u64) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let last: u32 = 0
+    for i in from..to {
+        let child = children[i]
+        let group: u32 = if child == a.readonly_token(mapped_type) || child == a.question_token(mapped_type)
+            || a.kind(child) is .ReadonlyKeyword | .QuestionToken { 1 }
+            else if a.kind(child) is .OpenBracketToken | .TypeParameter | .CloseBracketToken { 2 }
+            else { 0 }
+        if group != 0 && group == last {
+            out[out.len() - 1].to = i + 1
+        } else {
+            out.push(Part { kind: if group == 0 { .Child } else { .Group }, from: i, to: i + 1 })
+        }
+        last = group
+    }
+    out
+}
+
+/// The parts with those before the colon in one, and those after it in another.
+fn mapped_type_sides(a: ts.Ast, parts: Vec<Part>, children: [ts.Node]) -> Vec<Part> {
+    if parts.len() < 2 { return parts.clone() }
+    for i in 0..parts.len() {
+        if !(a.kind(children[parts[i].from]) is .ColonToken) { continue }
+        let out: Vec<Part> = []
+        if i > 0 { out.push(Part { kind: .Side, from: parts[0].from, to: parts[i].from }) }
+        out.push(parts[i])
+        if i + 1 < parts.len() { out.push(Part { kind: .Side, from: parts[i].to, to: parts[parts.len() - 1].to }) }
+        return out
+    }
+    parts.clone()
+}

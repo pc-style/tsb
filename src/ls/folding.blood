@@ -1,0 +1,342 @@
+// What can be folded in a file: internal/ls/folding.go.
+namespace ts.ls
+
+@derive(Copy, Eq)
+pub enum FoldingRangeKind { None, Comment, Imports, Region }
+
+/// A part of a file to fold, by byte offsets.
+pub struct FoldingRange {
+    pub pos: u32
+    pub end: u32
+    pub kind: FoldingRangeKind = .None
+    /// What to show instead of the folded text, or empty.
+    pub collapsed_text: str = ""
+    /// Whether the range is to be sent as ending a line earlier, at the same character, so that a client that folds whole lines
+    /// keeps the line of the closing bracket.
+    pub ends_line_early: bool = false
+}
+
+/// What the client says it can do.
+@derive(Copy)
+pub struct FoldingOptions { pub line_folding_only: bool = false, pub collapsed_text: bool = false }
+
+pub fn get_folding_ranges(mut a: ts.Ast, file: ts.SourceFile, options: FoldingOptions) -> Vec<FoldingRange> {
+    let found: Vec<FoldingRange> = []
+    add_node_outlining_spans(mut found, mut a, file)
+    add_region_outlining_spans(mut found, mut a, file)
+    let order: Vec<u64> = []
+    for i in 0..found.len() {
+        if options.line_folding_only { found[i].ends_line_early = ends_line_early(mut a, file, found[i].pos, found[i].end) }
+        if !options.collapsed_text { found[i].collapsed_text = "" }
+        order.push(i)
+    }
+    order.sort_by { i, j =>
+        let c = compare_folding_ranges(file.text, found[i], found[j])
+        if c == .Equal { i.cmp(j) } else { c }
+    }
+    let out: Vec<FoldingRange> = []
+    for i in order {
+        let r = found[i].clone()
+        // Leave out what an equal place has already.
+        let seen = false
+        let j = out.len()
+        while j > 0 && compare_folding_ranges(file.text, out[j - 1], r) == .Equal {
+            j -= 1
+            if out[j].kind == r.kind && out[j].collapsed_text == r.collapsed_text { seen = true }
+        }
+        if !seen { out.push(move r) }
+    }
+    out
+}
+
+/// The order of the lines and characters that the client gets.
+fn compare_folding_ranges(text: [u8], x: FoldingRange, y: FoldingRange) -> Ordering {
+    if x.pos != y.pos { return x.pos.cmp(y.pos) }
+    if x.ends_line_early == y.ends_line_early { return x.end.cmp(y.end) }
+    if x.end > y.end { return compare_folding_ranges(text, y, x).reverse() }
+    // Lines from the one that `x` ends in.
+    let line_of_x: i64 = if x.ends_line_early { -1 } else { 0 }
+    let line_of_y: i64 = line_breaks(text, x.end, y.end) - (if y.ends_line_early { 1 } else { 0 })
+    if line_of_x != line_of_y { return line_of_x.cmp(line_of_y) }
+    column(text, x.end).cmp(column(text, y.end))
+}
+
+/// How many lines end in `pos..end`, as the protocol counts them.
+fn line_breaks(text: [u8], pos: u32, end: u32) -> i64 {
+    let count: i64 = 0
+    for i in pos.to_u64()..end.to_u64() {
+        if text[i] == '\n' || text[i] == '\r' && !(i + 1 < text.len() && text[i + 1] == '\n') { count += 1 }
+    }
+    count
+}
+
+fn column(text: [u8], pos: u32) -> u64 {
+    let start = pos.to_u64()
+    while start > 0 && text[start - 1] != '\n' && text[start - 1] != '\r' { start -= 1 }
+    pos.to_u64() - start
+}
+
+/// Whether something follows on the line of the closing bracket that ends a fold of several lines: `adjustFoldingEnd`.
+fn ends_line_early(mut a: ts.Ast, file: ts.SourceFile, pos: u32, end: u32) -> bool {
+    let text: [u8] = file.text
+    if end == 0 || !(text[(end - 1).to_u64()] is '}' | ']' | ')' | '`' | '>') || line_breaks(text, pos, end) == 0 { return false }
+    let token_after_fold = get_token_at_position(mut a, file, end)
+    if a.is_jsx_text(token_after_fold) {
+        // Keep JSX text visible on same line
+        let start = get_start_of_node(a, file, token_after_fold, false)
+        if start >= end && line_breaks(text, end, start) == 0 { return true }
+    }
+    let at = end.to_u64()
+    while at < text.len() {
+        let r = ts.decode_rune(text, at)
+        if !ts.is_white_space_like(r.ch) { return true }
+        if r.ch == '\r' || r.ch == '\n' { return false }
+        at += r.size.to_u64()
+    }
+    false
+}
+
+/// How deep folds go into each other.
+const MAX_DEPTH: u32 = 40
+
+fn add_node_outlining_spans(mut out: Vec<FoldingRange>, mut a: ts.Ast, file: ts.SourceFile) {
+    let statements = a.statements(file.node)
+    let n = a.len(statements)
+    let current: u32 = 0
+    while current < n {
+        if !a.is_any_import_syntax(a.at(statements, current)) {
+            visit_node(mut out, mut a, file, a.at(statements, current), MAX_DEPTH)
+            current += 1
+            continue
+        }
+        let first_import = a.at(statements, current)
+        let last_import = first_import
+        while current < n && a.is_any_import_syntax(a.at(statements, current)) {
+            last_import = a.at(statements, current)
+            visit_node(mut out, mut a, file, last_import, MAX_DEPTH)
+            current += 1
+        }
+        if last_import != first_import {
+            let keyword = find_child_of_kind(mut a, file, first_import, .ImportKeyword)
+            out.push(FoldingRange { pos: get_start_of_node(a, file, keyword, false), end: a.end(last_import), kind: .Imports })
+        }
+    }
+    // Visit the EOF Token so that comments which aren't attached to statements are included.
+    visit_node(mut out, mut a, file, a.end_of_file_token(file.node), MAX_DEPTH)
+}
+
+fn add_region_outlining_spans(mut out: Vec<FoldingRange>, mut a: ts.Ast, file: ts.SourceFile) {
+    let text: [u8] = file.text
+    let starts: Vec<(u32, str)> = []
+    for i in 0..file.line_starts.len() {
+        let line_start = file.line_starts[i]
+        let line_end = if i + 1 < file.line_starts.len() { file.line_starts[i + 1] - 1 } else { text.len().to_u32() }
+        if line_end > 0 && line_end.to_u64() < text.len() && text[line_end.to_u64()] == '\n' && text[(line_end - 1).to_u64()] == '\r' {
+            line_end -= 1
+        }
+        let line = text[line_start.to_u64()..line_end.to_u64()]
+        let .Some((is_start, name)) = parse_region_delimiter(line) else { continue }
+        let token = get_token_at_position(mut a, file, line_start)
+        if is_in_comment(mut a, file, line_start, token).is_some() { continue }
+        if is_start {
+            starts.push((line_start + std.bytes.find(line, 0, line.len(), "//").to_u32(), if name == "" { "#region" } else { name }))
+        } else if !starts.is_empty() {
+            let (pos, name) = starts[starts.len() - 1].clone()
+            starts.truncate(starts.len() - 1)
+            out.push(FoldingRange { pos, end: line_end, kind: .Region, collapsed_text: name })
+        }
+    }
+}
+
+fn visit_node(mut out: Vec<FoldingRange>, mut a: ts.Ast, file: ts.SourceFile, n: ts.Node, depth_remaining: u32) {
+    if a.node_flags(n) & ts.NodeFlagsReparsed != 0 || depth_remaining == 0 { return }
+    if !a.is_binary_expression(n) && a.is_declaration(n)
+        || a.kind(n) is .VariableStatement | .ReturnStatement | .CallExpression | .NewExpression | .EndOfFile {
+        add_outlining_for_leading_comments(mut out, file, a.pos(n))
+    }
+    if a.is_function_like(n) && a.is_binary_expression(a.parent(n)) {
+        let left = a.left(a.parent(n))
+        if a.is_property_access_expression(left) { add_outlining_for_leading_comments(mut out, file, a.pos(left)) }
+    }
+    let inner = match a.kind(n) {
+        .Block | .ModuleBlock => a.statements(n),
+        .ClassDeclaration | .ClassExpression | .InterfaceDeclaration => a.members(n),
+        _ => ts.NIL_LIST,
+    }
+    if inner.some() { add_outlining_for_leading_comments(mut out, file, a.list_end(inner)) }
+    let span = get_outlining_span_for_node(mut a, file, n)
+    if span is .Some(range) { out.push(range.clone()) }
+
+    if a.is_call_expression(n) {
+        visit_node(mut out, mut a, file, a.expression(n), depth_remaining)
+        for list in [a.arguments(n), a.type_arguments(n)] {
+            for i in 0..a.len(list) { visit_node(mut out, mut a, file, a.at(list, i), depth_remaining - 1) }
+        }
+    } else if a.is_if_statement(n) && a.is_if_statement(a.else_statement(n)) {
+        // Consider an 'else if' to be on the same depth as the 'if'.
+        visit_node(mut out, mut a, file, a.expression(n), depth_remaining - 1)
+        visit_node(mut out, mut a, file, a.then_statement(n), depth_remaining - 1)
+        visit_node(mut out, mut a, file, a.else_statement(n), depth_remaining)
+    } else {
+        let it = a.child_cursor(n)
+        loop {
+            let child = a.next_child(mut it)
+            if child.nil() { return }
+            visit_node(mut out, mut a, file, child, depth_remaining - 1)
+        }
+    }
+}
+
+/// Adds the block comments before `pos`, and each run of line comments that are next to each other.
+fn add_outlining_for_leading_comments(mut out: Vec<FoldingRange>, file: ts.SourceFile, pos: u32) {
+    let first_start: u32 = 0
+    let last_end: u32 = 0
+    let count: u32 = 0
+    for comment in ts.get_leading_comment_ranges(file.text, pos) {
+        let single = comment.kind is .SingleLineCommentTrivia
+        // never fold region delimiters into single-line comment regions
+        if single && parse_region_delimiter(file.text[comment.pos.to_u64()..comment.end.to_u64()]).is_none() {
+            // For single line comments, combine consecutive ones (2 or more) into
+            // a single span from the start of the first till the end of the last
+            if count == 0 { first_start = comment.pos }
+            last_end = comment.end
+            count += 1
+            continue
+        }
+        if count > 1 { out.push(FoldingRange { pos: first_start, end: last_end, kind: .Comment }) }
+        if !single { out.push(FoldingRange { pos: comment.pos, end: comment.end, kind: .Comment }) }
+        count = 0
+    }
+    if count > 1 { out.push(FoldingRange { pos: first_start, end: last_end, kind: .Comment }) }
+}
+
+/// For a line or comment such as `// #region name` or `// #endregion`, whether it starts a region, and the name.
+fn parse_region_delimiter(line: [u8]) -> Option<(bool, str)> {
+    let text = ts.trim_space(line)
+    if !std.bytes.starts_with(text, "//") { return .None }
+    text = ts.trim_space(text[2..])
+    if !std.bytes.starts_with(text, "#") { return .None }
+    text = text[1..]
+    let is_end = std.bytes.starts_with(text, "end")
+    if is_end { text = text[3..] }
+    if !std.bytes.starts_with(text, "region") { return .None }
+    .Some((!is_end, std.text.from_utf8_lossy(ts.trim_space(text[6..]))))
+}
+
+fn on_same_line(file: ts.SourceFile, x: u32, y: u32) -> bool {
+    ts.compute_line_of_position(file.line_starts, x) == ts.compute_line_of_position(file.line_starts, y)
+}
+
+fn get_outlining_span_for_node(mut a: ts.Ast, file: ts.SourceFile, n: ts.Node) -> Option<FoldingRange> {
+    let parent = a.parent(n)
+    match a.kind(n) {
+        .Block => {
+            if a.is_function_like(parent) { return function_span(mut a, file, parent, n) }
+            // Check if the block is standalone, or 'attached' to some parent statement.
+            // If the latter, we want to collapse the block, but consider its hint span
+            // to be the entire span of the parent.
+            if a.kind(parent) is .DoStatement | .ForInStatement | .ForOfStatement | .ForStatement | .IfStatement | .WhileStatement
+                | .WithStatement | .CatchClause || a.is_try_statement(parent) && a.try_block(parent) == n {
+                return span_for_node(mut a, file, n, .OpenBraceToken, true)
+            }
+            if a.is_try_statement(parent) && a.finally_block(parent) == n {
+                let span = span_for_node(mut a, file, n, .OpenBraceToken, true)
+                if span.is_some() { return span }
+            }
+            // Block was a standalone block.  In this case we want to only collapse
+            // the span of the block, independent of any parent span.
+            .Some(FoldingRange { pos: get_start_of_node(a, file, n, false), end: a.end(n) })
+        }
+        .ModuleBlock | .ClassDeclaration | .ClassExpression | .InterfaceDeclaration | .EnumDeclaration | .CaseBlock | .TypeLiteral
+        | .ObjectBindingPattern => span_for_node(mut a, file, n, .OpenBraceToken, true),
+        .TupleType => span_for_node(mut a, file, n, .OpenBracketToken, !(a.kind(parent) is .TupleType)),
+        .CaseClause | .DefaultClause => {
+            let statements = a.statements(n)
+            if a.len(statements) == 0 { return .None }
+            .Some(FoldingRange { pos: a.list_pos(statements), end: a.list_end(statements) })
+        }
+        .ObjectLiteralExpression => {
+            span_for_node(mut a, file, n, .OpenBraceToken, !(a.kind(parent) is .ArrayLiteralExpression | .CallExpression))
+        }
+        .ArrayLiteralExpression => {
+            span_for_node(mut a, file, n, .OpenBracketToken, !(a.kind(parent) is .ArrayLiteralExpression | .CallExpression))
+        }
+        .JsxElement => {
+            let opening = a.opening_element(n)
+            let tag_name = a.get_text_of_node(file, a.tag_name(opening))
+            .Some(FoldingRange {
+                pos: get_start_of_node(a, file, opening, false), end: a.end(a.closing_element(n)), collapsed_text: "<$tag_name>...</$tag_name>",
+            })
+        }
+        .JsxFragment => {
+            .Some(FoldingRange {
+                pos: get_start_of_node(a, file, a.opening_fragment(n), false), end: a.end(a.closing_fragment(n)), collapsed_text: "<>...</>",
+            })
+        }
+        .JsxSelfClosingElement | .JsxOpeningElement => {
+            if a.len(a.properties(a.attributes(n))) == 0 { return .None }
+            .Some(FoldingRange { pos: get_start_of_node(a, file, n, false), end: a.end(n) })
+        }
+        .TemplateExpression | .NoSubstitutionTemplateLiteral => {
+            if a.kind(n) is .NoSubstitutionTemplateLiteral && a.str(a.text(n)) == "" { return .None }
+            .Some(FoldingRange { pos: get_start_of_node(a, file, n, false), end: a.end(n) })
+        }
+        .ArrayBindingPattern => span_for_node(mut a, file, n, .OpenBracketToken, !a.is_binding_element(parent)),
+        .ArrowFunction => {
+            let body = a.body(n)
+            if a.is_block(body) || a.is_parenthesized_expression(body) || on_same_line(file, a.pos(body), a.end(body)) { return .None }
+            .Some(FoldingRange { pos: a.pos(body), end: a.end(body) })
+        }
+        .CallExpression => {
+            if a.len(a.arguments(n)) == 0 { return .None }
+            span_if_multi_line(mut a, file, n, .OpenParenToken, .CloseParenToken, true)
+        }
+        .ParenthesizedExpression => {
+            let start = get_start_of_node(a, file, n, false)
+            if on_same_line(file, start, a.end(n)) { return .None }
+            .Some(FoldingRange { pos: start, end: a.end(n) })
+        }
+        .NamedImports | .NamedExports | .ImportAttributes => {
+            let elements = if a.kind(n) is .ImportAttributes { a.attribute_list(n) } else { a.elements(n) }
+            if a.len(elements) == 0 { return .None }
+            span_if_multi_line(mut a, file, n, .OpenBraceToken, .CloseBraceToken, false)
+        }
+        _ => .None,
+    }
+}
+
+/// From the opening to the closing token of `node`, when they are on different lines.
+fn span_if_multi_line(
+    mut a: ts.Ast, file: ts.SourceFile, node: ts.Node, open: ts.Kind, close: ts.Kind, use_full_start: bool,
+) -> Option<FoldingRange> {
+    let open_token = find_child_of_kind(mut a, file, node, open)
+    let close_token = find_child_of_kind(mut a, file, node, close)
+    if open_token.nil() || close_token.nil() || on_same_line(file, a.pos(open_token), a.pos(close_token)) { return .None }
+    .Some(range_between_tokens(a, file, open_token, close_token, use_full_start))
+}
+
+/// From the opening to the closing brace or bracket of `node`; with `use_full_start`, from the trivia before.
+fn span_for_node(mut a: ts.Ast, file: ts.SourceFile, node: ts.Node, open: ts.Kind, use_full_start: bool) -> Option<FoldingRange> {
+    let close: ts.Kind = if open is .OpenBraceToken { .CloseBraceToken } else { .CloseBracketToken }
+    let open_token = find_child_of_kind(mut a, file, node, open)
+    let close_token = find_child_of_kind(mut a, file, node, close)
+    if open_token.nil() || close_token.nil() { return .None }
+    .Some(range_between_tokens(a, file, open_token, close_token, use_full_start))
+}
+
+fn range_between_tokens(a: ts.Ast, file: ts.SourceFile, open: ts.Node, close: ts.Node, use_full_start: bool) -> FoldingRange {
+    FoldingRange { pos: if use_full_start { a.pos(open) } else { get_start_of_node(a, file, open, false) }, end: a.end(close) }
+}
+
+/// The body of a function, with its parameters when those are on several lines.
+fn function_span(mut a: ts.Ast, file: ts.SourceFile, node: ts.Node, body: ts.Node) -> Option<FoldingRange> {
+    let parameters = a.parameters(node)
+    let open_token = ts.NIL
+    if a.len(parameters) > 0 && !on_same_line(file, a.pos(a.at(parameters, 0)), a.end(a.at(parameters, a.len(parameters) - 1))) {
+        open_token = find_child_of_kind(mut a, file, node, .OpenParenToken)
+    }
+    if open_token.nil() { open_token = find_child_of_kind(mut a, file, body, .OpenBraceToken) }
+    let close_token = find_child_of_kind(mut a, file, body, .CloseBraceToken)
+    if open_token.nil() || close_token.nil() { return .None }
+    .Some(range_between_tokens(a, file, open_token, close_token, true))
+}
