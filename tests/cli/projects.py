@@ -405,6 +405,10 @@ def watch_case(r):
     return files, links, [("both", args), *(("change", edits) for edits in changes)]
 
 
+def with_options(**more):
+    return json.dumps({"compilerOptions": {"target": "es2015", "module": "esnext", "moduleResolution": "bundler", "jsx": "preserve", **more}})
+
+
 # The files, the links and the steps of each case.
 FIXED = [
     # b.ts is outside of rootDir, so its output isn't where --clean looks.
@@ -436,6 +440,11 @@ FIXED = [
       "app/tsconfig.json": '{"compilerOptions": {"composite": true}, "references": [{"path": "../lib"}]}',
       **{f"app/f{i}.ts": f'import {{ v }} from "../lib/v";\nexport const u{i}: number = v;\n' for i in range(4)}}, [],
      [("tsc", ["-b", "lib"]), ("both", ["-p", "app", "--explainFiles", "--singleThreaded"])]),
+    # These options add imports to files whose text stays the same, and take them away again.
+    ({"tsconfig.json": with_options(), "a.tsx": "export const a = <div/>;\nexport async function f() { await 1; }\n", "b.ts": "export const b = 1;\n",
+      "node_modules/tslib/package.json": '{"name": "tslib", "types": "i.d.ts"}', "node_modules/tslib/i.d.ts": "export {};"}, [],
+     [("both", ["-p", ".", "-w"]), *(("change", [("write", "tsconfig.json", with_options(**more))]) for more in (
+         {"importHelpers": True}, {"importHelpers": True, "jsx": "react-jsx"}, {"jsx": "react-jsx", "jsxImportSource": "b"}, {}))]),
 ]
 
 
