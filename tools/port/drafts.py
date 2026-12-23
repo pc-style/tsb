@@ -67,12 +67,32 @@ def merge(tree, pool):
     return used
 
 
+def captures(body):
+    """Whether a closure that gets `mut c` uses a local or parameter of the function around it, which Blood refuses."""
+    for m in re.finditer(r"\{ mut c((?:, (?:move )?\w+)*) =>", body):
+        depth, end = 0, m.start()
+        while end < len(body):
+            depth += {"{": 1, "}": -1}.get(body[end], 0)
+            end += 1
+            if depth == 0:
+                break
+        inner, outer = body[m.end():end], body[:m.start()] + body[end:]
+        outside = set(re.findall(r"\blet (\w+)|(?:^|[(,] )(?:mut |move )?(\w+): |\bfor (\w+) in", outer, re.M))
+        names = {x for group in outside for x in group if x} | set(re.findall(r"\((?:mut c: Checker, )?(\w+): ", outer))
+        own = set(re.findall(r"\w+", m[1])) | {"c", "mut", "move"} | set(re.findall(r"\blet (\w+)|\bfor (\w+) in", inner) and [x for g in re.findall(r"\blet (\w+)|\bfor (\w+) in", inner) for x in g if x])
+        if any(re.search(rf"(?<![.\w]){n}\b(?!:)", inner) for n in names - own):
+            return True
+    return False
+
+
 def read_pool():
     return functions(open(POOL).read()) if os.path.exists(POOL) else {}
 
 
 def blood(*args):
-    r = subprocess.run(["blood", *args], cwd=SCRATCH, env=ENV, capture_output=True, text=True)
+    # Always from an empty store: with this many changed functions an old one takes minutes.
+    shutil.rmtree("/tmp/drafts-db", ignore_errors=True)
+    r = subprocess.run(["blood", "--db", "/tmp/drafts-db", *args], cwd=SCRATCH, env=ENV, capture_output=True, text=True)
     return r.returncode, r.stdout + r.stderr
 
 
@@ -96,6 +116,8 @@ def redraft():
                 body = re.sub(a, b, body, flags=re.M)
             if "TODO" in body:
                 dropped["TODO in the draft"] += 1
+            elif captures(body):
+                dropped["a closure captures a local"] += 1
             elif head != headers[name]:
                 dropped["another signature"] += 1
             else:
@@ -175,11 +197,11 @@ def redraft():
 
 def use():
     """Merges the drafts into this checkout's stubs, dropping the ones that newer code breaks until `blood check` passes."""
-    shutil.rmtree("/tmp/use-db", ignore_errors=True)
     plain, pool = "\n".join(stub_lines(ROOT)), read_pool()
     for _ in range(12):
         open(f"{ROOT}/{STUBS}", "w").write(plain)
         used = merge(ROOT, pool)
+        shutil.rmtree("/tmp/use-db", ignore_errors=True)
         r = subprocess.run(["blood", "--db", "/tmp/use-db", "check", "--all-errors"], cwd=ROOT, env=ENV, capture_output=True, text=True)
         if r.returncode == 0:
             print(f"{used} of the stubs have a draft as their body")
