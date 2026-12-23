@@ -336,6 +336,22 @@ largest file has 3 MB. To find such copies, build with `--release --symbols` and
 `blood build --release --lto thin` takes 64 s instead of 43 s on 16 cores and makes `tsb` 15 to 20% faster on one thread.
 `--lto full` takes 156 s and gains no more.
 
+## `blood build` refuses an index after a call that can change the vector's owner
+
+`Project.identities` (`src/contentmapper/host.blood`) had this loop. `blood check` accepts it, and so does `blood build` while the
+layer behind `identity` is one that always fails:
+
+```blood
+for i in 0..p.mappers.len() {
+    match p.identity(i) {                       // has `mut p`
+        .Err(.Initialize(d)) => return .Err(could_not_be_initialized(p.mappers[i], d)),
+```
+
+With a layer that does the work, the whole build stops with `[lower] rejected emit: unverified BIR proof (index bounds) at expr 18
+(block 7 inst 3) (fn_4fbe9481...)`, without a name or a line. A small program of the same shape builds, so there is more to it.
+Taking `p.mappers[i].clone()` before the call avoids it. To find such a function, make the package's entry a `main` that calls one
+suspect at a time: Blood lowers only what `main` reaches, so each try takes seconds.
+
 ## A package from Blood's repository stops `blood check` until it is fetched
 
 `test_deps: [Dep { name: "verify", source: .Blood }]` in any member's manifest needs a `package.lock`, and then `blood check`
