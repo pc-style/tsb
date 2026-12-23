@@ -85,6 +85,40 @@ zod needed 1.3% more instructions, and in a benchmark of lists that share their 
 
 The rest of this page is about bcf4a34.
 
+## Memory at 6acb776
+
+**With four checkers, tsb peaks 3% above tsrs on effect, 24% on trpc and 31% on zod.** Median of 9 runs on an orb with 4 CPUs, runs
+interleaved, in MB. tsrs is 7.1.0 from npm, tsb a release build without a profile:
+
+| | loading alone (`--noCheck`): tsb, tsrs | one thread: tsb, tsrs | four checkers: tsb, tsrs |
+|---|---:|---:|---:|
+| zod | 116, 74 | 295, 203 | 351, 267 |
+| trpc | 209, 177 | 296, 219 | 333, 268 |
+| effect | 287, 224 | 640, 550 | 652, 632 |
+
+What tsb's memory holds when malloc's blocks take the most, with four checkers, in MB. Each number is the median of three runs of
+`tools/profile/blocks.py`, so a column doesn't add up to its total. Runs differ: the holes on zod took 37, 40 and 83.
+
+| | zod | trpc | effect |
+|---|---:|---:|---:|
+| types, signatures, mappers, inferences | 89 | 41 | 128 |
+| loading, and other threads | 64 | 112 | 180 |
+| holes in malloc's arenas, stacks | 40 | 62 | 55 |
+| `ListPool`, `KeyTable` | 24 | 14 | 53 |
+| `U64Map` | 21 | 12 | 31 |
+| the binary and libraries | 21 | 21 | 21 |
+| `PagedMap`, `DenseMap`, `PagedBytes` | 18 | 16 | 47 |
+| rows of link tables | 18 | 14 | 41 |
+| blocks below 64 KiB | 16 | 31 | 34 |
+| symbols and their tables | 12 | 11 | 18 |
+| lazy members | 8 | 3 | 10 |
+| other tables of the checkers | 4 | 2 | 18 |
+| `HandleMap`, and what finds the rows of link tables | 2 | 1 | 8 |
+| total | 341 | 333 | 646 |
+
+The same count for tsrs isn't possible from its binary. It has no symbols, and `MIMALLOC_SHOW_STATS=1` prints sizes instead of tables:
+on zod 36 MiB go through mimalloc, while 256 MiB are resident. The rest is in large mappings that tsrs makes itself.
+
 ## zod at bcf4a34, in millions of instructions
 
 "Skipped" is what tsrs needs more when its shortcuts are off. "Price" is the rest of the gap: what the same work costs tsb extra.
