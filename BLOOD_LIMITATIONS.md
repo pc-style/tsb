@@ -391,3 +391,15 @@ fn Store.put(mut a: Store) { fill(a.names, mut a.index) }
 
 `BIR ownership rule LenderKilled: lender was overwritten or dropped while a loan was live`. It works without the view field, and
 when `fill` takes `names: Vec<u32>`.
+
+## `--db` of another checkout builds that checkout
+
+A cache belongs to the checkout that made it. `blood --db /tmp/db build` in a second checkout prints `warning: --db '/tmp/db'
+belongs to workspace '...'; using its checkout root`, compiles the first checkout's source, and writes the result into the second
+one's `build/`. Tests then pass or fail for the wrong tree. Give each checkout a cache of its own.
+
+## A release build of tsb needs more than 6 GB of memory
+
+`blood build --symbols` is killed at an orb's limit of 6 GB for one command, and Blood has no flag for fewer parallel jobs. The log
+stays empty, because the whole command is killed. `--dev --opt 2` stays near 2.5 GB and is enough for comparing output with tsc's,
+but not for timings.
