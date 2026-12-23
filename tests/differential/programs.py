@@ -47,6 +47,7 @@ def programs():
     nested = deep(20_000)
     yield "deep", nested, ["--noEmit", "--jsx", "preserve", *nested]
     yield "deep_config", {"tsconfig.json": '{"compilerOptions":' + '{"a":' * 20_000 + "1" + "}" * 20_001, "a.ts": ""}, ["--noEmit"]
+    yield "out_dir_is_a_file", {"a.ts": "let x = 1;", "out": ""}, ["--outDir", "out/b/c", "a.ts"]
 
 
 def run(compiler, folder, options):
