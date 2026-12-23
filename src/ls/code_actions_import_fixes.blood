@@ -1,0 +1,256 @@
+// Imports that get rid of an error, such as a name that isn't found: internal/ls/codeactions_importfixes.go. What can be imported and
+// how is in autoimport_view.blood.
+namespace ts.ls
+
+/// One way to fix an error.
+struct ImportFixInfo {
+    fix: ImportFix
+    symbol_name: str
+    /// The name at the error, or "" when there's something else.
+    error_identifier_text: str
+    /// It imports what the JSX compiles to, such as `React`, and not the tag.
+    is_jsx_namespace_fix: bool = false
+}
+
+/// A name that an error could be about, and whether only a type-only import has it.
+@derive(Copy)
+struct NameToImport { name: ts.Atom, is_type_only: bool }
+
+/// `getImportCodeActions`
+fn get_import_fixes(
+    p: ts.LoadedProgram, mut c: ts.Checker, error: ErrorToFix, options: CodeFixOptions, mut registry: AutoImportRegistry,
+    earlier: Option<view ts.ParsedFiles>,
+) -> Vec<CodeFix> needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks } {
+    let out: Vec<CodeFix> = []
+    let file = error.place.file
+    let infos = get_fix_infos(p, mut c, file, [error.clone()], options.imports, mut registry, earlier)
+    for info in infos[0] {
+        let with_name = info.symbol_name != info.error_identifier_text
+        let fix = info.fix.get_edits(p, mut c, file, options.format, options.imports, with_name)
+        // Not every edit has a place in the original of a content-mapped file.
+        if fix.edits.is_empty() && source_of(p, file).has_span_map() { continue }
+        out.push(move fix)
+    }
+    out
+}
+
+/// One edit with the best import for each error: `getAllImportCodeActions`.
+fn get_fix_for_all_imports(
+    p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, options: CodeFixOptions, mut registry: AutoImportRegistry,
+    earlier: Option<view ts.ParsedFiles>,
+) -> Option<CodeFix> needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks } {
+    if ts.is_dynamic_file_name(source_of(p, file).file_name) { return .None }
+    let errors: Vec<ErrorToFix> = []
+    for d in ts.sort_and_deduplicate_diagnostics(p.program, p.get_semantic_diagnostics_of_file(mut c, file)) {
+        if CodeFixProvider.Import.can_fix(d) { errors.push(ErrorToFix { place: FileRange { file, pos: d.pos, end: d.end }, code: d.code().to_u32() }) }
+    }
+    if errors.is_empty() { return .None }
+    let adder = ImportAdder {}
+    for infos in get_fix_infos(p, mut c, file, errors, options.imports, mut registry, earlier) {
+        if !infos.is_empty() { adder.add_fix(p.program, c.a, file, infos[0].fix) }
+    }
+    if !adder.has_fixes() { return .None }
+    .Some(CodeFix {
+        title: Title { msg: .Add_all_missing_imports }, edits: adder.get_edits(p, mut c, file, options.format, options.imports),
+    })
+}
+
+/// What to look for in a view of the exports, for one error.
+struct ImportSearch {
+    /// Its row in the list of errors.
+    error: u64
+    symbol_name: str
+    /// The export itself, for a global that a module may not use.
+    umd_export: Option<Export> = .None
+    error_identifier_text: str
+    is_jsx_tag_name: bool = false
+    is_valid_type_only_use_site: bool
+    /// Where `ns.` can go before the name.
+    usage_position: Option<u32> = .None
+}
+
+/// The ways to fix each error, the best first: `getFixInfos`.
+fn get_fix_infos(
+    p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, errors: [ErrorToFix], preferences: view ImportPreferences,
+    mut registry: AutoImportRegistry, earlier: Option<view ts.ParsedFiles>,
+) -> Vec<Vec<ImportFixInfo>> from {} needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks } {
+    let out: Vec<Vec<ImportFixInfo>> = [[] for _ in errors]
+    let f: view ts.SourceFile = source_of(p, file)
+    // Can't compute import fixes for dynamic/untitled files since they don't have real file paths
+    if ts.is_dynamic_file_name(f.file_name) { return out }
+
+    let searches: Vec<ImportSearch> = []
+    for i in 0..errors.len() {
+        let token = get_token_at_position(mut c.a, f, errors[i].place.pos)
+        let msg = ts.Msg.from_code(errors[i].code)
+        if msg is .X_0_refers_to_a_UMD_global_but_the_current_file_is_a_module_Consider_adding_an_import_instead {
+            if get_search_for_umd_import(mut c, i, token) is .Some(search) { searches.push(search) }
+        } else if !c.a.is_identifier(token) {
+            continue
+        } else if msg is .X_0_cannot_be_used_as_a_value_because_it_was_imported_using_import_type {
+            out[i] = get_type_only_promotion_fixes(mut c, f, token, errors[i].message, p.program.options)
+        } else {
+            searches.append_move(get_searches_for_non_umd_import(p, mut c, file, i, token))
+        }
+    }
+    if searches.is_empty() { return out }
+
+    // Only a search by name needs to know everything that can be imported.
+    let about = if searches.all({ s => s.umd_export.is_some() }) {
+        ImportingFile { ancestors: [], existing: get_existing_imports(p.program, mut c, file) }
+    } else {
+        prepare_auto_imports(p.program, mut c, file, preferences, mut registry, earlier)
+    }
+    let specifiers = registry.take_specifiers(p.program, file, preferences)
+    let v = ImportView.new(registry, p.program, file, about, preferences)
+    v.specifiers = move specifiers
+    for search in searches { out[search.error].append_move(search.find_fixes(mut v)) }
+    // `sortFixInfo`
+    for infos in mut out {
+        infos.sort_by({ (a: ImportFixInfo, b: ImportFixInfo) -> std.Ordering =>
+            let order = a.is_jsx_namespace_fix.cmp(b.is_jsx_namespace_fix)
+            if order == .Equal { v.compare_for_sorting(a.fix, b.fix) } else { order }
+        })
+    }
+    let known = std.mem.take(mut v.specifiers)
+    registry.keep_specifiers(known)
+    out
+}
+
+/// The second halves of `getFixesInfoForUMDImport` and `getFixesInfoForNonUMDImport`.
+fn ImportSearch.find_fixes(s: ImportSearch, mut v: ImportView) -> Vec<ImportFixInfo> from {} {
+    let out: Vec<ImportFixInfo> = []
+    let exports: Vec<ExportRef> = if s.umd_export is .Some(export) { [v.add_export(export.clone())] }
+        else { v.search(s.symbol_name, if s.is_jsx_tag_name { .CaseInsensitiveMatch } else { .ExactMatch }) }
+    for r in exports {
+        if s.is_jsx_tag_name && v.export(r).name() != s.symbol_name && !v.export(r).is_renameable() { continue }
+        for fix in move v.get_fixes(r, s.is_jsx_tag_name, s.is_valid_type_only_use_site, s.usage_position) {
+            out.push(ImportFixInfo {
+                fix, symbol_name: s.symbol_name.clone(), error_identifier_text: s.error_identifier_text.clone(),
+                is_jsx_namespace_fix: s.umd_export.is_none() && s.symbol_name != s.error_identifier_text,
+            })
+        }
+    }
+    out
+}
+
+// ---- Globals that a module may not use
+
+fn get_search_for_umd_import(mut c: ts.Checker, error: u64, token: ts.Node) -> Option<ImportSearch> from {} {
+    let symbol = get_umd_symbol(mut c, token)
+    if symbol.nil() { return .None }
+    let export = symbol_to_export(mut c, symbol)?
+    .Some(ImportSearch {
+        error, symbol_name: c.a.str(c.a.sym_name(symbol)).to_owned(), umd_export: .Some(export),
+        error_identifier_text: if c.a.is_identifier(token) { c.a.str(c.a.text(token)).to_owned() } else { "" },
+        is_valid_type_only_use_site: c.a.is_valid_type_only_alias_use_site(token),
+    })
+}
+
+fn get_umd_symbol(mut c: ts.Checker, token: ts.Node) -> ts.Symbol {
+    // try the identifier to see if it is the umd symbol
+    if c.a.is_identifier(token) {
+        let symbol = c.get_resolved_symbol(token)
+        if is_umd_export_symbol(c.a, symbol) { return symbol }
+    }
+    // The error wasn't for the symbolAtLocation, it was for the JSX tag itself, which needs access to e.g. `React`.
+    let parent = c.a.parent(token)
+    let is_tag = c.a.is_jsx_opening_like_element(parent) && c.a.tag_name(parent) == token
+    if !is_tag && !c.a.is_jsx_opening_fragment(parent) { return ts.NIL_SYMBOL }
+    let namespace_name = c.get_jsx_namespace(parent)
+    let symbol = c.resolve_name(if is_tag { token } else { parent }, namespace_name, ts.SymbolFlagsValue, .None, true, false)
+    if is_umd_export_symbol(c.a, symbol) { symbol } else { ts.NIL_SYMBOL }
+}
+
+fn is_umd_export_symbol(a: ts.Ast, symbol: ts.Symbol) -> bool {
+    if symbol.nil() { return false }
+    let declaration = first_declaration(a, symbol)
+    declaration.some() && a.is_namespace_export_declaration(declaration)
+}
+
+// ---- Names that aren't found
+
+fn get_searches_for_non_umd_import(p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, error: u64, token: ts.Node) -> Vec<ImportSearch> from {} {
+    let out: Vec<ImportSearch> = []
+    let f: view ts.SourceFile = source_of(p, file)
+    let position = c.a.get_token_pos_of_node(f, token, false)
+    if exact_original_range(p, file, position, position).is_none() { return out }
+    let is_valid_type_only_use_site = c.a.is_valid_type_only_alias_use_site(token)
+    let text = c.a.text(token)
+    for wanted in get_symbol_names_to_import(mut c, f, token, p.program.options) {
+        // Type-only imports are handled by the promotion code path, not the auto-import path.
+        // "default" is a keyword and not a legal identifier for the import
+        if wanted.is_type_only || wanted.name == ts.Atom.KW_DEFAULT { continue }
+        out.push(ImportSearch {
+            error, symbol_name: c.a.str(wanted.name).to_owned(), error_identifier_text: c.a.str(text).to_owned(),
+            is_jsx_tag_name: wanted.name == text && c.a.is_jsx_tag_name(token), is_valid_type_only_use_site,
+            usage_position: .Some(position),
+        })
+    }
+    out
+}
+
+/// The name of `token`, and for a JSX tag also what the JSX compiles to, when that isn't there.
+fn get_symbol_names_to_import(mut c: ts.Checker, f: ts.SourceFile, token: ts.Node, options: ts.CompilerOptions) -> Vec<NameToImport> {
+    let parent = c.a.parent(token)
+    let text = c.a.text(token)
+    // `jsxModeNeedsExplicitImport`
+    if options.jsx is .React | .ReactNative && c.a.is_jsx_tag_name(token) {
+        let namespace_name = c.get_jsx_namespace(f.node)
+        if needs_jsx_namespace_fix(mut c, namespace_name, token) {
+            let out: Vec<NameToImport> = []
+            if !ts.is_intrinsic_jsx_name(c.a.str(text)) {
+                let component = c.resolve_name(token, text, ts.SymbolFlagsValue, .None, true, false)
+                if component.nil() {
+                    out.push(NameToImport { name: text, is_type_only: false })
+                } else if c.get_type_only_alias_declaration(component).some() {
+                    out.push(NameToImport { name: text, is_type_only: true })
+                }
+            }
+            out.push(NameToImport { name: namespace_name, is_type_only: is_imported_as_type_only(mut c, namespace_name, token) })
+            return out
+        }
+    }
+    [NameToImport { name: text, is_type_only: is_imported_as_type_only(mut c, text, token) }]
+}
+
+fn is_imported_as_type_only(mut c: ts.Checker, name: ts.Atom, location: ts.Node) -> bool {
+    let symbol = c.resolve_name(location, name, ts.SymbolFlagsValue, .None, true, true)
+    symbol.some() && c.get_type_only_alias_declaration(symbol).some()
+}
+
+fn needs_jsx_namespace_fix(mut c: ts.Checker, namespace_name: ts.Atom, token: ts.Node) -> bool {
+    if ts.is_intrinsic_jsx_name(c.a.str(c.a.text(token))) { return true }
+    let symbol = c.resolve_name(token, namespace_name, ts.SymbolFlagsValue, .None, true, true)
+    if symbol.nil() { return true }
+    let is_type_only = c.a.nodes(c.a.sym_declarations(symbol)).any({ d => c.a.is_type_only_import_or_export_declaration(d) })
+    is_type_only && c.a.sym_flags(symbol) & ts.SymbolFlagsValue == 0
+}
+
+// ---- Values that were imported as types
+
+/// Taking the `type` away from the imports of the names at `token`.
+fn get_type_only_promotion_fixes(
+    mut c: ts.Checker, f: ts.SourceFile, token: ts.Node, message: str, options: ts.CompilerOptions,
+) -> Vec<ImportFixInfo> from {} {
+    let out: Vec<ImportFixInfo> = []
+    for wanted in get_symbol_names_to_import(mut c, f, token, options) {
+        if !wanted.is_type_only { continue }
+        // `getTypeOnlyPromotionFix`
+        let symbol = c.resolve_name(token, wanted.name, ts.SymbolFlagsValue, .None, true, true)
+        if symbol.nil() { continue }
+        let alias = c.get_type_only_alias_declaration(symbol)
+        if alias.nil() || c.a.get_source_file_of_node(alias) != f.node { continue }
+        out.push(ImportFixInfo {
+            // The reference gives the fix no name, so its title has none.
+            fix: ImportFix { kind: .PromoteTypeOnly, name: "", type_only_alias: alias }, symbol_name: c.a.str(wanted.name).to_owned(),
+            error_identifier_text: c.a.str(c.a.text(token)).to_owned(),
+        })
+    }
+    // For JSX opening tags, there can be separate type-only errors for both the tag name identifier and the JSX namespace
+    // identifier. The message says which one this is, unless it's in another language.
+    if out.len() > 1 && out.any({ info => message.contains("'${info.symbol_name}'") }) {
+        out.retain { info => message.contains("'${info.symbol_name}'") }
+    }
+    out
+}

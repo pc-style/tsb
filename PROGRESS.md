@@ -66,7 +66,6 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - The groups of failing editor tests:
   - 08: formatting in content-mapped files (5 tests), after its speed work. Formatting and organizing imports are done;
     `src/ls/format*.blood` and `src/ls/organize_imports.blood` stay with 08.
-  - 15: import fixes in code actions.
   - 27: the change tracker, and code actions other than import fixes and organizing imports.
   - 29: implementing an interface or an abstract class, the preferences for new import paths, and titles of code actions in the user's language.
 
@@ -155,11 +154,13 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 - `--extendedDiagnostics` prints fewer `Symbols`: 623,481 for zod, where `tsc` prints 831,429. When an interface extends a mapped type,
   `tsc` makes the members of that type again for every type argument, and `tsb` makes them when they are asked for. `Types` and
   `Instantiations` are the same.
+- `tsc --lsp` keeps the module names that it found for an open file, even when the imports of that file change. `tsb --lsp` looks them up
+  again, so the imports it offers can have another name or order, those of a freshly started `tsc`.
 - The error TS4118 can name a property such as `__@hasInstance@281474976713156`. `tsc` prints another number in each run.
 
 ## Missing
 
-- The editor: of the code actions, `tsb --lsp` leaves out import fixes and implementing an interface whose members need an import,
+- The editor: of the code actions, `tsb --lsp` leaves out implementing an interface whose members need an import,
   with a line on standard error. Content-mapped files can't be formatted, and a new import loads the whole program again. Titles of code
   actions are always in English.
 - The language server doesn't download type packages for JavaScript files (`js/ts.tsserver.automaticTypeAcquisition.enabled`, on by

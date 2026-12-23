@@ -13,6 +13,12 @@ pub struct Title { pub msg: ts.Msg, pub args: Vec<str> = [] }
 
 fn Title.of(msg: ts.Msg, argument: str) -> Title { Title { msg, args: [argument.clone()] } }
 
+pub fn Title.text(t: Title, translation: ts.Translation) -> str {
+    let out = std.bytes.Bytes.new()
+    ts.push_formatted(mut out, translation.text(t.msg), t.args)
+    out.into_str_lossy()
+}
+
 /// One thing that the editor offers.
 pub struct CodeAction {
     pub kind: str
@@ -23,8 +29,11 @@ pub struct CodeAction {
 }
 
 /// An error that the editor asks about. It may come from an earlier version of the file, or from another tool.
-@derive(Copy)
-pub struct ErrorToFix { pub place: FileRange, pub code: u32 }
+pub struct ErrorToFix {
+    pub place: FileRange
+    pub code: u32
+    pub message: str = ""
+}
 
 /// The fixes of one kind, in the order they are offered in: `codeFixProviders`. A new kind gets an arm in each `match` below.
 @derive(Copy, Eq)
@@ -35,11 +44,11 @@ const CODE_FIX_PROVIDERS: [CodeFixProvider; 3] = [.Import, .IsolatedDeclarations
 /// What the user wants the new code to look like.
 pub struct CodeFixOptions {
     pub format: FormatCodeSettings = FormatCodeSettings {}
-    pub import_order: OrganizeImportsPreferences = OrganizeImportsPreferences {}
+    pub imports: view ImportPreferences
     /// `'` or `"`, if the user has a preference.
     pub quotes: Option<u8> = .None
     /// `Method not implemented.` in the user's language.
-    pub not_implemented: str
+    pub not_implemented: str = ""
 }
 
 /// A fix for one error, or for all that a provider knows in a file. All edits are in that file.
@@ -99,9 +108,10 @@ fn CodeFixProvider.fixes(provider: CodeFixProvider, code: u32) -> bool {
 /// The fixes for one error: `GetCodeActions`.
 fn CodeFixProvider.get_fixes(
     provider: CodeFixProvider, p: ts.LoadedProgram, mut c: ts.Checker, error: ErrorToFix, options: CodeFixOptions,
-) -> Vec<CodeFix> needs { ts.vfs.Fs, ts.module.Cache } {
+    mut registry: AutoImportRegistry, earlier: Option<view ts.ParsedFiles>,
+) -> Vec<CodeFix> needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks } {
     match provider {
-        .Import => { ts.left_out("getImportCodeActions"); [] }
+        .Import => get_import_fixes(p, mut c, error, options, mut registry, earlier),
         .IsolatedDeclarations => get_isolated_declarations_fixes(p, mut c, error, options.format),
         .ImplementInterface => get_implement_interface_fixes(p, mut c, error, options)
     }
@@ -110,9 +120,10 @@ fn CodeFixProvider.get_fixes(
 /// One fix for every error in the file that the provider knows: `GetAllCodeActions`.
 fn CodeFixProvider.get_fix_for_all(
     provider: CodeFixProvider, p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, options: CodeFixOptions,
-) -> Option<CodeFix> needs { ts.vfs.Fs, ts.module.Cache } {
+    mut registry: AutoImportRegistry, earlier: Option<view ts.ParsedFiles>,
+) -> Option<CodeFix> needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks } {
     match provider {
-        .Import => { ts.left_out("getAllImportCodeActions"); .None }
+        .Import => get_fix_for_all_imports(p, mut c, file, options, mut registry, earlier),
         .IsolatedDeclarations => get_all_isolated_declarations_fixes(p, mut c, file, options.format),
         .ImplementInterface => get_all_implement_interface_fixes(p, mut c, file, options)
     }
@@ -121,19 +132,20 @@ fn CodeFixProvider.get_fix_for_all(
 /// What to offer for `errors` in a file, and of the kinds in `only`, if the editor wants just some: `ProvideCodeActions`.
 pub fn get_code_actions(
     p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, only: Option<Vec<str>>, errors: [ErrorToFix], options: CodeFixOptions,
-) -> Vec<CodeAction> needs { ts.vfs.Fs, ts.module.Cache } {
+    mut registry: AutoImportRegistry, earlier: Option<view ts.ParsedFiles>,
+) -> Vec<CodeAction> needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks } {
     let out: Vec<CodeAction> = []
     let wants_quick_fixes = true
     if only is .Some(kinds) {
         for kind in kinds {
             for matching in get_organize_imports_actions_for_kind(kind) {
-                let edits = organize_imports(p, mut c, file, matching, options.format, options.import_order)
+                let edits = organize_imports(p, mut c, file, matching, options.format, options.imports.order)
                 out.push(CodeAction { kind: matching.clone(), title: Title { msg: organize_imports_title(matching) }, edits })
             }
             if kind_contains(kind, FIX_ALL) {
                 let edits: Vec<RenameEdit> = []
                 for provider in CODE_FIX_PROVIDERS {
-                    let .Some(fix) = provider.get_fix_for_all(p, mut c, file, options) else { continue }
+                    let .Some(fix) = provider.get_fix_for_all(p, mut c, file, options, mut registry, earlier) else { continue }
                     for e in move fix.edits { edits.push(e) }
                 }
                 if !edits.is_empty() { out.push(CodeAction { kind: FIX_ALL, title: Title { msg: .Fix_All }, edits }) }
@@ -148,7 +160,7 @@ pub fn get_code_actions(
     for i in 0..errors.len() {
         for provider in CODE_FIX_PROVIDERS {
             if !provider.fixes(errors[i].code) { continue }
-            let fixes = provider.get_fixes(p, mut c, errors[i], options)
+            let fixes = provider.get_fixes(p, mut c, errors[i], options, mut registry, earlier)
             for fix in move fixes {
                 // Several errors can have the same fix.
                 let is_known = false
@@ -166,7 +178,7 @@ pub fn get_code_actions(
         let n: u32 = 0
         for d in all_errors { if provider.can_fix(d) { n += 1 } }
         if n < 2 { continue }
-        let .Some(fix) = provider.get_fix_for_all(p, mut c, file, options) else { continue }
+        let .Some(fix) = provider.get_fix_for_all(p, mut c, file, options, mut registry, earlier) else { continue }
         if fix.edits.is_empty() { continue }
         out.push(CodeAction { kind: QUICK_FIX, title: fix.title.clone(), edits: std.mem.take(mut fix.edits) })
     }
