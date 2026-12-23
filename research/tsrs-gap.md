@@ -303,6 +303,33 @@ small projects save 5 to 9 MiB, and their time changes by less than 2%.
 Asking the system for 4 to 256 small pages at once saves only about a quarter of what a first touch costs. A page of 2 MiB saves about 60%.
 So only touching less memory would help both: types-node takes 10,500 page faults with small pages, and tsrs 4,700.
 
+### Tables in mappings of their own save memory and cost time
+
+With huge pages, the checkers' tables grow in malloc's arenas, and each size that a table had before leaves a hole. After loading, we gave
+blocks from 1 MiB on a mapping of their own, which the system moves without a copy and takes back at once. **That saves 7 to 19% of the
+memory, but zod takes 5% longer on 16 CPUs, trpc 2% and effect 3%, so the tables stay in the arenas.** So does a limit of 4 MiB, also with
+arenas that grow by 4 MiB instead of 256 KiB.
+
+Whole checks with four checkers, plain builds of 9af7c35 with and without the change. On 16 logical CPUs, medians of 31 interleaved rounds,
+15 for effect:
+
+| | in the arenas | from 1 MiB | from 4 MiB | from 4 MiB, arenas by 4 MiB |
+|---|---:|---:|---:|---:|
+| zod | 0.60 s, 408 MB | 0.63 s, 330 MB | 0.63 s, 365 MB | 0.62 s, 388 MB |
+| trpc | 0.53 s, 392 MB | 0.54 s, 327 MB | 0.53 s, 352 MB | 0.52 s, 371 MB |
+| effect | 1.91 s, 742 MB | 1.96 s, 642 MB | 2.01 s, 711 MB | 2.02 s, 727 MB |
+
+On 4 logical CPUs, medians of 40 interleaved rounds, 15 for effect, whose single runs vary by more than the difference:
+
+| | in the arenas | from 1 MiB | page faults |
+|---|---:|---:|---:|
+| zod | 0.551 s, 337 MiB | 0.564 s, 297 MiB | 11,800 to 38,200 |
+| trpc | 0.549 s, 334 MiB | 0.556 s, 310 MiB | 11,700 to 24,800 |
+| effect | 1.97 s, 664 MiB | 2.07 s, 609 MiB | 58,900 to 91,000 |
+
+A mapping below 2 MiB gets small pages, which explains the page faults. The variants with 4 MiB don't have the extra ones and are no faster, so
+page faults can't be the whole reason. We didn't look further. With one thread the times on 16 CPUs were equal within the noise.
+
 ## BOLT doesn't pay for tsb
 
 tsrs runs its Linux binaries through BOLT, which moves the code that runs often together after linking. By its notes that saves 1 to 4%
