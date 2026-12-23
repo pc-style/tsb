@@ -69,8 +69,8 @@ export const questions = formattingOptions => ({
     })],
 });
 
-/** The errors that tsb has fixes for: a missing type annotation with `isolatedDeclarations`. */
-const fixable = result => (result?.items ?? []).filter(d => d.code >= 9005 && d.code <= 9039);
+/** The errors that tsb has fixes for: a missing type annotation with `isolatedDeclarations`, and a class that lacks members of an interface. */
+const fixable = result => (result?.items ?? []).filter(({ code }) => code >= 9005 && code <= 9039 || code === 2420 || code === 2720);
 const actions = (uri, range, context) => ["textDocument/codeAction", { textDocument: { uri }, range, context }];
 const calls = method => ["prepareCallHierarchy", result => (result ?? []).map(item => [item.name, method, { item }])];
 

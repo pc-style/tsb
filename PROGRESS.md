@@ -137,9 +137,8 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 
 ## Missing
 
-- The editor: of the code actions, `tsb --lsp` offers only type annotations for
-  `isolatedDeclarations`: import fixes, implementing an interface and organizing imports are left out of the answer, with a line on
-  standard error. Content mappers are missing too, and a new import loads the whole program again.
+- The editor: of the code actions, `tsb --lsp` leaves out import fixes, organizing imports and implementing an interface whose members need
+  an import, with a line on standard error. Content mappers are missing too, and a new import loads the whole program again.
 - Completions in the editor don't import names. A class member that needs an import gets `import("./a").T`, and such `case` clauses stay out.
 - The language server doesn't download type packages for JavaScript files (`js/ts.tsserver.automaticTypeAcquisition.enabled`, on by
   default). `tsc` runs `npm` for them, so names of an untyped package get types there and stay `any` in `tsb`.
