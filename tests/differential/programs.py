@@ -46,6 +46,13 @@ def programs():
         yield name, dict(zip(pieces[1::2], pieces[2::2])), options
     nested = deep(20_000)
     yield "deep", nested, ["--noEmit", "--jsx", "preserve", *nested]
+    # The spreads and the exports are flat in the source and deep in what is printed.
+    emitted = {
+        "call.ts": "declare var a: any; export const x = a" + ".b(1)" * 10_000 + ";",
+        "spread.ts": "declare var a: any; export const x = { " + "...a, b: 1, " * 5_000 + "};",
+        "namespace.ts": "export namespace N { export const " + ", ".join(f"a{i} = {i}" for i in range(20_000)) + "; }",
+    }
+    yield "deep_emit", emitted, ["--target", "es2015", "--module", "commonjs", "--sourceMap", "--outDir", "out", *emitted]
     yield "deep_config", {"tsconfig.json": '{"compilerOptions":' + '{"a":' * 20_000 + "1" + "}" * 20_001, "a.ts": ""}, ["--noEmit"]
     yield "out_dir_is_a_file", {"a.ts": "let x = 1;", "out": ""}, ["--outDir", "out/b/c", "a.ts"]
 
