@@ -4,13 +4,567 @@ namespace ts
 
 /// The part of `serializeReturnTypeForSignature` that asks the pseudochecker; nil when the return type must be built.
 fn NodeBuilderImpl.reuse_return_type(mut b: NodeBuilderImpl, mut c: Checker, signature: Signature, declaration: Node, return_type: Type) -> Node {
-    todo("pseudochecker.GetReturnTypeOfSignature")
+    b.pseudo.strict_null_checks = c.strict_null_checks
+    let mark = b.pseudo.mark()
+    let pt = b.pseudo.return_type_of_signature(c.a, declaration)
+    let report_errors = !b.ctx.suppress_report_inference_fallback
+    let result = NIL
+    if b.pseudo_type_equivalent_to_type(mut c, pt, return_type, false, report_errors) {
+        // Also verify the pseudo type captures any inferred type predicate, not just the boolean return type.
+        // The pseudochecker is unaware of inferred type predicates, so it produces boolean where
+        // the checker may infer a type predicate.
+        let predicate = c.get_type_predicate_of_signature(signature)
+        if predicate.nil() || b.pseudo_return_type_matches_predicate(mut c, pt, predicate) {
+            result = b.pseudo_type_to_node_with_checker_fallback(mut c, pt, return_type)
+        } else if report_errors {
+            b.report(mut c, .InferenceFallback(declaration))
+        }
+    }
+    b.pseudo.cut(mark)
+    result
 }
 
-/// The part of `serializeTypeForDeclaration` that asks the pseudochecker; nil when the type must be built.
+/// The part of `serializeTypeForDeclaration` that asks the pseudochecker: nil when the type must be built, and whether the
+/// reason has been reported already.
 fn NodeBuilderImpl.reuse_declared_type(
     mut b: NodeBuilderImpl, mut c: Checker, declaration: Node, t: Type, symbol: Symbol, requires_adding_undefined: bool,
-) -> Node { todo("pseudochecker.GetTypeOfDeclaration") }
+) -> (Node, bool) {
+    b.pseudo.strict_null_checks = c.strict_null_checks
+    let mark = b.pseudo.mark()
+    let pt = if c.a.is_accessor(declaration) { b.pseudo.type_of_accessor(c.a, declaration) } else { b.pseudo.type_of_declaration(c.a, declaration) }
+    if b.pseudo.at(pt) is .NoResult(_) && c.a.kind(declaration) is .BinaryExpression && symbol.some() {
+        let declarations = c.a.sym_declarations(symbol)
+        for i in 0..c.a.len(declarations) {
+            let d = c.a.at(declarations, i)
+            if c.has_type_annotation(d) {
+                pt = b.pseudo.type_of_declaration(c.a, d)
+                break
+            }
+        }
+    }
+    let r = b.pseudo_type_for_declaration_to_node(mut c, declaration, pt, t, requires_adding_undefined)
+    b.pseudo.cut(mark)
+    r
+}
+
+fn NodeBuilderImpl.pseudo_type_for_declaration_to_node(
+    mut b: NodeBuilderImpl, mut c: Checker, declaration: Node, pt: Pseudo, t: Type, requires_adding_undefined: bool,
+) -> (Node, bool) {
+    let report_errors = !b.ctx.suppress_report_inference_fallback
+    let is_optional = !requires_adding_undefined && c.a.kind(declaration) is .Parameter | .PropertySignature | .PropertyDeclaration
+        && c.is_optional_declaration(declaration)
+    if b.pseudo_type_equivalent_to_type(mut c, pt, t, is_optional, report_errors) {
+        let ptt = b.pseudo_type_to_type(mut c, pt)
+        let pt = pt
+        if ptt.some() && requires_adding_undefined && c.contains_non_missing_undefined_type(t) && !c.contains_non_missing_undefined_type(ptt) {
+            pt = b.pseudo.add(.OrUndefined(pt))
+        }
+        return (b.pseudo_type_to_node_with_checker_fallback(mut c, pt, t), false)
+    }
+    // Equivalence failed; if errors from inferred-with-errors pseudo types were
+    // already reported, the caller must not report again while it builds the type.
+    let reported = report_errors && b.pseudo.at(pt) is .Inferred { .. } && !b.pseudo.is_plain_inferred(pt)
+    if !requires_adding_undefined { return (NIL, reported) }
+    let ptt = b.pseudo_type_to_type(mut c, pt)
+    let has_undefined = if ptt.some() { c.contains_non_missing_undefined_type(ptt) } else { b.pseudo.could_already_refer_to_undefined(c.a, pt) }
+    if has_undefined { return (NIL, reported) }
+    let pt = b.pseudo.add(.OrUndefined(pt))
+    if !b.pseudo_type_equivalent_to_type(mut c, pt, t, false, report_errors) { return (NIL, reported) }
+    (b.pseudo_type_to_node_with_checker_fallback(mut c, pt, t), false)
+}
+
+// ---- Pseudo types to nodes
+
+/// Reports why the syntax doesn't give the type: each of `errors`, or `otherwise` if there are none.
+fn NodeBuilderImpl.report_inferred(mut b: NodeBuilderImpl, mut c: Checker, errors: PseudoSpan, otherwise: Node) {
+    if errors.len == 0 { b.report(mut c, .InferenceFallback(otherwise)) }
+    for i in 0..errors.len {
+        let e = b.pseudo.errors[errors.lo + i]
+        b.report(mut c, .InferenceFallback(e))
+    }
+}
+
+fn NodeBuilderImpl.build_without_reports(mut b: NodeBuilderImpl, mut c: Checker, t: Type) -> Node {
+    let old_suppress = b.ctx.suppress_report_inference_fallback
+    b.ctx.suppress_report_inference_fallback = true
+    let r = b.type_to_type_node(mut c, t)
+    b.ctx.suppress_report_inference_fallback = old_suppress
+    r
+}
+
+fn NodeBuilderImpl.pseudo_type_to_node_with_checker_fallback(mut b: NodeBuilderImpl, mut c: Checker, t: Pseudo, checker_type: Type) -> Node {
+    match b.pseudo.at(t) {
+        .Inferred { expression, errors, .. } => {
+            if !b.ctx.suppress_report_inference_fallback { b.report_inferred(mut c, errors, expression) }
+            return b.build_without_reports(mut c, checker_type)
+        }
+        .Direct(existing) => {
+            if !c.can_reuse_existing_js_type_node(existing, checker_type) {
+                if !b.ctx.suppress_report_inference_fallback { b.report(mut c, .InferenceFallback(existing)) }
+                return b.build_without_reports(mut c, checker_type)
+            }
+        }
+        _ => {}
+    }
+    b.pseudo_type_to_node(mut c, t)
+}
+
+fn NodeBuilderImpl.pseudo_type_to_node(mut b: NodeBuilderImpl, mut c: Checker, t: Pseudo) -> Node {
+    match b.pseudo.at(t) {
+        .Direct(node) => b.reuse_type_node(mut c, node),
+        .Inferred { expression, is_signature_return, errors } => b.inferred_to_node(mut c, expression, is_signature_return, errors),
+        .NoResult(node) => {
+            b.report(mut c, .InferenceFallback(node))
+            if c.a.is_function_like(node) && !c.a.is_accessor(node) { return b.serialize_return_type_of(mut c, node) }
+            b.serialize_type_for_declaration(mut c, node, NIL_TYPE, NIL_SYMBOL, false)
+        }
+        .MaybeConstLocation { node, const_type, regular_type } => {
+            let is_const = b.is_pseudo_const_location(mut c, node, const_type)
+            b.pseudo_type_to_node(mut c, if is_const { const_type } else { regular_type })
+        }
+        .OrUndefined(inner) => b.pseudo_type_or_undefined_to_node(mut c, inner),
+        .Undefined => c.a.new_keyword_type_node(if c.strict_null_checks { .UndefinedKeyword } else { .AnyKeyword }),
+        .Null => if c.strict_null_checks { c.new_keyword_literal_type(.NullKeyword) } else { c.a.new_keyword_type_node(.AnyKeyword) },
+        .String => c.a.new_keyword_type_node(.StringKeyword),
+        .Number => c.a.new_keyword_type_node(.NumberKeyword),
+        .BigInt => c.a.new_keyword_type_node(.BigIntKeyword),
+        .Boolean => c.a.new_keyword_type_node(.BooleanKeyword),
+        .False => c.new_keyword_literal_type(.FalseKeyword),
+        .True => c.new_keyword_literal_type(.TrueKeyword),
+        .SingleCallSignature { signature, parameters, return_type } => {
+            let s = c.get_signature_from_declaration(signature)
+            let (_, scope) = b.enter_signature_scope(mut c, s)
+            let r = b.pseudo_function_type(mut c, signature, parameters, return_type)
+            b.leave_scope(mut c, move scope)
+            r
+        }
+        .Tuple(elements) => {
+            let nodes: Vec<Node> = []
+            for i in 0..elements.len {
+                let e = b.pseudo.tuples[elements.lo + i]
+                nodes.push(b.pseudo_type_to_node(mut c, e))
+            }
+            let list = c.new_nodes(nodes)
+            let tuple = c.a.new_tuple_type_node(list)
+            c.e.add_emit_flags(tuple, EFSingleLine)
+            c.a.new_type_operator_node(.ReadonlyKeyword, tuple)
+        }
+        .ObjectLiteral(elements) => b.pseudo_object_literal_to_node(mut c, elements),
+        .Literal(node) => {
+            let literal = b.reuse_node(mut c, node)
+            c.a.new_literal_type_node(literal)
+        }
+    }
+}
+
+fn Checker.new_keyword_literal_type(mut c: Checker, kind: Kind) -> Node {
+    let keyword = c.a.new_keyword_expression(kind)
+    c.a.new_literal_type_node(keyword)
+}
+
+fn NodeBuilderImpl.serialize_return_type_of(mut b: NodeBuilderImpl, mut c: Checker, declaration: Node) -> Node {
+    let signature = c.get_signature_from_declaration(declaration)
+    b.serialize_return_type_for_signature(mut c, signature, false)
+}
+
+fn NodeBuilderImpl.inferred_to_node(mut b: NodeBuilderImpl, mut c: Checker, node: Node, is_signature_return: bool, errors: PseudoSpan) -> Node {
+    let parent = c.a.parent(node)
+    b.report_inferred(mut c, errors, if c.a.is_entity_name_expression(node) && c.a.is_declaration(parent) { parent } else { node })
+    if is_signature_return { return b.serialize_return_type_of(mut c, node) }
+    // use symbol type, not expression type, when possible for better (literal vs non-literal) widening
+    if c.a.kind(parent) is .ReturnStatement {
+        let enclosing = c.a.get_containing_function(node)
+        if c.a.is_accessor(enclosing) { return b.serialize_type_for_declaration(mut c, enclosing, NIL_TYPE, NIL_SYMBOL, false) }
+        return b.serialize_return_type_of(mut c, enclosing)
+    }
+    if c.a.kind(parent) is .ArrowFunction && c.a.body(parent) == node { return b.serialize_return_type_of(mut c, parent) }
+    if c.a.is_declaration(parent) { return b.serialize_type_for_declaration(mut c, parent, NIL_TYPE, NIL_SYMBOL, false) }
+    let t = c.get_type_of_expression(node)
+    b.type_to_type_node(mut c, t)
+}
+
+/// Whether the literal is in an `as const`, or in one whose contextual type keeps the literal.
+fn NodeBuilderImpl.is_pseudo_const_location(mut b: NodeBuilderImpl, mut c: Checker, node: Node, const_type: Pseudo) -> bool {
+    if c.is_const_context(node) { return true }
+    if !c.a.is_in_const_context(node) { return false }
+    let contextual_type = c.get_contextual_type(node, ContextFlagsNone)
+    let t = b.pseudo_type_to_type(mut c, const_type)
+    if t.nil() { return false }
+    let instantiated = c.instantiate_contextual_type(contextual_type, node, ContextFlagsNone)
+    c.is_literal_of_contextual_type(t, instantiated)
+}
+
+fn NodeBuilderImpl.pseudo_type_or_undefined_to_node(mut b: NodeBuilderImpl, mut c: Checker, inner: Pseudo) -> Node {
+    let members: Vec<Node> = []
+    if c.strict_null_checks || !(b.pseudo.at(inner) is .Undefined | .Null) {
+        let node = b.pseudo_type_to_node(mut c, inner)
+        c.a.add_union_member(node, mut members)
+    }
+    if c.strict_null_checks {
+        let undefined = c.a.new_keyword_type_node(.UndefinedKeyword)
+        c.a.add_union_member(undefined, mut members)
+    }
+    if members.len() == 0 { return c.a.new_keyword_type_node(.AnyKeyword) }
+    if members.len() == 1 { return members[0] }
+    let types = c.new_nodes(members)
+    c.a.new_union_type_node(types)
+}
+
+/// Adds the members of nested unions one by one, and `undefined` only once.
+fn Ast.add_union_member(a: Ast, node: Node, mut out: Vec<Node>) {
+    if a.kind(node) is .UnionType {
+        let types = a.types(node)
+        for i in 0..a.len(types) { a.add_union_member(a.at(types, i), mut out) }
+        return
+    }
+    if a.kind(node) is .UndefinedKeyword { for x in out { if a.kind(x) is .UndefinedKeyword { return } } }
+    out.push(node)
+}
+
+fn NodeBuilderImpl.pseudo_function_type(mut b: NodeBuilderImpl, mut c: Checker, signature: Node, parameters: PseudoSpan, return_type: Pseudo) -> Node {
+    let type_parameters = b.reuse_type_parameters(mut c, signature)
+    let parameter_nodes = b.pseudo_parameters_to_node_list(mut c, parameters)
+    let return_node = b.pseudo_type_to_node(mut c, return_type)
+    c.a.new_function_type_node(type_parameters, parameter_nodes, return_node)
+}
+
+fn NodeBuilderImpl.reuse_type_parameters(mut b: NodeBuilderImpl, mut c: Checker, signature: Node) -> NodeList {
+    let declarations = c.a.type_parameters(signature)
+    if c.a.len(declarations) == 0 { return NIL_LIST }
+    let out: Vec<Node> = []
+    for i in 0..c.a.len(declarations) {
+        let d = c.a.at(declarations, i)
+        out.push(b.reuse_node(mut c, d))
+    }
+    c.new_nodes(out)
+}
+
+fn NodeBuilderImpl.pseudo_parameters_to_node_list(mut b: NodeBuilderImpl, mut c: Checker, parameters: PseudoSpan) -> NodeList {
+    let out: Vec<Node> = []
+    for i in 0..parameters.len {
+        let x = b.pseudo.parameters[parameters.lo + i]
+        let dot_dot_dot = if c.a.dot_dot_dot_token(x.node).some() { c.a.new_token(.DotDotDotToken) } else { NIL }
+        let question = if x.optional { c.a.new_token(.QuestionToken) } else { NIL }
+        let name = b.parameter_to_parameter_declaration_name(mut c, c.a.symbol(x.node), x.node)
+        let t = b.pseudo_type_to_node(mut c, x.t)
+        let parameter = c.a.new_parameter_declaration(NIL_LIST, dot_dot_dot, name, question, t, NIL)
+        b.set_comment_range(mut c, parameter, x.node)
+        out.push(parameter)
+    }
+    c.new_nodes(out)
+}
+
+fn NodeBuilderImpl.pseudo_object_literal_to_node(mut b: NodeBuilderImpl, mut c: Checker, elements: PseudoSpan) -> Node {
+    if elements.len == 0 {
+        let none = c.new_nodes([])
+        let empty = c.a.new_type_literal_node(none)
+        c.e.add_emit_flags(empty, EFSingleLine)
+        return empty
+    }
+    let literal = c.a.parent(b.pseudo.elements[elements.lo].node)
+    let is_const = c.is_const_context(literal)
+    let saved = b.save_flags()
+    b.ctx.flags |= NodeBuilderFlagsInObjectTypeLiteral
+    let members: Vec<Node> = []
+    for i in 0..elements.len {
+        let e = b.pseudo.elements[elements.lo + i]
+        let modifiers = if is_const || e.readonly { c.new_readonly_modifier() } else { NIL_LIST }
+        let member = if e.kind == .Property {
+            b.pseudo_element_to_node(mut c, e, modifiers, is_const)
+        } else {
+            let signature = c.get_signature_from_declaration(e.node)
+            let (_, scope) = b.enter_signature_scope(mut c, signature)
+            let r = b.pseudo_element_to_node(mut c, e, modifiers, is_const)
+            b.leave_scope(mut c, move scope)
+            r
+        }
+        if b.ctx.enclosing_file == c.a.get_source_file_of_node(e.node) {
+            let range = PrintContext { a: c.a, e: c.e, p: c.p }.loc(e.node)
+            c.e.set_comment_range(member, range)
+        }
+        members.push(member)
+    }
+    b.restore_flags(saved)
+    let list = c.new_nodes(members)
+    let result = c.a.new_type_literal_node(list)
+    if b.ctx.flags & NodeBuilderFlagsMultilineObjectLiterals == 0 { c.e.add_emit_flags(result, EFSingleLine) }
+    result
+}
+
+fn NodeBuilderImpl.pseudo_element_to_node(mut b: NodeBuilderImpl, mut c: Checker, e: PseudoElement, modifiers: NodeList, is_const: bool) -> Node {
+    if e.kind == .Method && !is_const {
+        let name = b.reuse_name(mut c, c.a.name(e.node), true)
+        let type_parameters = b.reuse_type_parameters(mut c, e.node)
+        let parameters = b.pseudo_parameters_to_node_list(mut c, e.parameters)
+        let return_type = b.pseudo_type_to_node(mut c, e.t)
+        return c.a.new_method_signature_declaration(modifiers, name, NIL, type_parameters, parameters, return_type)
+    }
+    let name = b.reuse_name(mut c, c.a.name(e.node), false)
+    match e.kind {
+        .Method => {
+            let t = b.pseudo_function_type(mut c, e.node, e.parameters, e.t)
+            c.a.new_property_signature_declaration(modifiers, name, NIL, t, NIL)
+        }
+        .Property => {
+            let t = b.pseudo_type_to_node(mut c, e.t)
+            c.a.new_property_signature_declaration(modifiers, name, NIL, t, NIL)
+        }
+        .SetAccessor => {
+            let parameters = b.pseudo_parameters_to_node_list(mut c, PseudoSpan { lo: e.parameters.lo, len: 1 })
+            c.a.new_set_accessor_declaration(NIL_LIST, name, NIL_LIST, parameters, NIL, NIL, NIL)
+        }
+        .GetAccessor => {
+            let t = b.pseudo_type_to_node(mut c, e.t)
+            c.a.new_get_accessor_declaration(NIL_LIST, name, NIL_LIST, NIL_LIST, t, NIL, NIL)
+        }
+    }
+}
+
+// ---- Pseudo types against the checker's
+
+/// The checker's type for a pseudo type; nil for structural ones, which `pseudo_type_equivalent_to_type` compares by part.
+fn NodeBuilderImpl.pseudo_type_to_type(mut b: NodeBuilderImpl, mut c: Checker, t: Pseudo) -> Type {
+    match b.pseudo.at(t) {
+        .Direct(node) => c.get_type_from_type_node(node),
+        .Inferred { expression, is_signature_return, .. } => {
+            if is_signature_return {
+                let signature = c.get_signature_from_declaration(expression)
+                return c.get_return_type_of_signature(signature)
+            }
+            let expression_type = c.get_regular_type_of_expression(expression)
+            c.get_widened_type(expression_type)
+        }
+        .MaybeConstLocation { node, const_type, regular_type } => {
+            let is_const = c.is_const_context(node)
+            b.pseudo_type_to_type(mut c, if is_const { const_type } else { regular_type })
+        }
+        .OrUndefined(inner) => {
+            if !c.strict_null_checks { return if b.pseudo.at(inner) is .Undefined | .Null { c.any_type } else { b.pseudo_type_to_type(mut c, inner) } }
+            let inner_type = b.pseudo_type_to_type(mut c, inner)
+            if inner_type.nil() { return NIL_TYPE } // propagate failure
+            let types = c.list([inner_type, c.undefined_widening_type])
+            c.get_union_type(types)
+        }
+        .Undefined => c.undefined_widening_type,
+        .Null => c.null_widening_type,
+        .String => c.string_type,
+        .Number => c.number_type,
+        .BigInt => c.bigint_type,
+        .Boolean => c.boolean_type,
+        .False => c.false_type,
+        .True => c.true_type,
+        .Literal(node) => c.get_regular_type_of_expression(node), // big shortcut, uses cached expression types where possible
+        .NoResult(_) | .ObjectLiteral(_) | .SingleCallSignature { .. } | .Tuple(_) => NIL_TYPE,
+    }
+}
+
+fn Checker.are_identical_unions(mut c: Checker, x: Type, y: Type) -> bool {
+    c.type_flags(x) & TypeFlagsUnion != 0 && c.type_flags(y) & TypeFlagsUnion != 0 && c.compare_types_identical(x, y) == TernaryTrue
+}
+
+/// Whether a type and the simple type of a pseudo type say the same.
+fn Checker.matches_pseudo_type(mut c: Checker, from_pseudo: Type, t: Type, undefined_stripped: Type) -> bool {
+    if undefined_stripped != t && (undefined_stripped == from_pseudo || c.are_identical_unions(from_pseudo, undefined_stripped)) { return true }
+    let regular_pseudo = c.get_regular_type_of_literal_type(from_pseudo)
+    let regular = c.get_regular_type_of_literal_type(t)
+    regular_pseudo == regular || c.are_identical_unions(from_pseudo, t)
+}
+
+fn NodeBuilderImpl.pseudo_type_equivalent_to_type(
+    mut b: NodeBuilderImpl, mut c: Checker, t: Pseudo, target: Type, is_optional_annotated: bool, report_errors: bool,
+) -> bool {
+    // if type_ resolves to an error, we charitably assume equality, since we might be in a single-file checking mode
+    if target.some() && c.is_error_type(target) { return true }
+    let from_pseudo = b.pseudo_type_to_type(mut c, t) // note: cannot convert complex types like objects, which must be validated separately
+    if from_pseudo == target { return true }
+    if target.nil() { return b.report_pseudo_mismatch(mut c, t, report_errors) }
+    let undefined_stripped = if is_optional_annotated { c.get_type_with_facts(target, TypeFactsNEUndefined) } else { target }
+    if from_pseudo.some() && c.matches_pseudo_type(from_pseudo, target, undefined_stripped) { return true }
+    match b.pseudo.at(t) {
+        .ObjectLiteral(elements) => b.pseudo_object_equivalent_to_type(mut c, elements, undefined_stripped, report_errors),
+        .Tuple(elements) => b.pseudo_tuple_equivalent_to_type(mut c, elements, undefined_stripped, report_errors),
+        .SingleCallSignature { signature, parameters, return_type } => {
+            b.pseudo_signature_equivalent_to_type(mut c, signature, parameters, return_type, undefined_stripped, report_errors)
+        }
+        _ => b.report_pseudo_mismatch(mut c, t, report_errors),
+    }
+}
+
+fn NodeBuilderImpl.report_pseudo_mismatch(mut b: NodeBuilderImpl, mut c: Checker, t: Pseudo, report_errors: bool) -> bool {
+    if report_errors {
+        match b.pseudo.at(t) {
+            .Inferred { expression, errors, .. } => b.report_inferred(mut c, errors, expression),
+            .NoResult(declaration) => b.report(mut c, .InferenceFallback(declaration)),
+            _ => {}
+        }
+    }
+    false
+}
+
+fn NodeBuilderImpl.pseudo_tuple_equivalent_to_type(mut b: NodeBuilderImpl, mut c: Checker, elements: PseudoSpan, target: Type, report_errors: bool) -> bool {
+    if !c.is_tuple_type(target) || c.tuple_combined_flags(c.object_target(target)) & ElementFlagsNonRequired != 0 { return false }
+    let element_types = c.get_type_arguments(target)
+    if elements.len != c.len(element_types) { return false }
+    for i in 0..elements.len {
+        let e = b.pseudo.tuples[elements.lo + i]
+        let element_type = c.at(element_types, i)
+        if !b.pseudo_type_equivalent_to_type(mut c, e, element_type, false, report_errors) { return false }
+    }
+    true
+}
+
+fn NodeBuilderImpl.pseudo_signature_equivalent_to_type(
+    mut b: NodeBuilderImpl, mut c: Checker, signature: Node, parameters: PseudoSpan, return_type: Pseudo, target: Type, report_errors: bool,
+) -> bool {
+    let target_signature = c.get_single_call_signature(target)
+    if target_signature.nil() { return false }
+    if c.len(c.signature_type_parameters(target_signature)) != c.a.len(c.a.type_parameters(signature)) {
+        if report_errors { b.report(mut c, .InferenceFallback(signature)) }
+        return false
+    }
+    if !b.pseudo_parameters_equivalent_to_parameters(mut c, parameters, target_signature, report_errors, signature) { return false }
+    let predicate = c.get_type_predicate_of_signature(target_signature)
+    if predicate.some() {
+        let matches = b.pseudo_return_type_matches_predicate(mut c, return_type, predicate)
+        if !matches && report_errors { b.report(mut c, .InferenceFallback(signature)) }
+        return matches
+    }
+    let target_return = c.get_return_type_of_signature(target_signature)
+    b.pseudo_type_equivalent_to_type(mut c, return_type, target_return, false, report_errors)
+}
+
+fn NodeBuilderImpl.pseudo_object_equivalent_to_type(mut b: NodeBuilderImpl, mut c: Checker, elements: PseudoSpan, target: Type, report_errors: bool) -> bool {
+    let target_properties = c.get_properties_of_type(target)
+    let target_declarations: u32 = 0
+    for i in 0..c.len(target_properties) { target_declarations += c.a.len(c.a.sym_declarations(c.at(target_properties, i))) }
+    if elements.len != target_declarations { return false }
+    for i in 0..elements.len {
+        let e = b.pseudo.elements[elements.lo + i]
+        let property = c.property_of_pseudo_element(e.node, target, target_properties)
+        let is_optional = property.some() && c.a.sym_flags(property) & SymbolFlagsOptional != 0
+        if property.nil() || e.optional != is_optional {
+            if report_errors { b.report(mut c, .InferenceFallback(e.node)) }
+            return false
+        }
+        if !b.pseudo_element_equivalent_to_property(mut c, e, property, is_optional, report_errors) { return false }
+    }
+    true
+}
+
+fn Checker.property_of_pseudo_element(mut c: Checker, node: Node, target: Type, target_properties: List<Symbol>) -> Symbol {
+    let symbol = c.a.symbol(node)
+    if symbol.some() {
+        let property = c.get_property_of_type(target, c.a.sym_name(symbol))
+        if property.some() { return property }
+    }
+    for i in 0..c.len(target_properties) {
+        let property = c.at(target_properties, i)
+        let declaration = c.a.sym_value_declaration(property)
+        if declaration.some() && c.a.name(declaration) == c.a.name(node) { return property }
+    }
+    NIL_SYMBOL
+}
+
+fn NodeBuilderImpl.pseudo_element_equivalent_to_property(
+    mut b: NodeBuilderImpl, mut c: Checker, e: PseudoElement, property: Symbol, is_optional: bool, report_errors: bool,
+) -> bool {
+    let declared_type = c.get_type_of_symbol(property)
+    let property_type = c.remove_missing_type(declared_type, is_optional)
+    let ok = match e.kind {
+        .Property => {
+            if b.pseudo_type_equivalent_to_type(mut c, e.t, property_type, e.optional, false) { return true }
+            match b.pseudo.at(e.t) {
+                .Inferred { errors, .. } if report_errors => b.report_inferred(mut c, errors, e.node),
+                _ => if report_errors && !b.pseudo.is_structural(e.t) { b.report(mut c, .InferenceFallback(e.node)) },
+            }
+            return false
+        }
+        .Method => {
+            let target_signature = c.get_single_call_signature(property_type)
+            if target_signature.nil() { return true }
+            if !b.pseudo_parameters_equivalent_to_parameters(mut c, e.parameters, target_signature, report_errors, e.node) { return false }
+            let predicate = c.get_type_predicate_of_signature(target_signature)
+            if predicate.some() {
+                b.pseudo_return_type_matches_predicate(mut c, e.t, predicate)
+            } else {
+                let target_return = c.get_return_type_of_signature(target_signature)
+                b.pseudo_type_equivalent_to_type(mut c, e.t, target_return, false, false)
+            }
+        }
+        .GetAccessor => b.pseudo_type_equivalent_to_type(mut c, e.t, property_type, false, false),
+        .SetAccessor => {
+            let write_type = c.get_write_type_of_symbol(property)
+            b.pseudo_type_equivalent_to_type(mut c, b.pseudo.parameters[e.parameters.lo].t, write_type, false, false)
+        }
+    }
+    if !ok && report_errors { b.report(mut c, .InferenceFallback(e.node)) }
+    ok
+}
+
+/// `isStructuralPseudoType`
+fn PseudoTypes.is_structural(p: PseudoTypes, t: Pseudo) -> bool {
+    match p.at(t) {
+        .ObjectLiteral(_) | .Tuple(_) | .SingleCallSignature { .. } => true,
+        .MaybeConstLocation { const_type, regular_type, .. } => p.is_structural(const_type) || p.is_structural(regular_type),
+        _ => false,
+    }
+}
+
+fn NodeBuilderImpl.pseudo_parameters_equivalent_to_parameters(
+    mut b: NodeBuilderImpl, mut c: Checker, parameters: PseudoSpan, target: Signature, report_errors: bool, location: Node,
+) -> bool {
+    let params = parameters
+    let this_parameter = c.signature_this_parameter(target)
+    let ok = true
+    if this_parameter.some() {
+        if params.len == 0 || !c.a.is_this_identifier(c.a.name(b.pseudo.parameters[params.lo].node)) {
+            ok = false
+        } else {
+            let x = b.pseudo.parameters[params.lo]
+            if !b.pseudo_parameter_equivalent_to_parameter(mut c, x, this_parameter, report_errors) { return false }
+            params = PseudoSpan { lo: params.lo + 1, len: params.len - 1 }
+        }
+    }
+    let target_parameters = c.signature_parameters(target)
+    if !ok || c.len(target_parameters) != params.len {
+        if report_errors { b.report(mut c, .InferenceFallback(location)) }
+        return false
+    }
+    for i in 0..params.len {
+        let x = b.pseudo.parameters[params.lo + i]
+        let target_parameter = c.at(target_parameters, i)
+        if x.optional != c.is_optional_parameter(c.a.sym_value_declaration(target_parameter)) {
+            if report_errors { b.report(mut c, .InferenceFallback(x.node)) }
+            return false
+        }
+        if !b.pseudo_parameter_equivalent_to_parameter(mut c, x, target_parameter, report_errors) { return false }
+    }
+    true
+}
+
+fn NodeBuilderImpl.pseudo_parameter_equivalent_to_parameter(mut b: NodeBuilderImpl, mut c: Checker, x: PseudoParameter, target: Symbol, report_errors: bool) -> bool {
+    let t = c.get_type_of_parameter(target)
+    if b.pseudo_type_equivalent_to_type(mut c, x.t, t, x.optional, false) { return true }
+    if report_errors { b.report(mut c, .InferenceFallback(x.node)) }
+    false
+}
+
+fn NodeBuilderImpl.pseudo_return_type_matches_predicate(mut b: NodeBuilderImpl, mut c: Checker, t: Pseudo, predicate: TypePredicate) -> bool {
+    let .Direct(node) = b.pseudo.at(t) else { return false }
+    if !(c.a.kind(node) is .TypePredicate) { return false }
+    let kind = c.predicate_kind(predicate)
+    if c.a.asserts_modifier(node).some() != (kind == TypePredicateKindAssertsThis || kind == TypePredicateKindAssertsIdentifier) { return false }
+    let is_this = c.a.is_this_type_node(c.a.parameter_name(node))
+    if is_this != (kind == TypePredicateKindThis || kind == TypePredicateKindAssertsThis) { return false }
+    if !is_this && c.a.text(c.a.parameter_name(node)) != c.predicate_parameter_name(predicate) { return false }
+    let target = c.predicate_ty(predicate)
+    let type_node = c.a.ty(node)
+    if target.nil() || type_node.nil() { return target.nil() && type_node.nil() }
+    let from_node = c.get_type_from_type_node(type_node)
+    from_node == target || c.compare_types_identical(from_node, target) == TernaryTrue
+}
+
+// ---- Annotations
 
 fn NodeBuilderImpl.try_reuse_existing_non_parameter_type_node(mut b: NodeBuilderImpl, mut c: Checker, existing: Node, t: Type) -> Node {
     let host = b.ctx.enclosing_declaration

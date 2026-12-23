@@ -1,0 +1,504 @@
+// Types read off the syntax alone, so that declaration emit prints what `isolatedDeclarations` tools without a checker would.
+// From pseudochecker/type.go and lookup.go.
+//
+// Pseudo types are rows of `PseudoTypes`, which the node builder uses as a stack: whoever asks for one takes a mark first and
+// cuts back to it when done. Left out: `PseudoTypeKindAny`, which nothing makes.
+namespace ts
+
+/// A row of `PseudoTypes.types`.
+@derive(Copy, Eq)
+pub struct Pseudo { i: u32 }
+
+/// Consecutive rows of one of the other tables.
+@derive(Copy, Default)
+pub struct PseudoSpan { lo: u32, len: u32 }
+
+@derive(Copy)
+pub enum PseudoType {
+    /// A type node: the syntax says it all.
+    Direct(Node)
+    /// An expression only the checker can type. With `is_signature_return` it's the signature whose return type is wanted.
+    Inferred { expression: Node, is_signature_return: bool, errors: PseudoSpan }
+    /// A declaration whose syntax says nothing.
+    NoResult(Node)
+    MaybeConstLocation { node: Node, const_type: Pseudo, regular_type: Pseudo }
+    /// `PseudoTypeUnion`: the reference only makes unions with `undefined`.
+    OrUndefined(Pseudo)
+    Undefined
+    Null
+    String
+    Number
+    BigInt
+    Boolean
+    False
+    True
+    SingleCallSignature { signature: Node, parameters: PseudoSpan, return_type: Pseudo }
+    Tuple(PseudoSpan)
+    ObjectLiteral(PseudoSpan)
+    /// A string, number or bigint literal.
+    Literal(Node)
+}
+
+/// `node` is the parameter declaration.
+@derive(Copy)
+pub struct PseudoParameter { pub node: Node, pub optional: bool, pub t: Pseudo }
+
+@derive(Copy, Eq)
+pub enum PseudoElementKind { Method, Property, SetAccessor, GetAccessor }
+
+/// A member of an object literal. `node` is its declaration, and `t` the return type of a method; a set accessor has one
+/// parameter instead.
+@derive(Copy)
+pub struct PseudoElement {
+    pub kind: PseudoElementKind
+    pub node: Node
+    pub optional: bool = false
+    pub readonly: bool = false
+    pub t: Pseudo = Pseudo { i: 0 }
+    pub parameters: PseudoSpan = PseudoSpan { lo: 0, len: 0 }
+}
+
+pub struct PseudoTypes {
+    pub strict_null_checks: bool = false
+    types: Vec<PseudoType> = []
+    tuples: Vec<Pseudo> = []
+    errors: Vec<Node> = []
+    parameters: Vec<PseudoParameter> = []
+    elements: Vec<PseudoElement> = []
+}
+
+@derive(Copy)
+struct PseudoMark { types: u64, tuples: u64, errors: u64, parameters: u64, elements: u64 }
+
+fn PseudoTypes.mark(p: PseudoTypes) -> PseudoMark {
+    PseudoMark { types: p.types.len(), tuples: p.tuples.len(), errors: p.errors.len(), parameters: p.parameters.len(), elements: p.elements.len() }
+}
+fn PseudoTypes.cut(mut p: PseudoTypes, m: PseudoMark) {
+    p.types.truncate(m.types)
+    p.tuples.truncate(m.tuples)
+    p.errors.truncate(m.errors)
+    p.parameters.truncate(m.parameters)
+    p.elements.truncate(m.elements)
+}
+
+pub fn PseudoTypes.at(p: PseudoTypes, t: Pseudo) -> PseudoType { p.types[t.i] }
+fn PseudoTypes.add(mut p: PseudoTypes, t: PseudoType) -> Pseudo {
+    p.types.push(t)
+    Pseudo { i: p.types.len().to_u32() - 1 }
+}
+fn PseudoTypes.inferred(mut p: PseudoTypes, expression: Node, is_signature_return: bool, errors: [Node]) -> Pseudo {
+    let lo = p.errors.len().to_u32()
+    for e in errors { p.errors.push(e) }
+    p.add(.Inferred { expression, is_signature_return, errors: PseudoSpan { lo, len: errors.len().to_u32() } })
+}
+fn PseudoTypes.maybe_const(mut p: PseudoTypes, node: Node, const_type: PseudoType, regular_type: PseudoType) -> Pseudo {
+    let const_type = p.add(const_type)
+    let regular_type = p.add(regular_type)
+    p.add(.MaybeConstLocation { node, const_type, regular_type })
+}
+
+/// Whether the checker must infer it and the syntax gave no reason.
+fn PseudoTypes.is_plain_inferred(p: PseudoTypes, t: Pseudo) -> bool {
+    match p.at(t) {
+        .Inferred { errors, .. } => errors.len == 0,
+        _ => false,
+    }
+}
+
+// ---- Declarations
+
+pub fn PseudoTypes.return_type_of_signature(mut p: PseudoTypes, a: Ast, signature: Node) -> Pseudo {
+    if a.kind(signature) is .GetAccessor { return p.type_of_accessor(a, signature) }
+    assert a.is_function_like(signature)
+    p.return_from_signature(a, signature)
+}
+
+pub fn PseudoTypes.type_of_declaration(mut p: PseudoTypes, a: Ast, node: Node) -> Pseudo {
+    match a.kind(node) {
+        .Parameter => p.type_from_parameter(a, node),
+        .VariableDeclaration => p.type_from_variable(a, node),
+        .PropertySignature | .PropertyDeclaration | .JSDocPropertyTag => p.type_from_property(a, node),
+        .ExportAssignment => p.type_from_expression(a, a.expression(node)),
+        .PropertyAccessExpression | .ElementAccessExpression | .BinaryExpression => p.annotated_or_no_result(a, node),
+        .PropertyAssignment | .ShorthandPropertyAssignment => p.type_from_property_assignment(a, node),
+        _ => {
+            assert a.kind(node) is .BindingElement | .CallExpression
+            p.add(.NoResult(node))
+        }
+    }
+}
+
+/// `typeFromExpandoProperty`
+fn PseudoTypes.annotated_or_no_result(mut p: PseudoTypes, a: Ast, node: Node) -> Pseudo {
+    let annotation = a.ty(node)
+    if annotation.some() { p.add(.Direct(annotation)) } else { p.add(.NoResult(node)) }
+}
+
+fn PseudoTypes.type_from_property_assignment(mut p: PseudoTypes, a: Ast, node: Node) -> Pseudo {
+    if a.ty(node).nil() && a.kind(node) is .PropertyAssignment && a.initializer(node).some() {
+        let t = p.type_from_expression(a, a.initializer(node))
+        if !p.is_plain_inferred(t) { return t }
+    }
+    p.annotated_or_no_result(a, node)
+}
+
+fn PseudoTypes.type_from_property(mut p: PseudoTypes, a: Ast, node: Node) -> Pseudo {
+    if a.ty(node).some() || !(a.kind(node) is .PropertyDeclaration) { return p.annotated_or_no_result(a, node) }
+    let initializer = a.initializer(node)
+    if initializer.some() && !a.is_contextually_typed(node) {
+        if a.has_modifier(node, ModifierFlagsReadonly) && a.kind(initializer) is .TemplateExpression { return p.add(.NoResult(node)) }
+        let t = p.type_from_expression(a, initializer)
+        if !p.is_plain_inferred(t) {
+            if !(p.at(t) is .Direct(_)) && a.is_question_token(a.postfix_token(node)) { return p.add_undefined_if_definitely_required(a, t) }
+            return t
+        }
+    }
+    p.add(.NoResult(node))
+}
+
+fn PseudoTypes.type_from_variable(mut p: PseudoTypes, a: Ast, node: Node) -> Pseudo {
+    let initializer = a.initializer(node)
+    if a.ty(node).nil() && initializer.some() && a.symbol(node).some() && a.is_only_variable_declaration_of(a.symbol(node)) && !a.is_contextually_typed(node) {
+        if a.is_var_const(node) && a.kind(initializer) is .TemplateExpression { return p.add(.NoResult(node)) }
+        let t = p.type_from_expression(a, initializer)
+        if !p.is_plain_inferred(t) { return t }
+    }
+    p.annotated_or_no_result(a, node)
+}
+
+fn Ast.is_only_variable_declaration_of(a: Ast, symbol: Symbol) -> bool {
+    let declarations = a.sym_declarations(symbol)
+    if a.len(declarations) == 1 { return true }
+    let variables: u32 = 0
+    for i in 0..a.len(declarations) { if a.kind(a.at(declarations, i)) is .VariableDeclaration { variables += 1 } }
+    variables == 1
+}
+
+fn Ast.accessors_of(a: Ast, accessor: Node) -> AllAccessorDeclarations {
+    let declarations = a.nodes(a.sym_declarations(a.symbol(accessor)))
+    a.get_all_accessor_declarations_for_declaration(accessor, declarations)
+}
+
+pub fn PseudoTypes.type_of_accessor(mut p: PseudoTypes, a: Ast, accessor: Node) -> Pseudo {
+    let accessors = a.accessors_of(accessor)
+    let annotation = a.type_annotation_of_accessor(accessor)
+    if annotation.nil() && accessor != accessors.first_accessor { annotation = a.type_annotation_of_accessor(accessors.first_accessor) }
+    if annotation.nil() && accessors.second_accessor.some() && accessor != accessors.second_accessor {
+        annotation = a.type_annotation_of_accessor(accessors.second_accessor)
+    }
+    if annotation.some() && !(a.kind(annotation) is .TypePredicate) { return p.add(.Direct(annotation)) }
+    if accessors.get_accessor.nil() { return p.add(.NoResult(accessor)) }
+    let t = p.return_from_signature(a, accessors.get_accessor)
+    match p.at(t) {
+        .Inferred { expression, is_signature_return, errors } if errors.len == 0 => {
+            // Move error up to the accessor
+            if accessors.set_accessor.some() {
+                p.inferred(expression, is_signature_return, [accessors.get_accessor, accessors.set_accessor])
+            } else {
+                p.inferred(expression, is_signature_return, [accessors.get_accessor])
+            }
+        }
+        _ => t,
+    }
+}
+
+fn Ast.type_annotation_of_accessor(a: Ast, accessor: Node) -> Node {
+    if accessor.nil() { return NIL }
+    if a.kind(accessor) is .GetAccessor { return a.ty(accessor) }
+    let parameters = a.parameters(accessor)
+    if a.len(parameters) == 0 || !(a.kind(a.at(parameters, 0)) is .Parameter) { return NIL }
+    a.ty(a.at(parameters, 0))
+}
+
+// ---- Parameters
+
+fn PseudoTypes.type_from_parameter(mut p: PseudoTypes, a: Ast, node: Node) -> Pseudo {
+    let parent = a.parent(node)
+    if !(a.kind(parent) is .SetAccessor) && a.initializer(node).nil() { return p.annotated_or_no_result(a, node) }
+    let parameters = a.parameters(parent)
+    let index: u32 = 0
+    while index < a.len(parameters) && a.at(parameters, index) != node { index += 1 }
+    p.type_from_parameter_worker(a, node, index, a.last_required_parameter_index(parameters))
+}
+
+fn PseudoTypes.type_from_parameter_worker(mut p: PseudoTypes, a: Ast, node: Node, index: u32, last_required: u32) -> Pseudo {
+    let parent = a.parent(node)
+    if a.kind(parent) is .SetAccessor { return p.type_of_accessor(a, parent) }
+    let has_required_after = index + 1 < last_required
+    let initializer = a.initializer(node)
+    if a.ty(node).some() {
+        let t = p.add(.Direct(a.ty(node)))
+        return if p.strict_null_checks && initializer.some() && has_required_after { p.add_undefined_if_definitely_required(a, t) } else { t }
+    }
+    if initializer.nil() || !a.is_identifier(a.name(node)) || a.is_contextually_typed(node) { return p.add(.NoResult(node)) }
+    let t = p.type_from_expression(a, initializer)
+    match p.at(t) {
+        // Move error up to the parameter
+        .Inferred { expression, errors, .. } if errors.len == 0 => t = p.inferred(expression, false, [node]),
+        _ => {}
+    }
+    if p.strict_null_checks && has_required_after { p.add_undefined_if_definitely_required(a, t) } else { t }
+}
+
+/// The number of parameters up to the last one that has neither `?`, `...` nor an initializer.
+fn Ast.last_required_parameter_index(a: Ast, parameters: NodeList) -> u32 {
+    let i = a.len(parameters)
+    while i > 0 {
+        let x = a.at(parameters, i - 1)
+        if a.dot_dot_dot_token(x).nil() && a.initializer(x).nil() && a.question_token(x).nil() { return i }
+        i -= 1
+    }
+    0
+}
+
+/// `cloneParameters`
+fn PseudoTypes.parameters_of(mut p: PseudoTypes, a: Ast, nodes: NodeList) -> PseudoSpan {
+    let last_required = a.last_required_parameter_index(nodes)
+    let out: Vec<PseudoParameter> = []
+    for i in 0..a.len(nodes) {
+        let node = a.at(nodes, i)
+        let optional = a.question_token(node).some() || a.initializer(node).some() && i + 1 >= last_required
+        out.push(PseudoParameter { node, optional, t: p.type_from_parameter_worker(a, node, i, last_required) })
+    }
+    // A parameter's type can hold parameters of its own, so these rows go in together at the end.
+    let lo = p.parameters.len().to_u32()
+    for x in out { p.parameters.push(x) }
+    PseudoSpan { lo, len: a.len(nodes) }
+}
+
+// ---- Return types
+
+fn PseudoTypes.return_from_signature(mut p: PseudoTypes, a: Ast, signature: Node) -> Pseudo {
+    if a.is_function_like(signature) && a.ty(signature).some() { return p.add(.Direct(a.ty(signature))) }
+    match a.kind(signature) {
+        .FunctionExpression | .ArrowFunction | .MethodDeclaration | .GetAccessor | .SetAccessor | .FunctionDeclaration | .Constructor =>
+            p.type_from_single_return_expression(a, signature),
+        _ => p.add(.NoResult(signature)),
+    }
+}
+
+fn PseudoTypes.type_from_single_return_expression(mut p: PseudoTypes, a: Ast, signature: Node) -> Pseudo {
+    let body = a.body(signature)
+    if a.node_is_missing(body) || a.get_function_flags(signature) & FunctionFlagsAsyncGenerator != 0 { return p.inferred(signature, true, []) }
+    let expression = if a.kind(body) is .Block { a.single_return_expression(body) } else { body }
+    if expression.nil() { return p.inferred(signature, true, []) }
+    if !a.is_contextually_typed(expression) { return p.type_from_expression(a, expression) }
+    if a.kind(expression) is .TypeAssertionExpression | .AsExpression && !a.is_const_type_reference(a.ty(expression)) {
+        return p.add(.Direct(a.ty(expression)))
+    }
+    p.inferred(signature, true, [])
+}
+
+/// The expression of a block's only return statement; nil if there are several, or one inside a nested statement.
+fn Ast.single_return_expression(a: Ast, body: Node) -> Node {
+    if a.for_each_return_statement(body, { x => a.parent(x) != body }) { return NIL }
+    let expression = NIL
+    let statements = a.statements(body)
+    for i in 0..a.len(statements) {
+        let x = a.at(statements, i)
+        if !(a.kind(x) is .ReturnStatement) { continue }
+        if expression.some() { return NIL }
+        expression = a.expression(x)
+    }
+    expression
+}
+
+// ---- Expressions
+
+pub fn PseudoTypes.type_from_expression(mut p: PseudoTypes, a: Ast, node: Node) -> Pseudo {
+    match a.kind(node) {
+        .OmittedExpression => p.add(.Undefined),
+        .ParenthesizedExpression => p.type_from_expression(a, a.expression(node)),
+        .Identifier if a.text(node) == Atom.KW_UNDEFINED => p.add(.Undefined),
+        .NullKeyword => p.add(.Null),
+        .ArrowFunction | .FunctionExpression => p.type_from_function_like_expression(a, node),
+        .TypeAssertionExpression | .AsExpression => {
+            if a.is_const_type_reference(a.ty(node)) { p.type_from_expression(a, a.expression(node)) } else { p.add(.Direct(a.ty(node))) }
+        }
+        .PrefixUnaryExpression if a.is_primitive_literal_value(node, true) => p.type_from_primitive_literal_prefix(a, node),
+        .ArrayLiteralExpression => p.type_from_array_literal(a, node),
+        .ObjectLiteralExpression => p.type_from_object_literal(a, node),
+        // No possible annotation/directly mappable syntax
+        .ClassExpression => p.inferred(node, false, [node]),
+        .TemplateExpression => {
+            // templateLitWithHoles as const is not a constant type
+            let t = p.inferred(node, false, [])
+            if a.is_in_const_context(node) { return t }
+            let regular_type = p.add(.String)
+            p.add(.MaybeConstLocation { node, const_type: t, regular_type })
+        }
+        .NumericLiteral => p.maybe_const(node, .Literal(node), .Number),
+        .NoSubstitutionTemplateLiteral | .StringLiteral => p.maybe_const(node, .Literal(node), .String),
+        .BigIntLiteral => p.maybe_const(node, .Literal(node), .BigInt),
+        .TrueKeyword => p.maybe_const(node, .True, .Boolean),
+        .FalseKeyword => p.maybe_const(node, .False, .Boolean),
+        _ => p.inferred(node, false, []),
+    }
+}
+
+fn PseudoTypes.type_from_primitive_literal_prefix(mut p: PseudoTypes, a: Ast, node: Node) -> Pseudo {
+    let operand = a.operand(node)
+    let literal = if a.operator(node) is .PlusToken { operand } else { node }
+    p.maybe_const(node, .Literal(literal), if a.kind(operand) is .BigIntLiteral { .BigInt } else { .Number })
+}
+
+fn PseudoTypes.type_from_function_like_expression(mut p: PseudoTypes, a: Ast, node: Node) -> Pseudo {
+    if a.full_signature(node).some() { return p.add(.Direct(a.full_signature(node))) }
+    let return_type = p.return_from_signature(a, node)
+    let parameters = p.parameters_of(a, a.parameters(node))
+    p.add(.SingleCallSignature { signature: node, parameters, return_type })
+}
+
+fn PseudoTypes.type_from_array_literal(mut p: PseudoTypes, a: Ast, node: Node) -> Pseudo {
+    let elements = a.elements(node)
+    let is_const = a.is_in_const_context(node)
+    if !is_const { return p.inferred(node, false, [node]) }
+    for i in 0..a.len(elements) {
+        if a.kind(a.at(elements, i)) is .SpreadElement { return p.inferred(node, false, [a.at(elements, i)]) }
+    }
+    // expr in an as const cast with a contextual type has variable readonly state, bail
+    if a.is_contextually_typed(node) { return p.inferred(node, false, []) }
+    let out: Vec<Pseudo> = []
+    for i in 0..a.len(elements) { out.push(p.type_from_expression(a, a.at(elements, i))) }
+    let lo = p.tuples.len().to_u32()
+    for x in out { p.tuples.push(x) }
+    p.add(.Tuple(PseudoSpan { lo, len: a.len(elements) }))
+}
+
+fn PseudoTypes.type_from_object_literal(mut p: PseudoTypes, a: Ast, node: Node) -> Pseudo {
+    let properties = a.properties(node)
+    let errors = a.errors_of_object_literal(properties)
+    if errors.len() > 0 { return p.inferred(node, false, errors) }
+    let out: Vec<PseudoElement> = []
+    for i in 0..a.len(properties) {
+        let e = a.at(properties, i)
+        match a.kind(e) {
+            .MethodDeclaration => {
+                let optional = a.is_question_token(a.postfix_token(e))
+                if a.full_signature(e).some() {
+                    out.push(PseudoElement { kind: .Property, node: e, optional, t: p.add(.Direct(a.full_signature(e))) })
+                } else {
+                    let parameters = p.parameters_of(a, a.parameters(e))
+                    out.push(PseudoElement { kind: .Method, node: e, optional, parameters, t: p.return_from_signature(a, e) })
+                }
+            }
+            .PropertyAssignment => {
+                let t = p.type_from_expression(a, a.initializer(e))
+                out.push(PseudoElement { kind: .Property, node: e, optional: a.is_question_token(a.postfix_token(e)), t })
+            }
+            .SetAccessor | .GetAccessor => p.push_accessor_member(a, e, mut out),
+            _ => {}
+        }
+    }
+    let lo = p.elements.len().to_u32()
+    for x in out { p.elements.push(x) }
+    p.add(.ObjectLiteral(PseudoSpan { lo, len: out.len().to_u32() }))
+}
+
+/// `getAccessorMember`: a pair with annotations on both sides stays a pair; any other becomes one property.
+fn PseudoTypes.push_accessor_member(mut p: PseudoTypes, a: Ast, accessor: Node, mut out: Vec<PseudoElement>) {
+    let accessors = a.accessors_of(accessor)
+    let is_get = a.kind(accessor) is .GetAccessor
+    if a.type_annotation_of_accessor(accessors.get_accessor).some() && a.type_annotation_of_accessor(accessors.set_accessor).some() {
+        if is_get {
+            out.push(PseudoElement { kind: .GetAccessor, node: accessor, t: p.type_of_accessor(a, accessor) })
+        } else {
+            out.push(PseudoElement { kind: .SetAccessor, node: accessor, parameters: p.parameters_of(a, a.parameters(accessor)) })
+        }
+        return
+    }
+    if accessor != accessors.first_accessor { return }
+    let t = p.type_of_accessor(a, accessor)
+    out.push(PseudoElement { kind: .Property, node: accessor, readonly: is_get && accessors.second_accessor.nil(), t })
+}
+
+/// `canGetTypeFromObjectLiteral`: the members whose types the syntax doesn't give.
+fn Ast.errors_of_object_literal(a: Ast, properties: NodeList) -> Vec<Node> {
+    let errors: Vec<Node> = []
+    for i in 0..a.len(properties) {
+        let e = a.at(properties, i)
+        if a.node_flags(e) & NodeFlagsThisNodeHasError != 0 || a.kind(e) is .ShorthandPropertyAssignment | .SpreadAssignment {
+            errors.push(e)
+            continue
+        }
+        let name = a.name(e)
+        if a.node_flags(name) & NodeFlagsThisNodeHasError != 0 {
+            errors.push(name)
+        } else if a.kind(name) is .PrivateIdentifier {
+            errors.push(e)
+        } else if a.kind(name) is .ComputedPropertyName && !a.is_primitive_literal_value(a.expression(name), false) {
+            errors.push(name)
+        }
+    }
+    move errors
+}
+
+// ---- Contexts
+
+fn is_const_context_propagating_kind(kind: Kind) -> bool {
+    kind is .ArrayLiteralExpression | .ObjectLiteralExpression | .ParenthesizedExpression | .SpreadElement | .PropertyAssignment
+        | .ShorthandPropertyAssignment | .TemplateSpan | .PrefixUnaryExpression
+}
+
+pub fn Ast.is_in_const_context(a: Ast, node: Node) -> bool {
+    let n = a.parent(node)
+    while n.some() && !a.is_assertion_expression(n) && is_const_context_propagating_kind(a.kind(n)) { n = a.parent(n) }
+    n.some() && a.is_const_assertion(n)
+}
+
+fn Ast.is_contextually_typed(a: Ast, node: Node) -> bool {
+    let n = a.parent(node)
+    while n.some() {
+        if a.kind(n) is .CallExpression | .SatisfiesExpression | .JsxElement | .JsxExpression { return true }
+        if (a.is_variable_parameter_or_property(n) || a.is_assertion_expression(n)) && a.ty(n).some() && !a.is_const_assertion(n) { return true }
+        n = a.parent(n)
+    }
+    false
+}
+
+// ---- `undefined`
+
+fn PseudoTypes.is_undefined(p: PseudoTypes, t: Pseudo) -> bool {
+    match p.at(t) {
+        .Undefined => true,
+        .MaybeConstLocation { const_type, .. } => p.is_undefined(const_type),
+        _ => false,
+    }
+}
+
+fn Ast.type_node_could_refer_to_undefined(a: Ast, node: Node) -> bool {
+    let node = node
+    while a.kind(node) is .ParenthesizedType { node = a.ty(node) }
+    match a.kind(node) {
+        .TypeReference | .IndexedAccessType | .TypeQuery | .OptionalType | .RestType | .ImportType => true,
+        // suspect - these are always read as possibly `undefined`, as in the versions before
+        .ConditionalType | .TypeOperator | .TypePredicate | .UndefinedKeyword => true,
+        .IntersectionType => {
+            let types = a.types(node)
+            for i in 0..a.len(types) { if !a.type_node_could_refer_to_undefined(a.at(types, i)) { return false } }
+            true
+        }
+        .UnionType => {
+            let types = a.types(node)
+            for i in 0..a.len(types) { if a.type_node_could_refer_to_undefined(a.at(types, i)) { return true } }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// `CouldAlreadyReferToUndefinedType`
+pub fn PseudoTypes.could_already_refer_to_undefined(p: PseudoTypes, a: Ast, t: Pseudo) -> bool {
+    match p.at(t) {
+        .NoResult(_) | .Inferred { .. } | .Undefined => true,
+        // if we're even asking this question, it's not a `const` location
+        .MaybeConstLocation { const_type, regular_type, .. } => p.is_undefined(const_type) || p.could_already_refer_to_undefined(a, regular_type),
+        .Direct(node) => a.type_node_could_refer_to_undefined(node),
+        .OrUndefined(_) => true,
+        _ => false,
+    }
+}
+
+fn PseudoTypes.add_undefined_if_definitely_required(mut p: PseudoTypes, a: Ast, t: Pseudo) -> Pseudo {
+    if p.could_already_refer_to_undefined(a, t) { t } else { p.add(.OrUndefined(t)) }
+}
