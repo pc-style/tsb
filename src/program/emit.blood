@@ -27,9 +27,26 @@ pub struct FileOutput {
 @derive(Copy, Eq)
 pub enum EmitOnly { All, Js, Dts }
 
+/// A file after the transforms to JavaScript, with everything that printing it takes beside the program. It has no view, so it can go
+/// to another thread.
+pub struct TransformedFile {
+    pub file: FileId
+    paths: OutputPaths
+    node: Node
+    store: AstParts
+    notes: EmitData
+}
+
+/// How many transformed files can wait for a thread that prints them. It limits the memory that they take.
+pub const MAX_TRANSFORMED_FILES: u64 = 16
+
 /// Works out the output of a file. The transforms ask the checker in `c` about names, and it answers from what it worked out
-/// before. With `forced`, output that the options leave out is printed too, and nothing holds it back.
-pub fn Program.print_file(p: Program, file: FileId, only: EmitOnly, mut c: EmitContext, forced: bool = false) -> FileOutput {
+/// before. With `forced`, output that the options leave out is printed too, and nothing holds it back. If `waiting` has room, another
+/// thread is to print the JavaScript, and it isn't in the answer.
+pub fn Program.print_file(
+    p: Program, file: FileId, only: EmitOnly, mut c: EmitContext, forced: bool = false,
+    waiting: Option<view std.sync.Channel<TransformedFile>> = .None,
+) -> FileOutput {
     let r = FileOutput {}
     let path: view str = p.files[file.i.to_u64()].path
     c.check.trace.begin_output("emit", "path", path)
@@ -40,15 +57,23 @@ pub fn Program.print_file(p: Program, file: FileId, only: EmitOnly, mut c: EmitC
         r.skipped = true
         has_js = false
     }
+    let has_declarations = !paths.declaration_file_path.is_empty() && only != .Js
     if has_js {
         c.check.trace.begin_output("emitJsFileOrBundle", "jsFilePath", paths.js_file_path)
-        p.print_js_output(file, paths, mut c, mut r)
-        c.check.trace.end_output("emitJsFileOrBundle", "jsFilePath", paths.js_file_path)
-    }
-    if !paths.declaration_file_path.is_empty() && only != .Js {
+        let node = c.transform_js_file(file)
         // Both outputs share an emit context in the reference. So what the transforms to JavaScript note about a node of the
         // source, such as the name of a decorated parameter, also counts for the declarations.
-        if has_js { c.check.e.copy_shared_notes(c.e) }
+        if has_declarations { c.check.e.copy_shared_notes(c.e) }
+        if waiting is .Some(channel) {
+            let (store, notes) = c.take_transformed()
+            match channel.try_send(TransformedFile { file, paths: paths.clone(), node, store, notes }) {
+                .Ok(_) => {},
+                .Err(.Full { item }) | .Err(.Closed { item }) => r.files = p.print_transformed_file(move item),
+            }
+        } else { r.files = p.print_js_output(file, paths, c.reader(), node) }
+        c.check.trace.end_output("emitJsFileOrBundle", "jsFilePath", paths.js_file_path)
+    }
+    if has_declarations {
         c.check.trace.begin_output("emitDeclarationFileOrBundle", "declarationFilePath", paths.declaration_file_path)
         p.print_declaration_output(file, paths, forced, mut c, mut r)
         c.check.trace.end_output("emitDeclarationFileOrBundle", "declarationFilePath", paths.declaration_file_path)
@@ -57,13 +82,32 @@ pub fn Program.print_file(p: Program, file: FileId, only: EmitOnly, mut c: EmitC
     r
 }
 
-/// Adds the JavaScript of a file and its source map to `r`.
-fn Program.print_js_output(p: Program, file: FileId, paths: OutputPaths, mut c: EmitContext, mut r: FileOutput) {
+/// The JavaScript of a file and its source map.
+fn Program.print_transformed_file(p: Program, move f: TransformedFile) -> Vec<OutputFile> {
+    let TransformedFile { file, paths, node, store, notes } = move f
+    let a = Ast.from_own_parts(p.ast, move store)
+    p.print_js_output(file, paths, PrintContext { a, e: notes, p }, node)
+}
+
+/// Prints the files that wait until `waiting` is closed.
+pub fn Program.print_transformed_files(p: Program, waiting: view std.sync.Channel<TransformedFile>) -> Vec<(FileId, Vec<OutputFile>)> {
+    let printed: Vec<(FileId, Vec<OutputFile>)> = []
+    loop {
+        let next = try { waiting.recv()? } catch { std.sync.ChannelClosed { .. } => return printed }
+        let file = next.file
+        printed.push((file, p.print_transformed_file(move next)))
+    }
+}
+
+/// The JavaScript of a file that the transforms made `node` of, and its source map.
+fn Program.print_js_output(p: Program, file: FileId, paths: OutputPaths, c: PrintContext, node: Node) -> Vec<OutputFile> {
     let options: view CompilerOptions = p.options
     let name: view str = p.files[file.i.to_u64()].file_name
     let has_map = (options.source_map.is_true() || options.inline_source_map.is_true()) && !has_json_file_extension(name)
-    let (text, map) = c.print_js_file(file, if has_map { .Some(SourceMapGenerator.empty()) } else { .None })
-    p.finish_output(name, paths.js_file_path, paths.source_map_file_path, move text, move map, mut r)
+    let (text, map) = c.print_js_file(node, if has_map { .Some(SourceMapGenerator.empty()) } else { .None })
+    let files: Vec<OutputFile> = []
+    p.finish_output(name, paths.js_file_path, paths.source_map_file_path, move text, move map, mut files)
+    files
 }
 
 /// Adds the declaration file of a file and its source map to `r`, unless something in it can't be declared and it isn't `forced`.
@@ -80,20 +124,20 @@ fn Program.print_declaration_output(p: Program, file: FileId, paths: OutputPaths
         return
     }
     let name: view str = p.files[file.i.to_u64()].file_name
-    p.finish_output(name, paths.declaration_file_path, paths.declaration_map_path, move made.text, move made.map, mut r)
+    p.finish_output(name, paths.declaration_file_path, paths.declaration_map_path, move made.text, move made.map, mut r.files)
 }
 
-/// Adds what the printer made of `file_name` to `r`, and its source map. Without a `map_path` the map goes into the text.
+/// Adds what the printer made of `file_name` to `files`, and its source map. Without a `map_path` the map goes into the text.
 fn Program.finish_output(
-    p: Program, file_name: str, output: str, map_path: str, move text: str, move map: Option<SourceMapGenerator>, mut r: FileOutput,
+    p: Program, file_name: str, output: str, map_path: str, move text: str, move map: Option<SourceMapGenerator>, mut files: Vec<OutputFile>,
 ) {
     let last_line = ""
     if move map is .Some(generator) {
         let json = p.source_map_text(move generator, file_name, output)
         last_line = "$SOURCE_MAPPING_URL${p.get_source_mapping_url(json, file_name, output, map_path)}"
-        if !map_path.is_empty() { r.files.push(OutputFile { path: map_path.clone(), output: output.clone(), text: json }) }
+        if !map_path.is_empty() { files.push(OutputFile { path: map_path.clone(), output: output.clone(), text: json }) }
     }
-    r.files.push(OutputFile { path: output.clone(), output: output.clone(), text: p.finish_text(move text, last_line) })
+    files.push(OutputFile { path: output.clone(), output: output.clone(), text: p.finish_text(move text, last_line) })
 }
 
 /// What comes before the place of the source map, in the last line of an output that has one.

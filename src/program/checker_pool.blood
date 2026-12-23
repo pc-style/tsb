@@ -283,7 +283,8 @@ fn Program.get_checker_jobs(p: Program, check: Vec<FileId>, declarations: Vec<Fi
     jobs
 }
 
-/// Gives each job a checker of its own, all at the same time.
+/// Gives each job a checker of its own, all at the same time. Threads that no checker needs print JavaScript, which is all that a
+/// file doesn't need its checker for.
 fn LoadedProgram.run_jobs(p: LoadedProgram, jobs: Vec<CheckerJob>, tasks: CheckerTasks) -> Vec<CheckerResult>
     needs { std.tasks.Tasks, std.sys.Clock }
 {
@@ -296,15 +297,52 @@ fn LoadedProgram.run_jobs(p: LoadedProgram, jobs: Vec<CheckerJob>, tasks: Checke
         }
         return results
     }
-    std.tasks.par_map_dynamic(jobs, 1) { job =>
-        let c = EmitContext.new(p.program)
-        p.run_checker(job, tasks, mut c)
+    let program: view Program = p.program
+    let threads = std.tasks.Tasks.width()
+    // One thread has nobody to give a file to. The threads of several programs are for their checkers first, and this one can't know
+    // when the others need them. A trace says how long each file took its checker.
+    if threads == 1 || program.options.single_threaded.is_true() || p.shares_threads || tasks.traced_from != 0
+        || !jobs.any({ job => job.print.any({ one => one.1 != .Dts }) }) {
+        return std.tasks.par_map_dynamic(jobs, 1) { job =>
+            let c = EmitContext.new(program)
+            p.run_checker(job, tasks, mut c)
+        }
     }
+    let waiting: std.sync.Channel<TransformedFile> = std.sync.Channel.new(MAX_TRANSFORMED_FILES)
+    let checkers_left = std.sync.Atomic.new(jobs.len())
+    // Threads take the turns in this order, so no thread prints for others before every checker has one.
+    let turns: Vec<u64> = [i for i in 0..jobs.len() + threads]
+    let made = std.tasks.par_map_dynamic(turns, 1) { (i: u64) -> (Option<CheckerResult>, Vec<(FileId, Vec<OutputFile>)>) =>
+        if i >= jobs.len() { return (.None, program.print_transformed_files(waiting)) }
+        let c = EmitContext.new(program)
+        let result = p.run_checker(jobs[i], tasks, mut c, .Some(waiting))
+        if checkers_left.fetch_sub(1, .AcqRel) == 1 { std.sync.Channel.close(waiting) }
+        (.Some(result), [])
+    }
+    std.sync.Channel.release(move waiting)
+    let results: Vec<CheckerResult> = []
+    let scripts: Vec<Vec<OutputFile>> = Vec.from_fn(program.files.len()) { _ => [] }
+    for (result, printed) in move made {
+        if move result is .Some(r) { results.push(move r) }
+        for (file, own) in move printed { scripts[file.i] = move own }
+    }
+    // The JavaScript of a file comes before its declarations, whoever printed it.
+    for i in 0..results.len() {
+        for k in 0..results[i].outputs.len() {
+            let own = std.mem.take(mut scripts[results[i].outputs[k].0.i])
+            if own.is_empty() { continue }
+            own.append_move(std.mem.take(mut results[i].outputs[k].1.files))
+            results[i].outputs[k].1.files = move own
+        }
+    }
+    results
 }
 
-/// Everything that one checker does for a build.
-fn LoadedProgram.run_checker(p: LoadedProgram, job: CheckerJob, tasks: CheckerTasks, mut c: EmitContext) -> CheckerResult
-    needs { std.sys.Clock }
+/// Everything that one checker does for a build. JavaScript that isn't in its outputs was left to the threads that serve `waiting`.
+fn LoadedProgram.run_checker(
+    p: LoadedProgram, job: CheckerJob, tasks: CheckerTasks, mut c: EmitContext,
+    waiting: Option<view std.sync.Channel<TransformedFile>> = .None,
+) -> CheckerResult needs { std.sys.Clock }
 {
     let program: view Program = p.program
     let out = CheckerResult {}
@@ -342,7 +380,7 @@ fn LoadedProgram.run_checker(p: LoadedProgram, job: CheckerJob, tasks: CheckerTa
     if !(tasks.stops_at_errors && has_errors) {
         for i in 0..job.print.len() {
             let (file, only) = job.print[job.print.len() - 1 - i]
-            out.outputs.push((file, program.print_file(file, only, mut c)))
+            out.outputs.push((file, program.print_file(file, only, mut c, false, waiting)))
         }
     }
     if tasks.looks_for_globals { out.has_global_errors_after_printing = !c.check.get_global_diagnostics().is_empty() }

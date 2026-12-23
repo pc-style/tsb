@@ -15,8 +15,9 @@ That gives small records, cheap copies, no reference counting, and a program tha
 4. **Check.** N checkers share a `view Program`. Each has its own `Ast.over(program.ast)` overlay for synthetic nodes,
    transient symbols and new names, and its own types, signatures and caches. Files are assigned to checkers as in
    the reference (`src/program/checker_pool.blood`). No type crosses from one checker to another.
-5. **Emit.** Transforms add nodes to an overlay of their own and the printer makes text, in the task of the file's checker. The
-   texts are written once all checkers are done.
+5. **Emit.** Transforms add nodes to an overlay of their own, in the task of the file's checker, which they ask about names. Printing
+   JavaScript asks it nothing, so a thread without a checker takes the overlay's columns over and makes the text, if there is such a
+   thread. Declarations are printed by their checker, whose store they are in. The texts are written once all checkers are done.
 
 ## Handles
 
