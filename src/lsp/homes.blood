@@ -5,14 +5,12 @@ namespace ts.lsp
 /// What the search needs to know about a config file.
 struct ConfigFacts {
     has_files: bool
-    /// The root files, by path, when they are all that the project may have: when it's `composite`.
-    only_files: Option<Set<str>> = .None
+    /// Its root files are all that it may have.
+    is_composite: bool = false
     references: Vec<str> = []
     disable_solution_searching: bool = false
     disable_referenced_project_load: bool = false
 }
-
-fn ConfigFacts.is_composite(f: ConfigFacts) -> bool { f.only_files.is_some() }
 
 fn Server.config_facts(mut s: Server, config_name: str) -> ConfigFacts needs { ts.vfs.Fs } {
     if s.configs.get_cloned(config_name) is .Some(known) { return known }
@@ -26,17 +24,26 @@ fn Server.config_facts(mut s: Server, config_name: str) -> ConfigFacts needs { t
     } catch { _ => .None }
     if parsed is .Some(config) {
         facts.has_files = !config.file_names.is_empty()
-        if config.options.composite.is_true() {
-            let paths: Set<str> = Set.new()
-            for name in config.file_names { paths.insert(ts.path_key(name, s.documents.case_sensitive)) }
-            facts.only_files = .Some(move paths)
-        }
+        facts.is_composite = config.options.composite.is_true()
+        let paths: Set<str> = Set.new()
+        for name in config.file_names { paths.insert(ts.path_key(name, s.documents.case_sensitive)) }
+        s.root_files.insert(config_name.clone(), move paths)
         for r in config.project_references ?? [] { facts.references.push(ts.resolve_project_reference_path(r)) }
         facts.disable_solution_searching = config.options.disable_solution_searching.is_true()
         facts.disable_referenced_project_load = config.options.disable_referenced_project_load.is_true()
     }
     s.configs.insert(config_name.clone(), facts.clone())
     facts
+}
+
+/// Whether a config file that was read lists the file.
+fn Server.is_root_file(s: Server, config_name: str, path: str) -> bool {
+    if s.root_files.get_view(config_name) is .Some(paths) { paths.contains(path) } else { false }
+}
+
+fn Server.forget_configs(mut s: Server) {
+    s.configs.clear()
+    s.root_files.clear()
 }
 
 /// How a project has a file.
@@ -71,7 +78,7 @@ fn Server.find_loaded_home(mut s: Server, file_name: str, path: str, libs: view 
     needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
     let names: Vec<str> = []
-    for w in s.workers { if w.alive && w.config_name != "" { names.push(w.config_name.clone()) } }
+    for w in s.workers { if w.alive && s.is_loaded(w.config_name) { names.push(w.config_name.clone()) } }
     names.sort_by { a, b => a.cmp(b) }
     let all: Vec<str> = []
     let direct: Vec<str> = []
@@ -104,6 +111,7 @@ fn Server.search_upwards(mut s: Server, file_name: str, path: str, only_loaded: 
         if inclusion == .Direct || found.is_some() && s.config_facts(config_name).disable_solution_searching { break }
         config_name = compute_config_file_name(config_name, true)
     }
+    if found.is_none() { for name in visited.items_view() { s.looked_at.push(name.clone()) } }
     found
 }
 
@@ -122,13 +130,36 @@ fn Server.find_homes_by_inclusion(mut s: Server, libs: view ts.ParsedLibs)
     needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
     let loaded: Vec<str> = []
-    for w in s.workers { if w.alive && w.config_name != "" { loaded.push(w.config_name.clone()) } }
+    for w in s.workers { if w.alive && s.is_loaded(w.config_name) { loaded.push(w.config_name.clone()) } }
     if loaded == s.asked_for_homes { return }
     for file_name in s.files_without_config() {
         let path = ts.path_key(file_name, s.documents.case_sensitive)
         if s.find_loaded_home(file_name, path, libs) is .Some(home) { s.homes.insert(path, home) }
     }
     s.asked_for_homes = move loaded
+}
+
+/// An edit can take an open file from its project, or give the project another one, unless the config file lists it. Asks a project
+/// about those files, once after each edit: `didRequestFile`.
+fn Server.refresh_homes(mut s: Server, config_name: str, libs: view ts.ParsedLibs)
+    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    if config_name == "" || s.asked_since_edit.contains(config_name) { return }
+    s.asked_since_edit.push(config_name.clone())
+    let is_lost = false
+    for i in 0..s.documents.open.len() {
+        let path = s.documents.open[i].path.clone()
+        let home = s.homes.get_cloned(path) ?? continue
+        if home != "" && (home != config_name || s.is_root_file(home, path)) { continue }
+        let row = s.worker_for(config_name, libs)
+        let has_it = s.has_file(row, path, libs) != .Missing
+        if has_it == (home != "") { continue }
+        if has_it { s.homes.insert(path, config_name.clone()) } else {
+            s.homes.remove(path)
+            is_lost = true
+        }
+    }
+    if is_lost { s.find_homes(libs) } else { s.update_roots() }
 }
 
 /// Looks in a project, then in those it refers to, level by level. The first that has the file directly wins, or else the first that
@@ -146,9 +177,9 @@ fn Server.search_projects(
         let (name, must_be_loaded) = queue[at].clone()
         at += 1
         if !visited.insert(if must_be_loaded { "loaded $name" } else { name.clone() }) { continue }
-        if must_be_loaded && !s.configs.contains(name) { continue }
+        if must_be_loaded && !s.configs.contains(name) && !s.is_loaded(name) { continue }
         let facts = s.config_facts(name)
-        let may_have = facts.has_files && (facts.only_files is .None || facts.only_files is .Some(only) && only.contains(path))
+        let may_have = facts.has_files && (!facts.is_composite || s.is_root_file(name, path))
         if may_have && (!must_be_loaded || s.is_loaded(name)) {
             let i = s.worker_for(name, libs)
             let inclusion = s.has_file(i, path, libs)
@@ -161,7 +192,7 @@ fn Server.search_projects(
     (fallback, inclusion)
 }
 
-fn Server.is_loaded(s: Server, config_name: str) -> bool { s.workers.any { w => w.alive && w.config_name == config_name } }
+fn Server.is_loaded(s: Server, config_name: str) -> bool { s.loaded.contains(config_name) }
 
 /// Asks a project's process, and waits for the answer.
 fn Server.has_file(mut s: Server, i: u64, path: str, libs: view ts.ParsedLibs) -> Inclusion

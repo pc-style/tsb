@@ -50,10 +50,18 @@ pub struct Server {
     held: Vec<std.bytes.Bytes> = []
     workers: Vec<Worker> = []
     configs: Map<str, ConfigFacts> = Map.new()
+    /// The paths of the files that each of those config files lists.
+    root_files: Map<str, Set<str>> = Map.new()
+    /// The projects whose programs the reference would have. Their processes can have ended to make room.
+    loaded: Vec<str> = []
+    /// The config files that were searched for a file that no project has.
+    looked_at: Vec<str> = []
     /// The config file of the project that each open document belongs to, by path. "" is the project without one.
     homes: Map<str, str> = Map.new()
     /// The projects that were asked whether they have the open files without a config file.
     asked_for_homes: Vec<str> = []
+    /// The projects that `refresh_homes` has asked since the last edit.
+    asked_since_edit: Vec<str> = []
     searches: Vec<Search> = []
     /// What the projects said since `continue_searches` last ran.
     search_answers: Vec<SearchAnswer> = []
@@ -150,22 +158,31 @@ fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.Parse
             let event = s.documents.apply(m.method, params)
             let file_name = file_name_of_uri(string_at(params, "textDocument.uri") ?? "")
             if event is .None | .Saved { return }
+            s.asked_since_edit = []
             if event == .Changed { s.give_up_outdated(string_at(params, "textDocument.uri") ?? "") }
             if file_name.ends_with(".json") {
-                s.configs.clear()
+                s.forget_configs()
                 s.homes.clear()
             }
+            // A config file can include a file that isn't saved yet.
+            if event != .Changed && !ts.vfs.Fs.file_exists(file_name) { s.forget_configs() }
             s.tell_all(m)
             if event == .Changed { return }
-            s.homes.remove(ts.path_key(file_name, s.documents.case_sensitive))
+            let path = ts.path_key(file_name, s.documents.case_sensitive)
+            s.homes.remove(path)
             if event == .Closed { return s.update_roots() }
             s.find_homes(libs)
-            s.stop_unused()
+            s.unload_unused()
+            // The reference loads whatever it knows of to find the file.
+            if s.homes.get_cloned(path) == .Some("") {
+                for (above, _) in s.configs_above_open_files() { if !s.is_loaded(above) { s.loaded.push(above.clone()) } }
+            }
         }
         "workspace/didChangeWatchedFiles" => {
             ts.vfs.Fs.clear_cache()
-            s.configs.clear()
+            s.forget_configs()
             s.homes.clear()
+            s.asked_since_edit = []
             s.tell_all(m)
         }
         _ => {
@@ -175,12 +192,15 @@ fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.Parse
                 return s.send(error_message(m.id, .InvalidParams, "InvalidParams: params must be an object or array"))
             }
             s.find_homes(libs)
+            if m.method == WILL_RENAME_FILES || m.method == WORKSPACE_SYMBOL { for name in s.loaded.clone() { s.refresh_homes(name, libs) } }
             if m.method == WILL_RENAME_FILES { return s.start_file_renames(m.id, params, false, libs) }
             if m.method == WORKSPACE_SYMBOL { return s.start_symbol_search(m, libs) }
             let file_name = file_name_of_request(m)
             let .Some(home) = s.find_home(file_name, libs) else {
                 return s.send(no_project_message(m.id, m.method, string_at(params, "textDocument.uri") ?? s.documents.uri_of(file_name)))
             }
+            s.refresh_homes(home, libs)
+            home = s.find_home(file_name, libs) ?? home
             if is_cross_project_request(m.method) { return s.start_search(m, home) }
             let i = s.worker_for(home, libs)
             let uri = string_at(params, "textDocument.uri") ?? ""
@@ -379,6 +399,7 @@ fn Server.recover(mut s: Server, i: u64, libs: view ts.ParsedLibs)
 fn Server.worker_for(mut s: Server, config_name: str, libs: view ts.ParsedLibs) -> u64
     needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
+    if config_name != "" && !s.is_loaded(config_name) { s.loaded.push(config_name.clone()) }
     let at = s.workers.len()
     let free = s.workers.len()
     for i in 0..s.workers.len() {
@@ -461,11 +482,30 @@ fn Server.is_home(s: Server, config_name: str) -> bool {
     used
 }
 
-/// Ends the projects that no open document belongs to, and takes back what they said about their config files.
-fn Server.stop_unused(mut s: Server) needs { std.os.Libc, std.test.TrapChild } {
+/// Unloads the projects that no open document needs: neither its own, nor one of a config file above it, nor one that those refer to.
+/// Takes back what they said about their config files. `cleanupConfiguredProjects`
+fn Server.unload_unused(mut s: Server) needs { std.os.Libc, std.test.TrapChild, ts.vfs.Fs } {
+    let kept = std.mem.take(mut s.looked_at)
+    for d in s.documents.open.clone() {
+        let home = s.homes.get_cloned(d.path) ?? ""
+        if home == "" { continue }
+        if !kept.contains(home) { kept.push(home) }
+        let config_name = compute_config_file_name(d.file_name, false)
+        while config_name != "" {
+            if s.is_loaded(config_name) && !kept.contains(config_name) { kept.push(config_name.clone()) }
+            config_name = compute_config_file_name(config_name, true)
+        }
+    }
+    let next: u64 = 0
+    while next < kept.len() && s.loaded.any({ name => !kept.contains(name) }) {
+        let references = s.config_facts(kept[next]).references
+        for r in references { if !kept.contains(r) { kept.push(r.clone()) } }
+        next += 1
+    }
+    s.loaded.retain { name => kept.contains(name) }
     for i in 0..s.workers.len() {
         if !s.workers[i].alive || !s.workers[i].running.is_empty() || !s.workers[i].queue.is_empty() { continue }
-        if s.is_home(s.workers[i].config_name) { continue }
+        if s.is_loaded(s.workers[i].config_name) || s.is_home(s.workers[i].config_name) { continue }
         s.stop(i)
         if s.workers[i].config_name != "" && s.client.push_diagnostics {
             let w = JsonWriter.new()
