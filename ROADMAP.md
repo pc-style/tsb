@@ -59,9 +59,9 @@ thread and without a profile:
 - [x] After a new import, keep the files that didn't change. It takes 14 to 16 ms in zod and 15 to 18 in tRPC at 86a8f27, where `tsc`
       takes 13 to 15 and 20 to 27. Check: `tests/lsp/edits.mjs`.
 - [x] Stop requests that nobody waits for, and follow the user's `locale`.
-- [ ] Pass TypeScript's own editor tests: 4,239 of 4,726 did at 2dab625 on December 23, and the reference skips 408. Of the 79 left, 64
-      look inside the reference's server, 10 implement an interface that needs an import, and 5 format content-mapped files. Check:
-      `tests/conformance/editor/failing.txt`, which should end up with only those 64.
+- [ ] Pass TypeScript's own editor tests: 4,249 of 4,726 do since fixes write their imports, and the reference skips 408. Of the 69 left,
+      64 look inside the reference's server, and 5 format content-mapped files. Check: `tests/conformance/editor/failing.txt`, which should
+      end up with only those 64. It still lists 10 that pass now, those that implement an interface.
 - [ ] Answers that agree with `tsc --lsp`, and with a freshly started `tsb --lsp`, after random edits of real projects.
 
 ## 3. JavaScript tools

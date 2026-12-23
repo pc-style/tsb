@@ -182,8 +182,7 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 
 ## Missing
 
-- The editor: of the code actions, `tsb --lsp` leaves out implementing an interface whose members need an import,
-  with a line on standard error. Content-mapped files can't be formatted, and a new import loads the whole program again.
+- Content-mapped files can't be formatted in the editor.
 - The language server doesn't download type packages for JavaScript files (`js/ts.tsserver.automaticTypeAcquisition.enabled`, on by
   default). `tsc` runs `npm` for them, so names of an untyped package get types there and stay `any` in `tsb`.
 - `--api`, the server that the npm package `typescript` talks to, refuses three requests by name: `startCPUProfile`,
@@ -191,9 +190,9 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   can't be made with `openFiles`, `closeFiles`, `userPreferences`, `prepareAutoImports`, a file system of kind `snapshot`, or, in
   `createPrograms`, `moduleResolver` and `configFileParsingDiagnostics`. The options `--pipe`, `--callbacks` and `--runExternalCode` are
   refused too. `ts.api` is a library for Blood programs and doesn't replace the server.
-- New import paths in the editor ignore `importModuleSpecifierEnding` and `autoImportSpecifierExcludeRegexes`. After a change of settings,
-  inlay hints and code lenses stay old until the editor asks again. `tsb` doesn't notice a package that is installed outside the
-  workspace, where it looked for a name before and didn't find it. `tests/lsp/findings/` has the steps for other differences from `tsc --lsp`.
+- After a change of settings in the editor, inlay hints and code lenses stay old until the editor asks again. `tsb` doesn't notice a
+  package that is installed outside the workspace, where it looked for a name before and didn't find it. `tests/lsp/findings/` has the
+  steps for other differences from `tsc --lsp`.
 - `--watch` works on Linux only. Nothing has run on macOS or Windows.
 - `ts.api` never starts a content mapper.
 - Limits that stop `tsb` with a message: a program with 2^28 syntax nodes, about 100 times effect. Files over 4 GiB are untested.
