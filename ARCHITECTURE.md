@@ -66,4 +66,5 @@ packages refer to each other constantly. Subsystems with a narrow interface have
 | `src/vfs/`, `src/module/`, `src/config/`, `src/program/` | Files, module resolution, options, program construction |
 | `src/incremental/` | `.tsbuildinfo` files and what a later build can reuse |
 | `src/ls/` | What an editor asks about a program, in the compiler's own terms |
+| `src/api/` | The library for linters, codemods and editor tools |
 | `src/cli/`, `src/lsp/`, `src/testrunner/` | The command line, the language server, the conformance runner |
