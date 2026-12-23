@@ -1,0 +1,265 @@
+// Edits a copy of a real project at random, and asks tsb and the reference the same questions after each edit. It also asks a tsb that
+// has just started with the same files, which finds answers that are out of date even when the reference makes the same mistake.
+//   node tests/lsp/random.mjs [--tsb PATH] [--ref PATH] [--seed 1] [--runs 1] [--steps 60] [--out DIR] PROJECT
+//   node tests/lsp/random.mjs [--refs 3] [--full] [--keep] --replay FINDING.json...
+// The seed decides everything, --steps counts edits. --profile text, mixed or disk chooses what kinds of edits a run has, --edits and
+// --ask take lists of kinds from random_steps.mjs and questions.mjs, and --skip has edits and questions to leave out. A run reports the
+// first difference of each kind, shrinks its steps, and writes them to a file in --out that --replay runs again. --full shows whole
+// answers, and --keep leaves the edited copy where it is.
+// tsb only hears of changes on disk that it asked the editor to watch, or of all with --all-events. What a difference can be:
+//   wrong        a new tsb answers something else than a new reference, or every tsb something else than every reference
+//   stale        the running tsb answers something else than a new one and than the running reference
+//   stale-both   the running servers agree, and so do the new ones. Questions that go through several projects aren't reported here,
+//                because every one that an earlier question has loaded counts.
+// Not reported: `reference`, when only the running reference differs from a new one; and `undecided`, when several sessions of the
+// reference don't agree, because the order in which it goes through files is random.
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
+import { canonical, capabilities as base, Client, uriOf } from "./client.mjs";
+import { compareAnswers, followUps, questions, supported } from "./questions.mjs";
+import { Steps } from "./random_steps.mjs";
+import { Workspace } from "./workspace.mjs";
+
+const options = { tsb: "build/tsb", ref: `${process.env.HOME}/ref/tsc/node_modules/@typescript/typescript-linux-x64/lib/tsc`, seed: "1", runs: "1", steps: "60", refs: "3", out: join(tmpdir(), "lsp-findings"), profile: "", edits: "", ask: "", skip: "", width: "300", timeout: "60" };
+const flags = new Set(), names = [];
+for (let i = 2; i < process.argv.length; i++) {
+    const a = process.argv[i];
+    if (["--replay", "--full", "--keep", "--all-events"].includes(a)) flags.add(a);
+    else if (a.startsWith("--")) options[a.slice(2)] = process.argv[++i];
+    else names.push(a);
+}
+
+const table = questions({ tabSize: 4, insertSpaces: true });
+/** Not a request, but the diagnostics of config files that a server sends by itself, after a request that needs the program. */
+table.published = table.documentSymbol;
+const capabilities = {
+    ...base,
+    workspace: { didChangeWatchedFiles: { dynamicRegistration: true, relativePatternSupport: true }, workspaceEdit: { documentChanges: true, resourceOperations: ["create", "rename", "delete"] }, fileOperations: { willRename: true } },
+};
+/** Type packages for JavaScript files come from the network, and tsb doesn't fetch them. */
+const preferences = {
+    disableAutomaticTypeAcquisition: true,
+    includeInlayParameterNameHints: "all", includeInlayFunctionParameterTypeHints: true, includeInlayVariableTypeHints: true,
+    includeInlayPropertyDeclarationTypeHints: true, includeInlayFunctionLikeReturnTypeHints: true, includeInlayEnumMemberValueHints: true,
+    referencesCodeLensEnabled: true, referencesCodeLensShowOnAllFunctions: true, implementationsCodeLensEnabled: true,
+    implementationsCodeLensShowOnInterfaceMethods: true, implementationsCodeLensShowOnAllClassMethods: true,
+};
+
+/** A glob of the protocol as a regular expression. */
+const globPattern = glob => new RegExp("^" + glob.replace(/\*\*\/|\*\*|\*|\?|\{|\}|,|[.+^$()|[\]\\]/g, c =>
+    ({ "**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]", "{": "(?:", "}": ")", ",": "|" })[c] ?? "\\" + c) + "$");
+
+class Server {
+    constructor(command, workspace) {
+        this.workspace = workspace;
+        this.isOurs = command === options.tsb;
+        this.client = new Client(resolve(command), ["--lsp", "--stdio"], workspace.root);
+    }
+    async start() {
+        await this.client.initialize(this.workspace.root, { capabilities, initializationOptions: { userPreferences: preferences } });
+        this.tell(this.workspace.openAll());
+        return this;
+    }
+    tell(messages) {
+        for (const { method, params } of messages) {
+            // An editor only reports what the server watches. The reference adds its watchers late, so it gets everything.
+            if (method !== "workspace/didChangeWatchedFiles" || !this.isOurs || flags.has("--all-events")) { this.client.notify(method, params); continue; }
+            const changes = params.changes.filter(c => this.watches(decodeURIComponent(c.uri.slice("file://".length))));
+            if (changes.length) this.client.notify(method, { changes });
+        }
+    }
+    /** As in Visual Studio Code: a pattern without a base only counts in the workspace. */
+    watches(path) {
+        return this.client.requests.filter(r => r.method === "client/registerCapability").flatMap(r => r.params.registrations)
+            .filter(r => r.method === "workspace/didChangeWatchedFiles").flatMap(r => r.registerOptions.watchers)
+            .some(({ globPattern: g }) => {
+                const base = typeof g === "string" ? this.workspace.root : decodeURIComponent((g.baseUri.uri ?? g.baseUri).slice("file://".length));
+                return path.startsWith(base + "/") && globPattern(g.pattern ?? g).test(typeof g === "string" ? path : path.slice(base.length + 1));
+            });
+    }
+    async ask(step) {
+        const ws = this.workspace, uri = uriOf(ws.path(step.file)), at = ws.isOpen(step.file) ? ws.position(step.file, step.at) : undefined;
+        if (!at) return undefined;
+        const follow = followUps[step.kind], [, method, params] = table[follow?.[0] ?? step.kind];
+        const first = await this.request(method, { textDocument: { uri }, ...params(at, step.name, ws.text(step.file), uri) });
+        if (step.kind === "published") return this.published();
+        if (!follow) return first;
+        const next = first.error ? [] : follow[1](first.result, uri);
+        return next.length ? this.request(...next[step.pick % next.length].slice(1)) : { result: null };
+    }
+    async published() {
+        // The reference sends them later than its answer.
+        await new Promise(done => setTimeout(done, 400));
+        const last = new Map(this.client.notifications.filter(n => n.method === "textDocument/publishDiagnostics").map(n => [n.params.uri, n.params]));
+        return { result: [...last.values()].filter(p => p.diagnostics.length).sort((a, b) => a.uri < b.uri ? -1 : 1) };
+    }
+    request(method, params) {
+        let timer;
+        const late = new Promise(done => { timer = setTimeout(() => done({ error: { code: "timeout", message: `no answer after ${options.timeout} s` } }), +options.timeout * 1000); });
+        return Promise.race([this.client.request(method, params), late]).finally(() => clearTimeout(timer));
+    }
+    stop() { this.client.process.kill("SIGKILL"); }
+}
+
+const start = (command, workspace) => new Server(command, workspace).start();
+const same = (step, a, b) => compareAnswers(step.kind, a, b) !== "different";
+
+/** What the answers to the last of the steps are, and what that means. `verdict` is undefined when there is no difference. */
+async function judge(workspace, steps, refs = 1) {
+    workspace.reset();
+    const last = steps.at(-1), servers = () => Promise.all([options.tsb, ...Array(refs).fill(options.ref)].map(command => start(command, workspace)));
+    const running = await servers(), all = [...running];
+    try {
+        for (const step of steps.slice(0, -1)) {
+            if (step.do === "ask") await Promise.all(running.map(s => s.ask(step)));
+            else { const messages = workspace.apply(step); for (const s of running) s.tell(messages); }
+        }
+        all.push(...await servers());
+        const [ours, ...rest] = await Promise.all(all.map(s => s.ask(last))), theirs = rest.slice(0, refs), [newOurs, ...newTheirs] = rest.slice(refs);
+        const answers = { tsb: ours, "new tsb": newOurs, reference: theirs[0], "new reference": newTheirs[0] };
+        const agree = (a, list) => list.some(b => same(last, a, b)), areSure = list => list.every(a => same(last, a, list[0]));
+        if (ours === undefined) return { answers };
+        const verdict = same(last, ours, newOurs)
+            ? agree(ours, theirs) ? undefined : agree(ours, newTheirs) ? "reference" : areSure([...theirs, ...newTheirs]) ? "wrong" : "undecided"
+            : !agree(newOurs, newTheirs) ? areSure(newTheirs) ? "wrong" : "undecided" : agree(ours, theirs) ? "stale-both" : "stale";
+        return { verdict, answers };
+    } finally {
+        for (const s of all) s.stop();
+    }
+}
+
+/** The steps that are needed for the same verdict on the last one. */
+async function shrink(workspace, steps, verdict) {
+    const last = steps.at(-1);
+    let tries = 0;
+    const fails = async some => { tries++; return (await judge(workspace, [...some, last])).verdict === verdict; };
+    let rest = steps.slice(0, -1);
+    const edits = rest.filter(s => s.do !== "ask");
+    if (await fails(edits)) rest = edits;
+    for (let size = Math.ceil(rest.length / 2), changed = false; rest.length;) {
+        for (let end = rest.length; end > 0; end -= size) {
+            const some = [...rest.slice(0, Math.max(0, end - size)), ...rest.slice(end)];
+            if (await fails(some)) { rest = some; changed = true; }
+        }
+        if (size > 1) size = Math.ceil(size / 2);
+        else if (!changed) break;
+        else changed = false;
+    }
+    return { steps: [...rest, last], tries };
+}
+
+const quoted = text => JSON.stringify(text.length > 120 && !flags.has("--full") ? `${text.slice(0, 80)}…${text.slice(-30)}` : text);
+function describe(s) {
+    const at = s.at && `${s.at.line + 1}:${s.at.character + 1}`;
+    switch (s.do) {
+        case "ask": return `ask ${s.kind} ${s.file} ${at}${s.name === undefined ? "" : " " + quoted(s.name)}  in ${quoted(s.at.text)}`;
+        case "type": return `type ${s.file} ${at} in ${quoted(s.at.text)}${s.remove ? ` remove ${s.remove}` : ""}${s.insert ? ` insert ${quoted(s.insert)}` : ""}${s.disk ? " on disk" : ""}`;
+        case "set": return `set ${s.file} ${s.key.join(".")} = ${JSON.stringify(s.value)}`;
+        case "rename": return `rename ${s.file} to ${s.to}`;
+        default: return `${s.do} ${s.file}${s.text === undefined ? "" : " " + quoted(s.text)}`;
+    }
+}
+function show(title, steps, answers, root) {
+    console.log(`\n${title}`);
+    for (const s of steps) console.log(`  ${describe(s)}`);
+    const texts = Object.entries(answers).filter(([, a]) => a).map(([who, a]) => [who, canonical(supported(steps.at(-1).kind, a)).replaceAll(uriOf(root), "").replaceAll(root, "")]);
+    // Of lists, what isn't in all of them.
+    const lists = texts.map(([who, text]) => { const r = JSON.parse(text).result, list = Array.isArray(r) ? r : r?.items ?? r?.documentChanges; return [who, Array.isArray(list) ? list.map(canonical) : undefined]; });
+    if (!flags.has("--full") && lists.every(([, l]) => l)) {
+        const shared = new Set(lists[0][1].filter(x => lists.every(([, l]) => l.includes(x))));
+        if (lists.some(([, l]) => l.some(x => !shared.has(x)))) {
+            for (const [who, l] of lists) console.log(`  ${(who + ":").padEnd(15)}${l.length} in the list, not shared: ${l.filter(x => !shared.has(x)).join(" ").slice(0, 2 * options.width)}`);
+            return;
+        }
+    }
+    let at = 0;
+    while (at < texts[0]?.[1].length && texts.some(([, t]) => t !== texts[0][1]) && texts.every(([, t]) => t[at] === texts[0][1][at])) at++;
+    at = Math.max(0, at - 80);
+    for (const [who, text] of texts) console.log(`  ${(who + ":").padEnd(15)}${flags.has("--full") ? text : (at ? "…" : "") + text.slice(at, at + +options.width)}`);
+}
+
+/** Runs one seed, and returns the first difference of each kind with the steps up to it. */
+async function explore(workspace, seed, times) {
+    workspace.reset();
+    const chooser = new Steps(workspace, table, followUps, { seed, profile: options.profile, edits: options.edits, ask: options.ask, skip: options.skip });
+    const running = [await start(options.tsb, workspace), await start(options.ref, workspace)], steps = [], found = new Map();
+    const act = step => {
+        const messages = workspace.apply(step);
+        if (messages.length === 0) return false;
+        for (const s of running) s.tell(messages);
+        steps.push(step);
+        return true;
+    };
+    /** By kind, how many answers of the reference had something in them, were empty, and were errors. */
+    const asked = {};
+    try {
+        for (const file of chooser.files.slice(0, 3)) act({ do: "open", file });
+        for (let edits = 0, tries = 0; edits < +options.steps && tries < 20 * +options.steps; tries++) {
+            const step = edits === 0 ? undefined : chooser.edit();
+            if (edits > 0 && (!step || !act(step))) continue;
+            edits++;
+            // Several edits can come before the next question.
+            if (edits > 1 && chooser.r.chance(20)) continue;
+            const fresh = await start(options.tsb, workspace);
+            for (let i = 0; i < 7; i++) {
+                const question = chooser.question();
+                if (!question) continue;
+                const begun = performance.now(), [got, want, renewed] = await Promise.all([running[0], running[1], fresh].map(async (s, k) => {
+                    const answer = await s.ask(question);
+                    if (i === 0 && question.kind !== "published") times.push([k, step?.do ?? "start", performance.now() - begun]);
+                    return answer;
+                }));
+                const count = asked[question.kind] ??= [0, 0, 0], result = want?.result?.items ?? want?.result;
+                count[want?.error ? 2 : !result || result.length === 0 ? 1 : 0]++;
+                steps.push(question);
+                const verdict = !same(question, got, renewed) ? same(question, got, want) ? "stale-both" : "stale" : same(question, got, want) ? undefined : "wrong";
+                // What the servers find in other projects depends on which of them earlier questions have loaded.
+                if (verdict === "stale-both" && /^(references|implementation|rename|fileRename|workspaceSymbol|incomingCalls|codeLensResolve)/.test(question.kind)) continue;
+                const key = `${verdict} ${question.kind}`;
+                if (verdict && !found.has(key)) found.set(key, { verdict, steps: [...steps] });
+            }
+            fresh.stop();
+        }
+    } finally {
+        for (const s of running) s.stop();
+    }
+    const stderr = running[0].client.stderr;
+    return { found, asked, edits: steps.filter(s => s.do !== "ask").length, stderr };
+}
+
+if (flags.has("--replay")) {
+    for (const name of names) {
+        const finding = JSON.parse(readFileSync(name, "utf8")), workspace = new Workspace(finding.project.replace(/^~/, process.env.HOME));
+        if (finding.allEvents) flags.add("--all-events");
+        const { verdict, answers } = await judge(workspace, finding.steps, +options.refs);
+        show(`${name}: ${verdict ?? "no difference"}`, finding.steps, answers, workspace.root);
+        if (verdict) process.exitCode = 1;
+        if (!flags.has("--keep")) workspace.remove();
+    }
+} else {
+    const project = resolve(names[0]), workspace = new Workspace(project), times = [], counts = {}, kinds = {};
+    mkdirSync(options.out, { recursive: true });
+    for (let seed = +options.seed; seed < +options.seed + +options.runs; seed++) {
+        const begun = performance.now(), { found, asked, edits, stderr } = await explore(workspace, seed, times);
+        console.log(`seed ${seed}: ${edits} edits, ${Object.values(asked).flat().reduce((a, b) => a + b, 0)} questions, ${found.size} kinds of differences, ${((performance.now() - begun) / 1000).toFixed(0)} s`);
+        for (const [kind, all] of Object.entries(asked)) (kinds[kind] ??= [0, 0, 0]).forEach((n, i, total) => { total[i] = n + all[i]; });
+        if (stderr) console.log(`  tsb wrote: ${stderr.slice(0, 400)}`);
+        for (const { steps } of found.values()) {
+            const kind = steps.at(-1).kind, first = await judge(workspace, steps, +options.refs);
+            const count = verdict => { counts[`${verdict} ${kind}`] = (counts[`${verdict} ${kind}`] ?? 0) + 1; };
+            if (!first.verdict || first.verdict === "undecided" || first.verdict === "reference") { count(first.verdict ?? "gone"); continue; }
+            const small = await shrink(workspace, steps, first.verdict), { verdict, answers } = await judge(workspace, small.steps, +options.refs);
+            count(verdict ?? "gone");
+            const file = join(options.out, `${basename(project)}-${seed}-${verdict ?? "gone"}-${kind}.json`);
+            writeFileSync(file, JSON.stringify({ project: project.replace(process.env.HOME, "~"), seed, verdict, allEvents: flags.has("--all-events"), steps: small.steps }, undefined, 1) + "\n");
+            show(`${verdict} ${kind}, ${small.steps.length} of ${steps.length} steps after ${small.tries} tries: ${file}`, small.steps, answers, workspace.root);
+            if (verdict && verdict !== "undecided") process.exitCode = 1;
+        }
+    }
+    workspace.remove();
+    console.log(`\nanswers with something in them, empty, errors: ${Object.entries(kinds).map(([kind, all]) => `${kind} ${all.join("/")}`).join(", ")}`);
+    for (const [key, n] of Object.entries(counts).sort()) console.log(`${key}: ${n}`);
+    const median = (who, what) => { const all = times.filter(t => t[0] === who && t[1] === what).map(t => t[2]).sort((a, b) => a - b); return `${all[all.length >> 1]?.toFixed(0)} (${all.at(-1)?.toFixed(0)})`; };
+    for (const what of new Set(times.map(t => t[1]))) console.log(`first answer after ${what}: median (worst) tsb ${median(0, what)}, reference ${median(1, what)}, new tsb ${median(2, what)} ms`);
+}

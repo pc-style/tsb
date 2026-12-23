@@ -141,6 +141,8 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   `isolatedDeclarations`: import fixes, implementing an interface and organizing imports are left out of the answer, with a line on
   standard error. Content mappers are missing too, and a new import loads the whole program again.
 - Completions in the editor don't import names. A class member that needs an import gets `import("./a").T`, and such `case` clauses stay out.
+- The language server doesn't download type packages for JavaScript files (`js/ts.tsserver.automaticTypeAcquisition.enabled`, on by
+  default). `tsc` runs `npm` for them, so names of an untyped package get types there and stay `any` in `tsb`.
 - `--api`, the server that the npm package `typescript` talks to. `ts.api` is a library for Blood programs and doesn't replace it.
 - `--watch` works on Linux only. Nothing has run on macOS or Windows.
 - `TS_WATCH_DEBUG` and `TS_CONTENT_MAPPER_DEBUG`.
@@ -153,6 +155,8 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   runs every baseline in about a minute and fails when a case in `tests/conformance/passing.txt` stops passing.
 - `python3 -I tests/differential/mutate.py --count 2000 --seed N` compares `tsb` with `tsc` on test files changed at random. Use
   `--options` and `--emit` to compare written files as well.
+- `node tests/lsp/random.mjs --seed N --runs 10 ~/ref/corpora/modules` edits a copy of a project at random, compares the answers of
+  `tsb --lsp` with those of `tsc --lsp` and of a new `tsb --lsp`, and shrinks what it finds to a few steps.
 - `tests/differential/packages.py` compares 371 npm packages, and `tests/differential/repositories.py` the configs of 17 large
   repositories. Both download what they need with `--install`.
 - `python3 -I benchmarks/corpora.py fetch`, then `python3 -I benchmarks/run.py zod --compilers tsc,tsb` compares a real project.

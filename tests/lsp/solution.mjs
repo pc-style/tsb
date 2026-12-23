@@ -2,6 +2,7 @@
 // are the same. The solution is asked about before it's built, when it's built, and with disableSourceOfProjectReferenceRedirect,
 // where answers go through declaration maps.
 //   node tests/lsp/solution.mjs [--tsb PATH] [--ref PATH] [--only references,rename] [--diff [--width 600]]
+// --write DIRECTORY only writes the solution there, for random.mjs.
 // With the redirect disabled, a few implementations differ: a parameter property has two places in the declaration file, and which of
 // them the reference takes depends on how its sort leaves equal elements.
 import { execFileSync, spawnSync } from "node:child_process";
@@ -68,6 +69,10 @@ function write(root, more) {
     symlinkSync("../core", join(root, "node_modules/core"));
 }
 
+if (options.write) {
+    write(options.write, {});
+    process.exit();
+}
 let failed = false;
 for (const [title, more, build] of [["not built", {}, false], ["built", {}, true], ["without redirect", { disableSourceOfProjectReferenceRedirect: true }, true]]) {
     const root = mkdtempSync(join(tmpdir(), "solution-"));
