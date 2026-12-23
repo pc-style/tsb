@@ -85,9 +85,9 @@ export const followUps = {
     outgoingCalls: calls("callHierarchy/outgoingCalls"),
     codeLensResolve: ["codeLens", result => (result ?? []).map(lens =>
         [`${lens.range.start.line + 1}:${lens.range.start.character + 1} ${lens.data.kind}`, "codeLens/resolve", lens])],
-    /** Three of the completions at a name, of those that are in the list with and without auto-imports. */
+    /** Three of the completions at a name. */
     completionDetails: ["completion", result => {
-        const items = (supported("completion", { result }).result?.items ?? []).filter(i => !canHide(i));
+        const items = supported("completion", { result }).result?.items ?? [];
         return [...new Set([items[0], items[Math.floor(items.length / 2)], items.at(-1)])].filter(Boolean).map(i => [i.label, "completionItem/resolve", i]);
     }],
     codeAction: ["diagnostic", (result, uri) => fixable(result).map(d =>
@@ -100,12 +100,12 @@ export const followUps = {
 
 // ---- Answers
 
-/** An answer without what tsb leaves out, auto-imports, and without orders that the reference doesn't fix. */
+/** An answer without orders that the reference doesn't fix. */
 export function supported(kind, answer) {
     // The reference leaves out a position of 0 in what only the server reads.
     if (/^completion/.test(kind)) answer = JSON.parse(JSON.stringify(answer ?? null), (key, value) => key === "position" && value === 0 ? undefined : value);
     if (kind === "completion" && answer?.result?.items) {
-        const items = answer.result.items.filter(i => !i.data?.autoImport);
+        const items = withSortedImports(answer.result.items);
         // The reference gives paths in no fixed order: files (17), directories (19) and modules (9).
         if (items.every(i => [17, 19, 9].includes(i.kind))) items.sort((a, b) => a.label < b.label ? -1 : a.label > b.label ? 1 : 0);
         return { result: items.length ? { ...answer.result, items } : null };
@@ -115,8 +115,15 @@ export function supported(kind, answer) {
     return answer;
 }
 
-/** Keywords (14) and the other names in a JavaScript file (1) aren't listed beside an auto-import of the same name. */
-const canHide = item => item.kind === 14 || item.kind === 1;
+/** Completions with those that import from the same module sorted. The reference goes through a module's exports in random order. */
+function withSortedImports(items) {
+    const out = [], moduleOf = i => i.data?.autoImport && i.data.source;
+    for (let start = 0, end; start < items.length; start = end) {
+        for (end = start + 1; end < items.length && moduleOf(items[start]) && moduleOf(items[end]) === moduleOf(items[start]);) end++;
+        out.push(...end > start + 1 ? sorted(items.slice(start, end)) : items.slice(start, end));
+    }
+    return out;
+}
 
 const sorted = list => list.map(x => [canonical(x), x]).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([, x]) => x);
 
@@ -130,10 +137,6 @@ function withoutNumbers(items) {
 
 /** "same", "reordered" when only the order of a list of places differs, or "different". */
 export function compareAnswers(kind, got, want) {
-    if (kind === "completion") {
-        const imported = new Set([got, want].flatMap(answer => answer?.result?.items ?? []).filter(i => i.data?.autoImport).map(i => i.label));
-        [got, want] = [got, want].map(answer => answer?.result?.items ? { result: { ...answer.result, items: answer.result.items.filter(i => !canHide(i) || !imported.has(i.label)) } } : answer);
-    }
     // Both stopped, as tsb does on purpose where the reference panics. The reference adds the place in its own code.
     if (got?.error?.code === -32603 && want?.error?.code === -32603) return "same";
     const [a, b] = [supported(kind, got), supported(kind, want)];

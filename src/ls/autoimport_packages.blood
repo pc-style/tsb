@@ -1,0 +1,215 @@
+// What the packages in a node_modules directory export: `discoverBucketPackages`, `extractPackage` and the second pass of
+// `updateIndexes` in internal/ls/autoimport/registry.go.
+//
+// The reference gives each package a program of its own. Here all packages that are looked at together share one, so a file that
+// several of them export from is loaded once, and only the checkers are separate.
+namespace ts.ls
+
+/// Packages whose files are meant to be imported one by one, though no `exports` lists them.
+const RECURSIVELY_SEARCHED_PACKAGES: [str; 47] = [
+    "@material-ui/core", "@material-ui/icons", "@sap/cds", "@testing-library/react-native", "ajv", "asap", "async", "aws-sdk",
+    "braintree-web", "core-js", "core-js-pure", "crypto-js", "cypress-mochawesome-reporter", "dd-trace", "dumi", "dva", "egg-mock",
+    "electron-log", "es-abstract", "es6-promise", "eslint-config-taro", "expo", "expo-router", "flow-remove-types", "gatsby", "glamor",
+    "gluegun", "graphology-indices", "graphology-traversal", "graphology-utils", "jest-expo", "lodash", "lodash-es", "moment", "mz",
+    "next", "pdfjs-dist", "protobufjs", "react-app-polyfill", "react-dev-utils", "react-devtools-inline", "recast", "semver",
+    "stylelint-config-html", "umi", "web3-provider-engine", "webpack",
+]
+
+/// The exports of one package. They stay when the program that they came from is gone.
+pub struct PackageExports {
+    pub name: str
+    /// The path key of its directory, with links followed.
+    pub real_path: str
+    pub index: ExportIndex = ExportIndex {}
+    pub entrypoints: Vec<ts.module.ResolvedEntrypoint> = []
+    /// The entry points by the path key of their file.
+    pub entrypoint_rows: Map<str, Vec<u32>> = Map.new()
+    /// The path keys of the files that were looked at, and of the links to them.
+    pub files: Vec<str> = []
+    /// Ambient modules, with the file that declares each.
+    pub ambient_modules: Vec<(str, str)> = []
+    /// All its files count as entry points.
+    pub is_searched: bool = false
+    /// It's reached through a link and is part of the workspace, so its files may be edited.
+    pub is_local: bool = false
+}
+
+/// A package to look at.
+struct PackageJob {
+    name: str
+    /// As the node_modules directory has it.
+    directory: str
+    real_path: str
+    is_searched: bool
+    is_local: bool
+    entrypoints: Vec<ts.module.ResolvedEntrypoint> = []
+    /// The files of the entry points, and for those with a link its path key.
+    roots: Vec<(str, str)> = []
+}
+
+/// What a checker found in one package.
+struct FoundExports {
+    exports: Vec<Export> = []
+    /// The files that export from modules which weren't found, and the names of those modules.
+    unfinished: Vec<str> = []
+    missing: Vec<str> = []
+    /// The path keys of the files that can't be imported.
+    not_modules: Vec<str> = []
+}
+
+/// The names of the packages in a node_modules directory. Those of `@types` count as the packages that they describe.
+fn list_packages(node_modules: str) -> Set<str> needs { ts.vfs.Fs } {
+    let out: Set<str> = Set.new()
+    for name in ts.vfs.Fs.get_accessible_entries(node_modules).directories {
+        if name.starts_with(".") { continue }
+        if !name.starts_with("@") {
+            let _ = out.insert(name.clone())
+            continue
+        }
+        for package in ts.vfs.Fs.get_accessible_entries("$node_modules/$name").directories {
+            let _ = out.insert(ts.module.get_package_name_from_types_package_name("$name/$package"))
+        }
+    }
+    out
+}
+
+fn is_recursively_searched(name: str) -> bool {
+    for known in RECURSIVELY_SEARCHED_PACKAGES { if known == name { return true } }
+    false
+}
+
+/// Finds the entry points of a package.
+fn PackageJob.find_entrypoints(mut j: PackageJob, resolver: ts.module.Resolver, excluded: Option<ts.SpecMatcher>)
+    needs { ts.vfs.Fs, ts.module.Cache }
+{
+    let json: Option<ts.module.PackageJson> = .None
+    let scope = resolver.get_package_scope_for_path(j.directory)
+    if move scope is .Some((directory, contents)) && directory == j.directory { json = .Some(contents) }
+    let found = resolver.get_entrypoints(j.directory, move json, j.name, j.is_searched)
+    if excluded is .Some(patterns) { found.retain({ e => !patterns.matches(e.resolved_file_name) }) }
+    j.entrypoints = move found
+}
+
+/// Notes the file of each entry point. That of a referenced project's output is its source.
+fn PackageJob.find_roots(mut j: PackageJob, p: ts.Program) {
+    let seen: Set<str> = Set.new()
+    let roots: Vec<(str, str)> = []
+    for e in j.entrypoints {
+        let (file_name, link) = (e.resolved_file_name.clone(), e.original_file_name.clone())
+        if p.references.find_output_dts(e.resolved_path) is .Some(row) {
+            file_name = p.references.files[row].source.clone()
+            link = if file_name.starts_with("${j.real_path}/") { "${j.directory}${file_name[j.real_path.len()..]}" } else { "" }
+        }
+        if !seen.insert(ts.path_key(file_name, p.case_sensitive)) { continue }
+        if link == file_name { link = "" }
+        let link_path = if link.is_empty() { "" } else { ts.path_key(link, p.case_sensitive) }
+        roots.push((file_name, link_path))
+    }
+    j.roots = move roots
+}
+
+/// Looks at packages, and answers what each exports. `outer_modules` are the ambient modules of packages that are known already.
+fn extract_packages(
+    p: ts.Program, move jobs: Vec<PackageJob>, earlier: Option<view ts.ParsedFiles>, move outer_modules: Vec<(str, str)>,
+) -> Vec<PackageExports> needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks } {
+    let file_names: Vec<str> = []
+    for i in 0..jobs.len() {
+        jobs[i].find_roots(p)
+        for (file_name, _) in jobs[i].roots { file_names.push(file_name.clone()) }
+    }
+    let files = ts.load_files_for_exports(file_names, p.base_directory, earlier)
+    let found = std.tasks.par_map_dynamic(jobs, 1) { j => j.extract(files) }
+
+    let out: Vec<PackageExports> = []
+    let modules = move outer_modules
+    let unfinished: Vec<(u64, str)> = []
+    let missing: Set<str> = Set.new()
+    for i in 0..jobs.len() {
+        let j: view PackageJob = jobs[i]
+        let package = PackageExports { name: j.name.clone(), real_path: j.real_path.clone(), is_searched: j.is_searched, is_local: j.is_local }
+        for (file_name, link) in j.roots {
+            let .Some(file) = files.get_source_file(file_name) else { continue }
+            let source: view ts.SourceFile = files.files[file.i]
+            package.files.push(source.path.clone())
+            if !link.is_empty() { package.files.push(link.clone()) }
+            for name in source.ambient_module_names { package.ambient_modules.push((name.clone(), source.file_name.clone())) }
+        }
+        for e in j.entrypoints {
+            if found[i].not_modules.contains(e.resolved_path) { continue }
+            package.entrypoint_rows.push_entry(e.resolved_path.clone(), package.entrypoints.len().to_u32())
+            package.entrypoints.push(e.clone())
+        }
+        for path in found[i].unfinished { unfinished.push((i, path.clone())) }
+        for name in found[i].missing { let _ = missing.insert(name.clone()) }
+        for (name, file_name) in package.ambient_modules { modules.push((name.clone(), file_name.clone())) }
+        out.push(move package)
+    }
+    let at: u64 = 0
+    for one in move found {
+        let FoundExports { exports, .. } = move one
+        for e in move exports { out[at].index.insert(move e) }
+        at += 1
+    }
+    if !unfinished.is_empty() { finish_packages(p, move files, unfinished, missing, modules, earlier, mut out) }
+    out
+}
+
+/// Looks again at the files that export from a module which another package declares, now that all of these are known. Files for which
+/// no package does export nothing, as in the reference.
+fn finish_packages(
+    p: ts.Program, move files: ts.Program, unfinished: Vec<(u64, str)>, missing: Set<str>, modules: Vec<(str, str)>,
+    earlier: Option<view ts.ParsedFiles>, mut out: Vec<PackageExports>,
+) needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks } {
+    let declaring: Vec<str> = []
+    for (name, file_name) in modules { if missing.contains(name) && !declaring.contains(file_name) { declaring.push(file_name.clone()) } }
+    if declaring.is_empty() { return }
+    if declaring.any({ name => files.get_source_file(name).is_none() }) {
+        let file_names = declaring.clone()
+        for (_, path) in unfinished {
+            if files.get_source_file_by_path(path) is .Some(file) { file_names.push(files.files[file.i].file_name.clone()) }
+        }
+        files = ts.load_files_for_exports(file_names, p.base_directory, earlier)
+    }
+    let c = ts.Checker.blank(files)
+    for name in declaring { if files.get_source_file(name) is .Some(file) { c.only_files.push(file) } }
+    c.start()
+    for (package, path) in unfinished {
+        let .Some(file) = files.get_source_file_by_path(path) else { continue }
+        let e = Extractor { package_name: out[package].name.clone() }
+        e.extract_from_file(files, mut c, file)
+        let exports = std.mem.take(mut e.exports)
+        for one in move exports { out[package].index.insert(move one) }
+    }
+}
+
+fn PackageJob.extract(j: PackageJob, files: ts.Program) -> FoundExports {
+    let out = FoundExports {}
+    let c = ts.Checker.blank(files)
+    for (file_name, _) in j.roots { if files.get_source_file(file_name) is .Some(file) { c.only_files.push(file) } }
+    if c.only_files.is_empty() { return out }
+    c.start()
+    for (file_name, link) in j.roots {
+        let .Some(file) = files.get_source_file(file_name) else { continue }
+        let source: view ts.SourceFile = files.files[file.i]
+        let e = Extractor { package_name: j.name.clone() }
+        e.extract_from_file(files, mut c, file)
+        let is_module = source.external_module_indicator.some()
+        let has_failed = false
+        for (importer, _) in c.failed_lookups { if importer == file { has_failed = true } }
+        if has_failed {
+            out.unfinished.push(source.path.clone())
+        } else {
+            if e.exports.is_empty() { is_module = false }
+            out.exports.append_move(std.mem.take(mut e.exports))
+        }
+        if !is_module {
+            out.not_modules.push(source.path.clone())
+            if !link.is_empty() { out.not_modules.push(link.clone()) }
+        }
+    }
+    for (_, name) in c.failed_lookups {
+        let text = c.str(name)
+        if !out.missing.contains(text) { out.missing.push(text) }
+    }
+    out
+}

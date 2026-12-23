@@ -34,6 +34,14 @@ pub struct CompletionItem {
     pub is_snippet: bool = false
     /// What else changes in the file.
     pub additional_edits: Vec<ts.TextChange> = []
+    /// What `insert_text` names from other modules. `import_for_items` turns it into `additional_edits`.
+    symbols_to_import: Vec<ts.Symbol> = []
+    /// How to import the name. `source` is then the module specifier.
+    pub auto_import: Option<ImportFix> = .None
+    /// Whether `insert_text` is the whole import statement, so that nothing else is needed.
+    pub is_import_statement: bool = false
+    /// What `auto_import` does, when that had to be found out for the list.
+    pub import_edits: Option<CodeFix> = .None
 }
 
 pub struct CompletionList {
@@ -44,6 +52,8 @@ pub struct CompletionList {
     pub optional_replacement_span: Option<(u32, u32)>
     /// Whether the only item is the template of a JSDoc comment.
     pub is_jsdoc_template: bool = false
+    /// Whether the editor should ask again when more is typed.
+    pub is_incomplete: bool = false
 }
 
 /// Completions that require `this.` insertion text.
@@ -92,17 +102,22 @@ pub fn get_completions_symbol_kind(kind: ScriptElementKind) -> u32 {
 }
 
 /// What can be typed at `position`: `getCompletionsAtPosition`. `trigger` is the character that made the editor ask, if one did.
+/// Files in `earlier` need not be parsed again when the registry looks at packages.
 pub fn get_completions_at_position(
-    p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, position: u32, options: CompletionOptions, trigger: Option<u8> = .None,
-) -> Option<CompletionList> needs { ts.vfs.Fs, ts.module.Cache } {
+    p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, position: u32, options: CompletionOptions, trigger: Option<u8>,
+    mut registry: AutoImportRegistry, earlier: Option<view ts.ParsedFiles>,
+) -> Option<CompletionList> needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks } {
     c.start()
     let f: view ts.SourceFile = p.program.files[file.i.to_u64()]
     let (_, previous_token) = get_relevant_tokens(mut c.a, f, position)
     let in_string = is_in_string(c.a, f, position, previous_token)
     if trigger is .Some(character) {
         if !in_string && !is_valid_trigger(c.a, f, character, previous_token, position) { return .None }
-        // The reference answers a space after `import` with an empty list that the editor asks to complete again.
-        if character == ' ' { return .None }
+        // `isValidTrigger` ensures we are at `import |`
+        if character == ' ' {
+            if options.imports.completes_statements != .True { return .None }
+            return .Some(CompletionList { items: [], commit_characters: .None, optional_replacement_span: .None, is_incomplete: true })
+        }
     }
     if get_jsdoc_snippet_completion(mut c.a, f, position, options) is .Some(list) { return .Some(list) }
     if get_string_literal_completions(p, mut c, file, f, position, previous_token, options) is .Some(list) { return .Some(list) }
@@ -115,7 +130,7 @@ pub fn get_completions_at_position(
     }
     match get_completion_data(p, mut c, f, position, options) {
         .Nothing => .None,
-        .Symbols(s) => completion_info_from_data(p, mut c, f, move s),
+        .Symbols(s) => completion_info_from_data(p, mut c, file, options, move s, mut registry, earlier),
         .Keywords { items, is_new_identifier_location } => .Some(CompletionList {
             items, commit_characters: get_default_commit_characters(is_new_identifier_location),
             optional_replacement_span: name_range(c.a, f, previous_token),
@@ -137,7 +152,11 @@ fn name_range(a: ts.Ast, f: ts.SourceFile, node: ts.Node) -> Option<(u32, u32)> 
     if a.kind(node) is .Identifier | .PrivateIdentifier { .Some((get_start_of_node(a, f, node, false), a.end(node))) } else { .None }
 }
 
-fn completion_info_from_data(p: ts.LoadedProgram, mut c: ts.Checker, f: ts.SourceFile, move s: Search) -> Option<CompletionList> {
+fn completion_info_from_data(
+    p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, options: CompletionOptions, move s: Search, mut registry: AutoImportRegistry,
+    earlier: Option<view ts.ParsedFiles>,
+) -> Option<CompletionList> needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks } {
+    let f: view ts.SourceFile = p.program.files[file.i.to_u64()]
     // Verify if the file is JSX language variant
     if f.language_variant == ts.LanguageVariantJSX {
         if get_jsx_closing_tag_completion(mut c.a, f, s.location, s.position) is .Some(list) { return .Some(list) }
@@ -166,7 +185,10 @@ fn completion_info_from_data(p: ts.LoadedProgram, mut c: ts.Checker, f: ts.Sourc
     if s.in_checked_file && !s.is_new_identifier_location && s.suggestions.is_empty() && s.keyword_filters is .None { return .None }
 
     let items: Vec<CompletionItem> = []
-    let unique_names = add_completion_entries_from_symbols(p, mut c, f, s, mut items)
+    let uniques = add_completion_entries_from_symbols(p, mut c, f, s, options, mut items)
+    if s.wants_auto_imports { add_import_completions(p, mut c, file, s, options, mut registry, earlier, mut uniques, mut items) }
+    let unique_names: Set<str> = Set.new()
+    for name in uniques.keys_view() { unique_names.insert(name.clone()) }
     if !(s.keyword_filters is .None) {
         let filter_out_ts_only_keywords = !s.inside_jsdoc_tag_type_expression && c.a.is_source_file_js(f.node)
         for kind in get_keywords(s.keyword_filters, filter_out_ts_only_keywords) {
@@ -183,17 +205,18 @@ fn completion_info_from_data(p: ts.LoadedProgram, mut c: ts.Checker, f: ts.Sourc
     if !s.in_checked_file { add_js_completion_entries(c.a, f, s.position, mut unique_names, mut items) }
     if s.context_token.some() && !s.is_right_of_open_tag && !s.is_right_of_dot && !s.is_right_of_question_dot {
         let case_block = c.a.find_ancestor_kind(s.context_token, .CaseBlock)
-        if case_block.some() && get_exhaustive_case_snippets(mut c, f, case_block, s.options, s.quotes) is .Some(item) { items.push(item) }
+        if case_block.some() && get_exhaustive_case_snippets(mut c, f, case_block, options, s.quotes) is .Some(item) { items.push(item) }
     }
+    import_for_items(p, mut c, file, options, mut registry, earlier, mut items)
     .Some(CompletionList {
         items, commit_characters: s.commit_characters ?? .All, optional_replacement_span: name_range(c.a, f, s.location),
     })
 }
 
-/// Adds an item for each symbol that has a name to offer. The result is the set of names.
+/// Adds an item for each symbol that has a name to offer. The result is the names, and whether each hides what other modules export.
 fn add_completion_entries_from_symbols(
-    p: ts.LoadedProgram, mut c: ts.Checker, f: ts.SourceFile, s: Search, mut items: Vec<CompletionItem>,
-) -> Set<str> {
+    p: ts.LoadedProgram, mut c: ts.Checker, f: ts.SourceFile, s: Search, options: CompletionOptions, mut items: Vec<CompletionItem>,
+) -> Map<str, bool> {
     let closest_symbol_declaration = get_closest_symbol_declaration(c.a, s.context_token, s.location)
     let is_js = c.a.is_source_file_js(f.node)
     let labels = Labels.at(f, s.position)
@@ -215,16 +238,14 @@ fn add_completion_entries_from_symbols(
         let deprecated = is_deprecated(mut c, symbol)
         let sort = sort_text(sort, deprecated)
         if s.sorts_by_name { sort = "${sort}\u{0}${name}\u{0}" }
-        let .Some(item) = create_completion_item(mut c, f, s, suggestion, name, needs_convert, move sort, labels) else { continue }
+        let .Some(item) = create_completion_item(mut c, f, s, options, suggestion, name, needs_convert, move sort, labels) else { continue }
         items.push(item)
         // True for locals; false for globals, module exports from other files, `this.` completions.
         let should_shadow_later_symbols = suggestion.origin is 0 | ORIGIN_TYPE_ONLY_ALIAS
             && (c.a.sym_parent(symbol).some() || is_declared_in_file(c.a, f, symbol))
         uniques.insert(name, should_shadow_later_symbols)
     }
-    let names: Set<str> = Set.new()
-    for name in uniques.keys_view() { names.insert(name.clone()) }
-    names
+    uniques
 }
 
 fn should_include_symbol(
@@ -327,7 +348,8 @@ fn get_completion_entry_display_name_for_symbol(
 }
 
 fn create_completion_item(
-    mut c: ts.Checker, f: ts.SourceFile, s: Search, suggestion: Suggestion, name: str, needs_convert: bool, move sort: str, labels: Labels,
+    mut c: ts.Checker, f: ts.SourceFile, s: Search, options: CompletionOptions, suggestion: Suggestion, name: str, needs_convert: bool,
+    move sort: str, labels: Labels,
 ) -> Option<CompletionItem> {
     let symbol = suggestion.symbol
     let origin = suggestion.origin
@@ -383,24 +405,26 @@ fn create_completion_item(
     let label_detail = ""
     let is_snippet = false
     let additional_edits: Vec<ts.TextChange> = []
-    if s.options.class_member_snippets && s.kind is .MemberLike && is_class_like_member_completion(mut c, f, symbol, s.location) {
-        let .Some(member) = get_entry_for_member_completion(mut c, f, symbol, name, s) else { return .None }
+    let symbols_to_import: Vec<ts.Symbol> = []
+    if options.class_member_snippets && s.kind is .MemberLike && is_class_like_member_completion(mut c, f, symbol, s.location) {
+        let .Some(member) = get_entry_for_member_completion(mut c, f, symbol, name, s, options) else { return .None }
         insert_text = member.insert_text.clone()
         filter_text = name.clone()
-        is_snippet = s.options.snippets
+        is_snippet = options.snippets
         for e in member.additional_edits { additional_edits.push(ts.TextChange { pos: e.pos, end: e.end, text: e.text.clone() }) }
         if !additional_edits.is_empty() { source = COMPLETION_SOURCE_CLASS_MEMBER_SNIPPET.clone() }
+        symbols_to_import = member.symbols_to_import.clone()
     }
     if origin & ORIGIN_OBJECT_LITERAL_METHOD != 0 {
         insert_text = suggestion.method_text.clone()
-        is_snippet = s.options.snippets
-        if s.options.label_details { label_detail = suggestion.method_label.clone() } else { name = "${name}${suggestion.method_label}" }
+        is_snippet = options.snippets
+        if options.label_details { label_detail = suggestion.method_label.clone() } else { name = "${name}${suggestion.method_label}" }
         source = COMPLETION_SOURCE_OBJECT_LITERAL_METHOD_SNIPPET.clone()
         // Below the plain name.
         sort = "${sort}1"
     }
-    if s.is_jsx_identifier_expected && !s.is_right_of_open_tag && s.options.snippets && !(s.options.jsx_attributes is .None) {
-        let attribute = jsx_attribute_snippet(mut c, symbol, name, s)
+    if s.is_jsx_identifier_expected && !s.is_right_of_open_tag && options.snippets && !(options.jsx_attributes is .None) {
+        let attribute = jsx_attribute_snippet(mut c, symbol, name, s, options)
         if attribute != "" {
             insert_text = attribute
             is_snippet = true
@@ -437,6 +461,7 @@ fn create_completion_item(
         label, name: name.clone(), insert_text, filter_text, sort_text: sort, kind, preselect, replacement_span, source: source.clone(),
         is_deprecated: modifiers & ScriptElementKindModifierDeprecated != 0,
         no_commit_characters: kind is .Warning | .String, label_detail, is_snippet, additional_edits,
+        symbols_to_import,
     })
 }
 

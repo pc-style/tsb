@@ -11,6 +11,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { canonical, capabilities, Client, uriOf } from "./client.mjs";
+import { supported } from "./questions.mjs";
 const [tsb, rootArg, seedArg, countArg, ...names] = process.argv.slice(2);
 const root = resolve(rootArg), files = names.map(n => resolve(root, n));
 function rng(seed) { let s = +seed + 1; return n => { s = (Math.imul(s, 1103515245) + 12345) >>> 0; return (s >>> 8) % n; }; }
@@ -84,14 +85,11 @@ const fresh = process.env.AGAINST === "fresh";
 const ours = await session(tsb), theirs = [];
 for (let i = 0; i < (fresh ? 1 : +(process.env.REFS ?? 3)); i++) theirs.push(await session(fresh ? tsb : `${process.env.HOME}/ref/tsc/node_modules/.bin/tsc`, fresh));
 const count = {}; let shown = 0;
-/** Without the names that only the reference completes, by importing them. */
-const plain = (answer, auto) => canonical(auto.size && answer.result?.items ? { ...answer, result: { ...answer.result, items: answer.result.items.filter(x => !auto.has(x.label)) } } : answer);
+const plain = (kind, answer) => canonical(supported(kind, answer));
 ours.answers.forEach((o, i) => {
     const c = count[o.method] ??= { same: 0, reordered: 0, different: 0, undecided: 0 };
-    const pairs = theirs.map(t => {
-        const answer = t.answers[i].answer, auto = new Set((answer.result?.items ?? []).filter(x => x.data?.autoImport).map(x => x.label));
-        return [plain(o.answer, auto), plain(answer, auto)];
-    });
+    const kind = o.method.replace("textDocument/", "");
+    const pairs = theirs.map(t => [plain(kind, o.answer), plain(kind, t.answers[i].answer)]);
     if (pairs.some(([got, want]) => got === want)) { c.same++; return; }
     const [got, want] = pairs[0], places = t => { const { result: a } = JSON.parse(t), list = a?.items ?? a; return Array.isArray(list) ? list.map(x => JSON.stringify(x)).sort().join() : t; };
     const result = pairs.every(p => p[1] === want) ? "different" : pairs.some(p => places(p[0]) === places(p[1])) ? "reordered" : "undecided";

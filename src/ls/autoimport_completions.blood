@@ -1,0 +1,113 @@
+// Completions that import the name they insert: the parts of `getCompletionData` and `getCompletionEntriesFromSymbols` in
+// internal/ls/completions.go that are about auto-imports.
+namespace ts.ls
+
+const SORT_AUTO_IMPORT_SUGGESTIONS: u32 = 16
+
+/// Brings the registry up to date for `file`, so that it can have an `ImportView`: `getPreparedAutoImportView`.
+pub fn prepare_auto_imports(
+    p: ts.Program, mut c: ts.Checker, file: ts.FileId, preferences: ImportPreferences, mut registry: AutoImportRegistry,
+    earlier: Option<view ts.ParsedFiles>,
+) -> ImportingFile from {} needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks } {
+    let resolver = ts.module.Resolver.new(ts.CompilerOptions {}, p.base_directory.clone())
+    let ancestors = find_ancestors(p, resolver, p.files[file.i.to_u64()].file_name)
+    let indexing = IndexingPreferences {
+        file_exclude_patterns: preferences.file_exclude_patterns.clone(), searches_directories: preferences.searches_directories == .True,
+    }
+    registry.prepare(p, mut c, file, ancestors, indexing, earlier)
+    ImportingFile { ancestors, existing: get_existing_imports(p, mut c, file) }
+}
+
+/// Adds the names that other modules export. `uniques` has the names that the list has already, and whether each hides these.
+fn add_import_completions(
+    p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, s: Search, options: CompletionOptions, mut registry: AutoImportRegistry,
+    earlier: Option<view ts.ParsedFiles>, mut uniques: Map<str, bool>, mut items: Vec<CompletionItem>,
+) needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks } {
+    let f: view ts.SourceFile = p.program.files[file.i.to_u64()]
+    if ts.is_encoded_dynamic_file_name(f.file_name) { return }
+    // import { type | -> token text should be blank
+    let prefix = ""
+    let usage_position = s.position
+    if s.previous_token.some() && c.a.kind(s.previous_token) is .Identifier {
+        usage_position = get_start_of_node(c.a, f, s.previous_token, false)
+        if s.previous_token != s.context_token || !s.is_import_statement {
+            let typed = c.a.str(c.a.text(s.previous_token)).to_owned()
+            prefix = std.text.from_utf8_lossy(ts.to_lower(typed))
+        }
+    }
+    let is_statement = s.is_import_statement
+    let semicolon = if is_statement && probably_uses_semicolons(mut c.a, f) { ";" } else { "" }
+    let about = prepare_auto_imports(p.program, mut c, file, options.imports, mut registry, earlier)
+    let specifiers = registry.take_specifiers(p.program, file, options.imports)
+    let v = ImportView.new(registry, p.program, file, about, options.imports)
+    v.specifiers = move specifiers
+    let found = v.get_completions(prefix, usage_position, s.is_right_of_open_tag, s.is_type_only_location)
+
+    let sort = sort_text(if is_statement { SORT_LOCATION } else { SORT_AUTO_IMPORT_SUGGESTIONS }, false)
+    let labels = Labels.at(f, s.position)
+    for one in move found {
+        let FixAndExport { fix, export } = move one
+        let e: view Export = v.export(export)
+        if ts.is_non_contextual_keyword(ts.string_to_token(fix.name)) { continue }
+        if !e.is_unresolved_alias() {
+            if s.is_type_only_location {
+                if e.flags & (ts.SymbolFlagsType | ts.SymbolFlagsModule) == 0 { continue }
+            } else if !is_statement && e.flags & ts.SymbolFlagsValue == 0 {
+                continue
+            }
+        }
+        // This should be `uniques.has(name)`, but the reference offers one name from several modules.
+        if uniques.get(fix.name) ?? false { continue }
+        let insert_text = ""
+        let filter_text = ""
+        let is_snippet = is_statement && options.snippets
+        if is_statement {
+            let kind = get_import_kind(p.program, file, e, true)
+            insert_text = get_import_statement_text(fix, kind, s, semicolon, is_snippet)
+            filter_text = if is_snippet { get_import_statement_text(fix, kind, s, semicolon, false) } else { insert_text.clone() }
+        }
+        if filter_text.is_empty() { filter_text = labels.get_filter_text(insert_text, fix.name) }
+        uniques.insert(fix.name.clone(), false)
+        items.push(CompletionItem {
+            label: fix.name.clone(), insert_text, filter_text, sort_text: sort.clone(), kind: e.kind,
+            is_deprecated: e.modifiers & ScriptElementKindModifierDeprecated != 0,
+            replacement_span: if is_statement { s.import_statement.replacement_span } else { .None }, source: fix.module_specifier.clone(),
+            is_snippet, auto_import: .Some(fix), is_import_statement: is_statement,
+        })
+    }
+    let known = std.mem.take(mut v.specifiers)
+    registry.keep_specifiers(known)
+    if !f.has_span_map() { return }
+    // Not every edit has a place in the original of such a file, so look now: `filterContentMappedAutoImports`.
+    let all = std.mem.take(mut items)
+    for item in move all {
+        if item.auto_import is .Some(fix) {
+            let made = fix.get_edits(p, mut c, file, options.format, options.imports, false)
+            if made.edits.is_empty() { continue }
+            item.import_edits = .Some(move made)
+        }
+        items.push(move item)
+    }
+}
+
+/// A whole statement that imports the name, with a place for the cursor if it's a snippet:
+/// `getInsertTextAndReplacementSpanForImportCompletion`.
+fn get_import_statement_text(fix: ImportFix, kind: ImportKind, s: Search, semicolon: str, is_snippet: bool) -> str {
+    let module = quote_string(fix.module_specifier, s.quotes)
+    let name = fix.name.clone()
+    if is_snippet {
+        module = ts.escape_snippet_text(module)
+        name = ts.escape_snippet_text(name)
+    }
+    let stop = if is_snippet { "$$1" } else { "" }
+    let start = if s.import_statement.is_top_level_type_only { "import type " } else { "import " }
+    match kind {
+        .CommonJS => "$start$name$stop = require($module)$semicolon"
+        .Default => "$start$name$stop from $module$semicolon"
+        .Namespace => "$start* as $name from $module$semicolon"
+        .Named => {
+            let word = if s.import_statement.could_be_type_only_import_specifier { "type " } else { "" }
+            "$start{ $word$name$stop } from $module$semicolon"
+        }
+    }
+}

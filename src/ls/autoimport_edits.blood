@@ -1,0 +1,387 @@
+// The edits that an import fix makes: `Fix.Edits` in internal/ls/autoimport/fix.go.
+namespace ts.ls
+
+/// A name in an import that is written or added to.
+struct ImportBinding { name: str, type_only: AddAsTypeOnly }
+
+fn AddAsTypeOnly.writes_type(t: AddAsTypeOnly, preferences: ImportPreferences) -> bool {
+    t == .Required || t != .NotAllowed && preferences.prefers_type_only == .True
+}
+
+/// What the editor calls the fix, and its edits. When `with_name` is set, the title has the name too, as for a quick fix.
+pub fn ImportFix.get_edits(
+    fix: ImportFix, p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, format: FormatCodeSettings, preferences: ImportPreferences,
+    with_name: bool,
+) -> CodeFix {
+    let t = ChangeTracker.new(p, format)
+    let title = fix.add_to_tracker(mut t, p, mut c, file, preferences, with_name)
+    CodeFix { title, edits: t.get_changes(p, mut c) }
+}
+
+fn ImportFix.add_to_tracker(
+    fix: ImportFix, mut t: ChangeTracker, p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, preferences: ImportPreferences, with_name: bool,
+) -> Title {
+    let source: view ts.SourceFile = source_of(p, file)
+    let specifier = fix.module_specifier.clone()
+    match fix.kind {
+        .UseNamespace => {
+            t.insert_text(file, fix.usage_position ?? 0, "${fix.namespace_prefix}.")
+            Title { msg: .Change_0_to_1, args: [fix.name.clone(), "${fix.namespace_prefix}.${fix.name}"] }
+        }
+        .JSDocTypeImport => {
+            let prefix = "import(${quote_with(c.a, source, specifier, preferences)})."
+            t.insert_text(file, fix.usage_position ?? 0, prefix)
+            Title { msg: .Change_0_to_1, args: [fix.name.clone(), "$prefix${fix.name}"] }
+        }
+        .AddToExisting => {
+            let target = get_import_to_add_to(c.a, source, fix)
+            let binding = ImportBinding { name: fix.name.clone(), type_only: fix.type_only }
+            let default_import: Option<ImportBinding> = .None
+            let named_imports: Vec<ImportBinding> = []
+            if fix.import_kind == .Default { default_import = .Some(move binding) } else { named_imports.push(move binding) }
+            add_to_existing_import(mut t, p, mut c, file, target, default_import, named_imports, preferences)
+            if with_name { return Title { msg: .Import_0_from_1, args: [fix.name.clone(), specifier.clone()] } }
+            Title.of(.Update_import_from_0, specifier)
+        }
+        .AddNew => {
+            let request = NewImport { module_specifier: specifier.clone() }
+            request.add(fix)
+            let statements = request.make_statements(mut c.a, source, p.program.options, preferences, fix.uses_require)
+            insert_imports(mut t, p, mut c.a, file, statements, true, preferences)
+            if with_name { return Title { msg: .Import_0_from_1, args: [fix.name.clone(), specifier.clone()] } }
+            Title.of(.Add_import_from_0, specifier)
+        }
+        .PromoteTypeOnly => {
+            let promoted = promote_from_type_only(mut t, p, mut c, file, fix.type_only_alias, preferences)
+            if c.a.kind(promoted) is .ImportSpecifier {
+                let clause = c.a.parent(c.a.parent(promoted))
+                return Title { msg: .Remove_type_from_import_of_0_from_1, args: [fix.name.clone(), get_module_specifier_text(c.a, source, clause)] }
+            }
+            Title.of(.Remove_type_from_import_declaration_from_0, get_module_specifier_text(c.a, source, promoted))
+        }
+    }
+}
+
+/// The import clause that the fix adds a name to, or the pattern of `const { a } = require("module")`.
+fn get_import_to_add_to(a: ts.Ast, source: ts.SourceFile, fix: ImportFix) -> ts.Node {
+    let import = a.try_get_import_from_module_specifier(source.imports[fix.import_index.to_u64()])
+    if a.kind(import) is .ImportDeclaration { a.import_clause(import) } else { a.name(a.parent(import)) }
+}
+
+// ---- Adding to an import
+
+/// `addToExistingImport`: `target` is an import clause or the pattern of `const { a } = require("module")`.
+fn add_to_existing_import(
+    mut t: ChangeTracker, p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, target: ts.Node, default_import: Option<ImportBinding>,
+    named_imports: Vec<ImportBinding>, preferences: ImportPreferences,
+) {
+    let source: view ts.SourceFile = source_of(p, file)
+    if c.a.kind(target) is .ObjectBindingPattern {
+        if default_import is .Some(binding) { add_element_to_binding_pattern(mut t, p, mut c.a, file, target, binding.name, "default") }
+        for binding in named_imports { add_element_to_binding_pattern(mut t, p, mut c.a, file, target, binding.name, "") }
+        return
+    }
+    let clause = target
+    let must_be_value = named_imports.any({ b => b.type_only == .NotAllowed }) || default_import is .Some(b) && b.type_only == .NotAllowed
+    let is_type_only = c.a.is_type_only(clause)
+    let promotes = is_type_only && must_be_value
+    let bindings = c.a.named_bindings(clause)
+    let existing: Vec<ts.Node> = if bindings.some() && c.a.kind(bindings) is .NamedImports { [e for e in c.a.nodes(c.a.elements(bindings))] } else { [] }
+
+    if default_import is .Some(binding) {
+        assert c.a.name(clause).nil()
+        let name = new_name(mut c.a, binding.name)
+        t.insert_node_at(file, get_start_of_node(c.a, source, clause, false), name, NodeOptions { suffix: ", " })
+    }
+
+    if !named_imports.is_empty() {
+        let (order, is_sorted) = preferences.order.detect_order_for(c.a, c.a.parent(clause), source.node)
+        let added: Vec<ts.Node> = []
+        for binding in named_imports {
+            let name = new_name(mut c.a, binding.name)
+            added.push(c.a.new_import_specifier((!is_type_only || promotes) && binding.type_only.writes_type(preferences), ts.NIL, name))
+        }
+        sort_specifiers(c.a, mut added, order)
+        if !existing.is_empty() && is_sorted != .False {
+            // The sorting preference puts type-only and regular imports apart. If the clause was type-only and is promoted to a
+            // regular one, all names that are there become type-only, so they are compared as such.
+            let compared = existing.clone()
+            if promotes {
+                for i in 0..existing.len() {
+                    compared[i] = c.a.new_import_specifier(true, c.a.property_name(existing[i]), c.a.name(existing[i]))
+                }
+            }
+            for specifier in added {
+                let index = order.find_index(c.a, compared, specifier)
+                t.insert_import_specifier_at_index(p, mut c.a, file, specifier, bindings, index.to_u32())
+            }
+        } else if !existing.is_empty() {
+            for specifier in added { t.insert_node_in_list_after(p, mut c.a, file, existing[existing.len() - 1], specifier) }
+        } else {
+            let list = no_range_list(mut c.a, added)
+            let new_bindings = c.a.new_named_imports(list)
+            if bindings.some() {
+                t.replace_node(p, c.a, file, bindings, new_bindings)
+            } else {
+                t.insert_node_after(p, mut c.a, file, c.a.name(clause), new_bindings)
+            }
+        }
+    }
+
+    if promotes {
+        t.delete(file, find_child_of_kind(mut c.a, source, clause, .TypeKeyword))
+        for specifier in existing { if !c.a.is_type_only(specifier) { t.insert_modifier_before(p, mut c.a, file, .TypeKeyword, specifier) } }
+    }
+}
+
+fn sort_specifiers(a: ts.Ast, mut specifiers: Vec<ts.Node>, order: SpecifierOrder) {
+    specifiers.sort_by({ (x: ts.Node, y: ts.Node) -> std.Ordering => order.compare(a, x, y) })
+}
+
+fn add_element_to_binding_pattern(
+    mut t: ChangeTracker, p: ts.LoadedProgram, mut a: ts.Ast, file: ts.FileId, pattern: ts.Node, name: str, property_name: str,
+) {
+    let property = if property_name.is_empty() { ts.NIL } else { new_name(mut a, property_name) }
+    let binding = new_name(mut a, name)
+    // The reference writes `{ name = default }` for a default import, instead of `{ default: name }`.
+    let element = a.new_binding_element(ts.NIL, ts.NIL, binding, property)
+    let elements = a.elements(pattern)
+    if a.len(elements) > 0 {
+        t.insert_node_in_list_after(p, mut a, file, a.at(elements, a.len(elements) - 1), element, elements)
+    } else {
+        let list = no_range_list(mut a, [element])
+        let new = a.new_binding_pattern(.ObjectBindingPattern, list)
+        t.replace_node(p, a, file, pattern, new)
+    }
+}
+
+// ---- New imports
+
+/// What to import from one module by new statements.
+struct NewImport {
+    module_specifier: str
+    default_import: Option<ImportBinding> = .None
+    named_imports: Vec<ImportBinding> = []
+    /// `import * as ns` or `import x = require()`, by its kind.
+    namespace_like: Option<(ImportKind, ImportBinding)> = .None
+}
+
+fn NewImport.add(mut n: NewImport, fix: ImportFix) {
+    match fix.import_kind {
+        .Default => n.default_import = .Some(ImportBinding { name: fix.name.clone(), type_only: fix.type_only })
+        .Named => n.named_imports.push(ImportBinding { name: fix.name.clone(), type_only: fix.type_only })
+        // The reference doesn't pass on whether this import must be type-only.
+        .Namespace | .CommonJS => n.namespace_like = .Some((fix.import_kind, ImportBinding { name: fix.name.clone(), type_only: .Allowed }))
+    }
+}
+
+/// `getNewImports` and `getNewRequires`
+fn NewImport.make_statements(
+    n: NewImport, mut a: ts.Ast, source: ts.SourceFile, options: ts.CompilerOptions, preferences: ImportPreferences, uses_require: bool,
+) -> Vec<ts.Node> {
+    let is_single = get_preferred_quote(a, source, preferences) == '\''
+    let text = a.intern(n.module_specifier)
+    let specifier = a.new_string_literal(text, if is_single { ts.TokenFlagsSingleQuote } else { ts.TokenFlagsNone })
+    let out: Vec<ts.Node> = []
+    if n.default_import.is_some() || !n.named_imports.is_empty() {
+        out.push(if uses_require { n.make_require(mut a, specifier) } else { n.make_import(mut a, specifier, options, preferences) })
+    }
+    if n.namespace_like is .Some((kind, binding)) {
+        let name_node = new_name(mut a, binding.name)
+        if uses_require {
+            out.push(make_const_equals_require(mut a, name_node, specifier))
+        } else {
+            let is_type_only = binding.type_only.writes_type(preferences)
+            if kind == .CommonJS {
+                let reference = a.new_external_module_reference(specifier)
+                out.push(a.new_import_equals_declaration(ts.NIL_LIST, is_type_only, name_node, reference))
+            } else {
+                let bindings = a.new_namespace_import(name_node)
+                let clause = a.new_import_clause(if is_type_only { .TypeKeyword } else { .Unknown }, ts.NIL, bindings)
+                out.push(a.new_import_declaration(.ImportDeclaration, ts.NIL_LIST, clause, specifier, ts.NIL))
+            }
+        }
+    }
+    out
+}
+
+fn NewImport.make_import(n: NewImport, mut a: ts.Ast, specifier: ts.Node, options: ts.CompilerOptions, preferences: ImportPreferences) -> ts.Node {
+    // `verbatimModuleSyntax` should prefer top-level `import type`, because the statement then disappears.
+    let all: Vec<AddAsTypeOnly> = [b.type_only for b in n.named_imports]
+    if n.default_import is .Some(b) { all.push(b.type_only) }
+    let is_type_only = all.all({ t => t == .Required })
+        || (options.verbatim_module_syntax == .True || preferences.prefers_type_only == .True) && !all.contains(.NotAllowed)
+    let name = if n.default_import is .Some(b) { new_name(mut a, b.name) } else { ts.NIL }
+    let bindings = ts.NIL
+    if !n.named_imports.is_empty() {
+        let specifiers: Vec<ts.Node> = []
+        for b in n.named_imports {
+            let binding = new_name(mut a, b.name)
+            specifiers.push(a.new_import_specifier(!is_type_only && b.type_only.writes_type(preferences), ts.NIL, binding))
+        }
+        let list = no_range_list(mut a, specifiers)
+        bindings = a.new_named_imports(list)
+    }
+    let clause = a.new_import_clause(if is_type_only { .TypeKeyword } else { .Unknown }, name, bindings)
+    a.new_import_declaration(.ImportDeclaration, ts.NIL_LIST, clause, specifier, ts.NIL)
+}
+
+fn NewImport.make_require(n: NewImport, mut a: ts.Ast, specifier: ts.Node) -> ts.Node {
+    let elements: Vec<ts.Node> = []
+    if n.default_import is .Some(b) {
+        let property = new_name(mut a, "default")
+        let name = new_name(mut a, b.name)
+        elements.push(a.new_binding_element(ts.NIL, property, name, ts.NIL))
+    }
+    for b in n.named_imports {
+        let name = new_name(mut a, b.name)
+        elements.push(a.new_binding_element(ts.NIL, ts.NIL, name, ts.NIL))
+    }
+    let list = no_range_list(mut a, elements)
+    let pattern = a.new_binding_pattern(.ObjectBindingPattern, list)
+    make_const_equals_require(mut a, pattern, specifier)
+}
+
+/// `const name = require("module")`
+fn make_const_equals_require(mut a: ts.Ast, name: ts.Node, specifier: ts.Node) -> ts.Node {
+    let callee = new_name(mut a, "require")
+    let arguments = no_range_list(mut a, [specifier])
+    let call = a.new_call_expression(callee, ts.NIL, ts.NIL_LIST, arguments, ts.NodeFlagsNone)
+    let declaration = a.new_variable_declaration(name, ts.NIL, ts.NIL, call)
+    let declarations = no_range_list(mut a, [declaration])
+    let list = a.new_variable_declaration_list(declarations, ts.NodeFlagsConst)
+    a.new_variable_statement(ts.NIL_LIST, list)
+}
+
+/// Adds statements to the file's imports, in their order if they have one, or at the top of a file without imports: `insertImports`.
+fn insert_imports(
+    mut t: ChangeTracker, p: ts.LoadedProgram, mut a: ts.Ast, file: ts.FileId, imports: Vec<ts.Node>, blank_line_between: bool,
+    preferences: ImportPreferences,
+) {
+    let source: view ts.SourceFile = source_of(p, file)
+    let statements = a.statements(source.node)
+    let existing: Vec<ts.Node> = []
+    let are_requires = a.kind(imports[0]) is .VariableStatement
+    for s in a.nodes(statements) { if if are_requires { a.is_require_variable_statement(s) } else { a.is_any_import_syntax(s) } { existing.push(s) } }
+    let (order, is_sorted) = detect_import_order(a, [existing.clone()], preferences.order.name_orders())
+    let sorted = imports.clone()
+    let store: view ts.Ast = a
+    sorted.sort_by({ (x: ts.Node, y: ts.Node) -> std.Ordering => compare_imports(store, x, y, order) })
+    if existing.is_empty() {
+        t.insert_at_top_of_file(p, a, file, sorted, blank_line_between)
+        return
+    }
+    if !is_sorted {
+        t.insert_nodes_after(p, mut a, file, existing[existing.len() - 1], sorted)
+        return
+    }
+    for statement in sorted {
+        let index = find_import_index(a, existing, statement, order)
+        if index == 0 {
+            // If the first import is top-of-file, insert after the leading comment, which is likely the header.
+            let leading: LeadingTrivia = if existing[0] == a.at(statements, 0) { .Exclude } else { .None }
+            t.insert_node_before(p, a, file, existing[0], statement, false, leading)
+        } else {
+            t.insert_node_after(p, mut a, file, existing[index - 1], statement)
+        }
+    }
+}
+
+// ---- Quotes
+
+/// `GetQuotePreference`
+fn get_preferred_quote(a: ts.Ast, source: ts.SourceFile, preferences: ImportPreferences) -> u8 {
+    match preferences.quotes {
+        .Auto => get_quote_preference(a, source)
+        .Single => '\''
+        .Double => '"'
+    }
+}
+
+fn quote_with(a: ts.Ast, source: ts.SourceFile, text: str, preferences: ImportPreferences) -> str {
+    quote_string(text, get_preferred_quote(a, source, preferences))
+}
+
+// ---- Taking `type` away
+
+/// Makes a type-only import one that can be used as a value, and answers the declaration that changed: `promoteFromTypeOnly`.
+fn promote_from_type_only(
+    mut t: ChangeTracker, p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, alias: ts.Node, preferences: ImportPreferences,
+) -> ts.Node {
+    let source: view ts.SourceFile = source_of(p, file)
+    match c.a.kind(alias) {
+        .ImportSpecifier => {
+            let named_imports = c.a.parent(alias)
+            if !c.a.is_type_only(alias) {
+                let clause = c.a.parent(named_imports)
+                promote_import_clause(mut t, p, mut c, file, clause, alias, preferences)
+                return clause
+            }
+            let elements = [e for e in c.a.nodes(c.a.elements(named_imports))]
+            let property = c.a.property_name(alias)
+            if elements.len() > 1 {
+                let name = c.a.new_identifier(c.a.text(c.a.name(alias)))
+                let new_specifier = c.a.new_import_specifier(false, property, name)
+                let (order, _) = preferences.order.detect_order_for(c.a, c.a.parent(c.a.parent(named_imports)), source.node)
+                let index = order.find_index(c.a, elements, new_specifier)
+                if index >= elements.len() || elements[index] != alias {
+                    t.delete(file, alias)
+                    t.insert_import_specifier_at_index(p, mut c.a, file, new_specifier, named_imports, index.to_u32())
+                    return alias
+                }
+            }
+            let target = if property.some() { property } else { c.a.name(alias) }
+            t.delete_range(file, c.a.get_token_pos_of_node(source, alias, false), c.a.get_token_pos_of_node(source, target, false))
+            alias
+        }
+        .ImportClause => {
+            promote_import_clause(mut t, p, mut c, file, alias, alias, preferences)
+            alias
+        }
+        .NamespaceImport => {
+            let clause = c.a.parent(alias)
+            promote_import_clause(mut t, p, mut c, file, clause, alias, preferences)
+            clause
+        }
+        _ => {
+            // `import type x = require("module")`: the token after `import`.
+            let scanner = ts.get_scanner_for_source_file(source, c.a.pos(alias))
+            let _ = scanner.scan()
+            delete_type_keyword(mut t, source, file, scanner.token_start())
+            alias
+        }
+    }
+}
+
+fn promote_import_clause(
+    mut t: ChangeTracker, p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, clause: ts.Node, alias: ts.Node, preferences: ImportPreferences,
+) {
+    let source: view ts.SourceFile = source_of(p, file)
+    if c.a.phase_modifier(clause) is .TypeKeyword { delete_type_keyword(mut t, source, file, c.a.pos(clause)) }
+    // Convert the other names in the import to type-only ones, as `verbatimModuleSyntax` wants.
+    if p.program.options.verbatim_module_syntax != .True { return }
+    let bindings = c.a.named_bindings(clause)
+    if bindings.nil() || !(c.a.kind(bindings) is .NamedImports) || c.a.len(c.a.elements(bindings)) < 2 { return }
+    let elements = [e for e in c.a.nodes(c.a.elements(bindings))]
+    let (_, is_sorted) = preferences.order.detect_order_for(c.a, c.a.parent(clause), source.node)
+    if is_sorted != .False && c.a.kind(alias) is .ImportSpecifier && elements[0] != alias {
+        t.delete(file, alias)
+        t.insert_import_specifier_at_index(p, mut c.a, file, alias, bindings, 0)
+    }
+    for e in elements { if e != alias && !c.a.is_type_only(e) { t.insert_modifier_before(p, mut c.a, file, .TypeKeyword, e) } }
+}
+
+fn delete_type_keyword(mut t: ChangeTracker, source: ts.SourceFile, file: ts.FileId, pos: u32) {
+    let scanner = ts.get_scanner_for_source_file(source, pos)
+    if scanner.token() != .TypeKeyword { return }
+    let end = scanner.token_end().to_u64()
+    let text: [u8] = source.text
+    while end < text.len() && text[end] is ' ' | '\t' { end += 1 }
+    t.delete_range(file, scanner.token_start(), end.to_u32())
+}
+
+fn get_module_specifier_text(a: ts.Ast, source: ts.SourceFile, declaration: ts.Node) -> str {
+    let specifier = if a.kind(declaration) is .ImportEqualsDeclaration { a.module_reference(declaration) } else { a.module_specifier(a.parent(declaration)) }
+    if a.kind(specifier) is .ExternalModuleReference { specifier = a.expression(specifier) }
+    if a.is_string_literal_like(specifier) { a.str(a.text(specifier)).to_owned() } else { a.get_text_of_node(source, specifier) }
+}

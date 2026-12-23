@@ -1,0 +1,185 @@
+// Collects what an edit needs to be imported, and imports all of it at once: internal/ls/autoimport/import_adder.go.
+namespace ts.ls
+
+/// Statements that import from one module. A type-only default import can't share its statement with names that are values.
+struct NewStatements { imports: NewImport, is_type_only: bool, uses_require: bool }
+
+@derive(Default)
+pub struct ImportAdder {
+    /// `ns.` before a name, and `import("module").` in a JSDoc comment.
+    qualifiers: Vec<ImportFix> = []
+    /// By the import clause, or the pattern of `const { a } = require("module")`. `module_specifier` stays empty.
+    existing: Vec<(ts.Node, NewImport)> = []
+    new: Vec<NewStatements> = []
+}
+
+pub fn ImportAdder.has_fixes(adder: ImportAdder) -> bool { !adder.qualifiers.is_empty() || !adder.existing.is_empty() || !adder.new.is_empty() }
+
+/// How to import an export, if that is possible: `getImportFixForSymbol`. With `get_export_id_of_symbol` and `add_fix`, this is
+/// `AddImportFromExportedSymbol`.
+pub fn ImportView.get_best_fix(mut v: ImportView, id: ExportId, is_valid_type_only_use_site: bool) -> Option<ImportFix> from {} {
+    let fixes: Vec<ImportFix> = []
+    let exports = v.search_by_id(id)
+    for r in exports {
+        let found = v.get_fixes(r, false, is_valid_type_only_use_site, .None)
+        fixes.append_move(move found)
+    }
+    if fixes.is_empty() { return .None }
+    let best: u64 = 0
+    for i in 1..fixes.len() { if v.compare_for_ranking(fixes[i], fixes[best]) == .Less { best = i } }
+    .Some(fixes[best].clone())
+}
+
+/// The one of two that rules out more.
+fn AddAsTypeOnly.stricter(a: AddAsTypeOnly, b: AddAsTypeOnly) -> AddAsTypeOnly { if b > a { b } else { a } }
+
+fn NewImport.add_default(mut n: NewImport, fix: ImportFix) {
+    let type_only = fix.type_only
+    if n.default_import is .Some(known) { type_only = known.type_only.stricter(type_only) }
+    n.default_import = .Some(ImportBinding { name: fix.name.clone(), type_only })
+}
+
+/// Keeps the names sorted.
+fn NewImport.add_named(mut n: NewImport, fix: ImportFix) {
+    for known in mut n.named_imports {
+        if known.name == fix.name {
+            known.type_only = known.type_only.stricter(fix.type_only)
+            return
+        }
+    }
+    n.named_imports.push(ImportBinding { name: fix.name.clone(), type_only: fix.type_only })
+    n.named_imports.sort_by({ (a: ImportBinding, b: ImportBinding) -> std.Ordering => a.name.cmp(b.name) })
+}
+
+fn NewImport.add_another(mut n: NewImport, fix: ImportFix, is_verbatim: bool) {
+    match fix.import_kind {
+        .Default => n.add_default(fix),
+        .Named => n.add_named(fix),
+        .CommonJS | .Namespace => {
+            if fix.import_kind == .CommonJS && is_verbatim { n.add_named(fix) }
+            else { n.namespace_like = .Some((fix.import_kind, ImportBinding { name: fix.name.clone(), type_only: fix.type_only })) }
+        }
+    }
+}
+
+/// `AddImportFix`
+pub fn ImportAdder.add_fix(mut adder: ImportAdder, p: ts.Program, a: ts.Ast, file: ts.FileId, fix: ImportFix) {
+    match fix.kind {
+        .UseNamespace | .JSDocTypeImport => adder.qualifiers.push(fix.clone()),
+        .AddToExisting => {
+            let target = get_import_to_add_to(a, p.files[file.i.to_u64()], fix)
+            let at = adder.existing.len()
+            for i in 0..adder.existing.len() { if adder.existing[i].0 == target { at = i } }
+            if at == adder.existing.len() { adder.existing.push((target, NewImport { module_specifier: "" })) }
+            if fix.import_kind == .Named { adder.existing[at].1.add_named(fix) } else { adder.existing[at].1.add_default(fix) }
+        }
+        .AddNew => {
+            let at = adder.find_new_statements(fix)
+            adder.new[at].imports.add_another(fix, p.options.verbatim_module_syntax == .True)
+        }
+        // The reference leaves these out as well.
+        .PromoteTypeOnly => {}
+    }
+}
+
+/// `getNewImportEntry`: the row of the statements that the import goes into.
+fn ImportAdder.find_new_statements(mut adder: ImportAdder, fix: ImportFix) -> u64 {
+    let type_only: Option<u64> = .None
+    let other: Option<u64> = .None
+    for i in 0..adder.new.len() {
+        if adder.new[i].imports.module_specifier != fix.module_specifier { continue }
+        if adder.new[i].is_type_only { type_only = .Some(i) } else { other = .Some(i) }
+    }
+    let is_type_only = fix.import_kind == .Default && fix.type_only == .Required
+    // One that may be either goes where there is something already.
+    let known = if is_type_only { type_only } else if fix.type_only == .Allowed && type_only.is_some() { type_only } else { other }
+    if known is .Some(row) { return row }
+    adder.new.push(NewStatements {
+        imports: NewImport { module_specifier: fix.module_specifier.clone() }, is_type_only, uses_require: fix.uses_require,
+    })
+    adder.new.len() - 1
+}
+
+/// `Edits`
+pub fn ImportAdder.get_edits(
+    adder: ImportAdder, p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, format: FormatCodeSettings, preferences: ImportPreferences,
+) -> Vec<RenameEdit> {
+    let t = ChangeTracker.new(p, format)
+    for fix in adder.qualifiers { let _ = fix.add_to_tracker(mut t, p, mut c, file, preferences, false) }
+    for (target, imports) in adder.existing {
+        add_to_existing_import(mut t, p, mut c, file, target, imports.default_import, imports.named_imports, preferences)
+    }
+    let statements: Vec<ts.Node> = []
+    for n in adder.new {
+        statements.append_move(n.imports.make_statements(mut c.a, source_of(p, file), p.program.options, preferences, n.uses_require))
+    }
+    if !statements.is_empty() { insert_imports(mut t, p, mut c.a, file, statements, true, preferences) }
+    t.get_changes(p, mut c)
+}
+
+/// Adds the edits that import what the items name.
+fn import_for_items(
+    p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, options: CompletionOptions, mut registry: AutoImportRegistry,
+    earlier: Option<view ts.ParsedFiles>, mut items: Vec<CompletionItem>,
+) needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks } {
+    if items.all({ item => item.symbols_to_import.is_empty() }) { return }
+    let about = prepare_auto_imports(p.program, mut c, file, options.imports, mut registry, earlier)
+    let specifiers = registry.take_specifiers(p.program, file, options.imports)
+    let v = ImportView.new(registry, p.program, file, about, options.imports)
+    v.specifiers = move specifiers
+    for i in 0..items.len() {
+        let adder = ImportAdder {}
+        for symbol in std.mem.take(mut items[i].symbols_to_import) {
+            let .Some(id) = get_export_id_of_symbol(mut c, symbol) else { continue }
+            if v.get_best_fix(id, true) is .Some(fix) { adder.add_fix(p.program, c.a, file, fix) }
+        }
+        if !adder.has_fixes() { continue }
+        let edits: Vec<ts.TextChange> = []
+        for e in adder.get_edits(p, mut c, file, options.format, options.imports) {
+            edits.push(ts.TextChange { pos: e.place.pos, end: e.place.end, text: e.text.clone() })
+        }
+        edits.append_move(std.mem.take(mut items[i].additional_edits))
+        if items[i].source == "" && !edits.is_empty() { items[i].source = COMPLETION_SOURCE_CLASS_MEMBER_SNIPPET.clone() }
+        items[i].additional_edits = move edits
+    }
+    let known = std.mem.take(mut v.specifiers)
+    registry.keep_specifiers(known)
+}
+
+/// The export that the registry knows a symbol by, or none: the id that `SymbolToExport` finds.
+fn get_export_id_of_symbol(mut c: ts.Checker, exported: ts.Symbol) -> Option<ExportId> from {} {
+    let original = c.skip_alias(exported)
+    let symbol = c.get_merged_symbol(original)
+    let parent = c.a.sym_parent(symbol)
+    if parent.some() && c.is_external_module_symbol(parent) {
+        let module = get_module_id(c, parent)?
+        let place = ExportPlace { module, module_file_name: "", file: c.p.file_of(c.a.get_source_file_of_module(parent)) }
+        return get_id_of_first_export(mut c, symbol, place)
+    }
+    let declaration = first_declaration(c.a, symbol)
+    if declaration.nil() { return .None }
+    let file = c.a.get_source_file_of_node(declaration)
+    if c.a.symbol(file).nil() { return .None }
+    let own = c.a.symbol(file)
+    let module = c.get_merged_symbol(own)
+    let resolved = c.skip_alias(symbol)
+    let target = c.get_merged_symbol(resolved)
+    for name in [ts.Atom.KW_DEFAULT, ts.Atom.EXPORT_EQUALS, c.a.sym_name(symbol)] {
+        let exported = c.try_get_member_in_module_exports_and_properties(name, module)
+        if exported.nil() { continue }
+        let aliased = c.skip_alias(exported)
+        if c.get_merged_symbol(aliased) != target { continue }
+        let source: view ts.SourceFile = c.file(file)
+        let place = ExportPlace { module: file_module_id(source.path), module_file_name: source.file_name.clone(), file: c.p.file_of(file) }
+        return get_id_of_first_export(mut c, exported, place)
+    }
+    .None
+}
+
+fn get_id_of_first_export(mut c: ts.Checker, symbol: ts.Symbol, place: ExportPlace) -> Option<ExportId> from {} {
+    let e = Extractor {}
+    let name = c.a.sym_name(symbol)
+    e.extract_from_symbol(mut c, name, symbol, place)
+    if e.exports.is_empty() { return .None }
+    .Some(e.exports[0].id.clone())
+}

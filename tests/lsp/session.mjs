@@ -5,6 +5,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { canonical, capabilities, Client, uriOf } from "./client.mjs";
+import { supported } from "./questions.mjs";
 
 const options = { tsb: "build/tsb", ref: `${process.env.HOME}/ref/tsc/node_modules/.bin/tsc`, root: ".", rounds: "1", every: "1", text: "", file: "", rename: "" };
 for (let i = 2; i < process.argv.length; i += 2) options[process.argv[i].slice(2)] = process.argv[i + 1];
@@ -26,14 +27,6 @@ function memory(pid) {
         try { total += +/^VmRSS:\s*(\d+)/m.exec(readFileSync(`/proc/${p}/status`, "utf8"))?.[1] || 0; } catch {}
     }
     return Math.round(total / 1024);
-}
-
-/** The names that only the reference completes, by importing them. tsb doesn't plan to, and has a keyword of that name instead. */
-const imported = answer => new Set((answer.result?.items ?? []).filter(i => i.data?.autoImport).map(i => i.label));
-
-function without(answer, names) {
-    if (names.size > 0 && answer.result?.items) answer.result.items = answer.result.items.filter(i => !names.has(i.label));
-    return canonical(answer);
 }
 
 function end(text) {
@@ -90,8 +83,8 @@ ours.answers.forEach((ours, i) => {
     const { kind, label } = ours;
     const count = same.get(kind) ?? { same: 0, different: 0 };
     same.set(kind, count);
-    const other = theirs.answers[i].answer, names = imported(other);
-    const got = without(ours.answer, names), expected = without(other, names);
+    const other = theirs.answers[i].answer;
+    const got = canonical(supported(kind, ours.answer)), expected = canonical(supported(kind, other));
     if (got === expected) { count.same++; return; }
     count.different++;
     if ((shown.get(kind) ?? 0) >= 3) return;

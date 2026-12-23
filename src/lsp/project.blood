@@ -47,6 +47,8 @@ pub struct Project {
     reported_mappers: str = ""
     /// The files of the program that only got another text.
     edited: Vec<ts.FileId> = []
+    /// The path keys of files that changed since the last completion looked for names to import.
+    changed_paths: Vec<str> = []
 }
 
 /// Answers requests from `input` until it ends.
@@ -101,6 +103,7 @@ pub fn Project.answer_messages(mut p: Project, libs: view ts.ParsedLibs, message
     p.documents.were_listed = true
     let next = p.next_request(messages, interrupt, .None, output) ?? return
     let kept = ts.KeptProgram { is_wanted: true }
+    let registry = ts.ls.AutoImportRegistry {}
     loop {
         if p.config_is_stale {
             config_files = ts.DiagFileList {}
@@ -113,7 +116,7 @@ pub fn Project.answer_messages(mut p: Project, libs: view ts.ParsedLibs, message
             p.come_or_gone = []
         }
         let goes_on = provide { ts.module.Cache.Live } {
-            p.serve(libs, mut config, config_files, mut kept, mut next, messages, interrupt, output)
+            p.serve(libs, mut config, config_files, mut kept, mut registry, mut next, messages, interrupt, output)
         }
         if !goes_on { return }
     }
@@ -122,7 +125,7 @@ pub fn Project.answer_messages(mut p: Project, libs: view ts.ParsedLibs, message
 /// Answers requests until the config file must be read again. Returns false when there are no more.
 fn Project.serve(
     mut p: Project, libs: view ts.ParsedLibs, mut config: ts.ParsedCommandLine, config_files: ts.DiagFileList,
-    mut kept: ts.KeptProgram, mut next: Message, messages: view std.sync.Channel<Message>,
+    mut kept: ts.KeptProgram, mut registry: ts.ls.AutoImportRegistry, mut next: Message, messages: view std.sync.Channel<Message>,
     interrupt: view ts.Interrupt, output: i32,
 ) -> bool needs { std.os.Libc, ts.vfs.Fs, std.tasks.Tasks, ts.module.Cache, ts.contentmapper.Tools } {
     loop {
@@ -151,6 +154,7 @@ fn Project.serve(
         p.parsed.add(std.mem.take(mut loaded.parsed))
         p.parsed.transformed = std.mem.take(mut loaded.transformed)
         p.report_content_mappers(loaded, output)
+        registry.program_changed()
         loop {
             let reported = ts.ReportedFiles { program: loaded.program, others: files }
             if p.client.push_diagnostics && p.config_name != "" {
@@ -164,9 +168,11 @@ fn Project.serve(
             let for_diagnostics = ts.Checker.interruptible(loaded.program, interrupt)
             let errors = ts.DeclarationErrors {}
             while !p.stale && p.edited.is_empty() {
+                for path in std.mem.take(mut p.changed_paths) { registry.file_changed(path) }
                 let answer = if interrupt.is_stopped() { result_message(next.id, "null") }
-                    else if next.method == "textDocument/diagnostic" { p.answer_with(loaded, reported, mut for_diagnostics, mut errors, next) }
-                    else { p.answer_with(loaded, reported, mut c, mut errors, next) }
+                    else if next.method == "textDocument/diagnostic" {
+                        p.answer_with(loaded, reported, mut for_diagnostics, mut errors, mut registry, next)
+                    } else { p.answer_with(loaded, reported, mut c, mut errors, mut registry, next) }
                 if !write_frame(output, answer) { return false }
                 if c.was_canceled { c = ts.Checker.interruptible(loaded.program, interrupt) }
                 if for_diagnostics.was_canceled { for_diagnostics = ts.Checker.interruptible(loaded.program, interrupt) }
@@ -277,7 +283,9 @@ fn Project.notice(mut p: Project, m: Message, program: Option<view ts.Program>) 
                 let is_known = if program is .Some(known) { known.get_source_file_by_path(path).is_some() } else { true }
                 p.documents.open[p.documents.open.len() - 1].was_read = is_known && ts.vfs.Fs.file_exists(file_name)
             }
-            if event is .None | .Saved || p.stale && p.config_is_stale { return }
+            if event is .None | .Saved { return }
+            if !p.changed_paths.contains(path) { p.changed_paths.push(path.clone()) }
+            if p.stale && p.config_is_stale { return }
             if program is .Some(known) && known.get_source_file_by_path(path) is .Some(file) {
                 let is_there = p.notice_text(known, file)
                 // A module of the program that says what the imports of others lead to.
@@ -330,6 +338,8 @@ fn changes_on_disk(m: Message) -> Vec<ChangeOnDisk> {
 fn ChangeOnDisk.is_new_text(c: ChangeOnDisk) -> bool { is_script(c.file_name) && !c.has_come_or_gone }
 
 fn Project.notice_change_on_disk(mut p: Project, change: ChangeOnDisk, program: Option<view ts.Program>) needs { ts.vfs.Fs } {
+    let path = ts.path_key(change.file_name, p.documents.case_sensitive)
+    if !p.changed_paths.contains(path) { p.changed_paths.push(path.clone()) }
     if !change.is_new_text() { ts.vfs.Fs.clear_cache() }
     if !is_script(change.file_name) {
         p.stale = true
@@ -338,7 +348,6 @@ fn Project.notice_change_on_disk(mut p: Project, change: ChangeOnDisk, program: 
     }
     // Names that looked for the file must look again, so that `Fs.may_have_looked_at` knows of them.
     if change.has_come_or_gone { p.imports_are_stale = true }
-    let path = ts.path_key(change.file_name, p.documents.case_sensitive)
     // The text of an open file is the client's, and it is there for as long as it's open.
     if p.documents.find(path).is_some() { return }
     if change.has_come_or_gone {
@@ -404,19 +413,20 @@ fn Project.publish(mut p: Project, diagnostics: [ts.Diagnostic], files: ts.Repor
 
 /// Answers with `c`. All checkers of the program share `errors`.
 fn Project.answer_with(
-    p: Project, loaded: ts.LoadedProgram, files: ts.ReportedFiles, mut c: ts.Checker, mut errors: ts.DeclarationErrors, m: Message,
-) -> std.bytes.Bytes needs { ts.vfs.Fs } {
+    p: Project, loaded: ts.LoadedProgram, files: ts.ReportedFiles, mut c: ts.Checker, mut errors: ts.DeclarationErrors,
+    mut registry: ts.ls.AutoImportRegistry, m: Message,
+) -> std.bytes.Bytes needs { ts.vfs.Fs, ts.contentmapper.Tools, std.tasks.Tasks } {
     c.declaration_errors = std.mem.replace(mut errors, ts.DeclarationErrors {})
-    let answer = p.answer(loaded, files, mut c, m)
+    let answer = p.answer(loaded, files, mut c, mut registry, m)
     errors = c.take_declaration_errors()
     answer
 }
 
-fn Project.answer(p: Project, loaded: ts.LoadedProgram, files: ts.ReportedFiles, mut c: ts.Checker, m: Message) -> std.bytes.Bytes
-    needs { ts.vfs.Fs }
-{
+fn Project.answer(
+    p: Project, loaded: ts.LoadedProgram, files: ts.ReportedFiles, mut c: ts.Checker, mut registry: ts.ls.AutoImportRegistry, m: Message,
+) -> std.bytes.Bytes needs { ts.vfs.Fs, ts.contentmapper.Tools, std.tasks.Tasks } {
     let open = p.documents.open_files()
-    provide { ts.vfs.Fs.Editor(open) } { p.answer_with_open_files(loaded, files, mut c, m) }
+    provide { ts.vfs.Fs.Editor(open) } { p.answer_with_open_files(loaded, files, mut c, mut registry, m) }
 }
 
 /// The file that a completion or a code lens was made for: `sourceFileForSupplementalFileIndex`.
@@ -432,8 +442,8 @@ fn no_origin_message(m: Message) -> std.bytes.Bytes {
 }
 
 fn Project.answer_with_open_files(
-    p: Project, loaded: ts.LoadedProgram, files: ts.ReportedFiles, mut c: ts.Checker, m: Message,
-) -> std.bytes.Bytes needs { ts.vfs.Fs } {
+    p: Project, loaded: ts.LoadedProgram, files: ts.ReportedFiles, mut c: ts.Checker, mut registry: ts.ls.AutoImportRegistry, m: Message,
+) -> std.bytes.Bytes needs { ts.vfs.Fs, ts.contentmapper.Tools, std.tasks.Tasks } {
     let params = m.params()
     if m.method == CONTAINS_FILE {
         let path = string_at(params, "path") ?? ""
@@ -484,13 +494,18 @@ fn Project.answer_with_open_files(
             let position = (number_at(params, "data.position") ?? 0).to_u32()
             let name = string_at(params, "data.name") ?? ""
             let origin = string_at(params, "data.source") ?? ""
-            let markdown = p.client.completions.markdown
             let made = file_of_origin(program, file, params) ?? return no_origin_message(m)
-            let details = provide { ts.module.Cache.Live } {
-                ts.ls.get_completion_details(loaded, mut c, made, position, name, origin, p.client.completion_options(), markdown)
+            if field(params, "data.autoImport") is .Some(fix) {
+                if true_at(params, "data.isImportStatementCompletion") { w.raw(params) }
+                else { v.push_completion_with_import(mut w, loaded, mut c, made, params, fix, p.client.settings, p.translation) }
+            } else {
+                let markdown = p.client.completions.markdown
+                let details = provide { ts.module.Cache.Live } {
+                    ts.ls.get_completion_details(loaded, mut c, made, position, name, origin, p.client.completion_options(), markdown)
+                }
+                details.move_to_original(program)
+                v.push_completion_details(mut w, params, details, markdown)
             }
-            details.move_to_original(program)
-            v.push_completion_details(mut w, params, details, markdown)
         }
         "textDocument/_vs_onAutoInsert" => {
             let .Some(position) = position_at(params, "_vs_position") else { return error_message(m.id, .InvalidParams, "InvalidParams: no position") }
@@ -613,12 +628,17 @@ fn Project.answer_with_open_files(
                     if places.is_empty() || !places[0].is_exact { return result_message(m.id, "null") }
                     let at = places[0]
                     let found = provide { ts.module.Cache.Live } {
-                        ts.ls.get_completions_at_position(loaded, mut c, at.file, at.pos, options, trigger)
+                        ts.ls.get_completions_at_position(
+                            loaded, mut c, at.file, at.pos, options, trigger, mut registry, .Some(p.parsed),
+                        )
                     }
                     let cursor = ts.ls.get_original_place(program, ts.ls.FileRange { file: at.file, pos: at.pos, end: at.pos }, .None).0.pos
                     let origin = CompletionOrigin.new(program, file, at)
                     match found {
-                        .Some(list) => v.push_completions(mut w, shown, cursor, list.in_original(program, at), p.client.completions, origin),
+                        .Some(list) => {
+                            let shown_list = list.in_original(program, at)
+                            v.push_completions(mut w, shown, cursor, shown_list, p.client.completions, origin, p.translation)
+                        }
                         .None => w.raw("null"),
                     }
                 }

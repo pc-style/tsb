@@ -1,0 +1,263 @@
+// Finding what the modules of a file export: internal/ls/autoimport/extract.go, and the parts of util.go and
+// internal/ls/lsutil/utilities.go that name an export without a name.
+//
+// The reference creates a checker only when a file needs one. Ours exists already, but `Extractor` still notes whether it was used,
+// because an alias gets its flags from the declaration otherwise.
+namespace ts.ls
+
+pub struct Extractor {
+    pub package_name: str = ""
+    pub exports: Vec<Export> = []
+    /// The checker was asked about the symbol at hand.
+    used_checker: bool = false
+}
+
+/// Where a symbol is exported from, and how.
+struct ExportPlace { module: ModuleId, module_file_name: str, file: ts.FileId, syntax: ExportSyntax = .None }
+
+fn ExportPlace.with(p: ExportPlace, syntax: ExportSyntax) -> ExportPlace from {} {
+    ExportPlace { module: p.module.clone(), module_file_name: p.module_file_name.clone(), file: p.file, syntax }
+}
+
+/// Adds what a file exports: from itself when it's a module, and otherwise from the ambient modules in it.
+pub fn Extractor.extract_from_file(mut e: Extractor, p: ts.Program, mut c: ts.Checker, file: ts.FileId) {
+    let source: view ts.SourceFile = p.files[file.i]
+    if c.a.symbol(source.node).some() { return e.extract_from_module(p, mut c, file) }
+    if source.ambient_module_names.is_empty() { return }
+    for statement in p.ast.nodes(p.ast.statements(source.node)) {
+        if !p.ast.is_module_with_string_literal_name(statement) { continue }
+        let symbol = p.ast.symbol(statement)
+        if source.pattern_ambient_modules.any({ m => m.symbol == symbol }) { continue }
+        let name = p.ast.str(p.ast.text(p.ast.name(statement))).to_owned()
+        let module = ambient_module_id(name)
+        e.extract_from_table(mut c, p.ast.sym_exports(symbol), ExportPlace { module, module_file_name: "", file })
+    }
+}
+
+fn Extractor.extract_from_module(mut e: Extractor, p: ts.Program, mut c: ts.Checker, file: ts.FileId) {
+    let source: view ts.SourceFile = p.files[file.i]
+    let exports = p.ast.sym_exports(p.ast.symbol(source.node))
+    e.extract_from_table(mut c, exports, ExportPlace { module: file_module_id(source.path), module_file_name: source.file_name.clone(), file })
+    for name in source.module_augmentations {
+        let declaration = p.ast.parent(name)
+        if p.ast.is_global_scope_augmentation(declaration) { continue }
+        let text = p.ast.str(p.ast.text(name)).to_owned()
+        let augmented = ExportPlace { module: ambient_module_id(text), module_file_name: "", file }
+        let unresolved = ""
+        if ts.is_external_module_name_relative(text) {
+            let found = p.get_resolved_module_from_module_specifier(file, name)
+            if found is .Some(row) && p.resolved_module(row).is_resolved() {
+                augmented.module_file_name = p.resolved_module(row).resolved_file_name.clone()
+            } else {
+                augmented.module_file_name = ts.resolve_in_directory(ts.get_directory_path(source.file_name), text)
+                unresolved = text
+            }
+            augmented.module = file_module_id(ts.path_key(augmented.module_file_name, p.case_sensitive))
+        }
+        let start = e.exports.len()
+        let added = p.ast.sym_exports(p.ast.symbol(declaration))
+        e.extract_from_table(mut c, added, augmented)
+        for i in start..e.exports.len() { e.exports[i].unresolved_module_specifier = unresolved.clone() }
+    }
+}
+
+fn Extractor.extract_from_table(mut e: Extractor, mut c: ts.Checker, exports: ts.SymbolTable, place: ExportPlace) {
+    for i in 0..c.a.table_len(exports) {
+        let (name, symbol) = (c.a.table_name_at(exports, i), c.a.table_symbol_at(exports, i))
+        e.extract_from_symbol(mut c, name, symbol, place)
+    }
+}
+
+fn Extractor.extract_from_symbol(mut e: Extractor, mut c: ts.Checker, name: ts.Atom, symbol: ts.Symbol, place: ExportPlace) {
+    if c.a.sym_flags(symbol) & ts.SymbolFlagsPrototype != 0 { return }
+    e.used_checker = false
+    if name == ts.Atom.INTERNAL_EXPORT_STAR {
+        let module = c.a.sym_parent(symbol)
+        return e.extract_star(mut c, module, place.with(.Star))
+    }
+    let syntax = get_export_syntax(c.a, symbol)
+    let own = place.with(syntax)
+    let (made, target) = e.create_export(mut c, symbol, own)
+    let .Some(found) = move made else { return }
+    e.exports.push(move found)
+    if target.some() {
+        if syntax == .Equals && c.a.sym_flags(target) & ts.SymbolFlagsNamespace != 0 {
+            let members = c.a.sym_exports(target)
+            for i in 0..c.a.table_len(members) {
+                if c.a.table_name_at(members, i) == ts.Atom.INTERNAL_EXPORT_STAR { continue }
+                let member = c.a.table_symbol_at(members, i)
+                e.add_export(mut c, member, own)
+            }
+        }
+    } else if syntax == .CommonJSModuleExports {
+        let expression = c.a.right(c.a.at(c.a.sym_declarations(symbol), 0))
+        if !(c.a.kind(expression) is .ObjectLiteralExpression) { return }
+        let members = c.a.sym_members(c.a.symbol(expression))
+        for property in c.a.nodes(c.a.properties(expression)) {
+            let counts = c.a.kind(property) is .ShorthandPropertyAssignment
+                || c.a.kind(property) is .PropertyAssignment && c.a.kind(c.a.name(property)) is .Identifier
+            if !counts { continue }
+            let member = c.a.get(members, c.a.text(c.a.name(property)))
+            e.add_export(mut c, member, own)
+        }
+    }
+}
+
+fn Extractor.add_export(mut e: Extractor, mut c: ts.Checker, symbol: ts.Symbol, place: ExportPlace) {
+    let (made, _) = e.create_export(mut c, symbol, place)
+    if move made is .Some(found) { e.exports.push(move found) }
+}
+
+/// Adds what `export *` brings to a module.
+fn Extractor.extract_star(mut e: Extractor, mut c: ts.Checker, module: ts.Symbol, place: ExportPlace) {
+    let all = c.get_exports_of_module(module)
+    let own = c.a.sym_exports(module)
+    let exported = c.symbols_to_array(all)
+    for i in 0..c.len(exported) {
+        let symbol = c.at(exported, i)
+        if c.a.get(own, c.a.sym_name(symbol)) == symbol { continue }
+        let (made, _) = e.create_export(mut c, symbol, place)
+        let .Some(found) = move made else { continue }
+        e.used_checker = true
+        let raw_parent = c.a.sym_parent(symbol)
+        let parent = c.get_merged_symbol(raw_parent)
+        if parent.some() && get_module_id(c, parent) is .Some(target) {
+            found.target = ExportId { module: target.clone(), name: c.a.str(c.a.sym_name(symbol)).to_owned() }
+        }
+        e.exports.push(move found)
+    }
+}
+
+/// `tryGetModuleIDAndFileNameOfModuleSymbol`, without the file name.
+pub fn get_module_id(c: ts.Checker, module: ts.Symbol) -> Option<ModuleId> from {} {
+    if !c.is_external_module_symbol(module) { return .None }
+    let declaration = c.a.get_non_augmentation_declaration(module)
+    if declaration.nil() { return .None }
+    if c.a.is_source_file(declaration) { return .Some(ModuleId { value: c.file(declaration).path.clone() }) }
+    if !c.a.is_module_with_string_literal_name(declaration) { return .None }
+    let name = c.a.str(c.a.text(c.a.name(declaration))).to_owned()
+    .Some(ModuleId { value: name, is_ambient: true })
+}
+
+/// The record of an export, unless there's no name to import it by, and the symbol that it's an alias of.
+fn Extractor.create_export(mut e: Extractor, mut c: ts.Checker, symbol: ts.Symbol, place: ExportPlace) -> (Option<Export>, ts.Symbol) {
+    if symbol.nil() || c.a.sym_flags(symbol) & ts.SymbolFlagsPrototype != 0 { return (.None, ts.NIL_SYMBOL) }
+    let name = c.a.str(c.a.sym_name(symbol)).to_owned()
+    let out = Export {
+        id: ExportId { module: place.module.clone(), name: name.clone() }, module_file_name: place.module_file_name.clone(),
+        syntax: place.syntax, flags: c.a.combined_local_and_export_symbol_flags(symbol), path: c.p.files[place.file.i].path.clone(),
+        package_name: e.package_name.clone(),
+    }
+    if place.syntax == .UMD {
+        out.id.name = EXPORT_EQUALS
+        out.local_name = name.clone()
+    }
+    let target = ts.NIL_SYMBOL
+    if c.a.sym_flags(symbol) & ts.SymbolFlagsAlias != 0 {
+        target = e.try_resolve_symbol(mut c, symbol, place.syntax)
+        if target.some() { e.describe_target(mut c, symbol, target, mut out) }
+    } else {
+        let declaration = first_declaration(c.a, symbol)
+        out.kind = get_symbol_kind(mut c, symbol, declaration)
+        out.modifiers = get_symbol_modifiers(mut c, symbol)
+    }
+    if name == DEFAULT_EXPORT || name == EXPORT_EQUALS {
+        out.local_name = name_of_default_export(c, symbol)
+        if is_unusable_name(out.local_name) { out.local_name = out.target.name.clone() }
+        if is_unusable_name(out.local_name) && target.some() { out.local_name = name_of_default_export(c, target) }
+        if is_unusable_name(out.local_name) {
+            let declaration = if target.some() { first_declaration(c.a, target) } else { ts.NIL }
+            let file_name = if declaration.some() { c.file(declaration).file_name.clone() } else { "" }
+            if file_name.is_empty() { file_name = place.module_file_name.clone() }
+            if file_name.is_empty() { file_name = place.module.value.clone() }
+            out.local_name = module_specifier_to_valid_identifier(file_name, false)
+        }
+    }
+    if is_unusable_name(out.name()) { return (.None, ts.NIL_SYMBOL) }
+    (.Some(move out), target)
+}
+
+fn first_declaration(a: ts.Ast, symbol: ts.Symbol) -> ts.Node {
+    let declarations = a.sym_declarations(symbol)
+    if a.len(declarations) == 0 { ts.NIL } else { a.at(declarations, 0) }
+}
+
+/// Fills in what an alias has from its target.
+fn Extractor.describe_target(e: Extractor, mut c: ts.Checker, symbol: ts.Symbol, target: ts.Symbol, mut out: Export) {
+    let declaration = first_declaration(c.a, target)
+    if declaration.nil() && c.a.sym_check_flags(target) & ts.CheckFlagsMapped != 0 {
+        let mapped = c.get_mapped_type_symbol_of_property(target)
+        if mapped.some() { declaration = first_declaration(c.a, mapped) }
+    }
+    if declaration.nil() { declaration = first_declaration(c.a, symbol) }
+    let parent = c.a.sym_parent(target)
+    if e.used_checker {
+        out.flags = c.get_symbol_flags(target)
+        out.is_type_only = c.get_type_only_alias_declaration(symbol).some()
+        parent = c.get_merged_symbol(parent)
+    } else {
+        out.flags = c.a.sym_flags(target)
+        for d in c.a.nodes(c.a.sym_declarations(symbol)) {
+            if c.a.is_part_of_type_only_import_or_export_declaration(d) { out.is_type_only = true }
+        }
+    }
+    out.kind = get_symbol_kind(mut c, target, declaration)
+    out.modifiers = get_symbol_modifiers(mut c, target)
+    out.target = ExportId { module: file_module_id(c.file(declaration).path), name: c.a.str(c.a.sym_name(target)).to_owned() }
+    if parent.some() && get_module_id(c, parent) is .Some(id) { out.target.module = id.clone() }
+}
+
+/// What an alias stands for, or nil. The checker is only asked when the file itself doesn't tell.
+fn Extractor.try_resolve_symbol(mut e: Extractor, mut c: ts.Checker, symbol: ts.Symbol, syntax: ExportSyntax) -> ts.Symbol {
+    if !c.a.is_non_local_alias(symbol, 0) { return symbol }
+    let place = ts.NIL
+    if syntax == .Named {
+        let specifier = c.a.get_declaration_of_kind(symbol, .ExportSpecifier)
+        if c.a.module_specifier(c.a.parent(c.a.parent(specifier))).nil() {
+            let name = c.a.name(specifier)
+            if name.nil() { name = c.a.property_name(specifier) }
+            if c.a.kind(name) is .Identifier { place = name }
+        }
+    } else if syntax == .DefaultDeclaration || syntax == .Equals && c.a.sym_name(symbol) == ts.Atom.EXPORT_EQUALS {
+        let expression = c.a.expression(c.a.get_declaration_of_kind(symbol, .ExportAssignment))
+        if c.a.kind(expression) is .Identifier { place = expression }
+    }
+    if place.some() {
+        let text = c.a.text(place)
+        let names = ts.LocalNames { a: c.p.ast, options: c.p.options }
+        let local = names.resolve_name_in(place, text, ts.SymbolFlagsAll, .None, false, false, false)
+        if local.some() && !c.a.is_non_local_alias(local, 0) { return local }
+    }
+    e.used_checker = true
+    let resolved = c.get_aliased_symbol(symbol)
+    if resolved == c.unknown_symbol { ts.NIL_SYMBOL } else { resolved }
+}
+
+fn get_export_syntax(a: ts.Ast, symbol: ts.Symbol) -> ExportSyntax {
+    for declaration in a.nodes(a.sym_declarations(symbol)) {
+        match a.kind(declaration) {
+            .ExportSpecifier => return .Named,
+            .ExportAssignment => return if a.is_export_equals(declaration) { .Equals } else { .DefaultDeclaration },
+            .NamespaceExportDeclaration => return .UMD,
+            .BinaryExpression => {
+                let kind = a.get_assignment_declaration_kind(declaration)
+                if kind == ts.JSDeclarationKindModuleExports { return .CommonJSModuleExports }
+                if kind == ts.JSDeclarationKindExportsProperty { return .CommonJSExportsProperty }
+            }
+            _ => return if a.get_combined_modifier_flags(declaration) & ts.ModifierFlagsDefault != 0 { .DefaultModifier } else { .Modifier },
+        }
+    }
+    .None
+}
+
+// ---- Names for exports without one
+
+fn is_unusable_name(name: str) -> bool {
+    name.is_empty() || name == "_default" || name == "__export" || name == DEFAULT_EXPORT || name == EXPORT_EQUALS
+}
+
+/// The name in the declarations of a default export, or of the local symbol of `export default function f() {}`.
+fn name_of_default_export(c: ts.Checker, symbol: ts.Symbol) -> str {
+    let local = c.a.get_local_symbol_for_export_default(symbol)
+    get_default_like_export_name_from_declaration(c, if local.some() { local } else { symbol })
+}

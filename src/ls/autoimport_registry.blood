@@ -1,0 +1,419 @@
+// Everything that could be imported, kept between requests: internal/ls/autoimport/registry.go.
+//
+// A process of ours serves one project, so there's one bucket of project files. The packages are found per node_modules directory, as in
+// the reference, but their exports are kept by package. So when a dependency is added or a linked package changes, only that package
+// is looked at again, and two directories with links to the same package share it.
+namespace ts.ls
+
+/// The settings that decide what is indexed.
+@derive(Eq, Default)
+pub struct IndexingPreferences {
+    pub file_exclude_patterns: Vec<str> = []
+    /// Look at every file of a package without `exports`, not only at its main file.
+    pub searches_directories: bool = false
+}
+
+/// The exports of the project's own files.
+@derive(Default)
+struct ProjectExports {
+    is_built: bool = false
+    index: ExportIndex = ExportIndex {}
+    /// The path keys of the files that were looked at.
+    paths: Set<str> = Set.new()
+    packages: ImportedPackages = ImportedPackages {}
+    /// The one file that changed since, if it's only one. Requests in that file don't need its own exports.
+    dirty_file: str = ""
+    has_several_dirty_files: bool = false
+    /// The program was loaded again.
+    has_new_program: bool = false
+}
+
+/// A directory with a node_modules directory.
+struct PackageDirectory {
+    path: str
+    /// All packages there are.
+    names: Set<str> = Set.new()
+    /// The packages that were looked for, by name.
+    known: Set<str> = Set.new()
+    /// The rows of `AutoImportRegistry.packages`.
+    packages: Vec<u64> = []
+}
+
+/// What the specifiers for a file depend on.
+@derive(Eq)
+struct SpecifiersKey {
+    path: str
+    imports: Vec<str>
+    ending: ts.module.EndingPreference
+    relativity: ts.module.Relativity
+    excluded: Vec<str>
+}
+
+@derive(Default)
+pub struct AutoImportRegistry {
+    preferences: IndexingPreferences = IndexingPreferences {}
+    project: ProjectExports = ProjectExports {}
+    directories: Vec<PackageDirectory> = []
+    packages: Vec<PackageExports> = []
+    /// The `ImportView.specifiers` of the file in the last request.
+    specifiers: Map<str, (str, bool)> = Map.new()
+    specifiers_for: Option<SpecifiersKey> = .None
+    /// The directory whose files can be served as things are, or "".
+    ready_for: str = ""
+}
+
+/// A directory above the file that is being edited.
+pub struct Ancestor {
+    pub path: str
+    pub name: str
+    pub has_node_modules: bool
+    /// The names in `dependencies` and `peerDependencies` of its package.json, if it has a valid one.
+    pub dependencies: Option<Set<str>>
+}
+
+/// The directories above a file, from its own to the root.
+pub fn find_ancestors(p: ts.Program, resolver: ts.module.Resolver, file_name: str) -> Vec<Ancestor> from {} needs { ts.vfs.Fs, ts.module.Cache } {
+    let out: Vec<Ancestor> = []
+    if ts.is_encoded_dynamic_file_name(file_name) { return out }
+    let name = ts.get_directory_path(file_name)
+    loop {
+        let dependencies: Option<Set<str>> = .None
+        if resolver.get_package_scope_for_path(name) is .Some((directory, json)) && directory == name {
+            let names: Set<str> = Set.new()
+            for field in [ts.module.Field.Dependencies, ts.module.Field.PeerDependencies] {
+                for (dependency, _) in json.dependencies(field) {
+                    if dependency.is_empty() || dependency == "@types/" || dependency.starts_with(".") { continue }
+                    let _ = names.insert(ts.module.get_package_name_from_types_package_name(dependency))
+                }
+            }
+            dependencies = .Some(names)
+        }
+        out.push(Ancestor {
+            path: ts.path_key(name, p.case_sensitive), name: name.clone(),
+            has_node_modules: ts.vfs.Fs.directory_exists(ts.combine_paths(name, "node_modules")), dependencies,
+        })
+        let parent = ts.get_directory_path(name)
+        if parent == name { break }
+        name = parent
+    }
+    out
+}
+
+/// Notes that a file changed on disk or in the editor. For a file of a package, everything in that node_modules directory may be wrong
+/// now, because other packages may export from it.
+pub fn AutoImportRegistry.file_changed(mut r: AutoImportRegistry, path: str) {
+    if r.project.paths.contains(path) && r.project.dirty_file != path {
+        r.ready_for = ""
+        if r.project.dirty_file.is_empty() { r.project.dirty_file = path.clone() } else { r.project.has_several_dirty_files = true }
+    }
+    let at = path.find("/node_modules/") catch { NotFound { .. } => path.len() }
+    let directory = if at < path.len() { "${path[..at]}" } else { "" }
+    let stale: Set<str> = Set.new()
+    for d in r.directories {
+        if directory.is_empty() || d.path != directory { continue }
+        for row in d.packages { let _ = stale.insert(r.packages[row].real_path.clone()) }
+    }
+    for package in r.packages { if package.is_local && package.files.contains(path) { let _ = stale.insert(package.real_path.clone()) } }
+    if !directory.is_empty() || !stale.is_empty() { r.forget(stale, directory) }
+}
+
+/// Drops packages, and what is known of the packages in a directory.
+fn AutoImportRegistry.forget(mut r: AutoImportRegistry, stale: Set<str>, directory: str) {
+    r.ready_for = ""
+    let rows: Vec<Option<u64>> = []
+    let kept: Vec<PackageExports> = []
+    let all = std.mem.take(mut r.packages)
+    for package in move all {
+        if stale.contains(package.real_path) {
+            rows.push(.None)
+        } else {
+            rows.push(.Some(kept.len()))
+            kept.push(move package)
+        }
+    }
+    r.packages = move kept
+    for d in mut r.directories {
+        let left: Vec<u64> = []
+        for row in d.packages { if rows[row] is .Some(now) { left.push(now) } }
+        // Which names led to the packages that are gone isn't noted, so all names are looked up again. That finds the packages which
+        // are still there without looking into them.
+        if d.path == directory || left.len() != d.packages.len() {
+            d.known = Set.new()
+            left = []
+        }
+        d.packages = left
+    }
+}
+
+/// Notes that the program was loaded again, so that it may have other files.
+pub fn AutoImportRegistry.program_changed(mut r: AutoImportRegistry) {
+    r.project.has_new_program = true
+    r.ready_for = ""
+    r.specifiers = Map.new()
+}
+
+/// The specifiers that are known for a file. A name can come from the file's own imports, and its ending as well.
+fn AutoImportRegistry.take_specifiers(
+    mut r: AutoImportRegistry, p: ts.Program, file: ts.FileId, preferences: ImportPreferences,
+) -> Map<str, (str, bool)> {
+    let source: view ts.SourceFile = p.files[file.i.to_u64()]
+    let imports: Vec<str> = []
+    for specifier in source.imports { imports.push(p.ast.str(p.ast.text(specifier)).to_owned()) }
+    let key = Option.Some(SpecifiersKey {
+        path: source.path.clone(), imports, ending: preferences.ending, relativity: preferences.relativity,
+        excluded: preferences.excluded_specifiers.clone(),
+    })
+    if r.specifiers_for == key { return std.mem.take(mut r.specifiers) }
+    r.specifiers_for = move key
+    Map.new()
+}
+
+fn AutoImportRegistry.keep_specifiers(mut r: AutoImportRegistry, move specifiers: Map<str, (str, bool)>) { r.specifiers = move specifiers }
+
+fn ProjectExports.is_dirty_besides(e: ProjectExports, path: str) -> bool {
+    e.has_several_dirty_files || !e.dirty_file.is_empty() && e.dirty_file != path
+}
+
+/// Brings everything up to date that a request in `file` needs: `updateIndexes`.
+pub fn AutoImportRegistry.prepare(
+    mut r: AutoImportRegistry, p: ts.Program, mut c: ts.Checker, file: ts.FileId, ancestors: [Ancestor],
+    preferences: IndexingPreferences, earlier: Option<view ts.ParsedFiles>,
+) needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks } {
+    if r.preferences != preferences { r = AutoImportRegistry { preferences: preferences.clone() } }
+    let path = p.files[file.i].path.clone()
+    let directory = ts.get_directory_path(path)
+    let rebuilds = !r.project.is_built || r.project.is_dirty_besides(path)
+    if !rebuilds && r.ready_for == directory { return }
+    r.ready_for = directory
+    let resolver = ts.module.Resolver.new(ts.CompilerOptions {}, p.base_directory.clone())
+    let excluded = ts.SpecMatcher.new(preferences.file_exclude_patterns, "", .Exclude, p.case_sensitive)
+    if !r.project.is_built || r.project.has_new_program {
+        let packages = find_imported_packages(p, mut c, resolver)
+        if !same_names(r.project.packages.imported, packages.imported) || r.project.misses_files_of(p) { rebuilds = true }
+        r.project.packages = move packages
+        // A checker that was told to stop doesn't know all of them.
+        r.project.has_new_program = c.was_canceled
+    }
+    if rebuilds {
+        let packages = std.mem.take(mut r.project.packages)
+        r.project = index_project(p, excluded)
+        r.project.packages = move packages
+    }
+
+    // The outermost directory comes first, because packages find ambient modules in the directories around them.
+    for i in 0..ancestors.len() {
+        let at = ancestors.len() - 1 - i
+        if ancestors[at].has_node_modules { r.update_directory(p, resolver, ancestors, at, excluded, earlier) }
+    }
+}
+
+fn same_names(a: Set<str>, b: Set<str>) -> bool {
+    let same = a.len() == b.len()
+    a.for_each { name => if !b.contains(name) { same = false } }
+    same
+}
+
+/// Looks at the packages of a node_modules directory that a file under it may import and that aren't known yet.
+fn AutoImportRegistry.update_directory(
+    mut r: AutoImportRegistry, p: ts.Program, resolver: ts.module.Resolver, ancestors: [Ancestor], at: u64,
+    excluded: Option<ts.SpecMatcher>, earlier: Option<view ts.ParsedFiles>,
+) needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks } {
+    let node_modules = ts.combine_paths(ancestors[at].name, "node_modules")
+    let row = r.directories.len()
+    for i in 0..r.directories.len() { if r.directories[i].path == ancestors[at].path { row = i } }
+    if row == r.directories.len() { r.directories.push(PackageDirectory { path: ancestors[at].path.clone() }) }
+    if r.directories[row].known.is_empty() { r.directories[row].names = list_packages(node_modules) }
+
+    // Without any package.json above the file, all packages count.
+    let wanted: Vec<str> = []
+    let has_package_json = false
+    for i in 0..ancestors.len() {
+        let .Some(dependencies) = ancestors[i].dependencies else { continue }
+        has_package_json = true
+        if i <= at { dependencies.for_each { name => wanted.push(name.clone()) } }
+    }
+    if has_package_json {
+        r.project.packages.imported.for_each { name => wanted.push(name.clone()) }
+    } else {
+        r.directories[row].names.for_each { name => wanted.push(name.clone()) }
+    }
+    wanted.sort()
+
+    let jobs: Vec<PackageJob> = []
+    for name in wanted {
+        let searches = r.preferences.searches_directories || r.project.packages.deeply_imported.contains(name) || is_recursively_searched(name)
+        // A package that is known by its main file alone may now be imported by other files as well.
+        if r.directories[row].known.contains(name) && !(searches && r.is_unsearched(row, name)) { continue }
+        let _ = r.directories[row].known.insert(name.clone())
+        let of_types = "$node_modules/${ts.module.get_types_package_name(name)}"
+        for (directory, is_types) in [("$node_modules/$name", false), (of_types, true)] {
+            if !ts.vfs.Fs.directory_exists(directory) { continue }
+            let real = ts.vfs.Fs.realpath(directory)
+            let real_path = ts.path_key(real, p.case_sensitive)
+            let is_searched = is_types || searches
+            if r.add_known_package(row, real_path, is_searched) { break }
+            if jobs.any({ j => j.real_path == real_path }) { break }
+            let is_local = real != directory && !real.contains("/node_modules/")
+            let job = PackageJob { name: name.clone(), directory: directory.clone(), real_path, is_searched, is_local }
+            job.find_entrypoints(resolver, excluded)
+            // The types in `@types` are for packages that bring none.
+            if job.entrypoints.is_empty() { continue }
+            jobs.push(move job)
+            break
+        }
+    }
+    if jobs.is_empty() { return }
+    let outer_modules: Vec<(str, str)> = []
+    for d in r.directories {
+        if !ts.contains_rooted_path(d.path, ancestors[at].path, true) { continue }
+        for known in d.packages {
+            for (name, file_name) in r.packages[known].ambient_modules { outer_modules.push((name.clone(), file_name.clone())) }
+        }
+    }
+    let found = extract_packages(p, move jobs, earlier, move outer_modules)
+    for package in move found {
+        r.directories[row].packages.push(r.packages.len())
+        r.packages.push(move package)
+    }
+}
+
+fn AutoImportRegistry.is_unsearched(r: AutoImportRegistry, directory: u64, name: str) -> bool {
+    for row in r.directories[directory].packages { if r.packages[row].name == name { return !r.packages[row].is_searched } }
+    false
+}
+
+/// Adds a package to a directory that another one knows already. One that should have been searched is emptied instead, so that it's
+/// looked at again.
+fn AutoImportRegistry.add_known_package(mut r: AutoImportRegistry, directory: u64, real_path: str, is_searched: bool) -> bool {
+    for i in 0..r.packages.len() {
+        if r.packages[i].real_path != real_path { continue }
+        if is_searched && !r.packages[i].is_searched {
+            // Its row stays, because the others count on theirs.
+            r.packages[i] = PackageExports { name: "", real_path: "" }
+            return false
+        }
+        if !r.directories[directory].packages.contains(i) { r.directories[directory].packages.push(i) }
+        return true
+    }
+    false
+}
+
+// ---- The project's files
+
+fn is_ignored_file(p: ts.Program, file: u64) -> bool {
+    p.files[file].is_content_mapper_supplemental() || p.facts[file].is_default_library
+}
+
+/// Whether the program has files that weren't looked at.
+fn ProjectExports.misses_files_of(e: ProjectExports, p: ts.Program) -> bool {
+    for i in 0..p.files.len() {
+        if is_ignored_file(p, i) || p.files[i].file_name.contains("/node_modules/") { continue }
+        if !e.paths.contains(p.files[i].path) { return true }
+    }
+    false
+}
+
+/// Whether the file belongs to a package that node_modules has a link to.
+fn is_linked_from_node_modules(p: ts.Program, root: str, path: str) -> bool {
+    if ts.contains_rooted_path(root, path, true) { return false }
+    p.directory_links.any({ link => link.symlink.contains("/node_modules/") && ts.contains_rooted_path(link.real_path, path, true) })
+}
+
+fn index_project(p: ts.Program, excluded: Option<ts.SpecMatcher>) -> ProjectExports needs { std.tasks.Tasks } {
+    let out = ProjectExports { is_built: true }
+    let files: Vec<ts.FileId> = []
+    let root = ts.path_key(p.base_directory, p.case_sensitive)
+    for i in 0..p.files.len() {
+        if is_ignored_file(p, i) { continue }
+        let f: view ts.SourceFile = p.files[i]
+        if !f.file_name.contains("/node_modules/") { let _ = out.paths.insert(f.path.clone()) }
+        if excluded is .Some(patterns) && patterns.matches(f.file_name) { continue }
+        if !f.is_content_mapped() && (f.file_name.contains("/node_modules/") || is_linked_from_node_modules(p, root, f.path)) { continue }
+        files.push(ts.FileId { i: i.to_u32() })
+    }
+    // A checker takes a while to start, so a few files don't get one each.
+    let parts: Vec<Vec<ts.FileId>> = []
+    let size = std.num.max(files.len() / std.tasks.Tasks.width() + 1, 64)
+    let part: Vec<ts.FileId> = []
+    for file in files {
+        part.push(file)
+        if part.len() == size { parts.push(std.mem.take(mut part)) }
+    }
+    if !part.is_empty() { parts.push(move part) }
+    let found = std.tasks.par_map_dynamic(parts, 1) { files_of_part =>
+        let c = ts.Checker.blank(p)
+        c.start()
+        let e = Extractor {}
+        for file in files_of_part { e.extract_from_file(p, mut c, file) }
+        std.mem.take(mut e.exports)
+    }
+    for exports in move found { for e in move exports { out.index.insert(move e) } }
+    out
+}
+
+/// `Program.collectPackageNames`, and `getResolvedPackageNames` of util.go.
+@derive(Default)
+struct ImportedPackages {
+    /// The packages that the project's files import, and those that its options name.
+    imported: Set<str> = Set.new()
+    /// The ones without `exports` that a file imports by a path into the package. Only a search finds other such files.
+    deeply_imported: Set<str> = Set.new()
+}
+
+fn find_imported_packages(p: ts.Program, mut c: ts.Checker, resolver: ts.module.Resolver) -> ImportedPackages
+    needs { ts.vfs.Fs, ts.module.Cache }
+{
+    let out = ImportedPackages {}
+    // Files import the same names again and again.
+    let seen: Set<u32> = Set.new()
+    for i in 0..p.files.len() {
+        if p.facts[i].is_default_library || p.facts[i].is_from_external_library || p.files[i].file_name.contains("/node_modules/") { continue }
+        let file = ts.FileId { i: i.to_u32() }
+        for specifier in p.files[i].imports {
+            let name = p.ast.text(specifier)
+            let text = p.ast.str(name).to_owned()
+            if p.ast.is_source_phase_import(p.ast.parent(specifier)) || ts.is_external_module_name_relative(text) { continue }
+            let found = p.get_resolved_module(file, name, p.get_mode_for_usage_location(file, specifier))
+            if found is .Some(row) && p.resolved_module(row).is_resolved() {
+                if !p.resolved_module(row).is_external_library_import { continue }
+                let (_, rest) = ts.module.parse_package_name(text)
+                out.add_package(resolver, p.resolved_module(row), !rest.is_empty())
+            } else if seen.insert(name.i) {
+                let module = c.try_find_ambient_module(name, true)
+                if module.nil() { continue }
+                let package = get_package_name_from_directory(c.file(c.a.get_source_file_of_module(module)).file_name)
+                if !package.is_empty() { let _ = out.imported.insert(ts.module.get_package_name_from_types_package_name(package)) }
+            }
+        }
+    }
+    if p.options.types is .Some(types) {
+        for name in types { if name != "*" { let _ = out.imported.insert(ts.module.get_package_name_from_types_package_name(name)) } }
+    }
+    out
+}
+
+fn ImportedPackages.add_package(mut out: ImportedPackages, resolver: ts.module.Resolver, resolved: ts.module.ResolvedModule, is_deep: bool)
+    needs { ts.vfs.Fs, ts.module.Cache }
+{
+    let name = resolved.package_id.name.clone()
+    if name.is_empty() || is_deep {
+        let has_exports = true
+        if resolver.get_package_scope_for_path(ts.get_directory_path(resolved.resolved_file_name)) is .Some((_, json)) {
+            has_exports = json.field(.Exports) != ts.module.ABSENT
+            if name.is_empty() && json.string_field(.Name) is .Some(own) { name = own.to_owned() }
+        }
+        if name.is_empty() { name = get_package_name_from_directory(resolved.resolved_file_name) }
+        if name.is_empty() { return }
+        if is_deep && !has_exports { let _ = out.deeply_imported.insert(ts.module.get_package_name_from_types_package_name(name)) }
+    }
+    let _ = out.imported.insert(ts.module.get_package_name_from_types_package_name(name))
+}
+
+/// The package that a file under node_modules belongs to: `GetPackageNameFromDirectory`.
+pub fn get_package_name_from_directory(path: str) -> str from {} {
+    let at = std.text.rfind(path, "/node_modules/") ?? return ""
+    let rest = "${path[at + 14..]}"
+    if rest.starts_with(".") { return "" }
+    let (name, _) = ts.module.parse_package_name(rest)
+    name
+}

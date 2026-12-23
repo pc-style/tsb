@@ -1,0 +1,529 @@
+// What a file can import from the registry, and by which edit: internal/ls/autoimport/{view,specifiers,fix}.go. The edits themselves are
+// in autoimport_edits.blood.
+namespace ts.ls
+
+@derive(Copy, Eq)
+pub enum QuotePreference { Auto, Single, Double }
+
+/// The user's settings for the imports that the editor writes.
+pub struct ImportPreferences {
+    /// Whether to complete names that need an import.
+    pub completes_exports: ts.Tristate = .True
+    /// Whether to complete `import a|` as a whole statement.
+    pub completes_statements: ts.Tristate = .True
+    pub relativity: ts.module.Relativity = .Shortest
+    pub ending: ts.module.EndingPreference = .Auto
+    pub quotes: QuotePreference = .Auto
+    pub prefers_type_only: ts.Tristate = .Unknown
+    pub searches_directories: ts.Tristate = .Unknown
+    pub file_exclude_patterns: Vec<str> = []
+    /// Regular expressions for the module specifiers that aren't offered.
+    pub excluded_specifiers: Vec<str> = []
+    pub order: OrganizeImportsPreferences = OrganizeImportsPreferences {}
+}
+
+// The numbers of the next three are those that the protocol sends.
+
+/// What an import fix does, the best first: `AutoImportFixKind`.
+@derive(Copy, Eq, Ord)
+pub enum ImportFixKind {
+    /// `ns.x`, where the file has `import * as ns`.
+    UseNamespace
+    /// `import("module").x`
+    JSDocTypeImport
+    AddToExisting
+    AddNew
+    /// Takes the `type` away from an import that is there.
+    PromoteTypeOnly
+}
+
+@derive(Copy, Eq, Ord)
+pub enum ImportKind { Named, Default, Namespace, CommonJS }
+
+/// Whether an import is written with `type`: 1, 2 and 4 in the protocol.
+@derive(Copy, Eq, Ord)
+pub enum AddAsTypeOnly { Allowed, Required, NotAllowed }
+
+pub struct ImportFix {
+    pub kind: ImportFixKind
+    pub name: str
+    pub import_kind: ImportKind = .Named
+    pub uses_require: bool = false
+    pub type_only: AddAsTypeOnly = .Allowed
+    pub module_specifier: str = ""
+    /// Which of the file's imports to add to.
+    pub import_index: u32 = 0
+    pub usage_position: Option<u32> = .None
+    pub namespace_prefix: str = ""
+    /// The import to take `type` away from.
+    pub type_only_alias: ts.Node = ts.NIL
+    is_relative: bool = false
+    /// It would import from an index file above this file, which may well import this file.
+    may_reexport_this_file: bool = false
+}
+
+/// An export in the registry, or one that `ImportView.merged` has.
+@derive(Copy, Eq)
+pub struct ExportRef { bucket: u32, row: u32 }
+
+const PROJECT_BUCKET: u32 = 0xffff_ffff
+const MERGED_BUCKET: u32 = 0xffff_fffe
+
+pub struct FixAndExport { pub fix: ImportFix, pub export: ExportRef }
+
+struct ExistingImport { module: ModuleId, node: ts.Node, specifier: str, index: u32 }
+
+/// What `prepare_auto_imports` finds out about the file that imports.
+pub struct ImportingFile { ancestors: Vec<Ancestor>, existing: Vec<ExistingImport> }
+
+/// What one file can import. The registry must be prepared for the file.
+pub struct ImportView {
+    pub r: view AutoImportRegistry
+    pub p: view ts.Program
+    pub file: ts.FileId
+    pub preferences: view ImportPreferences
+    /// The directories above the file.
+    ancestors: [Ancestor]
+    existing: [ExistingImport]
+    excluded: Vec<ts.module.SpecifierPattern>
+    endings: Vec<ts.module.SpecifierEnding>
+    conditions: Vec<str>
+    /// Whether the file imports `node:fs` or `fs`.
+    prefixes_node: ts.Tristate
+    uses_require: bool
+    /// The specifiers by the path key of the module's file, empty for one that can't be imported, and whether they're relative.
+    specifiers: Map<str, (str, bool)>
+    /// With the bucket that it's from.
+    merged: Vec<(Export, u32)> = []
+}
+
+/// How a query finds exports by name.
+@derive(Copy, Eq)
+pub enum ExportQuery { WordPrefix, ExactMatch, CaseInsensitiveMatch }
+
+pub fn ImportView.new(
+    r: view AutoImportRegistry, p: view ts.Program, file: ts.FileId, about: view ImportingFile, preferences: view ImportPreferences,
+) -> ImportView from { r, p, about, preferences } {
+    let mode = p.get_default_resolution_mode_for_file(file)
+    let excluded: Vec<ts.module.SpecifierPattern> = []
+    for text in preferences.excluded_specifiers { if ts.module.SpecifierPattern.parse(text) is .Some(pattern) { excluded.push(move pattern) } }
+    let endings = ts.module.SpecifierRequest { p, file, ending: preferences.ending }.allowed_endings(mode)
+    let prefixes_node: ts.Tristate = .Unknown
+    for n in p.files[file.i.to_u64()].imports {
+        let name: view str = p.ast.str(p.ast.text(n))
+        if ts.is_unprefixed_node_core_module(name) || name.starts_with("node:") && ts.is_unprefixed_node_core_module(name[5..]) {
+            prefixes_node = ts.Tristate.from_bool(name.starts_with("node:"))
+            break
+        }
+    }
+    ImportView {
+        r, p, file, preferences, ancestors: about.ancestors, existing: about.existing, excluded, endings,
+        conditions: ts.module.get_conditions(p.options, mode), prefixes_node, uses_require: should_use_require(p, file), specifiers: Map.new(),
+    }
+}
+
+fn ImportView.source(v: ImportView) -> view ts.SourceFile { v.p.files[v.file.i.to_u64()] }
+
+pub fn ImportView.export(v: ImportView, e: ExportRef) -> view Export {
+    let row = e.row.to_u64()
+    if e.bucket == PROJECT_BUCKET { return v.r.project.index.exports[row] }
+    if e.bucket == MERGED_BUCKET { return v.merged[row].0 }
+    let package: view PackageExports = v.r.packages[e.bucket.to_u64()]
+    package.index.exports[row]
+}
+
+// ---- Searching
+
+fn ExportIndex.query(x: ExportIndex, name: str, query: ExportQuery) -> Vec<u32> {
+    match query {
+        .WordPrefix => x.search_word_prefix(name)
+        .ExactMatch => x.find(name, true)
+        .CaseInsensitiveMatch => x.find(name, false)
+    }
+}
+
+/// `View.Search`
+pub fn ImportView.search(v: ImportView, name: str, query: ExportQuery) -> Vec<ExportRef> from {} { v.search_with({ index => index.query(name, query) }) }
+
+/// `View.SearchByExportID`
+pub fn ImportView.search_by_id(v: ImportView, id: ExportId) -> Vec<ExportRef> from {} {
+    v.search_with({ index =>
+        let out: Vec<u32> = []
+        for i in 0..index.exports.len() { if index.exports[i].id == id { out.push(i.to_u32()) } }
+        out
+    })
+}
+
+fn ImportView.search_with(v: ImportView, find: (ExportIndex) -> Vec<u32>) -> Vec<ExportRef> from {} {
+    let out: Vec<ExportRef> = []
+    let path: view str = v.source().path
+    for row in find(v.r.project.index) {
+        if !v.r.project.index.exports[row.to_u64()].id.module.is_file(path) { out.push(ExportRef { bucket: PROJECT_BUCKET, row }) }
+    }
+    let has_package_json = v.ancestors.any({ a => a.dependencies.is_some() })
+    let imported: view Set<str> = v.r.project.packages.imported
+    for i in 0..v.ancestors.len() {
+        for d in v.r.directories {
+            if d.path != v.ancestors[i].path { continue }
+            for package in d.packages {
+                let name: view str = v.r.packages[package].name
+                // A nearer package wins, whether or not it exports the name.
+                if v.has_nearer_package(i, name) { continue }
+                if has_package_json && !imported.contains(name) && !v.is_dependency(name) { continue }
+                for row in find(v.r.packages[package].index) { out.push(ExportRef { bucket: package.to_u32(), row }) }
+            }
+        }
+    }
+    out
+}
+
+fn ImportView.has_nearer_package(v: ImportView, ancestor: u64, name: str) -> bool {
+    for i in 0..ancestor {
+        for d in v.r.directories { if d.path == v.ancestors[i].path && d.names.contains(name) { return true } }
+    }
+    false
+}
+
+fn ImportView.is_dependency(v: ImportView, name: str) -> bool {
+    for a in v.ancestors { if a.dependencies is .Some(names) && names.contains(name) { return true } }
+    false
+}
+
+/// What makes exports the same thing under one name.
+@derive(Eq, Hash)
+struct ExportGroupKey { target: ExportId, name: str, module: str }
+
+/// Everything to offer for a name that starts like `prefix`, with the best import for each: `View.GetCompletions`.
+pub fn ImportView.get_completions(mut v: ImportView, prefix: str, position: u32, is_jsx: bool, is_type_only_location: bool) -> Vec<FixAndExport> from {} {
+    let groups: Vec<Vec<ExportRef>> = []
+    let rows: Map<ExportGroupKey, u64> = Map.new()
+    for r in v.search(prefix, .WordPrefix) {
+        let e: view Export = v.export(r)
+        let name: view str = e.name()
+        if !ts.is_identifier_text(name, false) || is_jsx && ts.is_intrinsic_jsx_name(name) && !e.is_renameable() { continue }
+        let module = if e.id.module.is_ambient && !e.id.module.value.is_empty() { e.id.module.value.clone() } else { e.package_name.clone() }
+        if (e.package_name == "@types/node" || e.path.contains("/node_modules/@types/node/")) && ts.is_unprefixed_node_core_module(module) {
+            module = "node:$module"
+        }
+        let key = ExportGroupKey { target: if e.target.is_empty() { e.id.clone() } else { e.target.clone() }, name: name.to_owned(), module }
+        let row = rows.get_cloned(key) ?? groups.len()
+        if row == groups.len() {
+            let _ = rows.insert(key, row)
+            groups.push([r])
+            continue
+        }
+        // The same export from two places, such as an augmentation.
+        let same = groups[row].len()
+        for i in 0..groups[row].len() { if same == groups[row].len() && v.export(groups[row][i]).id == e.id { same = i } }
+        if same < groups[row].len() {
+            // Found by two of its words.
+            if groups[row][same] == r { continue }
+            let both = v.export(groups[row][same]).merge(e)
+            groups[row][same] = ExportRef { bucket: MERGED_BUCKET, row: v.merged.len().to_u32() }
+            v.merged.push((move both, r.bucket))
+        } else {
+            groups[row].push(r)
+        }
+    }
+    let out: Vec<FixAndExport> = []
+    for group in groups {
+        let found: Vec<FixAndExport> = []
+        for export in group {
+            for fix in move v.get_fixes(export, is_jsx, is_type_only_location, .Some(position)) { found.push(FixAndExport { fix, export }) }
+        }
+        let best: u64 = 0
+        for i in 1..std.num.max(found.len(), 1) { if v.compare_for_ranking(found[i].fix, found[best].fix) == .Less { best = i } }
+        let kept = [i for i in 0..found.len() if v.compare_for_ranking(found[i].fix, found[best].fix) == .Equal]
+        let at: u64 = 0
+        for one in move found {
+            if kept.contains(at) { out.push(move one) }
+            at += 1
+        }
+    }
+    out.sort_by({ (x: FixAndExport, y: FixAndExport) -> std.Ordering => v.compare_for_sorting(x.fix, y.fix) })
+    out
+}
+
+/// One record of an export for two that have the same id, with the names of the second.
+fn Export.merge(old: Export, e: Export) -> Export from {} {
+    Export {
+        id: e.id.clone(), module_file_name: e.module_file_name.clone(), unresolved_module_specifier: e.unresolved_module_specifier.clone(),
+        flags: e.flags | old.flags, syntax: std.num.min(e.syntax, old.syntax), local_name: e.local_name.clone(), target: e.target.clone(),
+        kind: std.num.min(e.kind, old.kind), modifiers: e.modifiers | old.modifiers, is_type_only: e.is_type_only || old.is_type_only,
+        path: e.path.clone(), package_name: e.package_name.clone(),
+    }
+}
+
+// ---- Specifiers
+
+/// How to import from the module of an export, or "", and whether that is a relative name: `View.GetModuleSpecifier`.
+fn ImportView.get_module_specifier(mut v: ImportView, r: ExportRef) -> (str, bool) from {} {
+    let e: view Export = v.export(r)
+    if !e.unresolved_module_specifier.is_empty() {
+        let specifier = e.unresolved_module_specifier.clone()
+        if ts.path_is_relative(specifier) {
+            let directory = ts.get_directory_path(v.source().file_name)
+            let relative = ts.relative_path_from_directory(directory, e.module_file_name, v.p.case_sensitive) ?? return ("", false)
+            specifier = ts.ensure_path_is_non_module_name(relative)
+        }
+        return if v.is_excluded(specifier) { ("", false) } else { (specifier, true) }
+    }
+    if e.id.module.is_ambient { return if v.is_excluded(e.id.module.value) { ("", false) } else { (e.id.module.value.clone(), false) } }
+    if v.specifiers.get_cloned(e.path) is .Some(known) { return known }
+    let path = e.path.clone()
+    let found = v.find_module_specifier(r)
+    let _ = v.specifiers.insert(path, found.clone())
+    found
+}
+
+fn ImportView.is_excluded(v: ImportView, specifier: str) -> bool { v.excluded.any({ pattern => pattern.matches(specifier) }) }
+
+fn ImportView.find_module_specifier(v: ImportView, r: ExportRef) -> (str, bool) from {} {
+    let e: view Export = v.export(r)
+    let request = ts.module.SpecifierRequest {
+        p: v.p, file: v.file, ending: v.preferences.ending, relativity: v.preferences.relativity, is_for_auto_import: true, excluded: .Some(v.excluded),
+    }
+    let bucket = if r.bucket == MERGED_BUCKET { v.merged[r.row.to_u64()].1 } else { r.bucket }
+    if bucket != PROJECT_BUCKET {
+        let package: view PackageExports = v.r.packages[bucket.to_u64()]
+        if package.entrypoint_rows.get_cloned(e.path) is .Some(rows) {
+            for row in rows {
+                let entrypoint: view ts.module.ResolvedEntrypoint = package.entrypoints[row.to_u64()]
+                if !entrypoint.include_conditions.all({ c => v.conditions.contains(c) }) { continue }
+                if entrypoint.exclude_conditions.any({ c => v.conditions.contains(c) }) { continue }
+                let specifier = request.process_entrypoint_ending(entrypoint, v.endings)
+                if !v.is_excluded(specifier) { return (specifier, false) }
+            }
+            return ("", false)
+        }
+    }
+    let lookups: Vec<str> = []
+    let (specifiers, kind) = request.specifiers_of(e.module_file_name, mut lookups)
+    for specifier in specifiers { if !specifier.contains("/node_modules/") { return (specifier.clone(), kind == .Relative) } }
+    ("", false)
+}
+
+// ---- Fixes
+
+fn new_type_only(is_valid_type_only_use_site: bool, e: Export, options: ts.CompilerOptions) -> AddAsTypeOnly {
+    // Not writing a type-only import when it could be an error
+    if !is_valid_type_only_use_site { return .NotAllowed }
+    let has_value = e.flags & ts.SymbolFlagsValue != 0
+    // A type-only import is required for a type under these settings if emitting it would be an error, or if the export is
+    // type-only but the symbol behind it is also a value.
+    if options.verbatim_module_syntax == .True && (e.is_type_only || !has_value) || e.is_type_only && has_value { .Required } else { .Allowed }
+}
+
+/// All ways to get at an export, the best first: `View.GetFixes`.
+pub fn ImportView.get_fixes(
+    mut v: ImportView, r: ExportRef, is_jsx: bool, is_valid_type_only_use_site: bool, usage_position: Option<u32>,
+) -> Vec<ImportFix> from {} {
+    let fixes: Vec<ImportFix> = []
+    if usage_position is .Some(position) && v.try_use_existing_namespace_import(r, position) is .Some(fix) { fixes.push(fix) }
+    if v.try_add_to_existing_import(r, is_valid_type_only_use_site) is .Some(fix) {
+        fixes.push(fix)
+        return fixes
+    }
+    let (module_specifier, is_relative) = v.get_module_specifier(r)
+    if module_specifier.is_empty() { return fixes }
+
+    let e: view Export = v.export(r)
+    let may_reexport_this_file = e.target.module != e.id.module && is_index_file_name(e.module_file_name)
+        && ts.starts_with_directory(v.source().file_name, ts.get_directory_path(e.module_file_name), v.p.case_sensitive)
+    // Check if this is a JavaScript file and we should use JSDoc import type
+    let is_js = ts.has_js_file_extension(v.source().file_name)
+    if e.flags & ts.SymbolFlagsValue == 0 && !e.is_unresolved_alias() && is_js && usage_position.is_some() {
+        return [ImportFix { kind: .JSDocTypeImport, module_specifier, name: e.name().to_owned(), usage_position, is_relative, may_reexport_this_file }]
+    }
+    let name = e.name().to_owned()
+    if is_jsx && ts.is_intrinsic_jsx_name(name) {
+        if !e.is_renameable() { return [] }
+        name = capitalize(name)
+    }
+    fixes.push(ImportFix {
+        kind: .AddNew, import_kind: get_import_kind(v.p, v.file, e, false), module_specifier, name, uses_require: v.uses_require,
+        type_only: new_type_only(is_valid_type_only_use_site, e, v.p.options), is_relative, may_reexport_this_file,
+    })
+    fixes
+}
+
+fn capitalize(name: str) -> str from {} {
+    let first = ts.decode_rune(name, 0)
+    let out: Vec<u8> = []
+    let _ = out.push_scalar(ts.rune_to_upper(first.ch))
+    out.push_str(name[first.size.to_u64()..])
+    std.text.from_utf8_lossy(out)
+}
+
+fn is_index_file_name(file_name: str) -> bool {
+    ts.get_base_file_name(file_name) is "index.js" | "index.jsx" | "index.d.ts" | "index.ts" | "index.tsx"
+}
+
+/// `ns.x` for a named export of a module that the file has as `ns`.
+fn ImportView.try_use_existing_namespace_import(v: ImportView, r: ExportRef, position: u32) -> Option<ImportFix> from {} {
+    let e: view Export = v.export(r)
+    if v.existing.is_empty() || get_import_kind(v.p, v.file, e, false) != .Named { return .None }
+    for x in v.existing {
+        if x.module != e.id.module || x.specifier.is_empty() { continue }
+        let prefix = get_namespace_like_import_text(v.p.ast, x.node)
+        if prefix.is_empty() { continue }
+        return .Some(ImportFix {
+            kind: .UseNamespace, name: e.name().to_owned(), module_specifier: x.specifier.clone(), import_kind: .Namespace, type_only: .Allowed,
+            import_index: x.index, usage_position: .Some(position), namespace_prefix: prefix,
+        })
+    }
+    .None
+}
+
+fn get_namespace_like_import_text(a: ts.Ast, declaration: ts.Node) -> str from {} {
+    let name = match a.kind(declaration) {
+        .VariableDeclaration | .ImportEqualsDeclaration => a.name(declaration)
+        .JSDocImportTag | .ImportDeclaration => {
+            let clause = a.import_clause(declaration)
+            let bindings = if clause.some() { a.named_bindings(clause) } else { ts.NIL }
+            if bindings.some() && a.kind(bindings) is .NamespaceImport { a.name(bindings) } else { ts.NIL }
+        }
+        _ => ts.NIL
+    }
+    if name.some() && a.kind(name) is .Identifier { a.str(a.text(name)).to_owned() } else { "" }
+}
+
+fn ImportView.try_add_to_existing_import(v: ImportView, r: ExportRef, is_valid_type_only_use_site: bool) -> Option<ImportFix> from {} {
+    let e: view Export = v.export(r)
+    let a: view ts.Ast = v.p.ast
+    if !v.existing.any({ x => x.module == e.id.module }) { return .None }
+    // Can't use an es6 import for a type in JS.
+    if a.is_source_file_js(v.source().node) && e.flags & ts.SymbolFlagsValue == 0
+        && v.existing.any({ x => x.module == e.id.module && !(a.kind(x.node) is .JSDocImportTag) }) { return .None }
+    let import_kind = get_import_kind(v.p, v.file, e, false)
+    if import_kind is .CommonJS | .Namespace { return .None }
+    let type_only = new_type_only(is_valid_type_only_use_site, e, v.p.options)
+
+    let best: Option<ImportFix> = .None
+    for x in v.existing {
+        if x.module != e.id.module || a.kind(x.node) is .ImportEqualsDeclaration { continue }
+        let is_perfect = type_only == .NotAllowed
+        if a.kind(x.node) is .VariableDeclaration {
+            if !(a.kind(a.name(x.node)) is .ObjectBindingPattern) { continue }
+        } else {
+            let clause = a.import_clause(x.node)
+            if clause.nil() || !a.is_string_literal_like(a.module_specifier(x.node)) || a.phase_modifier(clause) is .SourceKeyword { continue }
+            let bindings = a.named_bindings(clause)
+            let is_type_only = a.is_type_only(clause)
+            // A type-only import may not have both a default and named imports, so the only way a name can
+            // be added to an existing type-only import is adding a named import to existing named bindings.
+            if is_type_only && !(import_kind == .Named && bindings.some()) { continue }
+            // Cannot add a declaration of a default import to one that already has one, and a type-only one not beside named imports.
+            if import_kind == .Default && (a.name(clause).some() || type_only == .Required && bindings.some()) { continue }
+            // Cannot add a named import to a declaration that has a namespace import
+            if import_kind == .Named && bindings.some() && a.kind(bindings) is .NamespaceImport { continue }
+            is_perfect = (type_only != .NotAllowed) == is_type_only
+        }
+        if !is_perfect && best.is_some() { continue }
+        best = .Some(ImportFix {
+            kind: .AddToExisting, name: e.name().to_owned(), import_kind, import_index: x.index, module_specifier: x.specifier.clone(), type_only,
+        })
+        if is_perfect { break }
+    }
+    best
+}
+
+/// `GetImportKindForImportStatement` with `is_import_statement`, and otherwise `getImportKind`.
+pub fn get_import_kind(p: ts.Program, file: ts.FileId, e: Export, is_import_statement: bool) -> ImportKind {
+    if p.options.verbatim_module_syntax == .True && p.get_emit_module_format_of_file(file) == .CommonJS { return .CommonJS }
+    match e.syntax {
+        .DefaultModifier | .DefaultDeclaration => .Default
+        .Named => if e.id.name == DEFAULT_EXPORT { .Default } else { .Named }
+        .Equals | .CommonJSModuleExports | .UMD => {
+            if e.id.name != EXPORT_EQUALS { return .Named }
+            let source: view ts.SourceFile = p.files[file.i.to_u64()]
+            for statement in p.ast.nodes(p.ast.statements(source.node)) {
+                // `import foo` parses as ImportEqualsDeclaration even though it could be an ImportDeclaration
+                if p.ast.kind(statement) is .ImportEqualsDeclaration && !p.ast.node_is_missing(p.ast.module_reference(statement)) { return .CommonJS }
+            }
+            // The reference takes an import with a default name even without `esModuleInterop`, which is always on.
+            if source.external_module_indicator.some() || is_import_statement || !p.ast.is_source_file_js(source.node) { .Default } else { .CommonJS }
+        }
+        _ => .Named
+    }
+}
+
+/// The modules that the file imports by a statement or by `require`: `View.getExistingImports`.
+fn get_existing_imports(p: ts.Program, mut c: ts.Checker, file: ts.FileId) -> Vec<ExistingImport> from {} {
+    let out: Vec<ExistingImport> = []
+    let index: u32 = 0
+    for specifier in p.files[file.i.to_u64()].imports {
+        let i = index
+        index += 1
+        let node = p.ast.try_get_import_from_module_specifier(specifier)
+        if node.nil() { continue }
+        let is_require = p.ast.is_variable_declaration_initialized_to_require(p.ast.parent(node))
+        let module = ts.NIL_SYMBOL
+        if is_require {
+            module = c.resolve_external_module_name(specifier, specifier, true, ts.NIL_TYPE)
+            node = p.ast.parent(node)
+        } else if p.ast.kind(node) is .ImportDeclaration | .ImportEqualsDeclaration | .JSDocImportTag {
+            module = c.get_symbol_at_location(specifier, false)
+        }
+        if module.nil() { continue }
+        let .Some(id) = get_module_id(c, module) else { continue }
+        out.push(ExistingImport { module: id, node, specifier: p.ast.str(p.ast.text(specifier)).to_owned(), index: i })
+    }
+    out
+}
+
+/// Whether a file is a CommonJS module by its syntax: unknown if that says nothing, or both.
+fn is_common_js_by_syntax(p: ts.Program, file: ts.FileId) -> ts.Tristate {
+    let source: view ts.SourceFile = p.files[file.i.to_u64()]
+    let a: view ts.Ast = p.ast
+    let has_cjs = source.common_js_module_indicator.some()
+    let has_esm = source.external_module_indicator.some()
+    // With `moduleDetection: force` the file itself is the indicator, so look for imports and exports.
+    if p.options.get_emit_module_detection_kind() == .Force && !(has_esm && source.external_module_indicator != source.node) {
+        for specifier in source.imports {
+            if a.node_is_synthesized(specifier) || a.parent(specifier).nil() { continue }
+            if a.kind(a.parent(specifier)) is .ImportDeclaration | .JSImportDeclaration | .ExportDeclaration | .ExternalModuleReference { has_esm = true }
+        }
+    }
+    if has_cjs == has_esm { .Unknown } else { ts.Tristate.from_bool(has_cjs) }
+}
+
+fn should_use_require(p: ts.Program, file: ts.FileId) -> bool {
+    if !ts.has_js_file_extension(p.files[file.i.to_u64()].file_name) { return false }
+    // 1. The file's own syntax, 2. its format, 3. the project's settings, 4. the syntax of the other files.
+    let own = is_common_js_by_syntax(p, file)
+    if own != .Unknown { return own == .True }
+    let format = p.get_implied_node_format_for_emit(file)
+    if format is .CommonJS | .ESNext { return format == .CommonJS }
+    if !p.options.config_file_path.is_empty() { return p.options.get_emit_module_kind() < ts.ModuleKind.ES2015 }
+    for i in 0..p.files.len() {
+        if i == file.i.to_u64() || !p.ast.is_source_file_js(p.files[i].node) || p.facts[i].is_from_external_library { continue }
+        let other = is_common_js_by_syntax(p, ts.FileId { i: i.to_u32() })
+        if other != .Unknown { return other == .True }
+    }
+    // Literally nothing to go on
+    true
+}
+
+// ---- The best fix
+
+/// `View.CompareFixesForRanking`
+pub fn ImportView.compare_for_ranking(v: ImportView, a: ImportFix, b: ImportFix) -> std.Ordering {
+    let order = a.kind.cmp(b.kind)
+    if order != .Equal { return order }
+    if v.preferences.relativity is .NonRelative | .RelativeInProject { order = a.is_relative.cmp(b.is_relative) }
+    if order != .Equal { return order }
+    let (a_node, b_node) = (a.module_specifier.starts_with("node:"), b.module_specifier.starts_with("node:"))
+    if a_node != b_node && v.prefixes_node != .Unknown { return if a_node == (v.prefixes_node == .True) { .Less } else { .Greater } }
+    order = a.may_reexport_this_file.cmp(b.may_reexport_this_file)
+    if order != .Equal { return order }
+    ts.module.count_byte(a.module_specifier, '/').cmp(ts.module.count_byte(b.module_specifier, '/'))
+}
+
+/// `View.CompareFixesForSorting`
+pub fn ImportView.compare_for_sorting(v: ImportView, a: ImportFix, b: ImportFix) -> std.Ordering {
+    let order = v.compare_for_ranking(a, b)
+    if order == .Equal { order = b.module_specifier.starts_with("./").cmp(a.module_specifier.starts_with("./")) }
+    if order == .Equal { order = ts.compare_strings_case_sensitive(a.module_specifier, b.module_specifier) }
+    if order == .Equal { a.import_kind.cmp(b.import_kind) } else { order }
+}
