@@ -1,0 +1,193 @@
+// Turning the loaded files into a program: `getProcessedFiles` in internal/compiler/filesparser.go. The walk goes depth first
+// from the root files and puts a file after the files it needs, which is the order that decides type ids and diagnostics.
+namespace ts
+
+/// The walk keeps its own stack, because a chain of imports can be longer than the thread's stack allows.
+@derive(Copy)
+enum Step { Enter(u32), Leave(u32) }
+
+struct Walk {
+    /// The tasks of the files, in program order.
+    files: Vec<u32> = []
+    lib_files: Vec<u32> = []
+    /// The task that each row of `FilesParser.data` was walked as.
+    walked_as: Vec<u32> = []
+    seen_ignoring_case: Map<str, u32> = Map.new()
+    /// The first task with each package id.
+    by_package: Map<str, u32> = Map.new()
+    traces: Vec<ts.module.Trace> = []
+    missing_files: Vec<str> = []
+    redirects: Vec<RedirectsFile> = []
+}
+
+fn FilesParser.get_processed_files(mut w: FilesParser, l: FileLoader) -> ProcessedFiles {
+    let k = Walk { walked_as: Vec.filled(w.data.len(), NO_TASK) }
+    let steps: Vec<Step> = []
+    for i in 0..w.root_tasks { steps.push(.Enter(w.root_tasks - 1 - i)) }
+    while !steps.is_empty() {
+        match steps.pop() ?? Step.Leave(NO_TASK) {
+            .Enter(request) => {
+                let .Some(t) = w.enter(l, mut k, request) else { continue }
+                steps.push(.Leave(t))
+                let n = w.tasks[t].sub_tasks.len()
+                for i in 0..n { steps.push(.Enter(w.tasks[t].sub_tasks[n - 1 - i])) }
+            }
+            .Leave(t) => w.leave(mut k, t),
+        }
+    }
+    let program = w.build_program(l, mut k)
+    ProcessedFiles {
+        program: move program,
+        includes: std.mem.take(mut w.includes),
+        traces: std.mem.take(mut k.traces),
+        missing_files: std.mem.take(mut k.missing_files),
+        redirect_files: std.mem.take(mut k.redirects),
+    }
+}
+
+/// Notes why a file is wanted. Returns its task when this is the first time the walk meets it and it belongs in the program.
+fn FilesParser.enter(mut w: FilesParser, l: FileLoader, mut k: Walk, request: u32) -> Option<u32> {
+    let t = request
+    let reason = w.tasks[request].include_reason
+    if w.tasks[t].loaded_task != NO_TASK { t = w.tasks[t].loaded_task }
+    if !w.tasks[t].loaded { return .None }
+    let path = w.tasks[t].path.clone()
+    if !w.tasks[t].is_for_automatic_type_directive { w.includes.file_include_reasons.push_entry(path.clone(), reason) }
+
+    let d = w.data_by_path.lookup(path) ?? NO_TASK
+    let before = k.walked_as[d]
+    if before != NO_TASK {
+        let known = w.tasks[before].file_name.clone()
+        let current = w.tasks[t].file_name.clone()
+        // A difference in the drive letter alone is fine.
+        if !l.options.force_consistent_casing_in_file_names.is_false()
+            && known[get_root_length(known)..] != current[get_root_length(current)..] {
+            w.includes.add_processing_diagnostics_for_file_casing(path, known, current, reason)
+        }
+        return .None
+    }
+    k.walked_as[d] = t
+    if l.case_sensitive {
+        let lower = to_file_name_lower_case(path)
+        if k.seen_ignoring_case.lookup(lower) is .Some(other) {
+            let known_path = w.tasks[other].path.clone()
+            let known = w.tasks[other].file_name.clone()
+            w.includes.add_processing_diagnostics_for_file_casing(known_path, known, w.tasks[t].file_name, reason)
+        } else {
+            k.seen_ignoring_case.insert(lower, t)
+        }
+    }
+
+    let has_file = false
+    let r = w.tasks[t].result
+    if r != NO_TASK {
+        if w.results[r] is .Some(loaded) { has_file = loaded.file.is_some() }
+        w.take_traces(r, mut k)
+    }
+    if w.data[d].package_id.name != "" && !l.options.deduplicate_packages.is_false() {
+        let id = w.data[d].package_id
+        let key = "${id.name}\n${id.sub_module_name}\n${id.version}\n${id.peer_dependencies}"
+        if k.by_package.lookup(key) is .Some(first) {
+            let index = (k.files.len() + k.redirects.len()).to_u32()
+            let target = w.tasks[first].path.clone()
+            k.redirects.push(RedirectsFile { index, file_name: w.tasks[t].file_name.clone(), path, target })
+            return .None
+        }
+        if has_file { k.by_package.insert(key, t) }
+    }
+    .Some(t)
+}
+
+fn FilesParser.take_traces(mut w: FilesParser, r: u32, mut k: Walk) {
+    let .Some(loaded) = std.mem.take(mut w.results[r]) else { return }
+    k.traces.append_move(std.mem.take(mut loaded.traces))
+    w.results[r] = .Some(move loaded)
+}
+
+/// Gives a file its place, once everything it needs has one.
+fn FilesParser.leave(mut w: FilesParser, mut k: Walk, t: u32) {
+    let problems = std.mem.take(mut w.tasks[t].problems)
+    for p in move problems { w.includes.processing_diagnostics.push(move p) }
+    if w.tasks[t].is_for_automatic_type_directive { return }
+    let has_file = false
+    let r = w.tasks[t].result
+    if r != NO_TASK {
+        if w.results[r] is .Some(loaded) { has_file = loaded.file.is_some() }
+    }
+    if !has_file {
+        k.missing_files.push(w.tasks[t].path.clone())
+    } else if w.tasks[t].lib_file.is_some() {
+        k.lib_files.push(t)
+    } else {
+        k.files.push(t)
+    }
+}
+
+/// Moves the files into one store, libs first.
+fn FilesParser.build_program(mut w: FilesParser, l: FileLoader, mut k: Walk) -> Program {
+    let p = Program {
+        ast: Ast.new(), files: [], options: l.options.clone(),
+        base_directory: l.base_directory.clone(), case_sensitive: l.case_sensitive,
+    }
+    // The priority above the position keeps the walk's order among equals.
+    let libs: Vec<u64> = []
+    for i in 0..k.lib_files.len() {
+        let name = w.tasks[k.lib_files[i]].file_name
+        libs.push(get_default_lib_file_priority(name, l.default_library_path, l.case_sensitive).to_u64() << 32 | i)
+    }
+    libs.sort()
+    for x in libs { w.add_file(mut p, k.lib_files[x & 0xffff_ffff]) }
+    for t in k.files { w.add_file(mut p, t) }
+
+    for r in mut k.redirects {
+        r.index += k.lib_files.len().to_u32()
+        if p.files_by_path.lookup(r.target) is .Some(file) { p.files_by_path.insert(r.path.clone(), file) }
+        p.redirect_targets.push_entry(r.target.clone(), r.file_name.clone())
+    }
+    w.add_lib_resolutions(l, mut p, mut k)
+    p
+}
+
+fn FilesParser.add_file(mut w: FilesParser, mut p: Program, t: u32) {
+    let .Some(loaded) = std.mem.take(mut w.results[w.tasks[t].result]) else { return }
+    let LoadedFile { parts, file, meta, modules, types, import_helpers_specifier, jsx_runtime_specifier, .. } = move loaded
+    let .Some(owned) = move parts else { return }
+    let .Some(f) = move file else { return }
+    let one = Ast.from_parts(move owned)
+    let (by, _) = p.ast.absorb(one)
+    let id = FileId { i: p.files.len().to_u32() }
+    f.shift(by)
+    set_diagnostics_file(mut f.diagnostics, id)
+    set_diagnostics_file(mut f.js_diagnostics, id)
+    set_diagnostics_file(mut f.jsdoc_diagnostics, id)
+    set_diagnostics_file(mut f.bind_diagnostics, id)
+    for m in move modules {
+        let ModuleResolution { name, mode, resolved } = move m
+        p.resolved_module_rows.insert(resolution_key(id, p.ast.intern(name), mode), p.resolved_modules.len().to_u32())
+        p.resolved_modules.push(move resolved)
+    }
+    p.facts.push(FileFacts {
+        meta,
+        is_default_library: w.tasks[t].lib_file.is_some(),
+        is_from_external_library: w.data[w.data_by_path.lookup(f.path) ?? NO_TASK].lowest_depth > 0,
+        import_helpers_specifier: shift_node(import_helpers_specifier, by.node),
+        jsx_runtime_specifier: shift_node(jsx_runtime_specifier, by.node),
+        type_references: types,
+    })
+    p.files_by_path.insert(f.path.clone(), id)
+    p.files.push(move f)
+}
+
+/// Looking for replacements of lib files isn't part of any file, so its traces come last, by the path it started from.
+fn FilesParser.add_lib_resolutions(mut w: FilesParser, l: FileLoader, mut p: Program, mut k: Walk) {
+    let by_path: Vec<(str, u64)> = []
+    for i in 0..w.libs.len() { by_path.push((l.to_path(w.libs[i].resolve_from), i)) }
+    by_path.sort()
+    let last = ""
+    for (path, i) in by_path {
+        if path == last { continue }
+        last = path.clone()
+        k.traces.append_move(std.mem.take(mut w.libs[i].traces))
+        p.resolved_modules.push(std.mem.take(mut w.libs[i].resolved))
+    }
+}

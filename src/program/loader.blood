@@ -1,0 +1,384 @@
+// Loading one file of a program: read it, parse it, and find out which other files it needs. From
+// internal/compiler/fileloader.go and `parseTask.load` in filesparser.go. Everything here runs in many tasks at once and only
+// reads the `FileLoader`; files_parser.blood decides what to load and puts the results in order.
+namespace ts
+
+const EXTERNAL_HELPERS_MODULE_NAME_TEXT: str = "tslib"
+
+/// What every file of a program is loaded with.
+pub struct FileLoader {
+    pub options: CompilerOptions
+    pub base_directory: str
+    pub default_library_path: str
+    pub case_sensitive: bool
+    pub resolver: ts.module.Resolver
+    /// The extensions a file may have. The first `implied_extensions` of them are tried on a name without one.
+    pub supported_extensions: Vec<str>
+    pub implied_extensions: u64
+}
+
+pub struct LibFile {
+    pub name: str
+    pub file_name: str
+    pub path: str
+    /// It comes from a package instead of the compiler, because of `--libReplacement`.
+    pub replaced: bool = false
+}
+
+/// One file to load.
+pub struct LoadJob {
+    pub task: u32
+    pub file_name: str
+    pub path: str
+    pub is_lib_file: bool = false
+    pub is_for_automatic_type_directive: bool = false
+}
+
+/// A file that another one needs, and why.
+pub struct ResolvedRef {
+    pub file_name: str
+    pub path: str
+    pub increase_depth: bool = false
+    pub elide_on_depth: bool = false
+    pub reason: FileIncludeReason
+    pub package_id: ts.module.PackageId = ts.module.PackageId {}
+    pub lib_file: Option<LibFile> = .None
+}
+
+/// A `ProcessingDiagnostic` whose reason has no number yet. Without a reason it's about the file being loaded.
+pub struct LoadProblem {
+    pub reason: Option<FileIncludeReason> = .None
+    pub msg: Msg = .None
+    pub args: Vec<str> = []
+}
+
+pub struct ModuleResolution { pub name: str, pub mode: ModuleKind, pub resolved: ts.module.ResolvedModule }
+pub struct TypeReferenceResolution { pub name: str, pub mode: ModuleKind, pub resolved: ts.module.ResolvedTypeReferenceDirective }
+
+/// The lookup of a package to use in place of a lib file, reported as if `resolve_from` had imported it.
+pub struct LibResolution {
+    pub library_name: str
+    pub resolve_from: str
+    pub resolved: ts.module.ResolvedModule
+    pub traces: Vec<ts.module.Trace>
+}
+
+/// Everything loading a file found out. `file` and `parts` are missing when there was nothing to read.
+pub struct LoadedFile {
+    pub parts: Option<AstParts> = .None
+    pub file: Option<SourceFile> = .None
+    pub meta: SourceFileMetaData = SourceFileMetaData {}
+    pub refs: Vec<ResolvedRef> = []
+    pub problems: Vec<LoadProblem> = []
+    pub modules: Vec<ModuleResolution> = []
+    pub types: Vec<TypeReferenceResolution> = []
+    pub libs: Vec<LibResolution> = []
+    pub traces: Vec<ts.module.Trace> = []
+    pub import_helpers_specifier: Node = NIL
+    pub jsx_runtime_specifier: Node = NIL
+}
+
+pub fn FileLoader.to_path(l: FileLoader, file_name: str) -> str { path_key(file_name, l.case_sensitive) }
+
+pub fn FileLoader.load(l: FileLoader, job: LoadJob) -> LoadedFile needs { ts.vfs.Fs, ts.module.Cache } {
+    let out = LoadedFile {}
+    if job.is_for_automatic_type_directive {
+        l.resolve_automatic_type_directives(job.file_name, mut out)
+        return out
+    }
+    if has_extension(job.file_name) && !l.options.allow_non_ts_extensions.is_true() && !l.is_supported_extension(job.path) {
+        let (msg, args) = l.unsupported_extension(job.path, job.file_name)
+        out.problems.push(LoadProblem { msg, args: move args })
+        return out
+    }
+    // The bundled libs are all scripts, so there is no need to look for a package.json.
+    out.meta = if job.is_lib_file { SourceFileMetaData { implied_node_format: RESOLUTION_MODE_COMMON_JS } }
+        else { l.load_source_file_meta_data(job.file_name) }
+    let .Some(text) = ts.vfs.Fs.read_file(job.file_name) else { return out }
+    let module_options = get_external_module_indicator_options(job.file_name, l.options, out.meta)
+    let script_kind = ensure_script_kind_from_file_name(job.file_name)
+    let parsed = parse_source_file(job.file_name.clone(), job.path.clone(), move text, script_kind, module_options)
+    let ParsedFile { ast, file } = move parsed
+    file.implied_node_format = out.meta.implied_node_format.value().to_u32()
+
+    if !l.options.no_resolve.is_true() {
+        for i in 0..file.referenced_files.len() { l.resolve_tripleslash_path_reference(file, i, mut out) }
+        for i in 0..file.type_reference_directives.len() { l.resolve_type_reference_directive(file, i, mut out) }
+    }
+    if !l.options.no_lib.is_true() {
+        for i in 0..file.lib_reference_directives.len() { l.resolve_lib_reference(file, i, mut out) }
+    }
+    l.resolve_imports_and_module_augmentations(mut ast, file, mut out)
+    file.node_hi = ast.kinds.len().to_u32()
+    out.parts = .Some(Ast.into_parts(move ast))
+    out.file = .Some(move file)
+    out
+}
+
+// ---- Names and extensions
+
+pub fn FileLoader.is_supported_extension(l: FileLoader, path: str) -> bool {
+    file_extension_is_one_of(path, l.supported_extensions)
+        || l.options.get_resolve_json_module() && file_extension_is(path, EXTENSION_JSON)
+}
+
+fn FileLoader.quoted_extensions(l: FileLoader) -> str { "'${std.text.join(l.supported_extensions, "', '")}'" }
+
+fn FileLoader.unsupported_extension(l: FileLoader, path: str, shown: str) -> (Msg, Vec<str>) {
+    if has_js_file_extension(path) {
+        return (.File_0_is_a_JavaScript_file_Did_you_mean_to_enable_the_allowJs_option, [shown.clone()])
+    }
+    (.File_0_has_an_unsupported_extension_The_only_supported_extensions_are_1, [shown.clone(), l.quoted_extensions()])
+}
+
+/// What a root file or a `/// <reference path>` leads to: its name and path, or why there is no such file. `file_name` is
+/// absolute and `reference_text` is how it was written.
+pub fn FileLoader.get_source_file_from_reference(
+    l: FileLoader, file_name: str, reference_text: str,
+) -> std.Result<(str, str), (Msg, Vec<str>)> needs { ts.vfs.Fs } {
+    let shown = normalize_slashes(reference_text)
+    let any_extension = l.options.allow_non_ts_extensions.is_true()
+    if ts.vfs.is_network_path(file_name) { return .Err((.Network_path_0_is_not_supported, [shown])) }
+    if has_extension(file_name) {
+        let path = l.to_path(file_name)
+        if !any_extension && !l.is_supported_extension(path) { return .Err(l.unsupported_extension(path, shown)) }
+        if !ts.vfs.Fs.file_exists(file_name) { return .Err((.File_0_not_found, [shown])) }
+        return .Ok((file_name.clone(), path))
+    }
+    if any_extension {
+        if !ts.vfs.Fs.file_exists(file_name) { return .Err((.File_0_not_found, [shown])) }
+        return .Ok((file_name.clone(), l.to_path(file_name)))
+    }
+    for i in 0..l.implied_extensions {
+        let candidate = "$file_name${l.supported_extensions[i]}"
+        if ts.vfs.Fs.file_exists(candidate) {
+            let path = l.to_path(candidate)
+            return .Ok((candidate, path))
+        }
+    }
+    .Err((.Could_not_resolve_the_path_0_with_the_extensions_Colon_1, [shown, l.quoted_extensions()]))
+}
+
+pub fn FileLoader.load_source_file_meta_data(l: FileLoader, file_name: str) -> SourceFileMetaData needs { ts.vfs.Fs, ts.module.Cache } {
+    let package_json_type = ""
+    let package_json_directory = ""
+    if l.resolver.get_package_scope_for_path(get_directory_path(file_name)) is .Some((directory, contents)) {
+        package_json_directory = directory.clone()
+        if contents.string_field(.Type) is .Some(value) {
+            let kind = l.options.get_module_resolution_kind()
+            let says_format = file_extension_is_one_of(file_name, [".mts", ".cts", ".mjs", ".cjs"])
+            if !says_format && kind >= .Node16 && kind <= .NodeNext || is_in_node_modules(file_name) {
+                package_json_type = value.to_owned()
+            }
+        }
+    }
+    let implied_node_format = get_implied_node_format_for_file(file_name, package_json_type)
+    SourceFileMetaData { package_json_type, package_json_directory, implied_node_format }
+}
+
+fn is_in_node_modules(file_name: str) -> bool { file_name.contains("/node_modules/") }
+
+// ---- References
+
+fn reference_reason(kind: FileIncludeKind, file: SourceFile, index: u64) -> FileIncludeReason {
+    FileIncludeReason { kind, file: file.path.clone(), index: index.to_u32() }
+}
+
+fn FileLoader.resolve_tripleslash_path_reference(l: FileLoader, file: SourceFile, index: u64, mut out: LoadedFile)
+    needs { ts.vfs.Fs }
+{
+    let name = file.referenced_files[index].file_name.clone()
+    let reason = reference_reason(.ReferenceFile, file, index)
+    let file_name = resolve_in_directory(get_directory_path(file.file_name), name)
+    match l.get_source_file_from_reference(file_name, name) {
+        .Err((msg, args)) => out.problems.push(LoadProblem { reason: .Some(move reason), msg, args: args.clone() }),
+        .Ok((resolved, path)) => {
+            if path == file.path {
+                out.problems.push(LoadProblem { reason: .Some(move reason), msg: .A_file_cannot_have_a_reference_to_itself })
+            } else {
+                out.refs.push(ResolvedRef { file_name: resolved.clone(), path: path.clone(), reason: move reason })
+            }
+        }
+    }
+}
+
+fn FileLoader.resolve_type_reference_directive(l: FileLoader, file: SourceFile, index: u64, mut out: LoadedFile)
+    needs { ts.vfs.Fs, ts.module.Cache }
+{
+    let name = file.type_reference_directives[index].file_name.clone()
+    let written = ModuleKind.from_value(file.type_reference_directives[index].resolution_mode.to_i64()) ?? .None
+    let mode = if written != .None { written } else { get_default_resolution_mode_for_file_worker(file.file_name, out.meta, l.options) }
+    let reason = reference_reason(.TypeReferenceDirective, file, index)
+    let (resolved, traces) = l.resolver.resolve_type_reference_directive(name, file.file_name, mode, .None)
+    out.traces.append_move(move traces)
+    out.add_type_reference(resolved, move reason, .None)
+    out.types.push(TypeReferenceResolution { name, mode, resolved: move resolved })
+}
+
+/// Asks for the file a type reference led to, or reports that there is none: with `msg`, or as an unknown reference.
+fn LoadedFile.add_type_reference(
+    mut out: LoadedFile, resolved: ts.module.ResolvedTypeReferenceDirective, move reason: FileIncludeReason, msg: Msg,
+) {
+    if resolved.is_resolved() {
+        out.refs.push(ResolvedRef {
+            file_name: resolved.resolved_file_name.clone(), path: resolved.resolved_path.clone(),
+            increase_depth: resolved.is_external_library_import, reason: move reason,
+            package_id: resolved.package_id.clone(),
+        })
+    } else {
+        let args: Vec<str> = if msg is .None { [] } else { [reason.type_reference.clone()] }
+        out.problems.push(LoadProblem { reason: .Some(move reason), msg, args: move args })
+    }
+}
+
+fn FileLoader.resolve_automatic_type_directives(l: FileLoader, containing_file: str, mut out: LoadedFile)
+    needs { ts.vfs.Fs, ts.module.Cache }
+{
+    for name in ts.module.get_automatic_type_directive_names(l.options, l.base_directory) {
+        // Without a mode, `types` resolve as CommonJS under node16 and nodenext, and with the `import` condition under bundler.
+        let (resolved, traces) = l.resolver.resolve_type_reference_directive(name, containing_file, RESOLUTION_MODE_NONE, .None)
+        out.traces.append_move(move traces)
+        let reason = FileIncludeReason {
+            kind: .AutomaticTypeDirectiveFile, type_reference: name.clone(), package_id: resolved.package_id.clone(),
+        }
+        out.add_type_reference(resolved, move reason, .Cannot_find_type_definition_file_for_0)
+        out.types.push(TypeReferenceResolution { name: name.clone(), mode: RESOLUTION_MODE_NONE, resolved: move resolved })
+    }
+}
+
+fn FileLoader.resolve_lib_reference(l: FileLoader, file: SourceFile, index: u64, mut out: LoadedFile) needs { ts.vfs.Fs, ts.module.Cache } {
+    let reason = reference_reason(.LibReferenceDirective, file, index)
+    let .Some(name) = get_lib_file_name(file.lib_reference_directives[index].file_name) else {
+        out.problems.push(LoadProblem { reason: .Some(move reason) })
+        return
+    }
+    let lib_file = l.path_for_lib_file(name, mut out.libs)
+    out.refs.push(ResolvedRef {
+        file_name: lib_file.file_name.clone(), path: lib_file.path.clone(), reason: move reason, lib_file: .Some(move lib_file),
+    })
+}
+
+/// Where the lib file `name` is. A lookup under `--libReplacement` is added to `libs`.
+pub fn FileLoader.path_for_lib_file(l: FileLoader, name: str, mut libs: Vec<LibResolution>) -> LibFile needs { ts.vfs.Fs, ts.module.Cache } {
+    let file_name = resolve_in_directory(l.default_library_path, name)
+    let path = l.to_path(file_name)
+    let replaced = false
+    if l.options.lib_replacement.is_true() && name != "lib.d.ts" {
+        let library_name = get_library_name_from_lib_file_name(name)
+        let resolve_from = get_inferred_library_name_resolve_from(l.base_directory, name)
+        let (resolved, traces) = l.resolver.resolve_module_name(library_name, resolve_from, RESOLUTION_MODE_COMMON_JS, .None)
+        if resolved.is_resolved() {
+            file_name = resolved.resolved_file_name.clone()
+            path = resolved.resolved_path.clone()
+            replaced = true
+        }
+        libs.push(LibResolution { library_name, resolve_from, resolved: move resolved, traces: move traces })
+    }
+    LibFile { name: name.clone(), file_name, path, replaced }
+}
+
+// ---- Imports
+
+fn FileLoader.resolve_imports_and_module_augmentations(l: FileLoader, mut a: Ast, file: SourceFile, mut out: LoadedFile)
+    needs { ts.vfs.Fs, ts.module.Cache }
+{
+    let is_js = file.script_kind is ScriptKindJS | ScriptKindJSX
+    let is_module = file.external_module_indicator.some()
+    let names: Vec<Node> = []
+    if l.options.import_helpers.is_true()
+        && (is_js || !file.is_declaration_file && (l.options.get_isolated_modules() || is_module)) {
+        out.import_helpers_specifier = new_synthetic_import(mut a, EXTERNAL_HELPERS_MODULE_NAME_TEXT, file.node)
+        names.push(out.import_helpers_specifier)
+    }
+    if is_js || file.script_kind == ScriptKindTSX {
+        let jsx_import = get_jsx_runtime_import(get_jsx_implicit_import_base(l.options, file), l.options)
+        if jsx_import != "" {
+            out.jsx_runtime_specifier = new_synthetic_import(mut a, jsx_import, file.node)
+            names.push(out.jsx_runtime_specifier)
+        }
+    }
+    let imports_start = names.len()
+    for n in file.imports { names.push(n) }
+    // An identifier is `declare global`, which there is nothing to resolve for.
+    for n in file.module_augmentations { if a.is_string_literal(n) { names.push(n) } }
+
+    for i in 0..names.len() {
+        let entry = names[i]
+        let name = a.str(a.text(entry)).to_owned()
+        if name == "" || a.is_source_phase_import(a.parent(entry)) { continue }
+        let mode = a.get_mode_for_usage_location(file.file_name, out.meta, entry, l.options)
+        if file.ambient_module_names.contains(name) {
+            if l.options.trace_resolution.is_true() {
+                out.traces.push(ts.module.Trace {
+                    msg: .Module_0_was_resolved_as_locally_declared_ambient_module_in_file_1,
+                    args: [name.clone(), file.file_name.clone()],
+                })
+            }
+            out.modules.push(ModuleResolution { name, mode, resolved: ts.module.ResolvedModule {} })
+            continue
+        }
+        let (resolved, traces) = l.resolver.resolve_module_name(name, file.file_name, mode, .None)
+        out.traces.append_move(move traces)
+        if resolved.is_resolved() {
+            let synthetic: SyntheticImportKind = if i >= imports_start { .None }
+                else if entry == out.import_helpers_specifier { .Helpers } else { .JSXRuntime }
+            let is_import = i >= imports_start && i - imports_start < file.imports.len()
+            // An `import()` type in the JSDoc of a TypeScript file doesn't bring its file in.
+            let counts = i < imports_start
+                || is_import && (a.is_in_js_file(entry) || a.node_flags(entry) & NodeFlagsJSDoc == 0)
+            if counts { l.add_imported_file(file, resolved, synthetic, if is_import { i - imports_start } else { 0 }, mut out) }
+        }
+        out.modules.push(ModuleResolution { name, mode, resolved: move resolved })
+    }
+}
+
+/// Asks for the file an import led to, unless the options keep it out of the program.
+fn FileLoader.add_imported_file(
+    l: FileLoader, file: SourceFile, resolved: ts.module.ResolvedModule, synthetic: SyntheticImportKind, index: u64,
+    mut out: LoadedFile,
+) {
+    let is_js_file = !resolved.resolved_using_extra_extensions
+        && !file_extension_is_one_of(resolved.resolved_file_name, SUPPORTED_TS_EXTENSIONS_WITH_JSON_FLAT)
+    if l.options.no_resolve.is_true() || is_js_file && !l.options.get_allow_js()
+        || !(get_resolution_diagnostic(l.options, resolved, file) is .None) { return }
+    let is_from_node_modules = resolved.is_external_library_import && is_in_node_modules(resolved.resolved_file_name)
+    out.refs.push(ResolvedRef {
+        file_name: resolved.resolved_file_name.clone(), path: resolved.resolved_path.clone(),
+        increase_depth: resolved.is_external_library_import, elide_on_depth: is_js_file && is_from_node_modules,
+        reason: FileIncludeReason { kind: .Import, file: file.path.clone(), index: index.to_u32(), synthetic },
+        package_id: resolved.package_id.clone(),
+    })
+}
+
+/// An import declaration that no text stands behind, as if it were at the top of the file. Returns its module specifier.
+fn new_synthetic_import(mut a: Ast, text: str, file: Node) -> Node {
+    let name = a.intern(text)
+    let specifier = a.new_string_literal(name, TokenFlagsNone)
+    let declaration = a.new_import_declaration(.ImportDeclaration, NIL_LIST, NIL, specifier, NIL)
+    a.set_range(specifier, NO_POS, NO_POS)
+    a.set_range(declaration, NO_POS, NO_POS)
+    a.set_parent(specifier, declaration)
+    a.set_parent(declaration, file)
+    specifier
+}
+
+/// Why the options don't allow the file a module resolved to, or `.None`. From internal/module/util.go.
+pub fn get_resolution_diagnostic(options: CompilerOptions, resolved: ts.module.ResolvedModule, file: SourceFile) -> Msg {
+    if resolved.resolved_using_extra_extensions { return .None }
+    let needs_jsx = options.jsx == .None
+    let needs_allow_js = !options.get_allow_js()
+        && options.no_implicit_any.default_if_unknown(options.strict).is_true()
+    match resolved.extension {
+        ".ts" | ".d.ts" | ".mts" | ".d.mts" | ".cts" | ".d.cts" => .None,
+        ".tsx" if needs_jsx => .Module_0_was_resolved_to_1_but_jsx_is_not_set,
+        ".jsx" if needs_jsx => .Module_0_was_resolved_to_1_but_jsx_is_not_set,
+        ".tsx" => .None,
+        ".js" | ".jsx" | ".mjs" | ".cjs" => if needs_allow_js {
+            .Could_not_find_a_declaration_file_for_module_0_1_implicitly_has_an_any_type
+        } else { .None },
+        ".json" => if options.get_resolve_json_module() { .None }
+            else { .Module_0_was_resolved_to_1_but_resolveJsonModule_is_not_used },
+        _ => if file.is_declaration_file || options.allow_arbitrary_extensions.is_true() { .None }
+            else { .Module_0_was_resolved_to_1_but_allowArbitraryExtensions_is_not_set },
+    }
+}

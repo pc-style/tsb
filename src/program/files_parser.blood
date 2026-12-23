@@ -1,0 +1,238 @@
+// Which files a program has and in what order: internal/compiler/filesparser.go and `processAllProgramFiles` in
+// fileloader.go.
+//
+// The reference starts a goroutine per file and sorts out afterwards who asked for what. Here loading goes in rounds: every
+// file asked for so far is loaded in parallel, then one thread notes what those files ask for. The order of the program comes
+// from walking the finished graph from the root files, so it doesn't depend on the order of loading.
+namespace ts
+
+const ALL_SUPPORTED_EXTENSIONS: [str; 11] = [".ts", ".tsx", ".d.ts", ".js", ".jsx", ".cts", ".d.cts", ".cjs", ".mts", ".d.mts", ".mjs"]
+const NO_TASK: u32 = 0xffff_ffff
+
+/// One request for a file. Most lead to a file that another request has loaded already.
+struct ParseTask {
+    file_name: str
+    path: str
+    lib_file: Option<LibFile> = .None
+    include_reason: ReasonId = NO_REASON
+    package_id: ts.module.PackageId = ts.module.PackageId {}
+    increase_depth: bool = false
+    elide_on_depth: bool = false
+    /// Not a file: it stands for the packages in `types`.
+    is_for_automatic_type_directive: bool = false
+    /// A root file that isn't there or has a wrong extension, kept for its error.
+    failed_lookup: bool = false
+    loaded: bool = false
+    started_sub_tasks: bool = false
+    /// The earlier task for the same file name.
+    loaded_task: u32 = NO_TASK
+    sub_tasks: Vec<u32> = []
+    problems: Vec<ProcessingDiagnostic> = []
+    /// The row of `FilesParser.results`, when it was loaded.
+    result: u32 = NO_TASK
+}
+
+/// The tasks for one path: one per spelling of the file name.
+struct ParseTaskData {
+    tasks: Vec<u32>
+    /// How many packages are between the root files and this file, at least.
+    lowest_depth: u32 = 0xffff_ffff
+    started_sub_tasks: bool = false
+    package_id: ts.module.PackageId = ts.module.PackageId {}
+}
+
+/// A visit to a path in the current round, for when its files have been loaded.
+@derive(Copy)
+struct Visited { data: u32, start_sub_tasks: bool, lowered: bool }
+
+struct FilesParser {
+    tasks: Vec<ParseTask> = []
+    root_tasks: u32 = 0
+    data: Vec<ParseTaskData> = []
+    data_by_path: Map<str, u32> = Map.new()
+    results: Vec<Option<LoadedFile>> = []
+    includes: FileIncludeData = FileIncludeData {}
+    libs: Vec<LibResolution> = []
+    max_depth: u32 = 0
+}
+
+/// A copy of a package that is in the program already. Its importers get the first copy's file.
+pub struct RedirectsFile {
+    /// Where it would be among the program's files.
+    pub index: u32
+    pub file_name: str
+    pub path: str
+    pub target: str
+}
+
+pub struct ProcessedFiles {
+    pub program: Program
+    pub includes: FileIncludeData
+    /// What `--traceResolution` prints.
+    pub traces: Vec<ts.module.Trace>
+    pub missing_files: Vec<str>
+    pub redirect_files: Vec<RedirectsFile>
+}
+
+pub fn process_all_program_files(config: ParsedCommandLine) -> ProcessedFiles needs { ts.vfs.Fs, ts.module.Cache, std.tasks.Tasks } {
+    if config.project_references is .Some(references) {
+        if references.len() > 0 { todo<()>("projectReferenceParser.parse") }
+    }
+    let allow_js = config.options.get_allow_js()
+    let l = FileLoader {
+        options: config.options.clone(),
+        base_directory: config.base_directory.clone(),
+        default_library_path: ts.vfs.LIB_PATH.clone(),
+        case_sensitive: ts.vfs.Fs.use_case_sensitive_file_names(),
+        resolver: ts.module.Resolver.new(config.options.clone(), config.base_directory.clone()),
+        supported_extensions: if allow_js { ALL_SUPPORTED_EXTENSIONS.to_vec() } else { SUPPORTED_TS_EXTENSIONS_FLAT.to_vec() },
+        implied_extensions: if allow_js { 5 } else { 3 },
+    }
+    let w = FilesParser { max_depth: (config.options.max_node_module_js_depth ?? 0).to_u32() }
+    w.add_root_tasks(l, config)
+    w.root_tasks = w.tasks.len().to_u32()
+    w.parse(l)
+    w.get_processed_files(l)
+}
+
+// ---- Root files
+
+fn FilesParser.add_root_tasks(mut w: FilesParser, l: FileLoader, config: ParsedCommandLine) needs { ts.vfs.Fs, ts.module.Cache } {
+    for i in 0..config.file_names.len() {
+        let reason = w.includes.add_reason(FileIncludeReason { kind: .RootFile, index: i.to_u32() })
+        w.add_root_file_task(l, config.file_names[i], config.root_file_name_for_diagnostic(i), reason)
+    }
+    if config.file_names.is_empty() { return }
+    if !l.options.no_lib.is_true() {
+        if l.options.lib is .Some(names) {
+            for i in 0..names.len() {
+                // Reading the options has reported unknown names.
+                let .Some(name) = get_lib_file_name(names[i]) else { continue }
+                w.add_root_lib_task(l, name, FileIncludeReason { kind: .LibFile, index: i.to_u32() })
+            }
+        } else {
+            w.add_root_lib_task(l, get_default_lib_file_name(l.options), FileIncludeReason { kind: .LibFile, is_default_lib: true })
+        }
+    }
+    let containing_file = resolve_in_directory(l.base_directory, ts.module.INFERRED_TYPES_CONTAINING_FILE)
+    let path = l.to_path(containing_file)
+    w.tasks.push(ParseTask { file_name: containing_file, path, is_for_automatic_type_directive: true })
+}
+
+fn FilesParser.add_root_file_task(mut w: FilesParser, l: FileLoader, file_name: str, reference_text: str, reason: ReasonId)
+    needs { ts.vfs.Fs }
+{
+    let task = match l.get_source_file_from_reference(file_name, reference_text) {
+        .Ok((name, path)) => ParseTask { file_name: name.clone(), path: path.clone(), include_reason: reason },
+        .Err((msg, args)) => ParseTask {
+            file_name: file_name.clone(), path: l.to_path(file_name), include_reason: reason, failed_lookup: true,
+            problems: [ProcessingDiagnostic { reason, msg, args: args.clone() }],
+        },
+    }
+    w.tasks.push(move task)
+}
+
+fn FilesParser.add_root_lib_task(mut w: FilesParser, l: FileLoader, name: str, move reason: FileIncludeReason)
+    needs { ts.vfs.Fs, ts.module.Cache }
+{
+    let lib_file = l.path_for_lib_file(name, mut w.libs)
+    let include_reason = w.includes.add_reason(move reason)
+    w.tasks.push(ParseTask {
+        file_name: lib_file.file_name.clone(), path: lib_file.path.clone(), lib_file: .Some(move lib_file), include_reason,
+    })
+}
+
+// ---- Loading
+
+fn FilesParser.parse(mut w: FilesParser, l: FileLoader) needs { ts.vfs.Fs, ts.module.Cache, std.tasks.Tasks } {
+    let round: Vec<(u32, u32)> = []
+    for t in 0..w.root_tasks { round.push((t, 0)) }
+    while !round.is_empty() {
+        let jobs: Vec<LoadJob> = []
+        let visits: Vec<Visited> = []
+        for (t, depth) in round { w.visit(t, depth, mut jobs, mut visits) }
+        let done = std.tasks.par_map_dynamic(jobs, 1) { job => l.load(job) }
+        let k: u64 = 0
+        for loaded in move done {
+            w.finish(jobs[k].task, move loaded)
+            k += 1
+        }
+        let next: Vec<(u32, u32)> = []
+        for v in visits {
+            for t in w.data[v.data].tasks {
+                if !v.start_sub_tasks || !v.lowered && w.tasks[t].started_sub_tasks { continue }
+                w.tasks[t].started_sub_tasks = true
+                for sub in w.tasks[t].sub_tasks { next.push((sub, w.data[v.data].lowest_depth)) }
+            }
+        }
+        round = move next
+    }
+}
+
+/// Takes in one request at a depth. The files of its path that nobody has loaded go into `jobs`.
+fn FilesParser.visit(mut w: FilesParser, t: u32, depth: u32, mut jobs: Vec<LoadJob>, mut visits: Vec<Visited>) {
+    let start_sub_tasks = false
+    let d: u32 = w.data.len().to_u32()
+    if w.data_by_path.lookup(w.tasks[t].path) is .Some(known) {
+        d = known
+        let existing = NO_TASK
+        for other in w.data[d].tasks { if w.tasks[other].file_name == w.tasks[t].file_name { existing = other } }
+        if existing == NO_TASK {
+            // A new spelling of a known path: load what it needs if that has begun for another spelling.
+            w.data[d].tasks.push(t)
+            start_sub_tasks = w.data[d].started_sub_tasks
+        } else if existing != t {
+            w.tasks[t].loaded_task = existing
+        }
+    } else {
+        w.data_by_path.insert(w.tasks[t].path.clone(), d)
+        w.data.push(ParseTaskData { tasks: [t] })
+    }
+    if w.data[d].package_id.name == "" && w.tasks[t].package_id.name != "" {
+        w.data[d].package_id = w.tasks[t].package_id.clone()
+    }
+    let current_depth = if w.tasks[t].increase_depth { depth + 1 } else { depth }
+    let lowered = current_depth < w.data[d].lowest_depth
+    if lowered {
+        // Files that were too deep before may not be now, so go through everything below again.
+        w.data[d].lowest_depth = current_depth
+        w.data[d].started_sub_tasks = true
+        start_sub_tasks = true
+    }
+    if w.tasks[t].elide_on_depth && current_depth > w.max_depth { return }
+    for other in w.data[d].tasks {
+        if w.tasks[other].loaded { continue }
+        w.tasks[other].loaded = true
+        if w.tasks[other].failed_lookup { continue }
+        jobs.push(LoadJob {
+            task: other, file_name: w.tasks[other].file_name.clone(), path: w.tasks[other].path.clone(),
+            is_lib_file: w.tasks[other].lib_file.is_some(),
+            is_for_automatic_type_directive: w.tasks[other].is_for_automatic_type_directive,
+        })
+    }
+    visits.push(Visited { data: d, start_sub_tasks, lowered })
+}
+
+/// Files what a task loaded, and makes a task of each file it asks for.
+fn FilesParser.finish(mut w: FilesParser, t: u32, move loaded: LoadedFile) {
+    let problems = std.mem.take(mut loaded.problems)
+    let refs = std.mem.take(mut loaded.refs)
+    let libs = std.mem.take(mut loaded.libs)
+    for p in move problems {
+        let LoadProblem { reason, msg, args } = move p
+        let id = match move reason {
+            .Some(r) => w.includes.add_reason(move r),
+            .None => w.tasks[t].include_reason,
+        }
+        w.tasks[t].problems.push(ProcessingDiagnostic { reason: id, msg, args })
+    }
+    for r in move refs {
+        let ResolvedRef { file_name, path, increase_depth, elide_on_depth, reason, package_id, lib_file } = move r
+        let include_reason = w.includes.add_reason(move reason)
+        w.tasks[t].sub_tasks.push(w.tasks.len().to_u32())
+        w.tasks.push(ParseTask { file_name, path, lib_file, include_reason, package_id, increase_depth, elide_on_depth })
+    }
+    for lib in move libs { w.libs.push(move lib) }
+    w.tasks[t].result = w.results.len().to_u32()
+    w.results.push(.Some(move loaded))
+}
