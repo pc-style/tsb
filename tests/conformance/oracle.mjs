@@ -257,6 +257,12 @@ function compile(request, response) {
   if (request.config < 0) {
     configNames = new Set((request.only_last ? unitsLeft.slice(-1) : unitsLeft).map(u => u.name));
   }
+  if (request.roots) {
+    // Files that an earlier compilation wrote: only the options and positions of the config count.
+    configNames = new Set(request.roots);
+    configErrors = [];
+    references = undefined;
+  }
   response.skip = unsupported(options);
   if (response.skip !== "") return;
   const compiled = unitsLeft.filter(u => configNames.has(u.name));
@@ -300,7 +306,19 @@ function compile(request, response) {
       response.diagnostics = all.map(plain);
     }
     if (request.emit) {
-      response.outputs = [...program.emitToString().outputFiles].map(([name, file]) => ({ name, text: file.text }));
+      response.emitted = {
+        outputs: [...program.emitToString().outputFiles].map(([name, file]) => ({ name, text: file.text, source: file.sourceFileName ?? "" })),
+        sources: [...program.getSourceFileNames()].map(n => n.replace(LIB_FOLDER, "bundled:///libs/")),
+        has_diagnostics: response.diagnostics?.length > 0,
+        declaration: !!(options.declaration ?? options.composite),
+        declaration_map: !!options.declarationMap && !!(options.declaration ?? options.composite),
+        source_map: !!options.sourceMap,
+        inline_source_map: !!options.inlineSourceMap,
+        no_check: !!options.noCheck,
+        no_emit: !!options.noEmit,
+        no_emit_on_error: !!options.noEmitOnError,
+        allow_js: !!(options.allowJs ?? options.checkJs),
+      };
     }
   });
 }

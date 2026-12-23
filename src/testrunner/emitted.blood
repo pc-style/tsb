@@ -1,0 +1,269 @@
+// The `js`, `dts` and `map` kinds: tsc/internal/testutil/tsbaseline/js_emit_baseline.go and sourcemap_baseline.go.
+//
+// A `.js` baseline has the test's own files, then the JavaScript, then the declarations with the errors found in them, then
+// what changes under `--noCheck`. The test's files aren't scored; the declarations and their errors are the `dts` kind and
+// everything else is `js`.
+namespace ts.testrunner
+
+/// A written file. `source` is the program's file it was made from, or empty.
+@derive(std.Json)
+pub struct EmittedFile { name: str, text: str, source: str = "" }
+
+/// What a compilation wrote, with the options and facts that decide how the baselines show it.
+@derive(std.Json)
+pub struct Emitted {
+    outputs: Vec<EmittedFile> = []
+    /// Every file of the program, in its order.
+    sources: Vec<str> = []
+    has_diagnostics: bool = false
+    declaration: bool = false
+    declaration_map: bool = false
+    source_map: bool = false
+    inline_source_map: bool = false
+    no_check: bool = false
+    no_emit: bool = false
+    no_emit_on_error: bool = false
+    allow_js: bool = false
+}
+
+@derive(Copy, Eq)
+enum OutputKind { Js, Dts, Map, Other }
+
+fn output_kind(name: str) -> OutputKind {
+    if ts.is_declaration_file_name(name) { return .Dts }
+    if ts.has_js_file_extension(name) || ts.has_json_file_extension(name) { return .Js }
+    if name.ends_with(".map") { .Map } else { .Other }
+}
+
+/// The outputs of one kind: in the order of the files they were made from, then the rest by name. `newCompilationResult`.
+fn Emitted.of_kind(e: Emitted, kind: OutputKind) -> Vec<EmittedFile> {
+    let rest: Vec<EmittedFile> = []
+    let by_source: Map<str, Vec<u64>> = Map.new()
+    for i in 0..e.outputs.len() {
+        if output_kind(e.outputs[i].name) != kind { continue }
+        // The reference pairs a source with its JavaScript's map only, so a declaration's map is one of the rest.
+        let paired = !e.outputs[i].source.is_empty() && !(kind == .Map && ts.is_declaration_file_name(e.outputs[i].name.replace(".map", "")))
+        if !paired { rest.push(e.outputs[i].clone()); continue }
+        let same: Vec<u64> = by_source.get_cloned(e.outputs[i].source) ?? []
+        same.push(i)
+        by_source.insert(e.outputs[i].source.clone(), same)
+    }
+    let out: Vec<EmittedFile> = []
+    for source in e.sources {
+        let found: Vec<u64> = by_source.get_cloned(source) ?? continue
+        for i in found { out.push(e.outputs[i].clone()) }
+        by_source.insert(source.clone(), [])
+    }
+    rest.sort_by { (a: EmittedFile, b: EmittedFile) -> Ordering => a.name.cmp(b.name) }
+    out.append_move(rest)
+    out
+}
+
+/// How a test wants its outputs named: with their folders under `@fullEmitPaths`.
+fn shown_name(name: str, full_paths: bool) -> str {
+    if full_paths { std.text.from_utf8_lossy(ts.remove_test_path_prefixes(name)) } else { ts.get_base_file_name(name) }
+}
+
+fn push_output(mut out: std.bytes.Bytes, f: EmittedFile, full_paths: bool) {
+    out.push_str("//// [${shown_name(f.name, full_paths)}]\r\n${f.text}")
+}
+
+pub fn wants_full_paths(c: TestCase) -> bool { lower_text(setting_or_empty(c.settings, "fullemitpaths")) == "true" }
+
+/// The JavaScript, then the files that `--noCheck` writes differently when `unchecked` is given.
+pub fn js_text(e: Emitted, unchecked: Option<Emitted>, full_paths: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    for f in e.of_kind(.Js) {
+        if !out.is_empty() && !out.view_of().ends_with(b"\n") { out.push_str("\r\n") }
+        if !e.has_diagnostics && ts.has_json_file_extension(f.name) {
+            let errors = json_errors(f)
+            if !errors.is_empty() { out.push_str(errors); continue }
+        }
+        push_output(mut out, f, full_paths)
+    }
+    if unchecked is .Some(other) {
+        for kind in [OutputKind.Dts, OutputKind.Js] { push_changed(mut out, e.of_kind(kind), other.of_kind(kind), full_paths) }
+    }
+    out.into_str_lossy()
+}
+
+/// The errors baseline of an emitted JSON file that doesn't parse, or empty.
+fn json_errors(f: EmittedFile) -> str {
+    let files = ts.DiagFileList {}
+    let id = files.add(f.name.clone(), f.text.clone())
+    let parsed = ts.parse_source_file(f.name.clone(), f.name.clone(), f.text.clone(), ts.ScriptKindJSON, ts.ExternalModuleIndicatorOptions {})
+    if parsed.file.diagnostics.is_empty() { return "" }
+    ts.set_diagnostics_file(mut parsed.file.diagnostics, id)
+    let input = ts.BaselineInput { unit_name: f.name.clone(), content: std.bytes.of_str(f.text) }
+    ts.get_error_baseline(files, [input], parsed.file.diagnostics, false).into_str_lossy()
+}
+
+fn push_changed(mut out: std.bytes.Bytes, checked: Vec<EmittedFile>, unchecked: Vec<EmittedFile>, full_paths: bool) {
+    for f in unchecked {
+        let shown = std.text.from_utf8_lossy(ts.remove_test_path_prefixes(f.name))
+        let before: Option<str> = .None
+        for c in checked { if c.name == f.name { before = .Some(c.text.clone()) } }
+        let .Some(text) = before else {
+            out.push_str("\r\n\r\n!!!! File $shown missing from original emit, but present in noCheck emit\r\n")
+            push_output(mut out, f, full_paths)
+            continue
+        }
+        if text == f.text { continue }
+        out.push_str("\r\n\r\n!!!! File $shown differs from original emit in noCheck emit\r\n")
+        out.push_str("//// [${shown_name(f.name, full_paths)}]\r\n--- Expected\tThe full check baseline\n+++ Actual\twith noCheck set\n")
+        out.push_str(unified_diff(text, f.text))
+    }
+}
+
+/// The declarations, then the errors baseline of compiling them again, if that found any.
+pub fn dts_text(e: Emitted, errors: str, full_paths: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    for f in e.of_kind(.Dts) {
+        if out.is_empty() { out.push_str("\r\n\r\n") }
+        push_output(mut out, f, full_paths)
+    }
+    if errors != NO_CONTENT && !errors.is_empty() { out.push_str("\r\n\r\n//// [DtsFileErrors]\r\n\r\n\r\n$errors") }
+    out.into_str_lossy()
+}
+
+@derive(std.Json)
+struct MapSources { file: str = "", sources: Vec<str> = [] }
+
+/// The source maps, each with a link that shows it. `NO_CONTENT` when there should be no baseline.
+pub fn map_text(e: Emitted, plan: CompilePlan, full_paths: bool) -> str {
+    if e.inline_source_map || !(e.source_map || e.declaration_map) || (e.no_emit_on_error && e.has_diagnostics) { return NO_CONTENT.clone() }
+    let out = std.bytes.Bytes.new()
+    for m in e.of_kind(.Map) {
+        if !out.is_empty() { out.push_str("\r\n") }
+        push_output(mut out, m, full_paths)
+        push_preview_link(mut out, e, plan, m)
+    }
+    if out.is_empty() { NO_CONTENT.clone() } else { out.into_str_lossy() }
+}
+
+/// `createSourceMapPreviewLink`: nothing when a file the map names can't be found by its suffix.
+fn push_preview_link(mut out: std.bytes.Bytes, e: Emitted, plan: CompilePlan, m: EmittedFile) {
+    let map = std.json.decode<MapSources>(m.text) ?? return
+    let texts: Vec<str> = []
+    for source in e.sources {
+        for f in e.outputs { if texts.is_empty() && f.source == source && f.name.ends_with(map.file) { texts.push(f.text.clone()) } }
+    }
+    if texts.is_empty() { return }
+    texts.push(m.text.clone())
+    for wanted in map.sources {
+        let found = ""
+        for source in e.sources { if found.is_empty() && source.ends_with(wanted) { found = source.clone() } }
+        if found.is_empty() { return }
+        for u in plan.units { if u.name == found { texts.push(u.text.clone()) } }
+    }
+    out.push_str("\n//// https://sokra.github.io/source-map-visualization#base64")
+    for text in texts {
+        let coded: Vec<u8> = Vec.from_fn(std.enc.base64_encoded_len(text.len(), .Standard)) { i => '=' }
+        std.enc.base64_encode_into(text, .Standard, mut coded)
+        out.push_byte(',')
+        out.push_bytes(coded)
+    }
+    out.push_str("\n")
+}
+
+/// The same compilation under `--noCheck`, which must write the same files. None when that is how it ran, or it wrote none.
+pub fn unchecked_plan(plan: CompilePlan, e: Emitted) -> Option<CompilePlan> {
+    if e.no_check || e.no_emit { return .None }
+    let p = plan.clone()
+    p.syntax = false
+    p.errors = false
+    put_setting(mut p.options, "nocheck", "true")
+    .Some(p)
+}
+
+/// The compilation of the declarations that `plan` wrote: `prepareDeclarationCompilationContext`.
+pub fn declarations_plan(plan: CompilePlan, compiled: Vec<bool>, e: Emitted) -> Option<CompilePlan> {
+    let written = e.of_kind(.Dts)
+    if !e.declaration || e.has_diagnostics || written.is_empty() { return .None }
+    let p = plan.clone()
+    p.syntax = false
+    p.errors = true
+    p.emit = false
+    p.units = []
+    p.config = -1
+    if plan.config >= 0 {
+        p.config = 0
+        p.units.push(plan.units[plan.config.to_u64()].clone())
+    }
+    let roots: Vec<str> = []
+    let taken: Set<str> = Set.new()
+    for pass in [true, false] {
+        for i in 0..plan.units.len() {
+            if i.to_i64() == plan.config || compiled[i] != pass { continue }
+            let name = plan.units[i].name
+            let file = plan.units[i].clone()
+            if !ts.is_declaration_file_name(name) && !ts.has_json_file_extension(name) {
+                if !(ts.has_ts_file_extension(name) || (ts.has_js_file_extension(name) && e.allow_js)) { continue }
+                let made: Option<u64> = .None
+                for k in 0..written.len() { if made.is_none() && written[k].source == name { made = .Some(k) } }
+                let .Some(k) = made else { continue }
+                if taken.contains(written[k].name) { continue }
+                file = PlanFile { name: written[k].name.clone(), text: without_mark(written[k].text) }
+            }
+            taken.insert(file.name.clone())
+            if pass { roots.push(file.name.clone()) }
+            p.units.push(file)
+        }
+    }
+    p.roots = .Some(roots)
+    .Some(p)
+}
+
+/// Drops a byte order mark.
+fn without_mark(text: str) -> str { if text.starts_with("\u{FEFF}") { text[3..text.len()].clone() } else { text.clone() } }
+
+/// What a `.js` baseline expects of each kind.
+pub struct EmitBaseline { js: str, dts: str }
+
+/// Splits a `.js` baseline after dropping the test's own files, which come first in an order that depends on the roots.
+pub fn split_emit_baseline(baseline: str, plan: CompilePlan) -> EmitBaseline {
+    if baseline == NO_CONTENT { return EmitBaseline { js: "", dts: "" } }
+    let rest: view str = baseline[after_test_files(baseline, plan)..]
+    let changed = rest.find("\r\n\r\n!!!! File ") ?? rest.len()
+    let dts = declarations_start(rest[..changed])
+    EmitBaseline { js: "${rest[..dts]}${rest[changed..]}", dts: rest[dts..changed].clone() }
+}
+
+/// Where the JavaScript starts, or 0 when the test's files aren't there as expected.
+fn after_test_files(baseline: str, plan: CompilePlan) -> u64 {
+    let used: Vec<bool> = [false for _ in plan.units]
+    let at = (baseline.find("] ////\r\n\r\n") ?? return 0) + 10
+    let left = if plan.config >= 0 { plan.units.len() - 1 } else { plan.units.len() }
+    while left > 0 {
+        // Of two files with the same start, the longer one is meant.
+        let best: Option<u64> = .None
+        let best_len: u64 = 0
+        for i in 0..plan.units.len() {
+            if used[i] || i.to_i64() == plan.config { continue }
+            let listed = "//// [${ts.get_base_file_name(plan.units[i].name)}]\r\n${plan.units[i].text}"
+            if listed.len() > best_len && baseline[at..].starts_with(listed) {
+                best = .Some(i)
+                best_len = listed.len()
+            }
+        }
+        let .Some(i) = best else { return 0 }
+        used[i] = true
+        left -= 1
+        at += best_len
+        let end: view str = if left > 0 { "\r\n" } else { "\r\n\r\n" }
+        if !baseline[at..].starts_with(end) { return 0 }
+        at += end.len()
+    }
+    at
+}
+
+/// The offset of the first `//// [name.d.ts]` after an empty line, or the end.
+fn declarations_start(text: str) -> u64 {
+    let from: u64 = 0
+    loop {
+        let at = text.find_from("\r\n\r\n//// [", from) ?? return text.len()
+        let end = text.find_from("]\r\n", at) ?? return text.len()
+        if ts.is_declaration_file_name(text[at + 10..end]) { return at }
+        from = at + 4
+    }
+}
