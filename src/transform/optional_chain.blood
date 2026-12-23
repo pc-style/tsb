@@ -1,0 +1,169 @@
+namespace ts
+
+/// Writes `a?.b` as `a === null || a === void 0 ? void 0 : a.b`, for targets before ES2020 (estransforms/optionalchain.go).
+///
+/// The object of a method call has to be known when the call is made elsewhere, as in `(a?.b)()`. A visit that captures it
+/// answers a `.SyntheticReferenceExpression` with the expression and that object.
+pub struct OptionalChainTransformer {}
+
+impl Visitor for OptionalChainTransformer {
+    fn visit_as(mut tx: Self, mut c: EmitContext, how: VisitorKind, n: Node) -> Node {
+        if c.subtree_facts(n) & SubtreeContainsOptionalChaining == 0 { return n }
+        match c.a.kind(n) {
+            .CallExpression => tx.visit_call_expression(mut c, n, false),
+            .PropertyAccessExpression | .ElementAccessExpression if c.a.is_in_optional_chain(n) => tx.visit_optional_expression(mut c, n, false, false),
+            .DeleteExpression if c.a.is_in_optional_chain(c.a.skip_parentheses(c.a.expression(n))) =>
+                tx.visit_non_optional_expression(mut c, c.a.expression(n), false, true),
+            _ => visit_each_child(mut tx, mut c, .Visit, n),
+        }
+    }
+}
+
+priv fn Ast.is_in_optional_chain(a: Ast, n: Node) -> bool { a.node_flags(n) & NodeFlagsOptionalChain != 0 }
+
+priv fn OptionalChainTransformer.visit_call_expression(mut tx: OptionalChainTransformer, mut c: EmitContext, n: Node, capture_this_arg: bool) -> Node {
+    // This is the end of the chain: the visit of an end covers the links before it.
+    if c.a.is_in_optional_chain(n) { return tx.visit_optional_expression(mut c, n, capture_this_arg, false) }
+    let callee = c.a.expression(n)
+    if c.a.is_parenthesized_expression(callee) && c.a.is_in_optional_chain(c.a.skip_parentheses(callee)) {
+        // `(a?.b)()` calls with `a` as `this`.
+        let expression = tx.visit_parenthesized_expression(mut c, callee, true, false)
+        let arguments = visit_nodes(mut tx, mut c, .Visit, c.a.arguments(n))
+        if c.a.is_synthetic_reference_expression(expression) {
+            let call = c.new_function_call_call(c.a.expression(expression), c.a.this_arg(expression), c.a.nodes(arguments))
+            c.set_loc(call, c.loc(n))
+            c.set_original(call, n)
+            return call
+        }
+        return c.update(n, c.a.new_call_expression(expression, NIL, NIL_LIST, arguments, c.a.node_flags(n)))
+    }
+    visit_each_child(mut tx, mut c, .Visit, n)
+}
+
+priv fn OptionalChainTransformer.visit_parenthesized_expression(
+    mut tx: OptionalChainTransformer, mut c: EmitContext, n: Node, capture_this_arg: bool, is_delete: bool,
+) -> Node {
+    let expression = tx.visit_non_optional_expression(mut c, c.a.expression(n), capture_this_arg, is_delete)
+    if c.a.is_synthetic_reference_expression(expression) {
+        let inner = c.update(n, c.a.new_parenthesized_expression(c.a.expression(expression)))
+        return c.new_reference(inner, c.a.this_arg(expression), n)
+    }
+    c.update(n, c.a.new_parenthesized_expression(expression))
+}
+
+/// The expression with the object it takes its value from.
+priv fn EmitContext.new_reference(mut c: EmitContext, expression: Node, this_arg: Node, original: Node) -> Node {
+    let reference = c.a.new_synthetic_reference_expression(expression, this_arg)
+    c.set_original(reference, original)
+    reference
+}
+
+priv fn OptionalChainTransformer.visit_property_or_element_access_expression(
+    mut tx: OptionalChainTransformer, mut c: EmitContext, n: Node, capture_this_arg: bool, is_delete: bool,
+) -> Node {
+    if c.a.is_in_optional_chain(n) { return tx.visit_optional_expression(mut c, n, capture_this_arg, is_delete) }
+    let object = visit_node(mut tx, mut c, .Visit, c.a.expression(n))
+    assert !c.a.is_synthetic_reference_expression(object)
+    let this_arg = NIL
+    if capture_this_arg {
+        let (captured, again) = c.capture_if_needed(object)
+        object = captured
+        this_arg = again
+    }
+    let expression = if c.a.is_property_access_expression(n) {
+        let name = visit_node(mut tx, mut c, .Visit, c.a.name(n))
+        c.update(n, c.a.new_property_access_expression(object, NIL, name, c.a.node_flags(n)))
+    } else {
+        let argument = visit_node(mut tx, mut c, .Visit, c.a.argument_expression(n))
+        c.update(n, c.a.new_element_access_expression(object, NIL, argument, c.a.node_flags(n)))
+    }
+    if this_arg.some() { c.new_reference(expression, this_arg, n) } else { expression }
+}
+
+priv fn OptionalChainTransformer.visit_non_optional_expression(
+    mut tx: OptionalChainTransformer, mut c: EmitContext, n: Node, capture_this_arg: bool, is_delete: bool,
+) -> Node {
+    match c.a.kind(n) {
+        .ParenthesizedExpression => tx.visit_parenthesized_expression(mut c, n, capture_this_arg, is_delete),
+        .ElementAccessExpression | .PropertyAccessExpression =>
+            tx.visit_property_or_element_access_expression(mut c, n, capture_this_arg, is_delete),
+        .CallExpression => tx.visit_call_expression(mut c, n, capture_this_arg),
+        _ => visit_node(mut tx, mut c, .Visit, n),
+    }
+}
+
+/// The expression before the `?.` nearest to the end of the chain, and the links from there on: `[?.b, .c, ()]`.
+priv fn Ast.flatten_chain(a: Ast, end: Node) -> (Node, Vec<Node>) {
+    let link = end
+    let links: Vec<Node> = [link]
+    while !a.is_tagged_template_expression(link) && a.question_dot_token(link).nil() {
+        link = a.skip_partially_emitted_expressions(a.expression(link))
+        links.push(link)
+    }
+    links.reverse()
+    (a.expression(link), links)
+}
+
+priv fn OptionalChainTransformer.visit_optional_expression(
+    mut tx: OptionalChainTransformer, mut c: EmitContext, n: Node, capture_this_arg: bool, is_delete: bool,
+) -> Node {
+    let (start, chain) = c.a.flatten_chain(n)
+    let is_call = c.a.is_call_expression(chain[0]) && c.a.is_in_optional_chain(chain[0])
+    let left = tx.visit_non_optional_expression(mut c, c.a.skip_partially_emitted_expressions(start), is_call, false)
+    let left_this_arg = NIL
+    if c.a.is_synthetic_reference_expression(left) {
+        left_this_arg = c.a.this_arg(left)
+        left = c.a.expression(left)
+    }
+    let left_expression = c.restore_outer_expressions(start, left, OEKPartiallyEmittedExpressions)
+    let value = left
+    if !c.a.is_simple_copiable_expression(left) {
+        value = c.new_temp_variable()
+        c.add_variable_declaration(value)
+        left_expression = c.new_assignment_expression(value, left_expression)
+    }
+
+    let right = value
+    let this_arg = NIL
+    for i in 0..chain.len() {
+        let link = chain[i]
+        match c.a.kind(link) {
+            .ElementAccessExpression | .PropertyAccessExpression => {
+                if capture_this_arg && i + 1 == chain.len() {
+                    let (captured, again) = c.capture_if_needed(right)
+                    right = captured
+                    this_arg = again
+                }
+                if c.a.is_element_access_expression(link) {
+                    let argument = visit_node(mut tx, mut c, .Visit, c.a.argument_expression(link))
+                    right = c.a.new_element_access_expression(right, NIL, argument, NodeFlagsNone)
+                } else {
+                    right = c.new_property_access(right, visit_node(mut tx, mut c, .Visit, c.a.name(link)))
+                }
+            }
+            .CallExpression => {
+                let arguments = visit_nodes(mut tx, mut c, .Visit, c.a.arguments(link))
+                if i == 0 && left_this_arg.some() {
+                    if !c.e.has_auto_generate_info(left_this_arg) {
+                        left_this_arg = c.clone_node(left_this_arg)
+                        c.add_emit_flags(left_this_arg, EFNoComments)
+                    }
+                    let receiver = if c.a.kind(left_this_arg) is .SuperKeyword { c.new_this_expression() } else { left_this_arg }
+                    right = c.new_function_call_call(right, receiver, c.a.nodes(arguments))
+                } else {
+                    right = c.a.new_call_expression(right, NIL, NIL_LIST, arguments, NodeFlagsNone)
+                }
+            }
+            _ => {}
+        }
+        c.set_original(right, link)
+    }
+
+    let condition = c.create_not_null_condition(left_expression, value, true)
+    let target = if is_delete { c.new_conditional(condition, c.new_true_expression(), c.a.new_delete_expression(right)) }
+        else { c.new_conditional(condition, c.new_void_zero_expression(), right) }
+    c.set_loc(target, c.loc(n))
+    if this_arg.some() { return c.new_reference(target, this_arg, n) }
+    c.set_original(target, n)
+    target
+}
