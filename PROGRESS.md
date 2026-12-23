@@ -168,8 +168,8 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   file names and syntax trees, over both protocols. It refuses all other requests, by name, and the options `--pipe`,
   `--callbacks` and `--runExternalCode`. `ts.api` is a library for Blood programs and doesn't replace it.
 - The language server ignores the language that the editor gives a document, so an unsaved JavaScript file is read as TypeScript. It
-  doesn't hear that a folder was deleted or renamed, or read a `tsconfig.json` or `package.json` again that is opened or closed with
-  unsaved text. `tests/lsp/findings/` has the steps for these and other differences from `tsc --lsp`.
+  doesn't hear that a folder was deleted or renamed. `tests/lsp/findings/` has the steps for these and other differences from
+  `tsc --lsp`.
 - `--watch` works on Linux only. Nothing has run on macOS or Windows.
 - `ts.api` never starts a content mapper.
 - Limits that stop `tsb` with a message: a program with 2^28 syntax nodes, about 100 times effect. Files over 4 GiB are untested.

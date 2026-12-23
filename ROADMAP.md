@@ -53,8 +53,8 @@ On zod, tsb runs 12.2 billion instructions where tsrs runs 6.0. No function take
 
 ## 2. Editors
 
-- [ ] After a new import, keep the files that didn't change. It takes 58 ms in zod and 66 ms in tRPC, where `tsc` takes 14 and 25.
-      Check: `tests/lsp/edits.mjs`.
+- [x] After a new import, keep the files that didn't change. It takes 14 to 16 ms in zod and 15 to 18 in tRPC at 86a8f27, where `tsc`
+      takes 13 to 15 and 20 to 27. Check: `tests/lsp/edits.mjs`.
 - [ ] Stop requests that nobody waits for, and follow the user's `locale`.
 - [ ] Pass TypeScript's own editor tests: 3,411 of 4,726 did at 298bfd0 on December 23, and the reference skips 408. The largest
       groups left are import fixes (249), completions (248) and implementing an interface (92). Check:
