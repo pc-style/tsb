@@ -157,11 +157,39 @@ pub fn Checker.union_of(mut c: Checker, types: [Type], union_reduction: u32, ali
 pub fn Checker.union_of_two(mut c: Checker, a: Type, b: Type) -> Type { c.union_of([a, b], UnionReductionLiteral, NIL_ALIAS, NIL_TYPE) }
 
 priv fn Checker.get_union_type_worker(mut c: Checker, types: List<Type>, union_reduction: u32, alias: TypeAlias, origin: Type) -> Type {
+    if c.len(types) == 2 && union_reduction & UnionReductionSubtype == 0 {
+        let t = c.union_of_unreduced_pair(types, alias, origin)
+        if t.some() { return t }
+    }
     let type_set = c.type_buffers.pop() ?? []
     let t = c.get_union_type_in(mut type_set, types, union_reduction, alias, origin)
     type_set.clear()
     c.type_buffers.push(move type_set)
     t
+}
+/// The union of two types that no reduction changes, which most unions are: only their order is left to find, or one of them is
+/// `never`. Nil when `get_union_type_in` has to look closer.
+priv fn Checker.union_of_unreduced_pair(mut c: Checker, types: List<Type>, alias: TypeAlias, origin: Type) -> Type {
+    let a = c.at(types, 0)
+    let b = c.at(types, 1)
+    let flags1 = c.type_flags(a)
+    let flags2 = c.type_flags(b)
+    let flags = flags1 | flags2
+    let literals = TypeFlagsEnum | TypeFlagsLiteral | TypeFlagsUniqueESSymbol | TypeFlagsTemplateLiteral | TypeFlagsStringMapping
+    let with_literals = literals | TypeFlagsString | TypeFlagsNumber | TypeFlagsBigInt | TypeFlagsESSymbol
+    if a == b || flags & (TypeFlagsAnyOrUnknown | TypeFlagsUnion) != 0
+        || flags1 & literals != 0 && flags2 & with_literals != 0 || flags2 & literals != 0 && flags1 & with_literals != 0
+        || flags1 & flags2 & TypeFlagsUndefined != 0 || flags & TypeFlagsNullable != 0 && !c.strict_null_checks
+        || flags & TypeFlagsIntersection != 0 && (c.type_object_flags(a) | c.type_object_flags(b)) & ObjectFlagsIsConstrainedTypeVariable != 0 {
+        return NIL_TYPE
+    }
+    if flags & TypeFlagsNever != 0 {
+        return if flags1 & flags2 & TypeFlagsNever != 0 { NIL_TYPE } else if flags1 & TypeFlagsNever != 0 { b } else { a }
+    }
+    let sorted = if c.compare_types(a, b) < 0 { types } else { c.list([b, a]) }
+    let object_flags = if flags & (TypeFlagsNotPrimitiveUnion | TypeFlagsInstantiable) != 0 { ObjectFlagsNone } else { ObjectFlagsPrimitiveUnion }
+    if flags & TypeFlagsIntersection != 0 { object_flags |= ObjectFlagsContainsIntersections }
+    c.get_union_type_from_sorted_list(sorted, object_flags, alias, origin)
 }
 /// `getUnionTypeWorker` with an empty buffer for the constituents.
 priv fn Checker.get_union_type_in(mut c: Checker, mut type_set: Vec<Type>, types: List<Type>, union_reduction: u32, alias: TypeAlias, origin: Type) -> Type {
@@ -208,20 +236,17 @@ priv fn Checker.get_union_type_in(mut c: Checker, mut type_set: Vec<Type>, types
     if origin.nil() && includes & TypeFlagsUnion != 0 {
         let named_unions: Vec<Type> = []
         for k in 0..c.len(types) { c.add_named_union(mut named_unions, c.at(types, k)) }
-        // CompareTypes only returns 0 for identical types, so membership is a search among the handles.
-        let named_types: Vec<u32> = []
-        for u in named_unions {
-            let l = c.union_types(u)
-            for i in 0..c.len(l) { named_types.push(c.at(l, i).i) }
+        let reduced_types: Vec<Type> = Vec.with_capacity(type_set.len())
+        for t in type_set { reduced_types.push(t) }
+        let disjoint = true
+        for u in named_unions { if disjoint { disjoint = c.remove_in_order(mut reduced_types, c.union_types(u)) } }
+        if alias.nil() && named_unions.len() == 1 {
+            let only = named_unions[0]
+            if disjoint { if reduced_types.is_empty() { return only } } else if c.are_all_in(type_set, c.union_types(only)) { return only }
         }
-        let named_types_count = named_types.len()
-        named_types.sort()
-        let reduced_types: Vec<Type> = []
-        for t in type_set { if !has_id(named_types, t.i) { reduced_types.push(t) } }
-        if alias.nil() && named_unions.len() == 1 && reduced_types.is_empty() { return named_unions[0] }
         // We create a denormalized origin type only when the union was created from one or more named unions
         // (unions with alias symbols or origins) and when there is no overlap between those named unions.
-        if named_types_count + reduced_types.len() == type_set.len() {
+        if disjoint {
             for t in named_unions { c.insert_type(mut reduced_types, t) }
             let origin_types = c.list(reduced_types)
             origin = c.new_union_type(ObjectFlagsNone, origin_types)
@@ -244,7 +269,7 @@ pub fn Checker.get_union_type_from_sorted_list(mut c: Checker, types: List<Type>
         t = c.new_union_type(precomputed_object_flags | propagating, types)
         c.set_union_origin(t, origin)
         c.set_type_alias(t, alias)
-        if c.len(types) == 2 && c.every_has_flags(types, TypeFlagsBooleanLiteral) { c.set_type_flags(t, c.type_flags(t) | TypeFlagsBoolean) }
+        if c.len(types) == 2 && c.type_flags(c.at(types, 0)) & c.type_flags(c.at(types, 1)) & TypeFlagsBooleanLiteral != 0 { c.set_type_flags(t, c.type_flags(t) | TypeFlagsBoolean) }
         if plain { c.plain_unions.set(key.to_u64(), t.i) } else { c.union_types.set(key, t.i) }
     }
     t
@@ -376,16 +401,25 @@ priv fn Checker.add_named_union(c: Checker, mut named_unions: Vec<Type>, t: Type
         for i in 0..c.len(l) { c.add_named_union(mut named_unions, c.at(l, i)) }
     }
 }
-/// Whether `ids`, which are in order, have `id`.
-priv fn has_id(ids: [u32], id: u32) -> bool {
-    let lo = 0u64
-    let hi = ids.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if ids[mid] == id { return true }
-        if ids[mid] < id { lo = mid + 1 } else { hi = mid }
+/// Takes the types of a list out of a buffer that is in the same order. False when it doesn't have them all.
+priv fn Checker.remove_in_order(c: Checker, mut types: Vec<Type>, taken: List<Type>) -> bool {
+    let k = 0u32
+    let kept = 0u64
+    for i in 0..types.len() {
+        let t = types[i]
+        if k < c.len(taken) && c.at(taken, k) == t {
+            k += 1
+        } else {
+            types[kept] = t
+            kept += 1
+        }
     }
-    false
+    types.truncate(kept)
+    k == c.len(taken)
+}
+priv fn Checker.are_all_in(c: Checker, types: [Type], list: List<Type>) -> bool {
+    for t in types { if !c.contains_type(list, t) { return false } }
+    true
 }
 fn insert_at(mut types: Vec<Type>, at: u64, t: Type) {
     types.push(t)
@@ -662,16 +696,30 @@ pub fn Checker.remove_type(mut c: Checker, t: Type, target_type: Type) -> Type {
 }
 @inline(never)
 priv fn Checker.remove_type_of_union(mut c: Checker, t: Type, target_type: Type) -> Type {
+    let types = c.union_types(t)
+    // The origin of a union of two doesn't matter: named unions have at least two types themselves.
+    if c.len(types) == 2 {
+        let first = c.at(types, 0)
+        let second = c.at(types, 1)
+        return if target_type == first { second } else if target_type == second { first } else { t }
+    }
+    if c.type_flags(target_type) & TypeFlagsUndefined != 0 {
+        // Undefined types come first, after `any` and `unknown`, so most unions show at once that they don't have this one.
+        let i = 0u32
+        while c.at(types, i) != target_type {
+            i += 1
+            if i == c.len(types) || c.type_flags(c.at(types, i - 1)) & (TypeFlagsAnyOrUnknown | TypeFlagsUndefined) == 0 { return t }
+        }
+    }
+    c.remove_type_of_long_union(t, target_type)
+}
+@inline(never)
+priv fn Checker.remove_type_of_long_union(mut c: Checker, t: Type, target_type: Type) -> Type {
     let origin = c.union_origin(t)
     if origin.some() && c.type_flags(origin) & TypeFlagsUnion != 0 && c.contains_type(c.union_types(origin), target_type) {
         return c.filter_type_by(t, target_type, 0, { mut c, x, n, u => u != x })
     }
     let types = c.union_types(t)
-    if c.len(types) == 2 {
-        if target_type == c.at(types, 0) { return c.at(types, 1) }
-        if target_type == c.at(types, 1) { return c.at(types, 0) }
-        return t
-    }
     if !c.contains_type(types, target_type) { return t }
     let filtered: Vec<Type> = Vec.with_capacity(c.len(types).to_u64())
     for i in 0..c.len(types) { if c.at(types, i) != target_type { filtered.push(c.at(types, i)) } }
@@ -701,9 +749,14 @@ priv fn Checker.sorted_contains(c: Checker, types: [Type], t: Type) -> bool {
     let (_, found) = c.search_types(types, 0, types.len(), t)
     found
 }
-/// Puts a type into a sorted buffer unless it's there; says whether it did.
+/// Puts a type into a sorted buffer unless it's there; says whether it did. Most callers add types that are in order already.
 pub fn Checker.insert_type(c: Checker, mut types: Vec<Type>, t: Type) -> bool {
-    let (at, found) = c.search_types(types, 0, types.len(), t)
+    let n = types.len()
+    if n == 0 || c.compare_types(types[n - 1], t) < 0 {
+        types.push(t)
+        return true
+    }
+    let (at, found) = c.search_types(types, 0, n, t)
     if !found { insert_at(mut types, at, t) }
     !found
 }
