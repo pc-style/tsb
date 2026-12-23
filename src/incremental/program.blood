@@ -1,20 +1,21 @@
 // Checking and writing only what a change calls for: internal/execute/incremental/program.go and emitfileshandler.go.
 //
-// `c` has the program's one checker, as in src/program/emit.blood.
+// `c` has a checker for what concerns the whole program. The files are checked and printed by the program's checkers at once, which
+// leave what they did in a `FileWork`; see src/program/checker_pool.blood.
 namespace ts.incremental
 
 /// The errors to report, as `LoadedProgram.get_diagnostics_of_any_program` finds them for a program without a snapshot.
 /// `for_emit` asks for the errors of declaration files too.
 pub fn Snapshot.get_diagnostics_of_any_program<F: ts.DiagFiles>(
-    mut s: Snapshot, p: ts.LoadedProgram, files: F, for_emit: bool, mut c: ts.EmitContext,
-) -> Vec<ts.Diagnostic> needs { ts.vfs.Fs } {
+    mut s: Snapshot, p: ts.LoadedProgram, files: F, for_emit: bool, mut c: ts.EmitContext, mut work: ts.FileWork,
+) -> Vec<ts.Diagnostic> needs { std.tasks.Tasks, std.sys.Clock, ts.vfs.Fs } {
     let (all, are_types_next) = p.get_diagnostics_before_types(files, mut c.check)
     if are_types_next {
         // The errors that belong to no file are kept with the file whose check found them. Asking the checker for them at the end
         // would also bring up those that only came from working out signatures.
-        let found = s.get_semantic_diagnostics(p, mut c)
+        let found = s.get_semantic_diagnostics(p, mut c, mut work)
         if found.is_empty() && (for_emit || s.options.no_emit.is_true()) && s.options.get_emit_declarations() {
-            found.append_move(s.get_declaration_diagnostics(p.program, mut c))
+            found.append_move(s.get_declaration_diagnostics(p, mut c, mut work))
         }
         all.append_move(found)
     }
@@ -22,9 +23,11 @@ pub fn Snapshot.get_diagnostics_of_any_program<F: ts.DiagFiles>(
 }
 
 /// The errors in types of all files. Only files without known errors are checked.
-fn Snapshot.get_semantic_diagnostics(mut s: Snapshot, p: ts.LoadedProgram, mut c: ts.EmitContext) -> Vec<ts.Diagnostic> {
+fn Snapshot.get_semantic_diagnostics(mut s: Snapshot, p: ts.LoadedProgram, mut c: ts.EmitContext, mut work: ts.FileWork) -> Vec<ts.Diagnostic>
+    needs { std.tasks.Tasks, std.sys.Clock }
+{
     if s.options.no_check.is_true() { return [] }
-    s.collect_semantic_diagnostics_of_affected_files(p.program, mut c)
+    s.collect_semantic_diagnostics_of_affected_files(p, mut c, mut work)
     let out: Vec<ts.Diagnostic> = []
     for i in 0..s.files.len().to_u32() {
         let .Some(known) = std.mem.take(mut s.files[i].semantic_diagnostics) else { return ts.unreachable("every file was checked") }
@@ -38,104 +41,161 @@ fn Snapshot.get_semantic_diagnostics(mut s: Snapshot, p: ts.LoadedProgram, mut c
     out
 }
 
-fn Snapshot.collect_semantic_diagnostics_of_affected_files(mut s: Snapshot, p: ts.Program, mut c: ts.EmitContext) {
+fn Snapshot.collect_semantic_diagnostics_of_affected_files(
+    mut s: Snapshot, p: ts.LoadedProgram, mut c: ts.EmitContext, mut work: ts.FileWork,
+) needs { std.tasks.Tasks, std.sys.Clock } {
     if s.can_use_incremental_state() {
         s.collect_all_affected_files(mut c)
         if s.has_all_semantic_diagnostics() { return }
     }
-    for i in 0..s.files.len().to_u32() {
-        if s.files[i].semantic_diagnostics.is_some() { continue }
-        let found = p.get_bind_and_check_diagnostics(mut c.check, ts.FileId { i }, true)
-        let sorted = ts.sort_and_deduplicate_diagnostics(p, move found)
-        s.files[i].semantic_diagnostics = .Some(CachedDiagnostics { diagnostics: .Some(sorted), is_new: true })
+    let check: Vec<ts.FileId> = []
+    for i in 0..s.files.len().to_u32() { if s.files[i].semantic_diagnostics.is_none() { check.push(ts.FileId { i }) } }
+    // What will be asked for when there are no errors is done by the same checkers, which know the types now.
+    let no_emit = s.options.no_emit.is_true()
+    let declares = s.options.get_emit_declarations() && (no_emit || s.options.no_emit_on_error.is_true())
+    let declarations: Vec<ts.FileId> = if declares { [file for (file, _) in s.get_due_files(p.program, true)] } else { [] }
+    let print: Vec<(ts.FileId, ts.EmitOnly)> = []
+    if !no_emit && !s.options.list_files_only.is_true() {
+        for (file, kind) in s.get_due_files(p.program, false) {
+            // The errors in declaration files won't be due any more by then.
+            let left = if declares { get_pending_emit_kind(kind, kind & FILE_EMIT_KIND_DTS_ERRORS) } else { kind }
+            if left != FILE_EMIT_KIND_NONE { print.push((file, get_emit_only(left))) }
+        }
+    }
+    p.work_on_files(check, declarations, print, mut c, mut work)
+    for file in check {
+        let .Some(found) = std.mem.take(mut work.checked[file.i]) else { return ts.unreachable("every file was checked") }
+        s.files[file.i].semantic_diagnostics = .Some(CachedDiagnostics { diagnostics: .Some(found), is_new: true })
     }
     s.check_pending = false
     s.build_info_emit_pending = true
 }
 
-fn Snapshot.get_declaration_diagnostics(mut s: Snapshot, p: ts.Program, mut c: ts.EmitContext) -> Vec<ts.Diagnostic> needs { ts.vfs.Fs } {
-    if s.can_use_incremental_state() { return s.emit_affected_files(p, true, mut c).diagnostics }
-    let found = p.get_declaration_diagnostics(mut c.check, p.get_source_files_to_emit(false, false))
+fn Snapshot.get_declaration_diagnostics(
+    mut s: Snapshot, p: ts.LoadedProgram, mut c: ts.EmitContext, mut work: ts.FileWork,
+) -> Vec<ts.Diagnostic> needs { std.tasks.Tasks, std.sys.Clock, ts.vfs.Fs } {
+    if s.can_use_incremental_state() { return s.emit_affected_files(p, true, mut c, mut work).diagnostics }
+    let files: Vec<ts.FileId> = [file for (file, _) in s.get_due_files(p.program, true)]
+    find_declaration_diagnostics(p, files, mut c, mut work)
+    let found: Vec<ts.Diagnostic> = []
+    for file in files { found.append_move(std.mem.take(mut work.declarations[file.i]) ?? []) }
     if !found.is_empty() { s.has_emit_diagnostics = true }
     found
+}
+
+/// The files with output that is still to be written, and which: `FILE_EMIT_KIND_` bits. With `only_errors`, those whose
+/// declaration files are still to be searched for errors.
+fn Snapshot.get_due_files(s: Snapshot, p: ts.Program, only_errors: bool) -> Vec<(ts.FileId, u32)> {
+    let mask = if only_errors { FILE_EMIT_KIND_DTS_ERRORS } else { FILE_EMIT_KIND_ALL_JS | FILE_EMIT_KIND_ALL_DTS }
+    let is_incremental = s.can_use_incremental_state()
+    let all = get_file_emit_kind(s.options)
+    let due: Vec<(ts.FileId, u32)> = []
+    for file in p.get_source_files_to_emit(false, false) {
+        let kind = (if is_incremental { s.files[file.i].pending_emit ?? FILE_EMIT_KIND_NONE } else { all }) & mask
+        if kind != FILE_EMIT_KIND_NONE { due.push((file, kind)) }
+    }
+    due
+}
+
+fn get_emit_only(kind: u32) -> ts.EmitOnly {
+    if kind & FILE_EMIT_KIND_ALL_DTS == 0 { .Js } else if kind & FILE_EMIT_KIND_ALL_JS == 0 { .Dts } else { .All }
+}
+
+/// Sees to it that `work` has the errors in the declaration files of `files`.
+fn find_declaration_diagnostics(p: ts.LoadedProgram, files: Vec<ts.FileId>, mut c: ts.EmitContext, mut work: ts.FileWork)
+    needs { std.tasks.Tasks, std.sys.Clock }
+{
+    p.work_on_files([], [file for file in files if work.declarations[file.i].is_none()], [], mut c, mut work)
+}
+
+/// Sees to it that `work` has the output of `due`.
+fn print_due_files(p: ts.LoadedProgram, due: Vec<(ts.FileId, u32)>, mut c: ts.EmitContext, mut work: ts.FileWork)
+    needs { std.tasks.Tasks, std.sys.Clock }
+{
+    p.work_on_files([], [], [(file, get_emit_only(kind)) for (file, kind) in due if work.outputs[file.i].is_none()], mut c, mut work)
 }
 
 // ---- Output
 
 /// Writes the output of the files that need it, and the `.tsbuildinfo` file when it changed.
-pub fn Snapshot.emit<F: ts.DiagFiles>(mut s: Snapshot, p: ts.LoadedProgram, files: F, mut c: ts.EmitContext) -> ts.EmitResult
-    needs { ts.vfs.Fs, ts.module.Cache }
+pub fn Snapshot.emit<F: ts.DiagFiles>(mut s: Snapshot, p: ts.LoadedProgram, files: F, mut c: ts.EmitContext, mut work: ts.FileWork) -> ts.EmitResult
+    needs { std.tasks.Tasks, std.sys.Clock, ts.vfs.Fs, ts.module.Cache }
 {
     let out = ts.EmitResult {}
     if s.options.no_emit.is_true() {
-        s.emit_build_info(p, mut c, mut out)
+        s.emit_build_info(p, work, mut c, mut out)
         return out
     }
     if s.options.no_emit_on_error.is_true() {
-        out.diagnostics = s.get_diagnostics_of_any_program(p, files, true, mut c)
+        out.diagnostics = s.get_diagnostics_of_any_program(p, files, true, mut c, mut work)
         out.emit_skipped = !out.diagnostics.is_empty()
     }
     if !out.emit_skipped {
         if s.can_use_incremental_state() {
-            out = s.emit_affected_files(p.program, false, mut c)
+            out = s.emit_affected_files(p, false, mut c, mut work)
         } else {
-            out = p.program.emit_files(p.program.get_source_files_to_emit(false, false), mut c)
+            print_due_files(p, s.get_due_files(p.program, false), mut c, mut work)
+            out = ts.write_outputs(std.mem.take(mut work.outputs))
             if !out.diagnostics.is_empty() { s.has_emit_diagnostics = true }
         }
     }
-    s.emit_build_info(p, mut c, mut out)
+    s.emit_build_info(p, work, mut c, mut out)
     out
 }
 
 /// Writes what is pending, and reports the errors in declaration files, those of earlier builds among them. With `only_errors`
 /// it only looks for those errors.
-fn Snapshot.emit_affected_files(mut s: Snapshot, p: ts.Program, only_errors: bool, mut c: ts.EmitContext) -> ts.EmitResult
-    needs { ts.vfs.Fs }
-{
+fn Snapshot.emit_affected_files(
+    mut s: Snapshot, p: ts.LoadedProgram, only_errors: bool, mut c: ts.EmitContext, mut work: ts.FileWork,
+) -> ts.EmitResult needs { std.tasks.Tasks, std.sys.Clock, ts.vfs.Fs } {
     s.collect_all_affected_files(mut c)
     let n = s.files.len().to_u32()
-    let results: Vec<Option<ts.EmitResult>> = []
-    for _ in 0..n { results.push(.None) }
-    let latest_changed = ""
-    for at in 0..n {
-        // From the last file to the first, as in `Program.emit_files`.
-        let i = n - 1 - at
-        let .Some(kind) = s.files[i].pending_emit else { continue }
-        if !p.source_file_may_be_emitted(ts.FileId { i }) {
-            s.files[i].pending_emit = .None
-            s.build_info_emit_pending = true
-            continue
-        }
-        let due = if only_errors { kind & FILE_EMIT_KIND_DTS_ERRORS } else { kind }
-        if due == FILE_EMIT_KIND_NONE { continue }
-        let only: ts.EmitOnly = if due & FILE_EMIT_KIND_ALL_DTS == 0 { .Js } else if due & FILE_EMIT_KIND_ALL_JS == 0 { .Dts } else { .All }
-        let r = ts.EmitResult { emit_skipped: true }
-        // Errors in declarations come first, then those of writing.
-        let lasting: u64 = 0
-        if only_errors {
-            p.add_declaration_diagnostics_of_file(mut c.check, ts.FileId { i }, mut r.diagnostics)
-            lasting = r.diagnostics.len()
-        } else {
-            let ts.FileOutput { skipped, diagnostics, files } = p.print_file(ts.FileId { i }, only, mut c)
-            r = ts.EmitResult { emit_skipped: skipped, diagnostics }
-            lasting = r.diagnostics.len()
-            // Of several declaration files that changed, the last in the program's order counts.
-            for f in files { if s.write_output(i, f, mut r) && latest_changed.is_empty() { latest_changed = f.path.clone() } }
-        }
-        // A file that couldn't be written, on a full disk for one, stays pending. The reference counts it as written and keeps
-        // the error, so that later builds repeat it, or say that all is up to date, and never write the file.
-        let left = if r.diagnostics.len() > lasting { kind } else { get_pending_emit_kind(kind, due) }
-        s.files[i].pending_emit = if left == FILE_EMIT_KIND_NONE { .None } else { .Some(left) }
+    for i in 0..n {
+        if s.files[i].pending_emit.is_none() || p.program.source_file_may_be_emitted(ts.FileId { i }) { continue }
+        s.files[i].pending_emit = .None
         s.build_info_emit_pending = true
-        if lasting != 0 {
-            s.files[i].emit_diagnostics = .Some(CachedDiagnostics { diagnostics: .Some(r.diagnostics[..lasting].to_vec()), is_new: true })
+    }
+    let due = s.get_due_files(p.program, only_errors)
+    if only_errors { find_declaration_diagnostics(p, [file for (file, _) in due], mut c, mut work) } else { print_due_files(p, due, mut c, mut work) }
+
+    let results: Vec<Option<ts.EmitResult>> = Vec.from_fn(n.to_u64()) { _ => .None }
+    let writes: Vec<PendingWrite> = []
+    for (file, _) in due {
+        let i = file.i
+        let r = ts.EmitResult { emit_skipped: true }
+        if only_errors {
+            r.diagnostics = std.mem.take(mut work.declarations[i]) ?? []
+        } else {
+            let .Some(output) = std.mem.take(mut work.outputs[i]) else { return ts.unreachable("every file that is due was printed") }
+            let ts.FileOutput { skipped, diagnostics, files } = move output
+            r = ts.EmitResult { emit_skipped: skipped, diagnostics }
+            for f in move files { if s.prepare_write(i, move f) is .Some(w) { writes.push(w) } }
+        }
+        if !r.diagnostics.is_empty() {
+            s.files[i].emit_diagnostics = .Some(CachedDiagnostics { diagnostics: .Some(r.diagnostics.clone()), is_new: true })
         }
         results[i] = .Some(move r)
     }
-    if !latest_changed.is_empty() {
-        s.latest_changed_dts_file = latest_changed
-        s.has_changed_dts_file = true
+    let errors = std.tasks.par_map_dynamic(writes, 4) { w => w.write() }
+    let failed: Vec<bool> = Vec.filled(n.to_u64(), false)
+    for k in 0..writes.len() {
+        let w: view PendingWrite = writes[k]
+        let .Some(r) = std.mem.take(mut results[w.file]) else { continue }
+        if errors[k].is_some() {
+            failed[w.file] = true
+            // Whatever is there now, the next build has to write it.
+            if ts.is_declaration_file_name(w.output.path) { s.files[w.file].emit_signature = .None }
+        }
+        r.add(w.output, std.mem.take(mut errors[k]))
+        results[w.file] = .Some(move r)
+    }
+    for (file, kind) in due {
         s.build_info_emit_pending = true
+        // A file that couldn't be written, on a full disk for one, stays pending. The reference counts it as written and keeps
+        // the error, so that later builds repeat it, or say that all is up to date, and never write the file.
+        if failed[file.i] { continue }
+        let left = get_pending_emit_kind(s.files[file.i].pending_emit ?? FILE_EMIT_KIND_NONE, kind)
+        s.files[file.i].pending_emit = if left == FILE_EMIT_KIND_NONE { .None } else { .Some(left) }
     }
     let out = ts.EmitResult {}
     for i in 0..n {
@@ -146,7 +206,7 @@ fn Snapshot.emit_affected_files(mut s: Snapshot, p: ts.Program, only_errors: boo
             continue
         }
         let .Some(known) = std.mem.take(mut s.files[i].emit_diagnostics) else { continue }
-        if p.source_file_may_be_emitted(ts.FileId { i }) {
+        if p.program.source_file_may_be_emitted(ts.FileId { i }) {
             out.diagnostics.append_move(known.get_diagnostics(s, i, mut c.check))
             out.emit_skipped = true
         } else {
@@ -158,47 +218,48 @@ fn Snapshot.emit_affected_files(mut s: Snapshot, p: ts.Program, only_errors: boo
     out
 }
 
-/// Writes an output of `file`. The hash of a declaration file becomes the file's signature. In a `composite` project one that
-/// stays the same isn't written, so that the projects which refer to it stay up to date. Answers whether it's such a project's
-/// declaration file and changed: `getEmitOptions` and `skipDtsOutputOfComposite`.
-fn Snapshot.write_output(mut s: Snapshot, file: u32, f: ts.OutputFile, mut r: ts.EmitResult) -> bool needs { ts.vfs.Fs } {
-    if !ts.is_declaration_file_name(f.path) {
-        r.add(f, f.write())
-        return false
-    }
-    let end = f.text.len()
+/// An output to write, and the time to give it when it mustn't look changed.
+struct PendingWrite { file: u32, output: ts.OutputFile, old_time: Option<std.time.Timestamp> = .None }
+
+/// Notes what writing an output of `file` means for the snapshot. The hash of a declaration file becomes the file's signature. In a
+/// `composite` project one that stays the same isn't written, so that the projects which refer to it stay up to date:
+/// `getEmitOptions` and `skipDtsOutputOfComposite`.
+fn Snapshot.prepare_write(mut s: Snapshot, file: u32, move output: ts.OutputFile) -> Option<PendingWrite> needs { ts.vfs.Fs } {
+    if !ts.is_declaration_file_name(output.path) { return .Some(PendingWrite { file, output }) }
+    let end = output.text.len()
     if s.options.declaration_map.is_true() {
         // The reference counts to the source map's line before it puts the byte order mark in front.
-        end = (f.text.rfind(ts.SOURCE_MAPPING_URL) ?? end) - ts.get_byte_order_mark_length(f.text)
+        end = (output.text.rfind(ts.SOURCE_MAPPING_URL) ?? end) - ts.get_byte_order_mark_length(output.text)
     }
-    let signature = compute_hash(f.text[..end], s.hash_with_text)
+    let signature = compute_hash(output.text[..end], s.hash_with_text)
     if signature != s.files[file].info.signature {
         s.files[file].info.signature = signature.clone()
         s.files[file].signature_update = .StoredAtEmit
         s.build_info_emit_pending = true
     }
-    if !s.options.composite.is_true() {
-        r.add(f, f.write())
-        return false
-    }
-    let is_changed = true
+    if !s.options.composite.is_true() { return .Some(PendingWrite { file, output }) }
+    let old_time: Option<std.time.Timestamp> = .None
     if s.files[file].emit_signature is .Some(last) && last.signature == signature {
-        if !last.with_different_options { return false }
-        is_changed = false
+        if !last.with_different_options { return .None }
+        // Only the source map's line differs, which `--build` mustn't take for a change.
+        if s.options.build.is_true() && ts.vfs.Fs.stat(output.path) is .Some(info) { old_time = .Some(info.modified) }
+    } else {
+        // Of several, the last in the program's order counts.
+        s.latest_changed_dts_file = output.path.clone()
+        s.has_changed_dts_file = true
     }
     s.files[file].emit_signature = .Some(EmitSignature { signature })
     s.build_info_emit_pending = true
-    let old_time: Option<std.time.Timestamp> = .None
-    if !is_changed && s.options.build.is_true() && ts.vfs.Fs.stat(f.path) is .Some(info) { old_time = .Some(info.modified) }
-    let error = f.write()
-    if error.is_none() && old_time is .Some(time) {
-        // Only the source map's line differs, which `--build` mustn't take for a change.
-        try { ts.vfs.Fs.chtimes(f.path, time)? } catch { e => error = .Some(e.message.clone()) }
+    .Some(PendingWrite { file, output, old_time })
+}
+
+/// Answers why the file can't be written, if it can't.
+fn PendingWrite.write(w: PendingWrite) -> Option<str> needs { ts.vfs.Fs } {
+    let error = w.output.write()
+    if error.is_none() && w.old_time is .Some(time) {
+        try { ts.vfs.Fs.chtimes(w.output.path, time)? } catch { e => error = .Some(e.message.clone()) }
     }
-    // Whatever is there now, the next build has to write it.
-    if error.is_some() { s.files[file].emit_signature = .None }
-    r.add(f, move error)
-    is_changed
+    error
 }
 
 // ---- For tests
@@ -229,13 +290,13 @@ pub fn Snapshot.describe_for_tests(s: Snapshot, p: ts.Program, current_directory
 // ---- The .tsbuildinfo file
 
 /// Writes the `.tsbuildinfo` file unless it would be the one that is there. Adds what came of it to `out`.
-fn Snapshot.emit_build_info(mut s: Snapshot, p: ts.LoadedProgram, mut c: ts.EmitContext, mut out: ts.EmitResult)
+fn Snapshot.emit_build_info(mut s: Snapshot, p: ts.LoadedProgram, work: ts.FileWork, mut c: ts.EmitContext, mut out: ts.EmitResult)
     needs { ts.vfs.Fs, ts.module.Cache }
 {
     let name = ts.get_build_info_file_name(s.options, p.program.case_sensitive)
     if name.is_empty() || p.program.is_emit_blocked(name) { return }
     if s.has_errors.is_unknown() {
-        s.ensure_has_errors_for_state(p, mut c)
+        s.ensure_has_errors_for_state(p, work, mut c)
         if s.has_errors != s.old_has_errors || s.has_semantic_errors != s.old_has_semantic_errors { s.build_info_emit_pending = true }
     }
     if s.package_jsons.is_none() {
@@ -269,7 +330,7 @@ fn Snapshot.emit_build_info(mut s: Snapshot, p: ts.LoadedProgram, mut c: ts.Emit
 }
 
 /// Whether the program has errors that the `.tsbuildinfo` file has no other place for.
-fn Snapshot.ensure_has_errors_for_state(mut s: Snapshot, p: ts.LoadedProgram, mut c: ts.EmitContext) {
+fn Snapshot.ensure_has_errors_for_state(mut s: Snapshot, p: ts.LoadedProgram, work: ts.FileWork, mut c: ts.EmitContext) {
     let is_incremental = s.options.is_incremental()
     let has_emit_diagnostics = if s.can_use_incremental_state() { s.files.any({ f => f.emit_diagnostics.is_some() }) }
         else { s.has_emit_diagnostics }
@@ -278,7 +339,7 @@ fn Snapshot.ensure_has_errors_for_state(mut s: Snapshot, p: ts.LoadedProgram, mu
         s.has_errors = ts.Tristate.from_bool(!is_incremental)
         return
     }
-    s.has_errors = ts.Tristate.from_bool(s.has_errors_outside_types(p, mut c))
+    s.has_errors = ts.Tristate.from_bool(work.has_global_errors || s.has_errors_outside_types(p, mut c))
     if s.has_errors.is_true() || is_incremental { return }
     s.has_semantic_errors = s.files.any({ f => if f.semantic_diagnostics is .Some(d) { !d.is_empty() } else { false } })
 }

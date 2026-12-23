@@ -19,26 +19,35 @@ pub struct Compilation {
 @derive(Copy, Default)
 pub struct CheckerCounts { pub symbols: u64 = 0, pub types: u64 = 0, pub instantiations: u64 = 0 }
 
-/// The files of one checker, in the program's order.
-struct CheckerJob { check: Vec<FileId> = [], emit: Vec<FileId> = [] }
+/// The work of one checker, each list in the program's order.
+struct CheckerJob {
+    checker: u32
+    check: Vec<FileId> = []
+    /// The files to look for errors in what their declaration files would be. They count only when there are no others.
+    declarations: Vec<FileId> = []
+    print: Vec<(FileId, EmitOnly)> = []
+}
 
-/// What the checkers are asked for.
+fn CheckerJob.is_empty(j: CheckerJob) -> bool { j.check.is_empty() && j.declarations.is_empty() && j.print.is_empty() }
+
+/// What applies to the work of all checkers.
 @derive(Copy)
 struct CheckerTasks {
-    checks_globals: bool
-    checks_files: bool
-    /// The errors of the declaration files, though none are written. They count only when there are no others.
-    checks_declarations: bool
-    prints: bool
-    /// Whether any error means that nothing is written.
+    /// Look for errors that belong to no file, and check the files only when there are none.
+    checks_globals: bool = false
+    /// Any error means that nothing is written.
     stops_at_errors: bool
 }
 
 /// What one checker found and printed.
 struct CheckerResult {
+    /// With `checks_globals`, all errors that count for the whole program. Otherwise they are in `checked`, file by file.
     diagnostics: Vec<Diagnostic> = []
-    declaration_diagnostics: Vec<Diagnostic> = []
+    checked: Vec<(FileId, Vec<Diagnostic>)> = []
+    declarations: Vec<(FileId, Vec<Diagnostic>)> = []
     outputs: Vec<(FileId, FileOutput)> = []
+    /// Whether it knows of errors that belong to no file.
+    has_global_errors: bool = false
     counts: CheckerCounts = CheckerCounts {}
     checked_at: u64 = 0
 }
@@ -54,19 +63,16 @@ pub fn LoadedProgram.check_and_emit<F: DiagFiles>(p: LoadedProgram, files: F) ->
     let no_emit = options.no_emit.is_true()
     let stops_at_errors = options.no_emit_on_error.is_true() && !no_emit
     let skips_emit = options.list_files_only.is_true() || stops_at_errors && !early.diagnostics.is_empty()
-    let tasks = CheckerTasks {
-        checks_globals: early.checks_globals, checks_files: early.checks_files,
-        checks_declarations: early.checks_files && (no_emit || stops_at_errors) && options.get_emit_declarations(),
-        prints: !no_emit && !skips_emit, stops_at_errors,
+    let jobs: Vec<CheckerJob> = []
+    if early.checks_globals || !no_emit && !skips_emit {
+        // A checker without files still finds the errors in the globals.
+        let check: Vec<FileId> = if early.checks_files { [FileId { i: i.to_u32() } for i in 0..program.files.len()] } else { [] }
+        let emit = program.get_source_files_to_emit(false, false)
+        let declares = early.checks_files && (no_emit || stops_at_errors) && options.get_emit_declarations()
+        let print: Vec<(FileId, EmitOnly)> = if no_emit || skips_emit { [] } else { [(file, EmitOnly.All) for file in emit] }
+        jobs = program.get_checker_jobs(check, if declares { emit } else { [] }, print)
     }
-    let jobs = if tasks.checks_globals || tasks.prints { program.get_checker_jobs(tasks) } else { [] }
-    let results: Vec<CheckerResult> = []
-    if program.nests_deeply() {
-        // Only this thread's stack is large enough. The files stay with their checkers, because the errors depend on that.
-        for job in jobs { results.push(p.run_checker(job, tasks)) }
-    } else {
-        results = std.tasks.par_map_dynamic(jobs, 1) { job => p.run_checker(job, tasks) }
-    }
+    let results = p.run_jobs(jobs, CheckerTasks { checks_globals: early.checks_globals, stops_at_errors })
 
     let found: Vec<Diagnostic> = []
     let declarations: Vec<Diagnostic> = []
@@ -75,13 +81,11 @@ pub fn LoadedProgram.check_and_emit<F: DiagFiles>(p: LoadedProgram, files: F) ->
     let outputs: Vec<Option<FileOutput>> = []
     for _ in 0..program.files.len() { outputs.push(.None) }
     for r in move results {
-        let CheckerResult { diagnostics, declaration_diagnostics, outputs: printed, counts: made, checked_at: at } = move r
+        let CheckerResult { diagnostics, declarations: undeclared, outputs: printed, counts: made, checked_at: at, .. } = move r
         found.append_move(move diagnostics)
-        declarations.append_move(move declaration_diagnostics)
+        for (_, errors) in move undeclared { declarations.append_move(move errors) }
         for (file, output) in move printed { outputs[file.i] = .Some(move output) }
-        counts.symbols += made.symbols
-        counts.types += made.types
-        counts.instantiations += made.instantiations
+        counts.add(made)
         if at > checked_at { checked_at = at }
     }
     let diagnostics = finish_diagnostics(files, move early, move found, move declarations)
@@ -91,39 +95,128 @@ pub fn LoadedProgram.check_and_emit<F: DiagFiles>(p: LoadedProgram, files: F) ->
     Compilation { diagnostics, emitted, counts, checked_at }
 }
 
-/// One job for each checker. A checker without files still finds the errors in the globals.
-fn Program.get_checker_jobs(p: Program, tasks: CheckerTasks) -> Vec<CheckerJob> {
+/// What the checkers did for an incremental build, by `FileId`. Whoever needs something takes it out.
+pub struct FileWork {
+    /// The errors of the files that were checked, sorted.
+    pub checked: Vec<Option<Vec<Diagnostic>>>
+    /// The errors in what their declaration files would be.
+    pub declarations: Vec<Option<Vec<Diagnostic>>>
+    /// What was printed and isn't written yet.
+    pub outputs: Vec<Option<FileOutput>>
+    pub has_global_errors: bool = false
+    pub counts: CheckerCounts = CheckerCounts {}
+    /// When the last checker had checked its files. 0 when nothing was asked for yet.
+    pub checked_at: u64 = 0
+}
+
+pub fn FileWork.new(p: Program) -> FileWork {
+    let n = p.files.len()
+    FileWork {
+        checked: Vec.from_fn(n) { _ => .None }, declarations: Vec.from_fn(n) { _ => .None }, outputs: Vec.from_fn(n) { _ => .None },
+    }
+}
+
+/// Checks and prints single files and puts what comes of it into `work`. A file whose checker found errors before can be left
+/// out of `declarations`, and with `noEmitOnError` out of `outputs`. When all files belong to one checker, `c` does the work,
+/// since it may know their types.
+pub fn LoadedProgram.work_on_files(
+    p: LoadedProgram, check: Vec<FileId>, declarations: Vec<FileId>, print: Vec<(FileId, EmitOnly)>, mut c: EmitContext,
+    mut work: FileWork,
+) needs { std.tasks.Tasks, std.sys.Clock } {
+    if check.is_empty() && declarations.is_empty() && print.is_empty() { return }
+    let program: view Program = p.program
+    let jobs = program.get_checker_jobs(check, declarations, print)
+    jobs.retain { j => !j.is_empty() }
+    let tasks = CheckerTasks { stops_at_errors: program.options.no_emit_on_error.is_true() }
+    let is_shared = jobs.len() > 1
+    let results: Vec<CheckerResult> = if is_shared { p.run_jobs(jobs, tasks) } else { [p.run_checker(jobs[0], tasks, mut c)] }
+    for r in move results {
+        let CheckerResult { checked, declarations: undeclared, outputs, has_global_errors, counts, checked_at, .. } = move r
+        for (file, errors) in move checked { work.checked[file.i] = .Some(move errors) }
+        for (file, errors) in move undeclared { work.declarations[file.i] = .Some(move errors) }
+        for (file, output) in move outputs { work.outputs[file.i] = .Some(move output) }
+        if has_global_errors { work.has_global_errors = true }
+        // The caller counts what `c` made.
+        if is_shared { work.counts.add(counts) }
+        if checked_at > work.checked_at { work.checked_at = checked_at }
+    }
+}
+
+/// One job for each checker, with those of the files that belong to it.
+fn Program.get_checker_jobs(p: Program, check: Vec<FileId>, declarations: Vec<FileId>, print: Vec<(FileId, EmitOnly)>) -> Vec<CheckerJob> {
     let count = p.checker_count()
     let checkers = p.get_checker_associations(count)
-    let jobs: Vec<CheckerJob> = []
-    for _ in 0..count { jobs.push(CheckerJob {}) }
-    if tasks.checks_files { for i in 0..checkers.len() { jobs[checkers[i]].check.push(FileId { i: i.to_u32() }) } }
-    if tasks.prints || tasks.checks_declarations {
-        for file in p.get_source_files_to_emit(false, false) { jobs[checkers[file.i]].emit.push(file) }
-    }
+    let jobs: Vec<CheckerJob> = [CheckerJob { checker: k.to_u32() } for k in 0..count]
+    for file in check { jobs[checkers[file.i]].check.push(file) }
+    for file in declarations { jobs[checkers[file.i]].declarations.push(file) }
+    for (file, only) in print { jobs[checkers[file.i]].print.push((file, only)) }
     jobs
 }
 
-/// Everything that one checker does, from start to end.
-fn LoadedProgram.run_checker(p: LoadedProgram, job: CheckerJob, tasks: CheckerTasks) -> CheckerResult needs { std.sys.Clock } {
+/// Gives each job a checker of its own, all at the same time.
+fn LoadedProgram.run_jobs(p: LoadedProgram, jobs: Vec<CheckerJob>, tasks: CheckerTasks) -> Vec<CheckerResult>
+    needs { std.tasks.Tasks, std.sys.Clock }
+{
+    if p.program.nests_deeply() {
+        // Only this thread's stack is large enough. The files stay with their checkers, because the errors depend on that.
+        let results: Vec<CheckerResult> = []
+        for job in jobs {
+            let c = EmitContext.new(p.program)
+            results.push(p.run_checker(job, tasks, mut c))
+        }
+        return results
+    }
+    std.tasks.par_map_dynamic(jobs, 1) { job =>
+        let c = EmitContext.new(p.program)
+        p.run_checker(job, tasks, mut c)
+    }
+}
+
+/// Everything that one checker does for a build.
+fn LoadedProgram.run_checker(p: LoadedProgram, job: CheckerJob, tasks: CheckerTasks, mut c: EmitContext) -> CheckerResult
+    needs { std.sys.Clock }
+{
     let program: view Program = p.program
     let out = CheckerResult {}
-    let c = EmitContext.new(program)
-    // Every checker finds the same errors in the globals, and then none of them checks its files.
-    if tasks.checks_globals { out.diagnostics = p.get_checker_diagnostics(mut c.check, job.check) }
-    if tasks.checks_declarations && out.diagnostics.is_empty() {
-        out.declaration_diagnostics = program.get_declaration_diagnostics(mut c.check, job.emit)
-    }
-    out.checked_at = std.sys.Clock.now()
-    if tasks.prints && !(tasks.stops_at_errors && !(out.diagnostics.is_empty() && out.declaration_diagnostics.is_empty())) {
-        // From the last file to the first, as the reference goes. The checker's answers can depend on the order.
-        for i in 0..job.emit.len() {
-            let file = job.emit[job.emit.len() - 1 - i]
-            out.outputs.push((file, program.print_file(file, .All, mut c)))
+    let has_errors = false
+    if tasks.checks_globals {
+        // Every checker finds the same errors in the globals, and then none of them checks its files.
+        out.diagnostics = p.get_checker_diagnostics(mut c.check, job.check)
+        has_errors = !out.diagnostics.is_empty()
+    } else if !job.check.is_empty() {
+        c.check.start()
+        for file in job.check {
+            let found = sort_and_deduplicate_diagnostics(program, program.get_bind_and_check_diagnostics(mut c.check, file, true))
+            if !found.is_empty() { has_errors = true }
+            out.checked.push((file, found))
         }
     }
+    // From the last file to the first, as the reference goes. The checker's answers can depend on the order.
+    if !has_errors {
+        for i in 0..job.declarations.len() {
+            let file = job.declarations[job.declarations.len() - 1 - i]
+            let found: Vec<Diagnostic> = []
+            program.add_declaration_diagnostics_of_file(mut c.check, file, mut found)
+            if !found.is_empty() { has_errors = true }
+            out.declarations.push((file, found))
+        }
+    }
+    out.checked_at = std.sys.Clock.now()
+    if !(tasks.stops_at_errors && has_errors) {
+        for i in 0..job.print.len() {
+            let (file, only) = job.print[job.print.len() - 1 - i]
+            out.outputs.push((file, program.print_file(file, only, mut c)))
+        }
+    }
+    out.has_global_errors = !c.check.get_global_diagnostics().is_empty()
     out.counts = c.check.counts()
     out
+}
+
+pub fn CheckerCounts.add(mut a: CheckerCounts, b: CheckerCounts) {
+    a.symbols += b.symbols
+    a.types += b.types
+    a.instantiations += b.instantiations
 }
 
 pub fn Checker.counts(c: Checker) -> CheckerCounts {
