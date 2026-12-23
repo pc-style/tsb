@@ -4,7 +4,7 @@ This page lets a new lead take over. It covers the deadline, what works, who own
 ROADMAP.md has the order of the remaining work, and COMPATIBILITY.md has the measured results.
 
 - Started 2026-12-22T23:22:37Z. **Deadline 2026-12-23T06:22:37Z**, also in `DEADLINE`. It doesn't move.
-- State as of 2026-12-23T02:25Z: `tsb` type-checks and writes JavaScript and source maps. COMPATIBILITY.md has the pass counts.
+- State as of 2026-12-23T02:00Z: `tsb` type-checks and writes JavaScript and source maps. COMPATIBILITY.md has the pass counts.
   On the real projects in benchmarks/ its errors equal `tsc`'s, byte for byte. Declaration files, parallel checking, incremental
   and project builds, and a language server are under way.
 - All threads share one Claude subscription: 34% left at 00:05Z, 21% at 01:41Z, about 0.1 points a minute with ten threads
@@ -23,7 +23,7 @@ the thread that wrote the code.
 
 ## Who owns what
 
-| Thread | Area | Doing at 02:25Z |
+| Thread | Area | Doing at 02:00Z |
 |---|---|---|
 | [01](https://ampcode.com/threads/T-01a2a017-d424-7142-98b8-7d8315cde955) | Blood toolchain, `src/core`, BLOOD_LIMITATIONS.md | parallel checkers, then profiles |
 | [04](https://ampcode.com/threads/T-01a2a017-e3f0-763e-aeda-0ad420320ad2) | text, atoms, paths, numbers | done |
@@ -70,7 +70,7 @@ Nobody owns these yet: content mappers, completions in the language server.
 - Build the runner with `blood --db /tmp/tdb build tsb_test.main -o build/tsb-test --dev --opt 2`, then `build/tsb-test check`. It
   runs every baseline in about a minute and fails when a case in `tests/conformance/passing.txt` stops passing.
 - `python3 -I tests/differential/mutate.py --count 2000 --seed N` compares `tsb` with `tsc` on test files changed at random. Four
-  sets of options and 7,400 programs found no wrong answer at 02:10Z.
+  sets of options and 7,400 programs found no wrong answer at 02:00Z.
 - `python3 -I benchmarks/corpora.py fetch`, then `python3 -I benchmarks/run.py zod --compilers tsc,tsb` compares a real project.
 - `tools/swarm/land.sh` queues your commits on the lead's orb, which rebases, runs `blood check` and pushes.
 - `blood check` misses ownership errors. `tools/swarm/lower.sh FILE...` finds them. `blood build` doesn't report them for code that

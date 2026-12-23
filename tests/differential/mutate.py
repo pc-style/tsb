@@ -3,8 +3,9 @@
   python3 -I tests/differential/mutate.py [--count 500] [--seed 1] [--mutations 2] [--filter jsx] [--options "--strict"]
 
 Each program is one of the reference's test files with a few tokens deleted, repeated, swapped or replaced by tokens from the
-same file. Both compilers check it with the same options, and their output and exit codes must be equal. Programs that differ
-are kept in --out with both outputs. The run prints the first line that differs in each, grouped by error code.
+same file. Both compilers check it with the same options. Their output and exit codes must be equal, and with --emit so must the
+files they write. Programs that differ are kept in --out with both outputs. The run prints the first line that differs in each,
+grouped by error code.
 """
 
 import argparse
@@ -50,16 +51,18 @@ def mutate(text, rng, count):
     return "".join(tokens)
 
 
-def check(compiler, path, options, timeout):
+def check(compiler, path, options, timeout, emit):
+    output = ["--outDir", emit] if emit else ["--noEmit"]
     try:
-        done = subprocess.run([compiler, "--noEmit", "--pretty", "false", "--singleThreaded", *options, path.name], cwd=path.parent,
+        done = subprocess.run([compiler, *output, "--pretty", "false", "--singleThreaded", *options, path.name], cwd=path.parent,
                               capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return "timed out"
     text = done.stdout.decode(errors="replace")
     if done.returncode not in (0, 1, 2):
         text += f"exit code {done.returncode}\n" + done.stderr.decode(errors="replace")[:300]
-    return f"{text}exit {done.returncode}\n"
+    written = sorted((path.parent / emit).rglob("*.*")) if emit else []
+    return f"{text}exit {done.returncode}\n" + "".join(f"==== {p.name}\n{p.read_text(errors='replace')}\n" for p in written)
 
 
 def first_difference(expected, actual):
@@ -77,6 +80,7 @@ def main():
     parser.add_argument("--mutations", type=int, default=2, help="0 compares the files as they are")
     parser.add_argument("--filter", default="")
     parser.add_argument("--options", default="--strict --target es2022 --skipLibCheck")
+    parser.add_argument("--emit", action="store_true", help="compare the files they write as well")
     parser.add_argument("--timeout", type=float, default=20)
     parser.add_argument("--jobs", type=int, default=os.cpu_count())
     parser.add_argument("--tsb", type=Path, default=ROOT / "build/tsb")
@@ -96,7 +100,8 @@ def main():
         path = folder / ("a.tsx" if source.suffix == ".tsx" else "a.ts")
         path.write_text(text)
         flags = options.options.split() + (["--jsx", "preserve"] if source.suffix == ".tsx" else [])
-        expected, actual = (check(c, path, flags, options.timeout) for c in (TSC, options.tsb.resolve()))
+        expected, actual = (check(c, path, flags, options.timeout, options.emit and name)
+                            for name, c in (("tsc", TSC), ("tsb", options.tsb.resolve())))
         codes.extend(re.findall(r"error (TS\d+)", expected))
         if expected == actual:
             shutil.rmtree(folder)
