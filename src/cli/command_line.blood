@@ -22,15 +22,27 @@ pub fn ExitStatus.code(s: ExitStatus) -> u8 {
     }
 }
 
+/// What the command finds around it that isn't a service: part of `System` in internal/execute/tsc/compile.go.
+pub struct System {
+    pub current_directory: str
+    /// The directory of the lib.*.d.ts files.
+    pub default_library_path: str
+    /// In characters, and 0 without a terminal.
+    pub terminal_width: u64
+}
+
 /// Runs the command. What it prints goes to `out`.
-pub fn command_line(move args: Vec<str>, current_directory: str, mut out: std.bytes.Bytes) -> ExitStatus
+pub fn command_line(move args: Vec<str>, sys: System, mut out: std.bytes.Bytes) -> ExitStatus
     needs { std.sys.Stdio, std.sys.Env, std.tasks.Tasks, ts.vfs.Fs, ts.module.Cache }
 {
     if args.len() == 2 && args[0] == "explain" { return explain(args[1], mut out) }
-    if args.len() > 0 && std.text.lower(args[0]) is "-b" | "--b" | "-build" | "--build" { return ts.todo("tscBuildCompilation") }
     let json = take_diagnostics_format(mut args)
-    let command = ts.parse_command_line(args, current_directory)
-    tsc_compilation(move command, current_directory, json, mut out)
+    let screen = Screen.new(sys.terminal_width)
+    if args.len() > 0 && std.text.lower(args[0]) is "-b" | "--b" | "-build" | "--build" {
+        return tsc_build_compilation(ts.parse_build_command_line(args, sys.current_directory), sys, json, screen, mut out)
+    }
+    let command = ts.parse_command_line(args, sys.current_directory)
+    tsc_compilation(move command, sys, json, screen, mut out)
 }
 
 /// `tsb explain TS2322`: what an error means, with an example.
@@ -58,19 +70,42 @@ fn take_diagnostics_format(mut args: Vec<str>) -> bool {
     json
 }
 
-fn tsc_compilation(move command: ts.ParsedCommandLine, current_directory: str, json: bool, mut out: std.bytes.Bytes) -> ExitStatus
+fn tsc_build_compilation(
+    command: ts.ParsedBuildCommandLine, sys: System, json: bool, screen: Screen, mut out: std.bytes.Bytes,
+) -> ExitStatus needs { std.sys.Stdio, std.sys.Env, ts.vfs.Fs } {
+    let options: view ts.CompilerOptions = command.compiler_options
+    let reporter = Reporter.new(options, sys.current_directory, json)
+    if !command.errors.is_empty() { return reporter.fail_with(command.errors, mut out) }
+    if !options.pprof_dir.is_empty() { ts.todo<()>("BeginProfiling") }
+    if options.help.is_true() {
+        print_version(mut out)
+        screen.print_build_help(mut out)
+        return .Success
+    }
+    ts.todo("Orchestrator.Start")
+}
+
+fn tsc_compilation(
+    move command: ts.ParsedCommandLine, sys: System, json: bool, screen: Screen, mut out: std.bytes.Bytes,
+) -> ExitStatus
     needs { std.sys.Stdio, std.sys.Env, std.tasks.Tasks, ts.vfs.Fs, ts.module.Cache }
 {
-    let reporter = Reporter.new(command.options, current_directory, json)
+    let reporter = Reporter.new(command.options, sys.current_directory, json)
     if !command.errors.is_empty() { return reporter.fail_with(command.errors, mut out) }
     let options: view ts.CompilerOptions = command.options
     if !options.pprof_dir.is_empty() { ts.todo<()>("BeginProfiling") }
-    if options.init.is_true() { ts.todo<()>("WriteConfigFile") }
+    if options.init.is_true() {
+        write_config_file(command.raw, sys.current_directory, reporter, screen, mut out)
+        return .Success
+    }
     if options.version.is_true() {
         print_version(mut out)
         return .Success
     }
-    if options.help.is_true() || options.all.is_true() { ts.todo<()>("PrintHelp") }
+    if options.help.is_true() || options.all.is_true() {
+        screen.print_help(options.all.is_true(), mut out)
+        return .Success
+    }
     if options.watch.is_true() && options.list_files_only.is_true() {
         return reporter.fail(.Options_0_and_1_cannot_be_combined, ["watch", "listFilesOnly"], mut out)
     }
@@ -91,7 +126,7 @@ fn tsc_compilation(move command: ts.ParsedCommandLine, current_directory: str, j
             }
         }
     } else if !options.ignore_config.is_true() || !has_files {
-        config_file_name = find_config_file(current_directory, "tsconfig.json")
+        config_file_name = find_config_file(sys.current_directory, "tsconfig.json")
         if has_files {
             if config_file_name != "" {
                 return reporter.fail(
@@ -100,17 +135,42 @@ fn tsc_compilation(move command: ts.ParsedCommandLine, current_directory: str, j
             }
         } else if config_file_name == "" {
             if options.show_config.is_true() {
-                return reporter.fail(.Cannot_find_a_tsconfig_json_file_at_the_current_directory_Colon_0, [current_directory.clone()], mut out)
+                return reporter.fail(.Cannot_find_a_tsconfig_json_file_at_the_current_directory_Colon_0, [sys.current_directory.clone()], mut out)
             }
             print_version(mut out)
-            ts.todo<()>("PrintHelp")
+            screen.print_help(false, mut out)
+            return .DiagnosticsPresent_OutputsSkipped
         }
     }
 
-    if config_file_name != "" { ts.todo<()>("GetParsedCommandLineOfConfigFilePath") }
-    if options.show_config.is_true() { ts.todo<()>("showConfig") }
-    if options.watch.is_true() { ts.todo<()>("createWatcher") }
-    perform_compilation(command, reporter, mut out)
+    let files = ts.DiagFileList {}
+    if config_file_name == "" { return run_compilation(command, options.show_config.is_true(), "", files, sys, reporter, mut out) }
+    let raw = ts.ConfigObject.new()
+    raw.set("compilerOptions", .Object(command.raw.clone()))
+    let config = ts.get_parsed_command_line_of_config_file(config_file_name, options, raw, mut files) catch {
+        unreadable => {
+            let _ = reporter.fail_with([unreadable], mut out)
+            return .DiagnosticsPresent_OutputsGenerated
+        }
+    }
+    run_compilation(config, options.show_config.is_true(), config_file_name, files, sys, reporter, mut out)
+}
+
+/// Compiles what `config` says, or shows it. `files` has the config files.
+fn run_compilation(
+    config: ts.ParsedCommandLine, show_config: bool, config_file_name: str, files: ts.DiagFileList, sys: System, reporter: Reporter,
+    mut out: std.bytes.Bytes,
+) -> ExitStatus needs { std.sys.Stdio, std.tasks.Tasks, ts.vfs.Fs, ts.module.Cache } {
+    if show_config {
+        if !config.errors.is_empty() {
+            reporter.report(files, config.errors, mut out)
+            return .DiagnosticsPresent_OutputsSkipped
+        }
+        out.push_str(ts.stringify_json(.Object(ts.convert_to_tsconfig(config, config_file_name)), "    "))
+        return .Success
+    }
+    if config.options.watch.is_true() { ts.todo<()>("createWatcher") }
+    perform_compilation(config, files, sys, reporter, mut out)
 }
 
 /// The nearest `config_name` in `directory` or above it, or "".
@@ -123,9 +183,4 @@ fn find_config_file(directory: str, config_name: str) -> str needs { ts.vfs.Fs }
         if parent == at { return "" }
         at = move parent
     }
-}
-
-fn print_version(mut out: std.bytes.Bytes) {
-    ts.push_formatted(mut out, ts.Msg.Version_0.text(), [ts.VERSION])
-    out.push_byte('\n')
 }
