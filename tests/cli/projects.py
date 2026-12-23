@@ -404,6 +404,9 @@ FIXED = [
     # A backslash separates directories in the names of files too, so nothing is written to dist/../../b.js.
     ({"tsconfig.json": '{"compilerOptions": {"outDir": "dist"}}', "a.ts": "let a = 1;", "x\\..\\..\\b.ts": "let b = 1;"}, [],
      [("both", ["-p", "."]), ("both", ["-b", "--clean"])]),
+    # --watch builds from the .tsbuildinfo that it wrote, not from what became of the file, so there is nothing new to write.
+    ({"tsconfig.json": '{"compilerOptions": {"composite": true}}', "a.ts": "export let a = 1;", "package.json": "{}"}, [],
+     [("both", ["-b", "-w"]), ("change", [("write", "tsconfig.tsbuildinfo", "{ not json")]), ("change", [("write", "package.json", '{"name": "x"}')])]),
 ]
 
 
@@ -440,7 +443,7 @@ def main():
         count = len(FIXED) if group == "fixed" else o.count
         def one(seed):
             files, links, steps = FIXED[seed % len(FIXED)] if group == "fixed" else GROUPS[group](random.Random(f"{group} {seed}"))
-            return seed, *(play_watch if group == "watch" else play)(WORK / f"{group}{seed}", files, links, steps)
+            return seed, *(play_watch if "-w" in steps[0][1] else play)(WORK / f"{group}{seed}", files, links, steps)
 
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
             results = list(pool.map(one, range(o.seed, o.seed + count)))
