@@ -23,12 +23,15 @@ pub struct SharedStore {
 }
 
 /// Which records are given away, except for `table_index`, and how far the handles of each store that came were moved.
-priv struct Places { size: StoreSize, atoms: AtomsParts, by: Vec<Shift> }
+priv struct Places { size: StoreSize, atoms: AtomsParts, has_room_for_text: bool = false, by: Vec<Shift> }
 
 /// How many bytes a large column has room for at first. A block of this size comes from the system, which gives memory only to the pages
 /// that are written to and moves the block without a copy when it grows. A smaller one would come from malloc's arena. That is better
 /// for the columns that stay small, because of the last page of 2 MiB in each block most would be left over.
 priv const COLUMN_BYTES: u64 = 0x400_0000
+
+/// How long the text of all names is when it gets that much room.
+priv const LARGE_TEXT: u64 = 0x8_0000
 
 priv fn large_column<T>(has_room: bool) -> Mutex<Vec<T>> {
     Mutex.new(if has_room { Vec.with_capacity<T>(COLUMN_BYTES / std.mem.size_of<T>()) } else { Vec.new<T>() })
@@ -49,9 +52,15 @@ pub fn SharedStore.new(has_room: bool) -> SharedStore {
 /// Copies the store `own` to the end and answers its row in what `finish` tells. Then `own` has nothing in it but its atoms. `names` has
 /// the number here of each of those that came along before, as for `absorbed`.
 pub fn SharedStore.add(s: SharedStore, mut own: AstParts, mut names: Vec<u32>) -> u32 {
+    let hashes = own.atoms.own_hashes(names.len())
     let (at, by, row) = s.places.with { mut p =>
         let atoms = Atoms.from_parts(std.mem.take(mut p.atoms))
-        atoms.absorb_rest(own.atoms, mut names)
+        // The other threads wait while this grows, and long comments are names, too.
+        if !p.has_room_for_text && atoms.text_len() >= LARGE_TEXT {
+            atoms.reserve_text(COLUMN_BYTES)
+            p.has_room_for_text = true
+        }
+        atoms.absorb_rest(own.atoms, hashes, mut names)
         p.atoms = Atoms.into_parts(move atoms)
         let at = p.size
         p.size.add(own)
@@ -82,22 +91,63 @@ pub fn SharedStore.add(s: SharedStore, mut own: AstParts, mut names: Vec<u32>) -
     for i in 0..own.flows.len() { own.flows[i] = own.flows[i].shifted(by, cell, names) }
     for i in 0..own.flow_cells.len() { own.flow_cells[i] = own.flow_cells[i].shifted(by, cell) }
 
-    s.extra.with { mut all => write_at(mut all, at.extra, own.extra, 0) }
-    s.heads.with { mut all => write_at(mut all, at.nodes, own.heads, NodeHead { data: 0, kind: .Unknown, children: 0 }) }
-    s.links.with { mut all => write_at(mut all, at.nodes, own.links, NodeLink { flags: 0, parent: NIL }) }
-    s.spans.with { mut all => write_at(mut all, at.nodes, own.spans, NodeSpan { pos: 0, end: 0 }) }
-    s.lists.with { mut all => write_at(mut all, at.lists, own.lists, 0) }
-    s.jsdoc_hosts.with { mut all => write_at(mut all, at.jsdoc, own.jsdoc_hosts, NIL) }
-    s.jsdoc_lists.with { mut all => write_at(mut all, at.jsdoc, own.jsdoc_lists, NIL_LIST) }
-    s.syms.with { mut all => write_at(mut all, at.syms, own.syms, SymbolRec { flags: 0, check_flags: 0, data: 0 }) }
-    s.sym_data.with { mut all => write_at(mut all, at.sym_data, own.sym_data, SymbolData.empty()) }
-    s.tables.with { mut all => write_at(mut all, at.tables, own.tables, TableRec { off: 0, len: 0, cap: 0, index: 0, index_len: 0 }) }
-    s.entries.with { mut all => write_at(mut all, at.entries, own.entries, NO_ENTRY) }
-    s.flows.with { mut all => write_at(mut all, at.flows, own.flows, FlowRec { flags: 0, node: NIL, antecedent: NIL_FLOW, x: 0, y: 0 }) }
-    s.flow_cells.with { mut all => write_at(mut all, at.cells, own.flow_cells, FlowCell { flow: NIL_FLOW, next: FlowList { i: 0 } }) }
+    // A thread can hold a column for long, while the system clears memory for it. The others write the columns that are free first.
+    let left: u32 = (1 << 13) - 1
+    let waits = false
+    while left != 0 {
+        let before = left
+        if is_next(mut left, 0, waits || !s.extra.is_locked()) {
+            s.extra.with { mut all => write_at(mut all, at.extra, own.extra, 0) }
+        }
+        if is_next(mut left, 1, waits || !s.heads.is_locked()) {
+            s.heads.with { mut all => write_at(mut all, at.nodes, own.heads, NodeHead { data: 0, kind: .Unknown, children: 0 }) }
+        }
+        if is_next(mut left, 2, waits || !s.links.is_locked()) {
+            s.links.with { mut all => write_at(mut all, at.nodes, own.links, NodeLink { flags: 0, parent: NIL }) }
+        }
+        if is_next(mut left, 3, waits || !s.spans.is_locked()) {
+            s.spans.with { mut all => write_at(mut all, at.nodes, own.spans, NodeSpan { pos: 0, end: 0 }) }
+        }
+        if is_next(mut left, 4, waits || !s.lists.is_locked()) {
+            s.lists.with { mut all => write_at(mut all, at.lists, own.lists, 0) }
+        }
+        if is_next(mut left, 5, waits || !s.sym_data.is_locked()) {
+            s.sym_data.with { mut all => write_at(mut all, at.sym_data, own.sym_data, SymbolData.empty()) }
+        }
+        if is_next(mut left, 6, waits || !s.syms.is_locked()) {
+            s.syms.with { mut all => write_at(mut all, at.syms, own.syms, SymbolRec { flags: 0, check_flags: 0, data: 0 }) }
+        }
+        if is_next(mut left, 7, waits || !s.entries.is_locked()) {
+            s.entries.with { mut all => write_at(mut all, at.entries, own.entries, NO_ENTRY) }
+        }
+        if is_next(mut left, 8, waits || !s.tables.is_locked()) {
+            s.tables.with { mut all => write_at(mut all, at.tables, own.tables, TableRec { off: 0, len: 0, cap: 0, index: 0, index_len: 0 }) }
+        }
+        if is_next(mut left, 9, waits || !s.flows.is_locked()) {
+            s.flows.with { mut all => write_at(mut all, at.flows, own.flows, FlowRec { flags: 0, node: NIL, antecedent: NIL_FLOW, x: 0, y: 0 }) }
+        }
+        if is_next(mut left, 10, waits || !s.flow_cells.is_locked()) {
+            s.flow_cells.with { mut all => write_at(mut all, at.cells, own.flow_cells, FlowCell { flow: NIL_FLOW, next: FlowList { i: 0 } }) }
+        }
+        if is_next(mut left, 11, waits || !s.jsdoc_hosts.is_locked()) {
+            s.jsdoc_hosts.with { mut all => write_at(mut all, at.jsdoc, own.jsdoc_hosts, NIL) }
+        }
+        if is_next(mut left, 12, waits || !s.jsdoc_lists.is_locked()) {
+            s.jsdoc_lists.with { mut all => write_at(mut all, at.jsdoc, own.jsdoc_lists, NIL_LIST) }
+        }
+        waits = left == before
+    }
 
     own = emptied(std.mem.take(mut own))
     row
+}
+
+/// Whether to write a column now. If so, it isn't among those `left` any more.
+@inline
+priv fn is_next(mut left: u32, column: u32, is_free: bool) -> bool {
+    if left >> column & 1 == 0 || !is_free { return false }
+    left -= 1 << column
+    true
 }
 
 /// The store of a thread for its next files. It keeps its atoms, whose numbers the thread knows, and its memory, unless a large file
