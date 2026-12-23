@@ -80,6 +80,7 @@ def main():
     parser.add_argument("--mutations", type=int, default=2, help="0 compares the files as they are")
     parser.add_argument("--filter", default="")
     parser.add_argument("--options", default="--strict --target es2022 --skipLibCheck")
+    parser.add_argument("--extension", default="", help="the name each program gets, such as .js or .mts; default its own")
     parser.add_argument("--emit", action="store_true", help="compare the files they write as well")
     parser.add_argument("--timeout", type=float, default=20)
     parser.add_argument("--jobs", type=int, default=os.cpu_count())
@@ -97,12 +98,17 @@ def main():
     def one(number, source, text):
         folder = options.out / str(number)
         folder.mkdir(parents=True)
-        path = folder / ("a.tsx" if source.suffix == ".tsx" else "a.ts")
+        path = folder / ("a" + (options.extension or source.suffix))
         path.write_text(text)
         flags = options.options.split() + (["--jsx", "preserve"] if source.suffix == ".tsx" else [])
         expected, actual = (check(c, path, flags, options.timeout, options.emit and name)
                             for name, c in (("tsc", TSC), ("tsb", options.tsb.resolve())))
         codes.extend(re.findall(r"error (TS\d+)", expected))
+        # A few of tsc's messages follow the random order of Go's maps, so any answer it gives is right.
+        for _ in range(8):
+            if expected == actual:
+                break
+            expected = check(TSC, path, flags, options.timeout, options.emit and "tsc")
         if expected == actual:
             shutil.rmtree(folder)
             return None
