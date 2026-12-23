@@ -5,16 +5,18 @@
 #   benchmarks/all.sh                                     builds tsb from the checked-out commit first
 #   TSB=path/to/tsb BUILD="how it was built" benchmarks/all.sh     times that binary, which has to be of this commit;
 #                                                         for a build by tools/release.sh, BUILD has to say
-#                                                         "profile-guided, trained on typescript-5.9"
+#                                                         "profile-guided, trained on typescript-5.9". The same
+#                                                         commit is then built without a profile, unless PLAIN names
+#                                                         that binary, and timed on typescript-5.9 and its solution
 #   TYPE_FEST=1 ...                                       also type-fest, which needs 6 GB of free memory and 3 minutes more
 #   RUNS=5 ...                                            fewer runs than 7
 #
-# Timing takes about 25 minutes. VS Code comes last, on machines with 12 GB of memory or more; everything else is in
+# Timing takes about 27 minutes. VS Code comes last, on machines with 12 GB of memory or more; everything else is in
 # BENCHMARKS.md by then. `python3 -I benchmarks/corpora.py fetch [vscode]` downloads the projects ahead of time.
 #
 # Leave the machine alone while it runs. The working tree has to be clean under src/, and stay on its commit.
 set -euo pipefail
-TSB=${TSB:+$(realpath "$TSB")}
+TSB=${TSB:+$(realpath "$TSB")} PLAIN=${PLAIN:+$(realpath "$PLAIN")}
 cd "$(git rev-parse --show-toplevel)"
 command -v pnpm >/dev/null || { echo "all.sh: needs pnpm (npm install -g pnpm)"; exit 1; }
 [ -x /usr/bin/time ] || sudo apt-get install -y -qq time
@@ -25,19 +27,29 @@ heavy=()
 [ "${TYPE_FEST:-0}" != 1 ] || heavy+=(type-fest)
 [ "$memory" -lt 12 ] || heavy+=(vscode)
 
-if [ -n "$TSB" ]; then
-  [ -n "${BUILD:-}" ] || { echo "all.sh: say how $TSB was built, in BUILD"; exit 1; }
-  if [ "$(stat -c %Y "$TSB")" -lt "$(git log -1 --format=%ct -- src package.blood)" ]; then
-    echo "all.sh: $TSB is older than the last commit to src/"; exit 1
-  fi
-else
+# The flags of tools/release.sh, so that the profile is the only difference between the two builds.
+build() {
   tools/port/stubs.sh >/dev/null
   # With an old store and a job per CPU, this build has been killed for taking 6 GB on an 8 GB machine.
   [ "$memory" -ge 12 ] || export BLOOD_JOBS=${BLOOD_JOBS:-2}
-  store=$(mktemp -d)
-  blood --db "$store" build --release --lto thin -o build/tsb
+  local store; store=$(mktemp -d)
+  blood --db "$store" build --release --lto thin --symbols -o "$1"
+  strip -S "$1"
   rm -rf "$store"
-  TSB=$PWD/build/tsb BUILD="\`blood build --release --lto thin\`"
+}
+check_age() {
+  [ "$(stat -c %Y "$1")" -ge "$(git log -1 --format=%ct -- src package.blood)" ] || {
+    echo "all.sh: $1 is older than the last commit to src/"; exit 1; }
+}
+
+if [ -z "$TSB" ]; then
+  build build/tsb
+  TSB=$PWD/build/tsb BUILD="\`blood build --release --lto thin --symbols\`" PLAIN=
+else
+  [ -n "${BUILD:-}" ] || { echo "all.sh: say how $TSB was built, in BUILD"; exit 1; }
+  check_age "$TSB"
+  if [ -n "$PLAIN" ]; then check_age "$PLAIN"
+  elif [[ $BUILD == *profile* ]]; then PLAIN=$PWD/build/tsb-plain; build "$PLAIN"; fi
 fi
 
 python3 -I benchmarks/corpora.py fetch
@@ -45,8 +57,8 @@ python3 -I benchmarks/corpora.py fetch
 sleep 10
 
 run() {
-  python3 -I benchmarks/run.py --compilers "${COMPILERS:-tsc,tsrs,tsb}" --tsb "$TSB" --build "$BUILD" --runs "${RUNS:-7}" \
-    --phase-runs 1 "$@" >/dev/null
+  python3 -I benchmarks/run.py --compilers "${COMPILERS:-tsc,tsrs,tsb}" --tsb "$TSB" --build "$BUILD" \
+    ${PLAIN:+--plain "$PLAIN"} --runs "${RUNS:-7}" --phase-runs 1 "$@" >/dev/null
 }
 newest() { ls benchmarks/results/*Z-"$1".json | tail -1; }
 publish() { python3 -I benchmarks/run.py --publish "$@"; }

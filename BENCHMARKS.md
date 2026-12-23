@@ -39,7 +39,8 @@ for `-b`.
 - **A profile-guided tsb has seen the typescript-5.9 project before.** `tools/release.sh` compiles tsb twice, the second
   time with a profile of the first one at work, and it records that profile on TypeScript's compiler and type system
   tests. 99% of those compiler lines are also in typescript-5.9, and most of the solution depends on them, so these two
-  can look better than unseen code would. No other project here is in the profile.
+  can look better than unseen code would. So the row under each of theirs times the same commit built without the profile
+  and with the same other flags. No other project here is in the profile.
 - `tsc` is the native binary from the npm package, called directly. Its garbage collector runs on other cores even with
   `--singleThreaded`, so its CPU time is higher than its wall time there.
 - tsrs runs in its default mode, which follows `tsc`'s order of work. With `--fast` it was up to 1.4x faster still with

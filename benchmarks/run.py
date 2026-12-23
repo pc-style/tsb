@@ -48,6 +48,10 @@ COMPILERS = {
                   "single_env": {"RAYON_NUM_THREADS": "1"}},
     "tsb": {"binary": HERE.parent / "build/tsb", "single_env": {"BLOOD_THREADS": "1"}},
 }
+# The project whose source tools/release.sh records its profile on. `--plain` times it with a tsb built without the profile
+# too, so that readers see what the profile adds there.
+PROFILED = "typescript-5.9"
+PLAIN = "tsb-plain"
 PHASES = ["Config time", "Parse time", "Bind time", "Check time", "Emit time", "Total time"]
 SCENARIOS = {"check": None, "build": ["zod", "trpc", "hono", "query-core", "typescript-5.9"],
              "incremental": ["zod", "trpc", "hono", "query-core", "typescript-5.9"], "solution": ["typescript-5.9"]}
@@ -284,8 +288,8 @@ def describe(compiler, build):
     result = {"version": version, "path": str(binary), "bytes": binary.stat().st_size,
               "library_bytes": sum(p.stat().st_size for p in binary.parent.glob("lib*.d.ts")),
               "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}
-    if compiler == "tsb":
-        result["build"] = build
+    if compiler in ("tsb", PLAIN):
+        result["build"] = "the same without a profile" if compiler == PLAIN else build
         git = ["git", "-C", str(HERE.parent)]
         result["commit"] = subprocess.run([*git, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
         result["modified"] = bool(subprocess.run([*git, "status", "--porcelain", "src"], capture_output=True, text=True).stdout)
@@ -307,7 +311,7 @@ def spread(value):
 def judge(entries, reference):
     """Which projects tsb is faster and slower on, in words, so that no table has to be searched for a loss."""
     lines = []
-    for other in (c for c in entries[0]["compilers"] if c != "tsb"):
+    for other in (c for c in entries[0]["compilers"] if c not in ("tsb", PLAIN)):
         groups = {"faster on": [], "within 5% on": [], "slower on": []}
         for entry in entries:
             base, tsb = entry["compilers"][reference], entry["compilers"].get("tsb", {})
@@ -326,7 +330,13 @@ def judge(entries, reference):
                 which = f"all {len(rows)}" if len(rows) == len(entries) else ", ".join(row[1] for row in rows)
                 words.append(f"**{name}** {which} ({factors[0]:.2f}x to {factors[-1]:.2f}x)")
         lines.append(f"- tsb against {other}: {'; '.join(words) or 'nothing comparable'}.")
-    return lines + [""]
+    gains = []
+    for entry in entries:
+        sides = [entry["compilers"].get(c, {}) for c in (PLAIN, "tsb")]
+        if all("summary" in d and not d["not_comparable"] for d in sides):
+            plain, profiled = (d["summary"]["wall"]["median"] for d in sides)
+            gains.append(f"{plain / profiled:.2f}x on {label(entry)}")
+    return lines + ([f"- What the profile adds to tsb, on the source it was recorded on: {', '.join(gains)}."] if gains else []) + [""]
 
 
 def label(entry):
@@ -335,7 +345,7 @@ def label(entry):
 
 def render(result):
     """Markdown for BENCHMARKS.md, by section."""
-    compilers, scenario = list(result["compilers"]), result["scenario"]
+    compilers, scenario = [c for c in result["compilers"] if c != PLAIN], result["scenario"]
     reference, computer, settings = compilers[0], result["machine"], result["settings"]
     names = {"single": "one thread (`--singleThreaded`)", "parallel": "four checkers (`--checkers 4`)"}
     tsb = result["compilers"].get("tsb", {})
@@ -348,8 +358,13 @@ def render(result):
         return "" if runs in (0, settings["runs"]) else f" ({runs} runs)"
 
     def table(title, entries, cell):
-        rows = [f"| {label(e)}{fewer(e)} | " + " | ".join(cell(e, e["compilers"][c]) if c in e["compilers"] else "not run"
-                                                  for c in compilers) + " |" for e in entries]
+        rows = []
+        for e in entries:
+            rows.append(f"| {label(e)}{fewer(e)} | " + " | ".join(
+                cell(e, e["compilers"][c]) if c in e["compilers"] else "not run" for c in compilers) + " |")
+            if PLAIN in e["compilers"]:
+                rows.append(f"| {label(e)}, tsb without the profile | " + " | ".join(
+                    cell(e, e["compilers"][PLAIN]) if c == "tsb" else "" for c in compilers) + " |")
         return [f"{title[0].upper()}{title[1:]}:", "", "| | " + " | ".join(compilers) + " |",
                 "| --- |" + " ---: |" * len(compilers), *rows, ""]
 
@@ -441,6 +456,7 @@ def main():
     parser.add_argument("--label", help="part of the results file's name, by default the scenario")
     parser.add_argument("--tsb", type=Path, help="the tsb binary, default build/tsb")
     parser.add_argument("--build", default="not recorded", help="how that binary was built, for the tables")
+    parser.add_argument("--plain", type=Path, help=f"the same tsb built without a profile, timed on {PROFILED} only")
     parser.add_argument("--scenario", choices=list(SCENARIOS), default="check")
     parser.add_argument("--no-save", action="store_true")
     parser.add_argument("--publish", type=Path, nargs="+", metavar="FILE")
@@ -451,19 +467,22 @@ def main():
     if options.tsb:
         COMPILERS["tsb"]["binary"] = options.tsb.resolve()
     compilers = ["tsc"] + [c for c in options.compilers.split(",") if c != "tsc"]
+    COMPILERS[PLAIN] = COMPILERS["tsb"] | {"binary": options.plain and options.plain.resolve()}
     install_tsrs()
     projects = corpora.select(options.projects or SCENARIOS[options.scenario] or [])
     started = datetime.datetime.now(datetime.timezone.utc)
+    described = compilers + ([PLAIN] if options.plain and PROFILED in projects else [])
     result = {"started": started.isoformat(timespec="seconds"), "scenario": options.scenario, "machine": machine(),
               "settings": {"runs": options.runs, "warmups": options.warmups, "phase_runs": options.phase_runs,
                            "minimum_types_share": MIN_TYPES},
-              "load_before": os.getloadavg(), "compilers": {c: describe(c, options.build) for c in compilers}, "results": []}
+              "load_before": os.getloadavg(), "compilers": {c: describe(c, options.build) for c in described}, "results": []}
     if options.startup_runs and options.scenario == "check":
         result["startup"] = measure_startup(compilers, options.startup_runs)
     for project in projects:
         for mode in options.modes.split(","):
             rebuilds = options.scenario in ("incremental", "solution")
-            entries = measure_rebuilds(project, mode, compilers, options) if rebuilds else [measure(project, mode, compilers, options)]
+            timed = described if project == PROFILED else compilers
+            entries = measure_rebuilds(project, mode, timed, options) if rebuilds else [measure(project, mode, timed, options)]
             result["results"] += entries
             for entry in entries:
                 cells = [f"{c} {seconds(d['summary']['wall']['median']) if 'summary' in d else 'failed'}"
