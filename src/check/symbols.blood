@@ -1000,6 +1000,10 @@ struct ExportsVisit {
     /// The symbols whose exports are the reference's `nonTypeOnlyNames`.
     non_type_only: Vec<Symbol> = []
     type_only_export_star_map: Vec<(Atom, Node)> = []
+    /// The lowest index in `visited_symbols` of a module that the current walk came to again.
+    met_again: u64 = std.u64.MAX
+    /// How often two modules exported the same name.
+    collisions: u64 = 0
 }
 
 pub fn Checker.get_exports_of_module_worker(mut c: Checker, module_symbol: Symbol) -> (SymbolTable, Vec<(Atom, Node)>) {
@@ -1015,6 +1019,7 @@ pub fn Checker.get_exports_of_module_worker(mut c: Checker, module_symbol: Symbo
     // A CommonJS module defined by an 'export=' might also export typedefs, stored on the original module
     let original_exports = if original_module.some() { c.a.sym_exports(original_module) } else { NIL_TABLE }
     if c.a.table_len(original_exports) > 1 {
+        exports = c.a.clone_table(exports)
         for i in 0..c.a.table_len(original_exports) {
             let symbol = c.a.table_symbol_at(original_exports, i)
             let name = c.a.sym_name(symbol)
@@ -1040,7 +1045,22 @@ priv fn Checker.visit_exports(mut c: Checker, mut v: ExportsVisit, symbol: Symbo
     // Add non-type-only names before checking if we've visited this module,
     // because we might visit it via an 'export type *' first, and later visit it again via a non-type-only one.
     if !is_type_only && symbol.some() { v.non_type_only.push(symbol) }
-    if symbol.nil() || c.a.sym_exports(symbol).nil() || v.visited_symbols.contains(symbol) { return NIL_TABLE }
+    if symbol.nil() || c.a.sym_exports(symbol).nil() { return NIL_TABLE }
+    for i in 0..v.visited_symbols.len() {
+        if v.visited_symbols[i] == symbol {
+            if i < v.met_again { v.met_again = i }
+            return NIL_TABLE
+        }
+    }
+    if !is_type_only {
+        let known = c.exports_walked_before(mut v, symbol)
+        if known.some() { return known }
+    }
+    let first = v.visited_symbols.len()
+    let met_again_outside = v.met_again
+    let collisions = v.collisions
+    let type_only_names = v.type_only_export_star_map.len()
+    v.met_again = std.u64.MAX
     v.visited_symbols.push(symbol)
     let symbols = c.a.clone_table(c.a.sym_exports(symbol))
     // All export * declarations are collected in an __export symbol by the binder
@@ -1054,7 +1074,7 @@ priv fn Checker.visit_exports(mut c: Checker, mut v: ExportsVisit, symbol: Symbo
             let attributes_type = c.get_type_from_import_attributes(c.a.get_import_attributes(node))
             let resolved_module = c.resolve_external_module_name(node, c.a.module_specifier(node), false, attributes_type)
             let exported_symbols = c.visit_exports(mut v, resolved_module, node, is_type_only || c.a.is_type_only(node))
-            c.extend_export_symbols(nested_symbols, exported_symbols, mut lookup, mut lookup_index, node)
+            c.extend_export_symbols(mut v, nested_symbols, exported_symbols, mut lookup, mut lookup_index, node)
         }
         for s in lookup {
             // It's not an error if the file with multiple `export *`s with duplicate names exports a member with that name itself.
@@ -1065,7 +1085,7 @@ priv fn Checker.visit_exports(mut c: Checker, mut v: ExportsVisit, symbol: Symbo
                 c.add_diagnostic(d)
             }
         }
-        c.extend_export_symbols(symbols, nested_symbols, mut lookup, mut lookup_index, NIL)
+        c.extend_export_symbols(mut v, symbols, nested_symbols, mut lookup, mut lookup_index, NIL)
     }
     if export_star.some() && c.a.is_type_only(export_star) {
         for i in 0..c.a.table_len(symbols) {
@@ -1075,13 +1095,36 @@ priv fn Checker.visit_exports(mut c: Checker, mut v: ExportsVisit, symbol: Symbo
             if !known { v.type_only_export_star_map.push((name, export_star)) }
         }
     }
+    // Whoever comes here next finds the same, unless a module was left out because it had been visited before this one. Names that
+    // collide have to be compared each time: that resolves symbols, which can give another answer while one is being resolved.
+    if c.modules_are_merged && !is_type_only && v.met_again >= first && v.collisions == collisions && v.type_only_export_star_map.len() == type_only_names {
+        let links = c.module_symbol_links.at(symbol.i)
+        c.module_symbol_links.rows[links].walked_exports = symbols
+        c.module_symbol_links.rows[links].walked_modules = v.visited_symbols[first..].to_vec()
+    }
+    if met_again_outside < v.met_again { v.met_again = met_again_outside }
     symbols
+}
+
+/// The exports that an earlier walk found in `symbol`, or nil when there is no such walk or it went through a module that this one
+/// has already visited. The table is shared, so nobody may change it.
+priv fn Checker.exports_walked_before(c: Checker, mut v: ExportsVisit, symbol: Symbol) -> SymbolTable {
+    let links = c.module_symbol_links.peek(symbol.i)
+    let count = c.module_symbol_links.rows[links].walked_modules.len()
+    for i in 0..count { if v.visited_symbols.contains(c.module_symbol_links.rows[links].walked_modules[i]) { return NIL_TABLE } }
+    for i in 0..count {
+        let module = c.module_symbol_links.rows[links].walked_modules[i]
+        v.visited_symbols.push(module)
+        v.non_type_only.push(module)
+    }
+    c.module_symbol_links.rows[links].walked_exports
 }
 
 /// Extends one symbol table with another while collecting information on name collisions for error message generation into `lookup`.
 /// A nil `export_node` disables this collection, and just extends the tables.
 priv fn Checker.extend_export_symbols(
-    mut c: Checker, target: SymbolTable, source: SymbolTable, mut lookup: Vec<ExportCollision>, mut lookup_index: PagedMap, export_node: Node,
+    mut c: Checker, mut v: ExportsVisit, target: SymbolTable, source: SymbolTable, mut lookup: Vec<ExportCollision>, mut lookup_index: PagedMap,
+    export_node: Node,
 ) {
     for i in 0..c.a.table_len(source) {
         let id = c.a.table_name_at(source, i)
@@ -1094,8 +1137,11 @@ priv fn Checker.extend_export_symbols(
                 lookup.push(ExportCollision { name: id, specifier: c.a.module_specifier(export_node), exports_with_duplicate: [] })
                 lookup_index.set(id.i, lookup.len().to_u32())
             }
-        } else if export_node.some() && c.resolve_symbol(target_symbol) != c.resolve_symbol(source_symbol) {
-            lookup[lookup_index.get(id.i).to_u64() - 1].exports_with_duplicate.push(export_node)
+        } else if export_node.some() {
+            v.collisions += 1
+            if c.resolve_symbol(target_symbol) != c.resolve_symbol(source_symbol) {
+                lookup[lookup_index.get(id.i).to_u64() - 1].exports_with_duplicate.push(export_node)
+            }
         }
     }
 }
