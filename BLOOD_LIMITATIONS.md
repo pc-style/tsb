@@ -335,3 +335,23 @@ largest file has 3 MB. To find such copies, build with `--release --symbols` and
 
 `blood build --release --lto thin` takes 64 s instead of 43 s on 16 cores and makes `tsb` 15 to 20% faster on one thread.
 `--lto full` takes 156 s and gains no more.
+
+## A package from Blood's repository stops `blood check` until it is fetched
+
+`test_deps: [Dep { name: "verify", source: .Blood }]` in any member's manifest needs a `package.lock`, and then `blood check`
+of the whole workspace answers `official dependency verify path cannot be verified against repository workspace.blood; run blood
+pkg fetch` on each machine that hasn't run that. `tests/parse/properties_tests.blood` draws from `std.tape.fresh(seed)` instead and
+reports the shortest failure.
+
+## A test with a `std.Tape` parameter can't have effects, not even `dbg`
+
+```blood
+fn small(x: u64) -> bool { if x > 5 { dbg(x) }
+    x < 2 }
+test "tape" (mut t: std.Tape) { assert t.pick(2) < 2 }                     // refused: unsupported link: bad_test_arg
+test "seed and tape" (seed: u64, mut t: std.Tape) { assert t.pick(2) < 2 } // runs
+test "with dbg" (seed: u64, mut t: std.Tape) { assert small(t.pick(2)) }   // refused: host effects require native execution
+```
+
+The parser and the printer reach `ts.todo`, which calls `dbg`. A test without parameters that makes its tapes with
+`std.tape.fresh(seed)` runs natively.
