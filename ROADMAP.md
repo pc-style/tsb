@@ -1,40 +1,38 @@
 # Roadmap
 
-The remaining work, in order. Each step is done when its check passes, and a later step doesn't start while an earlier one
-lacks hands. PROGRESS.md says who owns each part.
+What is left, in order. A step is done when its check passes. PROGRESS.md says who owns each part, and COMPATIBILITY.md has the
+measured results.
 
-## 1. Check one file from end to end
+## Done
 
-- [ ] Bind every parsed file (thread 10). Check: symbols and flow nodes match the reference on the test files.
-- [ ] Build a `Program` from a command line or a tsconfig (15, 15b, 17). Check: `--listFiles` and `--traceResolution` match.
-- [ ] `Checker.new` (20). Check: it runs over the default libraries and reports no error.
-- [ ] `tsb a.ts` reports `Type 'string' is not assignable to type 'number'` with the reference's exact text.
+- [x] Scanning, parsing, binding, module resolution, options and `tsconfig.json`.
+- [x] The checker, with no function left as a stub in code that `tsb` reaches. Check: the `errors`, `types` and `symbols` baselines.
+- [x] JavaScript for ES modules and CommonJS, for targets down to ES2015, and source maps.
 
-## 2. Pass the error baselines
+## 1. Finish the compiler's output
 
-- [ ] No checker function is left as a stub (20 to 29). Check: `tools/port/stubs.sh` reports 0.
-- [ ] The conformance runner scores the Errors column for every case (18).
-- [ ] Group the failures by the function that causes them, and give each group to its owner. Repeat until the deadline.
-- [ ] Score the Types and Symbols columns, which find wrong types that cause no error.
+- [ ] Declaration files and the errors they cause (27). They stop about 1,900 `errors` cases and all `dts` baselines.
+- [ ] ES decorators for older targets (24), and the last wrong JavaScript baselines (16).
+- [ ] Emit before checking in the conformance runner, as the reference's harness does (18). Four `errors` cases need it.
 
-## 3. Emit
+## 2. Speed
 
-- [ ] JavaScript: type erasure, then the transforms for older targets and CommonJS, then source maps (16).
-- [ ] The emit resolver: which imports are used, constant enum values (unassigned).
-- [ ] Declaration files (unassigned; needs the node builder from 29).
+- [ ] Check with several checkers at once, as `tsc` does by default (01). Check: the same errors in the same order, and less wall
+      time than `tsc` on the projects in benchmarks/.
+- [ ] Profile one checker (01), and compare instantiation counts with `tsc`.
+- [ ] Publish comparable numbers in BENCHMARKS.md (19).
 
-## 4. Speed
+## 3. Projects
 
-- [ ] Compare instantiation counts with tsc on the benchmark projects; they should be equal.
-- [ ] Measure one thread, then several checkers, on every project that checks without a wrong error (19).
-- [ ] Profile and fix the worst cost first (01). Known candidates: reserving the parser's node columns, which are 174 of the
-      270 MiB it allocates.
+- [ ] Project references (15b).
+- [ ] `--incremental` and `.tsbuildinfo` (17).
+- [ ] `tsb --build`, then `--watch` (15b).
+- [ ] Content mappers. They stop about 50 cases.
 
-## 5. Tooling
+## 4. Editors
 
-- [ ] `--incremental`, `--build` and project references.
-- [ ] A language server: diagnostics, hover, go to definition.
-- [ ] `--watch`.
+- [ ] A language server: diagnostics, hover, go to definition, references, rename (26).
+- [ ] Signature help, inlay hints and completions. The `@checkOrder: editorfirst` cases need the first two.
 
 ## Not planned
 
