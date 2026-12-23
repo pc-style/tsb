@@ -2,41 +2,56 @@
 // knows which case a trap, a stack overflow or a hang belongs to.
 namespace ts.testrunner
 
-const TIMEOUT_EXIT: u8 = 97
+/// The status `waitpid` gives for a process that `alarm` ended.
+const ENDED_BY_ALARM: i32 = 14
+
+/// What separates the messages of the children that one worker lost, on its standard error.
+const END_OF_CHILD: str = "\n!!!! end of child\n"
 
 /// The worker's side of a batch. The out file gets `>id` when a case starts and its result as JSON when it ends.
+///
+/// The cases run in a child, and another child carries on after a case that ends one. A forked child has the parsed lib files
+/// already, which a new process would take 100 ms for. This process must not start a task, since a child has none of its threads.
 pub fn run_worker(cases: Vec<TestCase>, out_path: str, o: RunOptions)
-    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError }
-{
-    let out = std.sys.Fs.open(out_path, .Append)?
-    defer std.sys.Fs.close_quiet(move out)
-    let started: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
-    let done = std.sync.WaitFlag.new()
-    defer std.sync.WaitFlag.close(move done)
-    scope {
-        let watch = fork { watch_for_hangs(started, done, o.timeout_ms) }
-        let written = try run_all(cases, out, started, o)
-        done.notify_all()
-        std.tasks.Task.join_ok(move watch)
-        written?
-    }
-}
-
-fn run_all(cases: Vec<TestCase>, out: std.os.Fd, started: std.sync.Atomic<u64>, o: RunOptions)
-    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, std.test.TrapChild } fails { std.sys.IoError }
 {
     let stored = read_answers(o)?
     // The parser's own score needs no program.
     let libs = if o.kinds.len() == 1 && o.kinds[0] == .Syntax { ts.ParsedLibs {} } else { ts.parse_libs() }
+    let next: u64 = 0
+    while next < cases.len() {
+        let child = std.test.TrapChild.fork() ?? -1
+        if child < 0 { std.sys.Process.exit(1) }
+        if child == 0 {
+            let written = try run_all(cases[next..], libs, stored, out_path, o)
+            std.sys.Process.exit(if written is .Ok(_) { 0 } else { 1 })
+        }
+        let status = std.test.wait_status(child) ?? -1
+        if status == 0 { return }
+        std.sys.Stdio.write_err_bytes(END_OF_CHILD)?
+        let out = std.sys.Fs.open(out_path, .Append)?
+        defer std.sys.Fs.close_quiet(move out)
+        std.sys.Fs.write_all(out, "!$status\n")?
+        let started: u64 = 0
+        for line in (std.sys.Fs.read_text(out_path) ?? "").lines() { if line.starts_with(">") { started += 1 } }
+        next = std.num.max(started, next + 1)
+    }
+}
+
+fn run_all(cases: [TestCase], libs: view ts.ParsedLibs, stored: StoredAnswers, out_path: str, o: RunOptions)
+    needs { std.sys.Fs, std.tasks.Tasks, std.test.TrapChild } fails { std.sys.IoError }
+{
+    let out = std.sys.Fs.open(out_path, .Append)?
+    defer std.sys.Fs.close_quiet(move out)
     for c in cases {
         std.sys.Fs.write_all(out, ">${c.id()}\n")?
+        // Ends the process when the case takes longer; nothing else can stop a loop that never waits.
+        std.test.TrapChild.alarm(((o.timeout_ms + 999) / 1000).to_u32())
         let from = std.perf.now_ns()
-        started.store(from, .Release)
         let text = o.corpus.read_test(c.path) ?? ""
         let progress = Progress { c, stored, o, out, result: CaseResult { id: c.id(), results: [] } }
         tsb_answer(plan_for(c, text, o.kinds), libs, mut progress)?
         let r = progress.result.clone()
-        started.store(0, .Release)
         r.micros = (std.perf.now_ns() - from) / 1000
         std.sys.Fs.write_all(out, "${std.json.encode(r)}\n")?
     }
@@ -61,76 +76,61 @@ pub fn Progress.say(mut p: Progress, kind: Kind, text: str) needs { std.sys.Fs }
 /// Ends the case: the kinds that have no text yet count as `status`.
 pub fn Progress.stop(mut p: Progress, status: Status, note: str) { p.result.add_rest(p.o.kinds, status, note) }
 
-/// Ends the process when one case runs too long; nothing else can stop a loop that never waits.
-fn watch_for_hangs(started: std.sync.Atomic<u64>, done: std.sync.WaitFlag, timeout_ms: u64) needs { std.sys.Process } {
-    while !done.wait_timeout(20_000_000) {
-        let from = started.load(.Acquire)
-        let now = std.perf.now_ns()
-        if from != 0 && now > from && now - from > timeout_ms * 1_000_000 { std.sys.Process.exit(TIMEOUT_EXIT) }
-    }
-}
-
-/// Runs one batch in worker processes, starting another after each case that ends one.
-fn run_in_workers(cases: Vec<TestCase>, scratch: str, o: RunOptions) -> Vec<CaseResult> needs { std.sys.Fs, std.sys.Process } {
-    let results: Vec<CaseResult> = []
-    let program = std.sys.Process.self_path() ?? "tsb-test"
-    let next: u64 = 0
-    while next < cases.len() {
-        let job = std.bytes.Bytes.new()
-        for i in next..cases.len() { job.push_str("${cases[i].path}\t${cases[i].configuration}\n") }
-        let job_path = "$scratch/job.tsv"
-        let out_path = "$scratch/out.jsonl"
-        std.sys.Fs.write(job_path, job.into_vec()) ?? ()
-        std.sys.Fs.write(out_path, []) ?? ()
-        let command = std.sys.command(program)
-        command.args = ["--worker", job_path, out_path.clone(), "--scratch", o.scratch.clone(), "--home", o.home.clone(),
-            "--testdata", o.corpus.root.clone(), "--timeout", "${o.timeout_ms}", "--kind", kind_names(o.kinds)]
-        if o.keep { command.args.push("--diff") }
-        if o.reducing { command.args.push("--reducing") }
-        command.stdout = .Null
-        // The per-case limit is the worker's own; this one covers a worker that cannot even watch itself.
-        command.timeout_ns = (o.timeout_ms * (cases.len() - next) + 60_000) * 1_000_000
-        let note = ""
-        let status: Status = .Crash
-        try {
-            let ended = std.sys.Process.run_status(command)?
-            if ended.timed_out || ended.status == .Code(TIMEOUT_EXIT) {
-                status = .Timeout
-                note = "ran for more than ${o.timeout_ms} ms"
-            } else if ended.status != .Code(0) {
-                note = stop_reason(ended.stderr)
-                if note.starts_with("todo ") { status = .Unsupported }
-            }
-        } catch { std.sys.IoError { path, .. } => { note = "cannot run $path" } }
-        let text = std.sys.Fs.read_text(out_path) ?? ""
-        let before = next
-        let running = false
-        let so_far = CaseResult { id: "", results: [] }
-        for line in text.lines() {
-            if line.starts_with(">") {
-                running = true
-                so_far = CaseResult { id: line[1..line.len()].clone(), results: [] }
-                continue
-            }
-            if line.starts_with("+") {
-                so_far = std.json.decode<CaseResult>(line[1..line.len()]) ?? continue
-                continue
-            }
-            if (try std.json.decode<CaseResult>(line)) is .Ok(r) {
-                results.push(r.clone())
-                next += 1
-                running = false
-            }
-        }
-        if running || next == before {
-            if note.is_empty() { note = "the worker stopped without a result" }
-            let r = if running { move so_far } else { CaseResult { id: cases[next].id(), results: [] } }
-            r.add_rest(o.kinds, status, note)
-            results.push(move r)
-            next += 1
-        }
+/// Runs one batch in a worker process.
+fn run_in_worker(cases: Vec<TestCase>, scratch: str, o: RunOptions) -> Vec<CaseResult> needs { std.sys.Fs, std.sys.Process } {
+    let job = std.bytes.Bytes.new()
+    for c in cases { job.push_str("${c.path}\t${c.configuration}\n") }
+    let job_path = "$scratch/job.tsv"
+    let out_path = "$scratch/out.jsonl"
+    std.sys.Fs.write(job_path, job.into_vec()) ?? ()
+    std.sys.Fs.write(out_path, []) ?? ()
+    let command = std.sys.command(std.sys.Process.self_path() ?? "tsb-test")
+    command.args = ["--worker", job_path, out_path.clone(), "--scratch", o.scratch.clone(), "--home", o.home.clone(),
+        "--testdata", o.corpus.root.clone(), "--timeout", "${o.timeout_ms}", "--kind", kind_names(o.kinds)]
+    if o.keep { command.args.push("--diff") }
+    if o.reducing { command.args.push("--reducing") }
+    command.stdout = .Null
+    // The per-case limit is the worker's own; this one covers a worker that cannot even watch itself.
+    command.timeout_ns = (o.timeout_ms * cases.len() + 60_000) * 1_000_000
+    let errors = ""
+    try { errors = std.sys.Process.run_status(command)?.stderr } catch { std.sys.IoError { path, .. } => { errors = "cannot run $path" } }
+    let results = read_batch(std.sys.Fs.read_text(out_path) ?? "", errors, o)
+    // The worker itself stopped, perhaps while it parsed the lib files.
+    for i in results.len()..cases.len() {
+        let r = CaseResult { id: cases[i].id(), results: [] }
+        let (status, note) = why_stopped(-1, errors, o)
+        r.add_rest(o.kinds, status, note)
+        results.push(move r)
     }
     results
+}
+
+/// The results in a worker's out file. `errors` is what the worker and its children wrote on their standard error.
+fn read_batch(text: str, errors: str, o: RunOptions) -> Vec<CaseResult> {
+    let results: Vec<CaseResult> = []
+    let lost = errors.split(END_OF_CHILD)
+    let deaths: u64 = 0
+    let running = CaseResult { id: "", results: [] }
+    for line in text.lines() {
+        let rest = line[1..line.len()]
+        if line.starts_with(">") { running = CaseResult { id: rest.clone(), results: [] } }
+        else if line.starts_with("+") { running = std.json.decode<CaseResult>(rest) ?? continue }
+        else if line.starts_with("!") {
+            let code = std.num.parse_i32(rest) ?? -1
+            let (status, note) = why_stopped(code, lost.get(deaths) ?? "", o)
+            running.add_rest(o.kinds, status, note)
+            results.push(running.clone())
+            deaths += 1
+        }
+        else if (try std.json.decode<CaseResult>(line)) is .Ok(r) { results.push(r.clone()) }
+    }
+    results
+}
+
+fn why_stopped(code: i32, errors: str, o: RunOptions) -> (Status, str) {
+    if code == ENDED_BY_ALARM { return (.Timeout, "ran for more than ${o.timeout_ms} ms") }
+    let note = stop_reason(errors)
+    (if note.starts_with("todo ") { Status.Unsupported } else { Status.Crash }, note)
 }
 
 fn kind_names(kinds: Vec<Kind>) -> str {
