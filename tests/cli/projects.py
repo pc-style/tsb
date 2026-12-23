@@ -460,6 +460,51 @@ def writes_again():
     return None
 
 
+def misses_edits():
+    """Says after which edits --watch ends with other errors than a fresh run has. tsc misses some of them, so this is about tsb alone."""
+    at, log = WORK / "quick", WORK / "quick.log"
+    long = "".join(f"export const o{i} = [{i}, {i + 1}].map(n => ({{ n, s: `${{n}}`, t: [n, 'k{i}'] as const }})).filter(o => o.n > {i}).map(o => o.t[1].length);\n"
+                   for i in range(3000))
+
+    def config(strict, **more):
+        return json.dumps({"compilerOptions": {"noEmit": True, "types": [], "strict": strict}, **more})
+
+    def replace(name, text):
+        (at / "new.tmp").write_text(text)
+        os.replace(at / "new.tmp", at / name)
+
+    def save_during_build():
+        # The new config makes it watch what is below the directory too, and the long file keeps it busy.
+        replace("tsconfig.json", config(True))
+        time.sleep(0.15)
+        replace("b.ts", 'export const b: number = "x";\n')
+
+    def write_config_often():
+        for i in range(20):
+            (at / "tsconfig.json").write_text(config(i == 19, include=["*"]))
+
+    for edit, text, times in ((save_during_build, long, 2), (write_config_often, "", 10)):
+        for _ in range(times):
+            write_folder(at, {"tsconfig.json": config(False, include=["*"]), "a.ts": text, "b.ts": "export function f(x) { return x; }\n"}, [])
+            with open(log, "wb") as out:
+                process = subprocess.Popen([TSB, "-p", ".", "-w"], cwd=at, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                           env={**os.environ, "NO_COLOR": "1"})
+                for step in (lambda: None, edit):
+                    step()
+                    size, since = -1, time.time()
+                    while process.poll() is None and (time.time() - since < 1.5 or not output.rstrip().endswith("Watching for file changes.")):
+                        time.sleep(0.05)
+                        output = log.read_text(errors="replace")
+                        if len(output) != size:
+                            size, since = len(output), time.time()
+                process.terminate()
+                process.wait()
+            last, fresh = ([line for line in t.splitlines() if "error TS" in line] for t in (CYCLE.split(output)[-1], run(TSB, ["-p", "."], at)[0]))
+            if last != fresh:
+                return f"{edit.__name__}: {last}, but a fresh run says {fresh}"
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(usage=__doc__.split("usage: ")[1].splitlines()[0])
     parser.add_argument("-v", action="store_true")
@@ -482,6 +527,8 @@ def main():
             results = list(pool.map(one, range(o.seed, o.seed + count)))
         if group == "fixed" and (wrong := writes_again()):
             print(f"after a failed write: {wrong}")
+        if group == "fixed" and (wrong := misses_edits()):
+            print(f"after quick edits: {wrong}")
         kinds = collections.Counter(kind for _, kind, _ in results)
         compared = count - kinds["stopped"] - kinds["varies"]
         print(f"{group}: {kinds['same']} of {compared} the same, {kinds['stopped']} unanswered, {kinds['varies']} where tsc varies")
