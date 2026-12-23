@@ -40,11 +40,12 @@ error and needs a message to go on.
 
 ## Who owns what
 
-A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-23T13:00Z; the others are done:
+A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-23T14:20Z; the others are done:
 
-- Lead: huge pages for malloc, then the speed of checking.
-- 28: where the instructions go that tsrs doesn't need, then the largest part of that.
-- 01: memory and CPU time of `-b`: first how malloc keeps freed memory, then sharing parsed files between projects.
+- Lead: the speed of checking, now symbols and names; also huge pages for malloc.
+- 22: the speed of instantiation, once the import adder is on `main`.
+- 28: the speed of member resolution.
+- 01: memory and CPU time of `-b`: sharing parsed files between projects. The settings for malloc are done.
 - 07: what loading keeps in memory, and loading speed.
 - 18: editor bugs that TypeScript's tests don't cover, found with random edits and requests; and the pass list of the editor tests.
 - 20: edits that change imports. Left: a file created after its import, and closing one.
@@ -53,11 +54,12 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 32: a model of what an edit makes stale, and a review of `--watch` and content mappers.
 - The groups of failing editor tests:
   - 08: organizing imports. Formatting is done; `src/ls/format*.blood` stays with 08.
-  - 22: the import adder, then the 11 completion tests that need it.
-  - 24: call hierarchy, workspace symbols, linked editing, code lens, multi-document highlights, `_vs_*`.
+  - 15: import fixes in code actions.
+  - 22: the import adder, which 29 lands together with the registry.
+  - 24: six editor tests that stopped passing by 1cc8828, then `workspaceSymbolNewInferredProject`.
   - 26: declaration maps, project references, file renames; also stopping requests, `locale`, and `src/lsp/server.blood`.
   - 27: the change tracker, and code actions other than import fixes and organizing imports.
-  - 29: auto-imports, import fixes, ignored preferences.
+  - 29: the registry of what can be imported, completions that import a name, ignored preferences.
 
 macOS and Windows wait: testing on a Mac needs a machine that costs money.
 
