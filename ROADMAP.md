@@ -23,15 +23,16 @@ BENCHMARKS.md have the measured results.
 This comes before everything below. tsrs is the Rust port of the same compiler, and `tsb` has to beat it in every table of BENCHMARKS.md: checking
 with one thread and with several, building, `--incremental` and `-b`. On December 23 tsrs is ahead in nearly every row, by 1.1 to 3.1 times.
 
-At 4d115b7 tsb runs 6.5 billion instructions on zod where tsrs runs 6.0, 5.3 on trpc where tsrs runs 4.4, and 24.0 on effect where tsrs
-runs 20.4. No function takes more than 3% by itself, so the work is split by the rows of [research/tsrs-gap.md](research/tsrs-gap.md). In
-millions of instructions, on one thread and without a profile:
+On main at 19:40Z tsb runs 5.9 billion instructions on zod where tsrs runs 6.0, 4.6 on trpc where tsrs runs 4.4, and 21.0 on effect where
+tsrs runs 20.4. No function takes more than 3% by itself, so the work is split by the rows of
+[research/tsrs-gap.md](research/tsrs-gap.md). In millions of instructions, on one thread and without a profile, at 4d115b7 except where a
+row says otherwise:
 
 | Part | Thread | zod: tsb, tsrs | trpc: tsb, tsrs | effect: tsb, tsrs |
 |---|---|---|---|---|
 | Member resolution | 28; properties of unions and intersections 20 | 966, 1037 | 569, 529 | 3196, 3457 |
 | Instantiation | 22 | 980, 1048 | 517, 561 | 3382, 3116 |
-| Symbols, names | 15b | 608, 455 | 400, 260 | 2247, 1769 |
+| Symbols, names: done, at bf0e2bf | 15b | 421, 455 | 290, 260 | 1579, 1769 |
 | Sorting, comparing | 26 | 92, 63 | 68, 45 | 490, 314 |
 | Relations | 27 | 912, 803 | 396, 326 | 3133, 2127 |
 | Unions and intersections | 28 | 382, 170 | 259, 109 | 1899, 721 |
@@ -40,8 +41,8 @@ millions of instructions, on one thread and without a profile:
 | Parsing and scanning: done, counted before the last merge of a1dd6e2 | 08 | 381, 405 | 845, 912 | 1320, 1433 |
 | Inference, conditional types | 25 | 315, 314 | 168, 162 | 1750, 1448 |
 | Indexed and property access | 26 | 161, 178 | 97, 96 | 614, 619 |
-| Start, loading files, output | 07 | 131, 51 | 508, 257 | 362, 145 |
-| Four checkers: waiting, repeated work, memory | 31 | | | |
+| Start, loading files, output | 15b; merging stores 07 | 131, 51 | 508, 257 | 362, 145 |
+| Memory: `U64Map` and spare capacity; rows; columns | 31; 29; 08 | | | |
 | `-b` | 01 | | | |
 | `--incremental` | 17 | | | |
 | Writing files: what building adds to a check, at 57d3222 | 24 | 1611, 2266 | | |

@@ -40,33 +40,33 @@ error and needs a message to go on.
 
 ## Who owns what
 
-A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-23T17:55Z; the others are done:
+A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-23T19:45Z; the others are done:
 
 **The goal since 15:00Z is to be faster than tsrs.** The table under "Speed" in ROADMAP.md says which thread has which part of the work.
 
-- Lead: `counts.py` in the merge queue, and timings of release builds.
-- 22: instantiation, which is still 40 million instructions behind tsrs on zod and 15 on trpc (8a2c8d8). Then effect by parts.
-- 28: the speed of member resolution. Reusing mapped members is done (5b2b602); next is what each call costs. research/tsrs-gap.md has the comparison.
-- 27: the speed of unions, then of relations.
-- 01: the pages of `PagedMap`, then the CPU time of `-b`. Parsed declaration files are shared (d310d8e), which saves 7% CPU time.
-- 07: what loading keeps in memory, and loading speed.
-- 08: no open work. Parsing and scanning (a1dd6e2), formatting and organizing imports are done;
+- Lead: timings of release builds.
+- 01: starting dependent projects of `-b` from .d.ts files that are printed right after loading, with `isolatedDeclarations`. Then checker.ts, the slowest checker of
+  the TypeScript 5.9 solution.
+- 07: the merge of the stores that the loading threads fill, and the memory that loading leaves behind.
+- 08: the memory of the program's columns. Parsing and scanning (a1dd6e2), formatting and organizing imports are done;
   `src/ls/format*.blood` and `src/ls/organize_imports.blood` stay with 08.
-- 10: a comparison of main with tsc on repositories, packages and random edits, after the speed work. Binding is done (1a9f9b4).
-- 15b: nothing at the moment. The speed of control flow (79ba6a9) and of symbols and names is done, and so are config, command line and `--watch` on Linux.
+- 10: a comparison of main with tsc on repositories, packages and random edits. Binding is done (1a9f9b4).
+- 15b: starting, finding and reading files, module resolution and printing: their speed. The speed of control flow (79ba6a9) and of symbols and
+  names (bf0e2bf) is done, and so are config, command line and `--watch` on Linux.
 - 17: the speed of `--incremental`.
-- 23: the speed of expressions, statements, contextual types and calls.
-- 24: a run of the whole suite after landings, then the speed of writing files.
-- 31: four checkers: page faults and memory.
-- 18: the pass list of the editor tests. Of the 13 bugs that random edits and requests found, 26 has fixed its eight (b030011) and 20 four of its five (6375d82). Left: `tests/lsp/findings/files-listed-before-open.json`.
-- 26: the tables that compare tsb with tsrs by parts, and 37 types too many on hono-spec with four checkers. Indexed and property
-  access is done (3f636e6). Its open list for the language server is done (b030011).
-- 20: the speed of properties of unions and intersections. Edits that change imports are done; five findings of random edits are open.
+- 20: listing the properties of unions and intersections. Reducing intersections is done (88f799a).
 - 21: the `--api` server: the requests under "Missing". Then code that nothing calls in `src/ls`, once the editor threads are done.
+- 22: effect by parts, against tsrs.
+- 23: what the profile of a release build gains in tsb and in tsrs. Expressions, statements, contextual types and calls are done (672bd86).
+- 24: 303 groups of repository sources, 49 of which had too few types at 57d3222, then why checking hono costs 1.58 times tsrs's instructions.
+  Writing files is done (656c3db).
 - 25: the speed of inference and conditional types. Content mappers in the language server are done (db62362).
-- The groups of failing editor tests:
-  - 27: the change tracker, and code actions other than import fixes and organizing imports.
-  - 29: implementing an interface or an abstract class, the preferences for new import paths, and titles of code actions in the user's language.
+- 26: the speed of sorting and comparing, and the tables that compare tsb with tsrs by parts.
+- 27: the speed of relations.
+- 28: the speed of making unions and intersections. Member resolution is done (a1cfe43).
+- 29: the memory of the checkers' rows and link tables.
+- 31: the memory of `U64Map`, spare capacity, and tables that are emptied but not freed.
+- 32: letting edits through while a search runs. Since dc6e858 a completion can wait 11 s for a search that goes through many projects.
 
 macOS and Windows wait: testing on a Mac needs a machine that costs money.
 
