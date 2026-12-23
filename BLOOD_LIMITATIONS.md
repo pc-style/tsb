@@ -470,6 +470,10 @@ because the whole command is killed. No flag asks for fewer jobs, but the variab
 store (`--db`), the build peaks at 3.8 GB and takes 3.5 minutes on 4 CPUs. `--dev --opt 2` stays near 2.5 GB and is enough for
 comparing output with tsc's, but not for timings.
 
+The store has to be empty each time. With one from an earlier build, even one of the same tree with a few edits, `BLOOD_JOBS=2` went past
+5.3 GB in five of five builds; with an empty one it peaked between 3.7 and 4.5 GB in four of four. `blood check` with the store
+from before a pull of 17 commits was killed as well.
+
 ## `fork` lends out a slice of mutexes, but no vector or struct with several
 
 ```blood
