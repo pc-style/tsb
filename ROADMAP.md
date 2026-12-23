@@ -27,7 +27,7 @@ measured results.
 
 - [ ] The language server (26): diagnostics, hover (29), definitions, references, rename.
 - [ ] Completions in strings, module paths among them, and the details of one item (20).
-- [ ] Signature help and inlay hints (22), highlights, folding and semantic tokens (28).
+- [ ] Signature help and inlay hints (22), highlights of names, once references land (28).
 - [ ] The 18 `@checkOrder: editorfirst` cases (22).
 
 ## 3. Content mappers

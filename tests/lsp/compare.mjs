@@ -33,6 +33,7 @@ const atIdentifiers = {
     signatureHelp: ["textDocument/signatureHelp", position],
     completion: ["textDocument/completion", position],
     selectionRange: ["textDocument/selectionRange", p => ({ positions: [p] })],
+    semanticTokensRange: ["textDocument/semanticTokens/range", p => ({ range: { start: p, end: { line: p.line + 2, character: 0 } } })],
 };
 /** What to ask where an argument may start or end: after each `(`, `,` and `<`, and at each `)`. */
 const atArguments = {
