@@ -61,7 +61,7 @@ thread and without a profile:
 - [x] Stop requests that nobody waits for, and follow the user's `locale`.
 - [ ] Pass TypeScript's own editor tests: 4,249 of 4,726 do since fixes write their imports, and the reference skips 408. Of the 69 left,
       64 look inside the reference's server, and 5 format content-mapped files. Check: `tests/conformance/editor/failing.txt`, which should
-      end up with only those 64. It still lists 10 that pass now, those that implement an interface.
+      end up with only those 64.
 - [ ] Answers that agree with `tsc --lsp`, and with a freshly started `tsb --lsp`, after random edits of real projects.
 
 ## 3. JavaScript tools
