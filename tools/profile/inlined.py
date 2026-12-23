@@ -59,8 +59,13 @@ def frames(binary, addresses):
             stack = result.setdefault(int(out[i], 16), [])
             i += 1
         else:
-            stack.append(out[i])
-            i += 2  # The next line is the place in the source.
+            name = out[i]
+            # The debug information of tsrs has line tables only, and names an inlined function without its crate. The next line is
+            # the place in the source.
+            if "::" not in (plain := compare.without_generics(name)) and (m := re.search(r"/(tsrs_\w+)/src/(\w+)", out[i + 1])):
+                name = f"{m[1]}::{m[2]}::{plain}"
+            stack.append(name)
+            i += 2
     return result
 
 

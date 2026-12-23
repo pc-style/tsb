@@ -34,14 +34,16 @@ NAMED = {
     "member resolution": "get_property_at get_member_hashed get_member get_inherited_layout_member get_slots signatures_of_structured_type "
                          "new_mapped_type_member structured_member structured_property_at structured_properties structured_members "
                          "lazy_slots set_structured_type_members",
-    "instantiation": "map_type_with map_other escape_mapper map_type_ex",
+    "instantiation": "map_type_with map_other escape_mapper map_type_ex find_active_mapper push_active_mapper pop_active_mapper "
+                     "get_conditional_type_key is_non_deferred_type_reference",
     "relations": "maybe_stack_has maybe_stack_push intersection_has_matching_recursion_identity is_deeply_nested_on_stack",
     "unions, intersections": "merge_ascending_runs add_type",
     "sorting, comparing": "compare_types_same_flags",
 }
 NAMED = {name: part for part, names in NAMED.items() for name in names.split()}
 # Helpers whose names say nothing about the part they work for.
-GENERAL = {"add", "clear", "contains", "get", "len", "map", "merge", "name", "set", "union_types"}
+GENERAL = {"add", "clear", "contains", "for_each_type", "get", "hash", "len", "map", "merge", "name", "reserve", "set", "union_types", "write_alias",
+           "write_byte", "write_generic_type_references", "write_type", "write_types", "write_uint32", "write_uint64"}
 PATTERNS = [(r"compare_(symbols|nodes|types|type_|object_types|signature)|sort_symbols", "sorting, comparing"),
             (r"new_(object|intersection|conditional|union)|get_type_instantiation_key|is_type_reference_with", "instantiation")]
 
@@ -105,6 +107,8 @@ def owner(symbol, rust):
             names = re.findall(r"::(\w+)", re.sub(r"::\{closure[^}]*\}|<[^<>]*>", "", symbol))
             name = reference_name(names[-1]) if names else None
             return ("checker", name) if name else None
+        if "tsrs_binder::nameresolver::" in symbol:  # Methods of the checker in tsb.
+            return ("checker", "resolve_name")
         if re.search(r"tsrs_(parser|scanner)::", symbol):
             return ("parse",)
         return ("bind",) if re.search(r"tsrs_binder::(binder|bind)", symbol) else None
