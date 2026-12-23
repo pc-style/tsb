@@ -2,7 +2,8 @@
 // `intersectTypes` to `isGenericStringLikeType`).
 namespace ts
 
-/// The reference's `orderedSet[*Type]`: insertion order, with a map once a linear scan stops paying off.
+/// The reference's `orderedSet[*Type]`: insertion order, with a map once a linear scan stops paying off. That is late, because a
+/// map that is empty has to make room for the highest type first.
 pub struct TypeSet {
     pub values: Vec<Type> = []
     /// 1 for a member, 2 for one that was replaced.
@@ -14,7 +15,7 @@ pub fn TypeSet.add(mut s: TypeSet, t: Type) {
     s.values.push(t)
     if s.mapped {
         s.seen.set(t.i, 1)
-    } else if s.values.len() > 16 {
+    } else if s.values.len() > 128 {
         s.mapped = true
         for k in 0..s.values.len() { s.seen.set(s.values[k].i, 1) }
     }
@@ -60,12 +61,9 @@ pub fn Checker.intersect_types(mut c: Checker, type1: Type, type2: Type) -> Type
 // for intersections of types with signatures can be deterministic.
 pub fn Checker.get_intersection_type(mut c: Checker, types: List<Type>) -> Type { c.get_intersection_type_ex(types, IntersectionFlagsNone, NIL_ALIAS) }
 pub fn Checker.get_intersection_type_ex(mut c: Checker, types: List<Type>, flags: u32, alias: TypeAlias) -> Type {
-    // Nearly all lists are this short, and need no buffer.
-    let n = c.len(types)
-    if n == 2 { return c.intersection_of_two(c.at(types, 0), c.at(types, 1), types, flags, alias) }
-    if n == 1 { return c.intersection_of([c.at(types, 0)], flags, alias) }
-    if n == 3 { return c.intersection_of([c.at(types, 0), c.at(types, 1), c.at(types, 2)], flags, alias) }
-    c.intersection_of(c.vec(types), flags, alias)
+    if c.len(types) == 2 { return c.intersection_of_two(c.at(types, 0), c.at(types, 1), types, flags, alias) }
+    if c.len(types) == 1 { return c.intersection_of([c.at(types, 0)], flags, alias) }
+    c.intersection_of_list(types, flags, alias)
 }
 /// `getIntersectionTypeEx` for types that are in a buffer.
 pub fn Checker.intersection_of(mut c: Checker, types: [Type], flags: u32, alias: TypeAlias) -> Type {
@@ -73,7 +71,7 @@ pub fn Checker.intersection_of(mut c: Checker, types: [Type], flags: u32, alias:
     if types.len() == 1 && c.type_flags(types[0]) & (TypeFlagsIntersection | TypeFlagsAnyOrUnknown | TypeFlagsNever | TypeFlagsNullable) == 0 {
         return c.get_regular_type_of_literal_type(types[0])
     }
-    c.intersection_of_set(types, flags, alias)
+    c.intersection_of_list(c.list(types), flags, alias)
 }
 /// `getIntersectionTypeEx` for two types. `list` has them too, or is empty when there is no list of them yet.
 priv fn Checker.intersection_of_two(mut c: Checker, a: Type, b: Type, list: List<Type>, flags: u32, alias: TypeAlias) -> Type {
@@ -90,7 +88,22 @@ priv fn Checker.intersection_of_two(mut c: Checker, a: Type, b: Type, list: List
         let regular_b = c.get_regular_type_of_literal_type(b)
         return c.intersection_of_literals(regular_a, regular_b)
     }
-    c.intersection_of_set([a, b], flags, alias)
+    c.intersection_of_list(if c.len(list) == 0 { c.list([a, b]) } else { list }, flags, alias)
+}
+/// `getIntersectionTypeEx` for a list that needs a type set. The answer is remembered like the one of `get_plain_union`.
+priv fn Checker.intersection_of_list(mut c: Checker, types: List<Type>, flags: u32, alias: TypeAlias) -> Type {
+    if alias.some() { return c.intersection_of_set(c.vec(types), flags, alias) }
+    let key = pair(flags, types.i)
+    let known = c.intersection_results.get(key)
+    if known != 0 { return Type { i: known } }
+    let before = c.made_so_far()
+    let t = if c.len(types) == 2 {
+        c.intersection_of_set([c.at(types, 0), c.at(types, 1)], flags, NIL_ALIAS)
+    } else {
+        c.intersection_of_set(c.vec(types), flags, NIL_ALIAS)
+    }
+    if c.made_only(before, t) { c.intersection_results.set(key, t.i) }
+    t
 }
 priv fn Checker.intersection_of_set(mut c: Checker, types: [Type], flags: u32, alias: TypeAlias) -> Type {
     let set = c.type_sets.pop() ?? TypeSet {}
@@ -163,6 +176,7 @@ priv fn Checker.get_intersection_type_in(mut c: Checker, mut set: TypeSet, types
             && (c.type_flags(primitive_type) & (TypeFlagsPrimitive | TypeFlagsNonPrimitive) != 0 && !c.is_generic_string_like_type(primitive_type)
                 || includes & TypeFlagsIncludesEmptyObject != 0) {
             // We have an intersection T & P or P & T, where T is a type variable and P is a primitive type, the object type, or {}.
+            c.changeable_answers += 1
             let constraint = c.get_base_constraint_of_type(type_variable)
             // Check that T's constraint is similarly composed of primitive types, the object type, or {}.
             if constraint.some() && c.every_type(constraint, Checker.is_primitive_or_object_or_empty_type) {
@@ -189,23 +203,27 @@ priv fn Checker.get_intersection_type_in(mut c: Checker, mut set: TypeSet, types
     if result.some() { return result }
     if includes & TypeFlagsUnion == 0 { return c.make_intersection(types, object_flags, key_types, flags, alias) }
     result = c.intersect_unions(mut set.values, types.len(), flags, alias)
+    // The reference doesn't remember a cross product that is too large, so each place that asks for it gets the error.
+    if result.nil() { return c.error_type }
     c.remember_intersection(key_types, flags, alias, result)
     result
 }
 /// The intersection that was made of a list of constituents, or nil.
 @inline
 priv fn Checker.find_intersection(mut c: Checker, key_types: List<Type>, flags: u32, alias: TypeAlias) -> Type {
-    // Most intersections have no alias, and then the list alone is the key.
-    if alias.nil() && flags & IntersectionFlagsNoConstraintReduction == 0 { return Type { i: c.plain_intersections.get(key_types.i.to_u64()) } }
-    let key = c.get_intersection_key(key_types, flags, alias)
+    // Most intersections have no alias, and then the list and the flag are the key. With the flag, the alias doesn't count.
+    let unreduced = flags & IntersectionFlagsNoConstraintReduction
+    if alias.nil() || unreduced != 0 { return Type { i: c.plain_intersections.get(pair(unreduced, key_types.i)) } }
+    let key = c.get_intersection_key(key_types, alias)
     Type { i: c.intersection_types.get(key) }
 }
 priv fn Checker.remember_intersection(mut c: Checker, key_types: List<Type>, flags: u32, alias: TypeAlias, t: Type) {
-    if alias.nil() && flags & IntersectionFlagsNoConstraintReduction == 0 {
-        c.plain_intersections.set(key_types.i.to_u64(), t.i)
+    let unreduced = flags & IntersectionFlagsNoConstraintReduction
+    if alias.nil() || unreduced != 0 {
+        c.plain_intersections.set(pair(unreduced, key_types.i), t.i)
         return
     }
-    let key = c.get_intersection_key(key_types, flags, alias)
+    let key = c.get_intersection_key(key_types, alias)
     c.intersection_types.set(key, t.i)
 }
 /// Makes the intersection of `key_types`, which are what is left of `types` and have no unions.
@@ -219,7 +237,8 @@ priv fn Checker.make_intersection(mut c: Checker, types: [Type], object_flags: u
 }
 /// Whether an intersection includes a type from `domain` and one from another disjoint domain.
 priv fn is_disjoint(includes: u32, domain: u32) -> bool { includes & domain != 0 && includes & (TypeFlagsDisjointDomains & ~domain) != 0 }
-/// The part of `getIntersectionTypeEx` for a type set that includes unions; the arguments were `input_count` long.
+/// The part of `getIntersectionTypeEx` for a type set that includes unions; the arguments were `input_count` long. Nil when the
+/// cross product is too large, which it reports.
 priv fn Checker.intersect_unions(mut c: Checker, mut type_set: Vec<Type>, input_count: u64, flags: u32, alias: TypeAlias) -> Type {
     if c.intersect_unions_of_primitive_types(mut type_set) {
         // When the intersection creates a reduced set (which might mean that *all* union types have
@@ -263,7 +282,7 @@ priv fn Checker.intersect_unions(mut c: Checker, mut type_set: Vec<Type>, input_
     // We are attempting to construct a type of the form X & (A | B) & (C | D). Transform this into a type of
     // the form X & A & C | X & A & D | X & B & C | X & B & D. If the estimated size of the resulting union type
     // exceeds 100000 constituents, report an error.
-    if !c.check_cross_product_union(c.list(type_set)) { return c.error_type }
+    if !c.check_cross_product_union(c.list(type_set)) { return NIL_TYPE }
     let constituents = c.get_cross_product_intersections(type_set, flags)
     // We attach a denormalized origin type when at least one constituent of the cross-product union is an
     // intersection (i.e. when the intersection didn't just reduce one or more unions to smaller unions) and
@@ -554,7 +573,11 @@ priv fn Checker.is_anonymous_type_empty(mut c: Checker, t: Type) -> bool {
     let resolved = c.type_object_flags(t) & ObjectFlagsMembersResolved != 0
     if resolved && c.is_empty_resolved_type(t) { return true }
     let symbol = c.type_symbol(t)
-    if symbol.nil() || c.a.sym_flags(symbol) & SymbolFlagsTypeLiteral == 0 { return false }
+    if symbol.nil() || c.a.sym_flags(symbol) & SymbolFlagsTypeLiteral == 0 {
+        // It can still turn out to be empty when its members are resolved.
+        if !resolved { c.changeable_answers += 1 }
+        return false
+    }
     // Late binding only adds members, and for a resolved type it's done.
     if resolved && c.a.table_len(c.a.sym_members(symbol)) != 0 { return false }
     let members = c.get_members_of_symbol(symbol)
