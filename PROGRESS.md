@@ -40,35 +40,39 @@ error and needs a message to go on.
 
 ## Who owns what
 
-A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-23T22:10Z; the others are done:
+A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-23T23:20Z; the others are done:
 
 **The goal since 15:00Z is to be faster than tsrs.** The table under "Speed" in ROADMAP.md says which thread has which part of the work.
 
 - Lead: timings of release builds.
-- 01: checker.ts, the slowest checker of the TypeScript 5.9 solution. `-b` starts dependent projects early now, with `isolatedDeclarations`.
-- 07: the memory that huge pages cost, above all in small programs, and with it the first `-b` run. All loading threads fill one store now (064ff6f).
-- 08: the blocks that growing symbol tables leave behind in the checkers, then smaller symbols and lists. Parsing and scanning (a1dd6e2), formatting and organizing imports are done;
-  `src/ls/format*.blood` and `src/ls/organize_imports.blood` stay with 08.
+- 01: the memory of `-b`. Its first build of the TypeScript 5.9 solution takes 722 ms on 16 CPUs where tsrs takes 1,094, but 614 MiB where
+  `tsc` takes 416. Projects are to start early only while fewer than three run.
+- 07: the memory that huge pages cost: none before 0.5 MiB of text is read, then own mappings for tables from 1 MiB on (`wip/map-1mib`). Then
+  the shared store for the editor, `--watch` and builders. All loading threads fill one store now (064ff6f).
+- 08: nothing at the moment. The program's columns (4aa61d7, dc5ff99, 0392999), parsing and scanning (a1dd6e2), formatting and organizing
+  imports are done; `src/ls/format*.blood` and `src/ls/organize_imports.blood` stay with 08.
 - 10: a comparison of main with tsc on repositories, packages and random edits. Binding is done (1a9f9b4).
 - 15: two bugs in completions that import: a `package.json` that doesn't parse, and a stale answer after an edit to one.
 - 15b: nothing at the moment. Finding, reading and resolving files takes 7 to 9% fewer instructions than before (81b2c62), but still 1.2 to
   1.6 times those of tsrs. What is left is spread over copies of short paths and lookups by path. The loading time hardly changed. The
   speed of control flow (79ba6a9) and of symbols and names (bf0e2bf) is done, and so are config, command line and `--watch` on Linux.
 - 17: giving back the memory of files that nobody imports once they are checked, which saves tsrs 700 MB on VS Code.
-- 20: listing the properties of unions and intersections. Reducing intersections is done (88f799a).
+- 20: listing the properties of unions and intersections, and `some_property_reduces_to_never`, trpc first. Reducing intersections is done (88f799a).
 - 21: `custom/initializeAPISession`, which lets editor extensions use the API, then the speed of snapshot updates and builds in `--api`, which take up
   to twice as long as in tsc. Then code that nothing calls in `src/ls`.
-- 22: hono-spec and query-core by parts, where checking is furthest behind tsrs. effect is below tsrs in instructions (a094a4e).
-- 23: BOLT, which must save 2% to stay. The release build records two profiles (0f839ec).
+- 22: which tables the data cache misses on query-core and hono-spec are in: 1.48 and 1.34 times those of tsrs, with equal and 1.06 times the
+  instructions. effect is below tsrs in instructions (a094a4e).
+- 23: nothing at the moment. BOLT saves less than 2% and stays out (975d409). The release build records two profiles (0f839ec).
 - 24: printing JavaScript and maps on free threads. `key_bits` (7179841) and writing files (656c3db) are done.
-- 25: working out every remembered answer in `src/check` again, to find memos that change what is made. Inference and conditional types are done
-  (22c6cd2).
+- 25: working out every remembered answer in `src/check` again, to find memos that change what is made. It found one, an error that was lost
+  after `export type *` (23232ca). Inference and conditional types are done (22c6cd2).
 - 26: the editor after today's changes to the checker, with canceled requests, and how long answers take beside `tsc --lsp`. Sorting and comparing
   is done (41f4610).
-- 27: the speed of relations.
+- 27: where trpc loses its time with four checkers, 1.17 times that of tsrs. Relations are done (9b65708).
 - 28: smaller hot code, for fewer instruction cache misses. Member resolution (a1cfe43), unions and intersections (7fcfaa1) are done.
 - 29: the memory of the checkers' rows and link tables.
-- 31: loading with several threads, which gains 2x on trpc where tsrs gains 3.5x. The memory of `U64Map`, `KeyTable` and `ListPool` is done (e8a2760).
+- 31: what is left between tsb and tsrs when several threads load a program, after de1635e. The memory of `U64Map`, `KeyTable` and `ListPool` is
+  done (e8a2760).
 - 32: opening VS Code in the editor, which takes more than 6 GB because the loader copies every tree. Then answers that miss places when a project's
   process ends. Edits no longer wait for a search in other projects (49a01fe).
 

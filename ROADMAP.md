@@ -38,7 +38,7 @@ row says otherwise:
 | Instantiation | 22 | 980, 1048 | 517, 561 | 3382, 3116 |
 | Symbols, names: done, at bf0e2bf | 15b | 421, 455 | 290, 260 | 1579, 1769 |
 | Sorting, comparing: done, counted on 729232e | 26 | 58, 63 | 40, 45 | 311, 314 |
-| Relations | 27 | 912, 803 | 396, 326 | 3133, 2127 |
+| Relations: done, at 9b65708 | 27 | 773, 783 | 348, 321 | 2149, 2112 |
 | Unions and intersections: done, at 7fcfaa1 | 28 | 204, 170 | 141, 108 | 936, 721 |
 | Expressions, statements, contextual types, calls | 23 | 584, 585 | 329, 297 | 2200, 1950 |
 | Control flow; binding | 15b; 10 | 395, 431 | 506, 590 | 1642, 1859 |
@@ -46,9 +46,11 @@ row says otherwise:
 | Inference, conditional types | 25 | 315, 314 | 168, 162 | 1750, 1448 |
 | Indexed and property access | 26 | 161, 178 | 97, 96 | 614, 619 |
 | Start, loading files, output: at 8539494 | 15b | 81, 51 | 309, 257 | 218, 145 |
-| Instruction fetch: the build; the code | 23; 28 | | | |
+| Instruction fetch: the build, done; the code | 23; 28 | | | |
+| trpc with four checkers, by phase | 27 | | | |
+| Data cache misses, by table | 22 | | | |
 | Loading with several threads | 31 | | | |
-| Memory: huge pages; rows; columns | 07; 29; 08 | | | |
+| Memory: huge pages; rows; columns, done | 07; 29; 08 | | | |
 | `-b` | 01 | | | |
 | `--incremental` | 17 | | | |
 | Writing files: what building adds to a check, at 57d3222 | 24 | 1611, 2266 | | |
@@ -67,8 +69,9 @@ row says otherwise:
       source alone, so it is printed first, and the projects that need it read it from memory. The TypeScript 5.9 solution takes 978 ms
       instead of 1,178 on 4 CPUs without a profile, where tsrs takes 1,031. It needs 4% more CPU time and 347 MiB instead of 305. **Only
       solutions that set the option gain**, and only projects without a usable `.tsbuildinfo` file. Check: `tests/model/run.sh early`.
-- [ ] Less memory and CPU time for `-b`. Check: the TypeScript 5.9 solution on 16 CPUs, 490 MiB and 7.8 s of CPU time at c4c4a78,
-      where tsrs takes 168 MiB and 3.9 s.
+- [ ] Less memory and CPU time for `-b`. Check: the first build of the TypeScript 5.9 solution on 16 CPUs takes less than the 416 MiB of `tsc`. At d2f8caf
+      it takes 614 MiB, 722 ms and 4.9 s of CPU time, where tsrs takes 167 MiB, 1,094 ms and 3.3 s. Without the early start it takes 423 MiB,
+      1,175 ms and 4.1 s.
 - [ ] Less memory with several checkers. Check: on 16 CPUs at 976fde0, no project over what `tsc` takes (8 of 17 are, all of them small), and
       effect at 954 MiB where tsrs takes 622.
 
