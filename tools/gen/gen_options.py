@@ -128,7 +128,8 @@ def main():
         emit_enum(out, src, name)
     emit_struct(out, src, "PluginImport", "One entry of `plugins`.")
     out += ["", "/// One entry of `paths`, in source order.", "@derive(Eq)", "pub struct PathMapping {",
-            "    pub pattern: str", "    pub substitutions: Vec<str>", "}"]
+            "    pub pattern: str", "    pub substitutions: Vec<str>",
+            "    /// False when the value was no list, which is an error of its own.", "    pub is_list: bool = true", "}"]
     emit_struct(out, src, "CompilerOptions", "Every compiler option, as resolved from the command line and tsconfig.json.")
     emit_struct(out, src, "TypeAcquisition", "The `typeAcquisition` section of a config file.")
     emit_struct(out, src, "BuildOptions", "Options that only `tsc --build` reads.")
