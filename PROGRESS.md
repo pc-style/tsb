@@ -4,13 +4,24 @@ This page lets a new lead take over. It covers the deadline, what works, who own
 ROADMAP.md has the order of the remaining work, and COMPATIBILITY.md has the measured results.
 
 - Started 2026-12-22T23:22:37Z. **Deadline 2026-12-23T06:22:37Z**, also in `DEADLINE`. It doesn't move.
-- State as of 2026-12-23T03:25Z: `tsb` type-checks with several checkers at once, and writes JavaScript, declaration files and
-  source maps. COMPATIBILITY.md has the pass counts. On the 15 projects of benchmarks/, errors and exit codes equal `tsc`'s byte
-  for byte. On the 13 we emitted declarations for, so do all 4,454 `.d.ts` files and maps.
-- Under way: signatures in `.tsbuildinfo` (without them a second `--incremental` or `-b` run after an edit stops with a `todo`),
-  `--watch`, content mappers, and the editor features.
-- All threads share one Claude subscription: 34% left at 00:05Z, 21% at 01:41Z, 14% at 03:13Z, less than 0.1 points a minute. It
-  resets at 06:00Z. A thread that hits the limit stops with an error, and needs a message to go on.
+- `tsb` does what the `tsc` command does: it checks types with several checkers at once, writes JavaScript, declarations and
+  source maps, and runs `-b`, `--incremental`, `--watch`, `--generateTrace` and content mappers. `--lsp` serves editors, and
+  `ts.api` is a library for linters and codemods. "Missing" below has what isn't there.
+- COMPATIBILITY.md has the results of TypeScript's own tests, and BENCHMARKS.md the times.
+- What else we compared with `tsc` 7.1.2, all on December 23:
+
+| Compared | Result |
+|---|---|
+| Errors and exit codes of the 15 projects in benchmarks/, with one checker and with several | all equal |
+| Declaration files and their maps on 13 of these projects (3,920 files) | all equal |
+| VS Code's `src` (12,834 files): errors, and 46,921 written files | all equal |
+| 252 configs of 8 large repositories, among them storybook, MUI, prisma and vite, with 44,727 errors (69256bc) | all equal |
+| 371 npm packages, each with two kinds of module resolution (tsb 24) | 742 of 742 equal, with the same numbers of types and instantiations |
+| 8,535 projects of DefinitelyTyped (tsb 24, a build of 04:11Z) | all equal |
+| 1,215 configs of 101 repositories (tsb 24, builds of 03:23Z and 04:11Z) | errors equal; 7 with syntax errors differ in the counts of `--extendedDiagnostics` |
+| `-b` on TypeScript 5.9's solution, first build and four edits | errors equal; `.tsbuildinfo` files as described under "Known differences" |
+| Programs changed at random, `mutate.py`: 3,000 at 69256bc, with written files | equal, except for the path of the library and an id that `tsc` changes from run to run |
+| 1,436 editor answers after 145 edits (tsb 20) | 1,434 equal |
 
 ## How the swarm works
 
@@ -20,38 +31,40 @@ that runs on the lead's orb (service `swarm-git`, bare repository `/home/user/gi
 AGENTS.md has the rules, PORTING.md says how Go becomes Blood, and ARCHITECTURE.md explains the design.
 
 To take over: check `amp orb service status swarm-git` and `swarm-queue`, read the last commits, run the three checks under
-"Checks", then message the threads below in the order of ROADMAP.md. A finished thread keeps its context, so give new work to
-the thread that wrote the code.
+"Checks", then start with ROADMAP.md. All threads share one Claude subscription, and a thread that hits its limit stops with an
+error and needs a message to go on.
 
 ## Who owns what
 
-| Thread | Area | Doing at 03:25Z |
-|---|---|---|
-| [01](https://ampcode.com/threads/T-01a2a017-d424-7142-98b8-7d8315cde955) | Blood toolchain, parallel checkers, `src/core`, BLOOD_LIMITATIONS.md | loading on one thread, parallel checkers for incremental builds |
-| [04](https://ampcode.com/threads/T-01a2a017-e3f0-763e-aeda-0ad420320ad2) | text, atoms, paths, numbers | done |
-| [05](https://ampcode.com/threads/T-01a2a017-ee7e-72a1-8eda-0e34a40faab9) | scanner | done |
-| [07](https://ampcode.com/threads/T-01a2a017-fa9d-7487-a25e-345d58b3da46) | parser core | loading speed up to the end of binding |
-| [08](https://ampcode.com/threads/T-01a2a018-0a49-7231-90cc-17f1af079610) | types, JSX and JSDoc syntax | done |
-| [10](https://ampcode.com/threads/T-01a2a018-1722-74c6-87d9-2f0634cd540c) | node utilities, binder, name resolver, `src/api`, examples | done |
-| [15](https://ampcode.com/threads/T-01a2a018-20b7-77ab-870b-21072145c2b6) | file system, module resolution | done |
-| [15b](https://ampcode.com/threads/T-01a2a018-2b58-74cb-8d5b-d8c53d67ba90) | options, tsconfig, command line, `-b` | `composite` projects under `-b`, then `--watch` |
-| [16](https://ampcode.com/threads/T-01a2a018-5d92-71ad-bc0e-c6ae78ffdae0) | printer, JavaScript transforms, `tools/port` | deep nesting in emit |
-| [17](https://ampcode.com/threads/T-01a2a018-392c-7688-be1d-85a7afa5e212) | diagnostics, program, output files, `src/incremental` | signatures in `.tsbuildinfo`, then `--generateTrace` |
-| [18](https://ampcode.com/threads/T-01a2a018-4327-7578-a565-b2016e6fce5f) | conformance runner, COMPATIBILITY.md | `tsc` and `tsbuild` baselines; final pass list at 05:15Z |
-| [19](https://ampcode.com/threads/T-01a2a018-5121-713a-b3b9-0cc83635c6f4) | benchmarks, corpora, research | BENCHMARKS.md; final run at 05:15Z |
-| [20](https://ampcode.com/threads/T-01a2a035-da3b-77de-b8e3-577d14014a89) | checker: setup, symbols, modules; `src/ls` completions | completions |
-| [21](https://ampcode.com/threads/T-01a2a035-e5be-73f4-a3ec-c96662ef42e1) | checker: statements, classes, grammar errors | unused code at 05:00Z |
-| [22](https://ampcode.com/threads/T-01a2a035-f228-72a2-b937-24386556d0ed) | checker: calls and inference; signature help, inlay hints | `@checkOrder: editorfirst` cases |
-| [23](https://ampcode.com/threads/T-01a2a036-04fe-7137-87ec-1f6dd63341cf) | checker: expressions, errors, JSX; emit resolver | speed of one checker |
-| [24](https://ampcode.com/threads/T-01a2a036-1129-717f-8d92-3d903b79db24) | checker: types of symbols, members, signatures; ES decorators | comparing about 200 npm packages with `tsc` |
-| [25](https://ampcode.com/threads/T-01a2a036-1cc1-7695-be66-975b641aa632) | checker: type nodes, instantiation, constants; content mappers | running content mappers |
-| [26](https://ampcode.com/threads/T-01a2a036-2b17-7730-a26d-8961b79045a0) | checker: unions, indexed access; language server, `src/lsp` and `src/ls` | references, rename |
-| [27](https://ampcode.com/threads/T-01a2a036-36b5-7384-8517-ba5fd340b87c) | checker: relations; declaration files | declaration maps after JavaScript transforms |
-| [28](https://ampcode.com/threads/T-01a2a036-467f-74a1-b640-af4f7dbd1177) | checker: control flow, contextual types; editor highlights, folding, semantic tokens | the same |
-| [29](https://ampcode.com/threads/T-01a2a037-bd34-7090-8aa9-d869d57848ea) | checker: node builder, type display, module specifiers; hover | hover |
-| [30](https://ampcode.com/threads/T-01a2a0be-ffb1-72de-a130-5182b8b8ac4f) | audit: programs meant to break the compiler | declarations, `--incremental`, `-b` |
-| [31](https://ampcode.com/threads/T-01a2a0e5-89ed-7442-a992-7bf080febf6f) | review: storage and threads | until 05:00Z |
-| [32](https://ampcode.com/threads/T-01a2a0e5-9808-76a9-908c-fed42b386db0) | review: reading and writing files, stale answers | until 05:00Z |
+All of them have finished their work. A finished thread keeps its context, so ask the one that wrote the code.
+
+| Thread | Area |
+|---|---|
+| [01](https://ampcode.com/threads/T-01a2a017-d424-7142-98b8-7d8315cde955) | Blood toolchain, parallel checkers, merging, `src/core`, BLOOD_LIMITATIONS.md |
+| [04](https://ampcode.com/threads/T-01a2a017-e3f0-763e-aeda-0ad420320ad2) | text, atoms, paths, numbers |
+| [05](https://ampcode.com/threads/T-01a2a017-ee7e-72a1-8eda-0e34a40faab9) | scanner |
+| [07](https://ampcode.com/threads/T-01a2a017-fa9d-7487-a25e-345d58b3da46) | parser core, loading speed and memory |
+| [08](https://ampcode.com/threads/T-01a2a018-0a49-7231-90cc-17f1af079610) | types, JSX and JSDoc syntax |
+| [10](https://ampcode.com/threads/T-01a2a018-1722-74c6-87d9-2f0634cd540c) | node utilities, binder, name resolver, `src/api`, examples |
+| [15](https://ampcode.com/threads/T-01a2a018-20b7-77ab-870b-21072145c2b6) | file system, module resolution |
+| [15b](https://ampcode.com/threads/T-01a2a018-2b58-74cb-8d5b-d8c53d67ba90) | options, tsconfig, command line, `-b`, `--watch` |
+| [16](https://ampcode.com/threads/T-01a2a018-5d92-71ad-bc0e-c6ae78ffdae0) | printer, JavaScript transforms, `tools/port` |
+| [17](https://ampcode.com/threads/T-01a2a018-392c-7688-be1d-85a7afa5e212) | diagnostics, program, output files, `src/incremental`, `--generateTrace` |
+| [18](https://ampcode.com/threads/T-01a2a018-4327-7578-a565-b2016e6fce5f) | conformance runner, COMPATIBILITY.md |
+| [19](https://ampcode.com/threads/T-01a2a018-5121-713a-b3b9-0cc83635c6f4) | benchmarks, corpora, BENCHMARKS.md |
+| [20](https://ampcode.com/threads/T-01a2a035-da3b-77de-b8e3-577d14014a89) | checker: setup, symbols, modules; completions, reloading in the editor |
+| [21](https://ampcode.com/threads/T-01a2a035-e5be-73f4-a3ec-c96662ef42e1) | checker: statements, classes, grammar errors |
+| [22](https://ampcode.com/threads/T-01a2a035-f228-72a2-b937-24386556d0ed) | checker: calls and inference; signature help, inlay hints |
+| [23](https://ampcode.com/threads/T-01a2a036-04fe-7137-87ec-1f6dd63341cf) | checker: expressions, errors, JSX; checker speed, `tools/release.sh` |
+| [24](https://ampcode.com/threads/T-01a2a036-1129-717f-8d92-3d903b79db24) | checker: types of symbols, members, signatures; ES decorators; npm packages |
+| [25](https://ampcode.com/threads/T-01a2a036-1cc1-7695-be66-975b641aa632) | checker: type nodes, instantiation, constants; content mappers |
+| [26](https://ampcode.com/threads/T-01a2a036-2b17-7730-a26d-8961b79045a0) | checker: unions, indexed access; language server, `src/lsp` and `src/ls` |
+| [27](https://ampcode.com/threads/T-01a2a036-36b5-7384-8517-ba5fd340b87c) | checker: relations; declaration files |
+| [28](https://ampcode.com/threads/T-01a2a036-467f-74a1-b640-af4f7dbd1177) | checker: control flow, contextual types; highlights, folding, semantic tokens |
+| [29](https://ampcode.com/threads/T-01a2a037-bd34-7090-8aa9-d869d57848ea) | checker: node builder, type display, module specifiers; hover |
+| [30](https://ampcode.com/threads/T-01a2a0be-ffb1-72de-a130-5182b8b8ac4f) | audit: programs meant to break the compiler |
+| [31](https://ampcode.com/threads/T-01a2a0e5-89ed-7442-a992-7bf080febf6f) | review: storage and threads |
+| [32](https://ampcode.com/threads/T-01a2a0e5-9808-76a9-908c-fed42b386db0) | review: reading and writing files, stale answers |
 
 ## Decisions
 
@@ -81,17 +94,40 @@ the thread that wrote the code.
     had no type annotation.
 - `export default class { @dec accessor b }` below ES2022: `tsc` prints an invalid name in the JavaScript, and `tsb` a valid one.
 - `tsb` has the library declarations inside it, so messages name them `bundled:///libs/lib.dom.d.ts`, where `tsc` from npm names the
-  file on disk. This also changes where they sort among other errors.
-- Hover has no colored text or icons for Visual Studio (`displaypartswriter.go`, `hovericon.go`).
+  file on disk. This also changes where they sort, among other errors and in the `referencedMap` of a `.tsbuildinfo` file.
+- A `.tsbuildinfo` file doesn't record the lookups of `package.json` that naming a module made (`missingPackageJsons`). So `-b` can
+  miss that a `package.json` was added later that would change a declaration file.
+- `--clean` leaves a file alone that `tsc` deletes although no build writes it, and a failed write is tried again by the next
+  build. COMPATIBILITY.md has both, under "Known differences in files and exit codes".
+- `--extendedDiagnostics` has no "Bind time", because each file is bound right after it is parsed, and no times of content mappers.
+  The traces of `--generateTrace` have no `bindSourceFiles` for the same reason, and miss some short events.
+- `--explainFiles` can list the importers of a referenced project's source in another order. `tsc`'s order varies between runs.
+- `--outDir` with bytes that aren't UTF-8 writes to a folder with another name.
+- A content mapper with `dynamicConfig` gets `openProject` up to three times in a build, where `tsc` sends it once.
+- References in zod: `tsc` also lists an empty range in a `.js` file of a package.
+- The error TS4118 can name a property such as `__@hasInstance@281474976713156`. `tsc` prints another number in each run.
+
+## Missing
+
+- The editor: completions that import a name, complete the cases of a `switch` or insert a snippet; colored hover text and icons for
+  Visual Studio; the user's `locale`; stopping a request that is under way; content mappers. A referenced project is seen through its
+  declaration files, and a new import loads the whole program again.
+- `--watch` works on Linux only. Nothing has run on macOS or Windows.
+- `-b` builds projects one after another, each with several checkers. `tsc` builds four projects at once.
+- `TS_WATCH_DEBUG` and `TS_CONTENT_MAPPER_DEBUG`.
+- `ts.api` never starts a content mapper.
+- Limits that stop `tsb` with a message: a program with 2^28 syntax nodes, about 100 times effect. Files over 4 GiB are untested.
 
 ## Checks
 
 - Build the runner with `blood --db /tmp/tdb build tsb_test.main -o build/tsb-test --dev --opt 2`, then `build/tsb-test check`. It
   runs every baseline in about a minute and fails when a case in `tests/conformance/passing.txt` stops passing.
-- `python3 -I tests/differential/mutate.py --count 2000 --seed N` compares `tsb` with `tsc` on test files changed at random. Four
-  sets of options and 7,400 programs found no wrong answer at 02:00Z.
+- `python3 -I tests/differential/mutate.py --count 2000 --seed N` compares `tsb` with `tsc` on test files changed at random. Use
+  `--options` and `--emit` to compare written files as well.
+- `tests/differential/packages.py` compares 371 npm packages, and `tests/differential/repositories.py` the configs of 17 large
+  repositories. Both download what they need with `--install`.
 - `python3 -I benchmarks/corpora.py fetch`, then `python3 -I benchmarks/run.py zod --compilers tsc,tsb` compares a real project.
-- `tools/swarm/land.sh` queues your commits on the lead's orb, which rebases, runs `blood check` and pushes.
+- `tools/swarm/land.sh` queues your commits on the lead's orb, which rebases, runs `blood check`, builds a release and pushes.
 - `blood check` misses ownership errors. `tools/swarm/lower.sh FILE...` finds them. `blood build` doesn't report them for code that
   `main` can't reach.
 - Build from an empty store: `rm -rf /tmp/bdb; blood --db /tmp/bdb build -o build/tsb`. An incremental build is several times slower.

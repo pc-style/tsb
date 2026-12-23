@@ -1,11 +1,13 @@
 # tsb
 
 A TypeScript compiler written in [Blood](https://blood-lang.org). It follows TypeScript 7.1.2: the same options, the same
-diagnostics and, in the end, the same output.
+errors and the same output.
 
-It type-checks real projects and writes their JavaScript, declaration files and source maps. On the TypeScript 5.9 compiler,
-zod, tRPC, effect, Hono, TanStack Query and a Next.js shop, its errors and every `.d.ts` file equal those of `tsc` 7.1.2, and on
-the five whose JavaScript we compared, so does that.
+It checks types, writes JavaScript, declaration files and source maps, builds projects with `-b` and `--incremental`, watches
+files, runs content mappers, and serves editors with `--lsp`. The errors it reports equal those of `tsc` 7.1.2, byte for byte, on
+the 15 projects in our benchmarks, on VS Code (12,834 files), and on 371 npm packages. Every file it writes for VS Code is the
+same as well. [COMPATIBILITY.md](COMPATIBILITY.md) has the results of TypeScript's own test suite, with every test in the total,
+and [PROGRESS.md](PROGRESS.md) lists what is missing or different.
 
 One of the errors in [examples/mistakes](examples/mistakes/orders.ts):
 
@@ -16,13 +18,9 @@ examples/mistakes/orders.ts:10:55 - error TS2551: Property 'prize' does not exis
                                                          ~~~~~
 ```
 
-Still being written: building again after an edit with `--incremental` and `-b`, `--watch`, content mappers, and much of the
-language server.
-[COMPATIBILITY.md](COMPATIBILITY.md) has the results of TypeScript's own test suite, with every test in the total.
-
 ## Build
 
-You need Blood 0.0.19, which links with clang and lld. On Debian or Ubuntu:
+You need Blood 0.0.19, which links with clang and lld, and about 16 GB of memory. On Debian or Ubuntu:
 
 ```
 sudo apt-get install clang lld

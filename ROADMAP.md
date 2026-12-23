@@ -1,46 +1,45 @@
 # Roadmap
 
-What is left, in order. A step is done when its check passes. PROGRESS.md says who owns each part, and COMPATIBILITY.md has the
-measured results.
+What is left, in order. A step is done when its check passes. PROGRESS.md says who wrote each part, and COMPATIBILITY.md and
+BENCHMARKS.md have the measured results.
 
 ## Done
 
 - [x] Scanning, parsing, binding, module resolution, options and `tsconfig.json`.
-- [x] The checker. Check: every `errors`, `types` and `symbols` baseline that needs neither content mappers nor an editor.
+- [x] The checker. Check: the `errors`, `types` and `symbols` baselines.
 - [x] JavaScript down to ES2015, declaration files, source maps and declaration maps. Check: the `js`, `dts` and `map` baselines,
-      and equal files on the projects in benchmarks/.
+      and equal files on the projects in benchmarks/ and on VS Code.
 - [x] Several checkers at once, with the same errors in the same order as with one.
+- [x] `-b`, `--incremental` and `--watch`. Check: the `tsc`, `tsbuild`, `tscWatch` and `tsbuildWatch` baselines, and the TypeScript 5.9
+      solution built again after edits.
+- [x] Content mappers, and `--generateTrace`.
+- [x] The language server, except for what PROGRESS.md lists under "Missing". Check: `tests/lsp/compare.mjs` and `tests/lsp/edits.mjs`.
 - [x] `ts.api`, a library for linters, codemods and editor tools, with two examples.
-- [x] `tsb -b` for a first build, `--clean` and `--dry`, and `--incremental` without edits.
-- [x] Completions in the editor, with the details of each. Check: `tests/lsp/compare.mjs --only completion,completionDetails`.
 
-## 1. Builds after an edit
+## 1. Speed
 
-- [ ] Signatures in `.tsbuildinfo` (17). Check: `tsc` and `tsb` write equal `.tsbuildinfo` files, and recheck the same files after
-      an edit.
-- [ ] `composite` projects under `-b` (15b). Check: the TypeScript 5.9 solution, built again after a change to a comment, a body
-      and an exported type.
-- [ ] `--watch` (15b).
-- [ ] Build projects that don't depend on each other at the same time. `tsc` builds four at once; `tsb` takes twice as long on the
-      TypeScript 5.9 solution.
+- [ ] Less work for each comparison of types. tsrs, the Rust port, checks 1.5 to 2.5 times faster than `tsb`. On zod, 36% of the
+      time goes to comparing types and 16% to conditional types, and no single function takes more than 3%, so faster helpers
+      won't be enough.
+- [ ] Build projects that don't depend on each other at the same time with `-b`. Check: the solution in BENCHMARKS.md.
+- [ ] Less memory with several checkers. Check: effect, 1.1 GB on 16 cores at 69256bc, against 1.0 GB on one thread.
 
 ## 2. Editors
 
-- [ ] The language server (26): diagnostics, hover (29), definitions, references, rename.
-- [ ] Signature help and inlay hints (22).
-- [ ] The 18 `@checkOrder: editorfirst` cases (22).
+- [ ] After a new import, keep the files that didn't change. It takes 58 ms in zod and 66 ms in tRPC, where `tsc` takes 14 and 25.
+      Check: `tests/lsp/edits.mjs`.
+- [ ] See referenced projects through their sources, stop requests that nobody waits for, and follow the user's `locale`.
+- [ ] Completions that import a name, complete all cases of a `switch`, or insert a snippet.
 
-## 3. Content mappers
+## 3. Other systems
 
-- [ ] Run the mappers (25). About 50 cases of the suite need them.
+- [ ] macOS and Windows: `--watch`, file names, and the test suite.
 
-## 4. Speed
+## 4. Upkeep
 
-- [ ] Load faster on one thread and on many (07, 01).
-- [ ] Faster checking on one thread (23).
-- [ ] Final numbers in BENCHMARKS.md (19).
+- [ ] Remove code that nothing calls. `blood lint` lists it.
+- [ ] Record `missingPackageJsons` in `.tsbuildinfo` for lookups that naming a module makes (29 has a fix ready).
 
 ## Not planned
 
-- Completions that import a name, complete all cases of a `switch`, or insert a snippet.
 - The options TypeScript 7 removed, whose tests the reference's own runner skips too.
