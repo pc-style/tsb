@@ -22,7 +22,8 @@ BENCHMARKS.md have the measured results.
 
 This comes before everything below. tsrs is the Rust port of the same compiler, and `tsb` has to beat it in every table of BENCHMARKS.md: checking
 with one thread and with several, building, `--incremental` and `-b`. At 976fde0,
-of 119 rows on both machines, tsb is ahead in 13, level in 62 and behind in 44, by at most 1.5 times.
+of 119 rows on both machines, tsb is ahead in 13, level in 62 and behind in 44, by at most 1.5 times. At 0f839ec, checking on 16 CPUs is level
+with tsrs or up to 7% faster on zod, typescript-5.9 and effect, and 8% slower on trpc with one thread and 17% with four checkers.
 
 At 729232e with 41f4610, tsb runs 5.8 billion instructions on zod where tsrs runs 6.0, 4.6 on trpc where tsrs runs 4.4, and 19.8 on effect
 where tsrs runs 20.4. It still takes longer, because it fetches more code and uses more memory. No function takes more than 3% by itself, so
