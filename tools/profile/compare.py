@@ -44,7 +44,7 @@ NAMED = {name: part for part, names in NAMED.items() for name in names.split()}
 # Helpers whose names say nothing about the part they work for.
 GENERAL = {"add", "clear", "contains", "for_each_type", "get", "hash", "len", "map", "merge", "name", "reserve", "set", "union_types", "write_alias",
            "write_byte", "write_generic_type_references", "write_type", "write_types", "write_uint32", "write_uint64"}
-PATTERNS = [(r"compare_(symbols|nodes|types|type_|object_types|signature)|sort_symbols", "sorting, comparing"),
+PATTERNS = [(r"compare_(symbols|nodes|types|type_|object_types)|sort_symbols", "sorting, comparing"),
             (r"new_(object|intersection|conditional|union)|get_type_instantiation_key|is_type_reference_with", "instantiation")]
 
 

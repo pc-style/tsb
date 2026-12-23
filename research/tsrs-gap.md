@@ -8,38 +8,38 @@ Measured on 23 December 2026 with callgrind, one thread, plain release builds wi
 tsrs publishes profile-guided builds, which by its own notes need 13 to 14% fewer. Both create the same types, within 0.3%, and the same
 instantiations, within 0.02%.
 
-## At 8a2c8d8, in millions of instructions
+## At 4d115b7, in millions of instructions
 
-Most of the gap has been closed since: tsb is at 1.15 times tsrs's instructions on zod and at 1.27 times on trpc. The types
-and instantiations equal tsc's. This is one count of each program, sorted by the gap on zod:
+Most of the gap has been closed since: tsb is at 1.07 times tsrs's instructions on zod, at 1.19 times on trpc and at 1.18 times on effect.
+The types and instantiations equal tsc's. This is one count of each program, sorted by the gap on zod:
 
-| part | zod: tsb | tsrs | gap | trpc: tsb | tsrs | gap |
-|---|---:|---:|---:|---:|---:|---:|
-| symbols, names | 638 | 315 | 323 | 421 | 202 | 219 |
-| unions, intersections | 405 | 192 | 213 | 276 | 122 | 154 |
-| member resolution | 1180 | 1058 | 122 | 658 | 536 | 122 |
-| parse | 515 | 405 | 110 | 1184 | 912 | 272 |
-| startup, files, output | 147 | 51 | 96 | 586 | 257 | 329 |
-| relations | 957 | 884 | 73 | 411 | 361 | 50 |
-| sorting, comparing | 139 | 83 | 56 | 91 | 48 | 43 |
-| instantiation | 1021 | 981 | 40 | 545 | 530 | 15 |
-| expressions | 222 | 207 | 15 | 149 | 104 | 45 |
-| signatures | 99 | 86 | 13 | 50 | 41 | 9 |
-| statements, declarations | 104 | 93 | 11 | 67 | 53 | 14 |
-| inference | 199 | 189 | 10 | 97 | 90 | 7 |
-| printing, errors, services | 60 | 50 | 10 | 56 | 51 | 5 |
-| type nodes, declared types | 199 | 197 | 2 | 117 | 97 | 20 |
-| other checker functions | 79 | 82 | -3 | 65 | 59 | 6 |
-| contextual types | 128 | 139 | -11 | 70 | 69 | 1 |
-| bind | 243 | 259 | -16 | 432 | 497 | -65 |
-| indexed and property access | 165 | 184 | -19 | 99 | 101 | -2 |
-| control flow | 152 | 175 | -23 | 75 | 95 | -20 |
-| conditional types | 117 | 142 | -25 | 73 | 81 | -8 |
-| calls, overloads | 165 | 239 | -74 | 76 | 115 | -39 |
-| total | 6933 | 6013 | 920 | 5598 | 4420 | 1178 |
+| part | zod: tsb | tsrs | gap | trpc: tsb | tsrs | gap | effect: tsb | tsrs | gap |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| unions, intersections | 382 | 170 | 212 | 259 | 109 | 150 | 1899 | 721 | 1178 |
+| symbols, names | 608 | 455 | 153 | 400 | 260 | 140 | 2247 | 1769 | 478 |
+| parse | 517 | 405 | 112 | 1190 | 912 | 278 | 1685 | 1433 | 252 |
+| relations | 912 | 803 | 109 | 396 | 326 | 70 | 3133 | 2127 | 1006 |
+| startup, files, output | 131 | 51 | 80 | 508 | 257 | 251 | 362 | 145 | 217 |
+| sorting, comparing | 92 | 63 | 29 | 68 | 45 | 23 | 490 | 314 | 176 |
+| signatures | 99 | 75 | 24 | 49 | 37 | 12 | 354 | 303 | 51 |
+| inference | 198 | 177 | 21 | 96 | 85 | 11 | 1313 | 1038 | 275 |
+| statements, declarations | 95 | 87 | 8 | 61 | 50 | 11 | 585 | 486 | 99 |
+| printing, errors, services | 54 | 48 | 6 | 52 | 50 | 2 | 106 | 100 | 6 |
+| expressions | 204 | 199 | 5 | 131 | 113 | 18 | 831 | 717 | 114 |
+| contextual types | 122 | 125 | -3 | 65 | 58 | 7 | 339 | 267 | 72 |
+| calls, overloads | 163 | 174 | -11 | 72 | 76 | -4 | 445 | 480 | -35 |
+| bind | 243 | 259 | -16 | 431 | 496 | -65 | 776 | 815 | -39 |
+| indexed and property access | 161 | 178 | -17 | 97 | 96 | 1 | 614 | 619 | -5 |
+| conditional types | 117 | 137 | -20 | 72 | 77 | -5 | 437 | 410 | 27 |
+| control flow | 152 | 172 | -20 | 75 | 94 | -19 | 866 | 1044 | -178 |
+| type nodes, declared types | 198 | 237 | -39 | 114 | 117 | -3 | 720 | 681 | 39 |
+| other checker functions | 64 | 111 | -47 | 52 | 74 | -22 | 201 | 364 | -163 |
+| instantiation | 980 | 1048 | -68 | 517 | 561 | -44 | 3382 | 3116 | 266 |
+| member resolution | 966 | 1037 | -71 | 569 | 529 | 40 | 3196 | 3457 | -261 |
+| total | 6458 | 6013 | 445 | 5276 | 4420 | 856 | 23981 | 20406 | 3575 |
 
-Two functions are more than the whole gap in instantiation: `some_property_reduces_to_never` takes 102 million on zod where tsrs takes 26,
-and `get_reduced_apparent_type` 70 where tsrs takes 17.
+**On effect, unions and relations are 2,184 of the 3,575 million.** Instantiation is below tsrs on zod and trpc, and above it on effect:
+there `some_property_reduces_to_never` takes 452 million where tsrs takes 136.
 
 The rest of this page is about bcf4a34.
 
