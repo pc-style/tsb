@@ -48,8 +48,9 @@ fn SpecifierRequest.key(x: SpecifierRequest, path: str) -> str from {} { ts.path
 fn SpecifierRequest.same(x: SpecifierRequest, a: str, b: str) -> bool { ts.compare_rooted_paths(a, b, x.p.case_sensitive) == .Equal }
 fn SpecifierRequest.contains(x: SpecifierRequest, directory: str, path: str) -> bool { ts.contains_rooted_path(directory, path, x.p.case_sensitive) }
 
-/// `GetModuleSpecifiersForFileWithInfo`: the first specifier for a module's file, or "" when it can't be named.
-pub fn SpecifierRequest.specifier_of(x: SpecifierRequest, module_file_name: str) -> str from {} {
+/// `GetModuleSpecifiersForFileWithInfo`: the first specifier for a module's file, or "" when it can't be named. Adds the
+/// directories to `lookups` from which it looked upwards for a package.json; see `look_up_package_jsons`.
+pub fn SpecifierRequest.specifier_of(x: SpecifierRequest, module_file_name: str, mut lookups: Vec<str>) -> str from {} {
     let paths = x.all_module_paths(module_file_name)
     let import_mode = if x.override_mode == .None { x.p.get_default_resolution_mode_for_file(x.file) } else { x.override_mode }
     let existing = x.existing_specifier(paths, import_mode)
@@ -63,7 +64,7 @@ pub fn SpecifierRequest.specifier_of(x: SpecifierRequest, module_file_name: str)
     let from_node_modules = ""
     let relative = ""
     for m in paths {
-        let specifier = if m.is_in_node_modules { x.name_as_node_module(m) } else { "" }
+        let specifier = if m.is_in_node_modules { x.name_as_node_module(m, mut lookups) } else { "" }
         let named = !specifier.is_empty()
         if named {
             if from_node_modules.is_empty() { from_node_modules = specifier }
@@ -71,7 +72,7 @@ pub fn SpecifierRequest.specifier_of(x: SpecifierRequest, module_file_name: str)
             // not "@foo/bar/path/to/file"). No other specifier will be this good, so stop looking.
             if m.is_redirect { return from_node_modules }
         }
-        let local = x.local_specifier(m.file_name, import_mode, m.is_redirect || named)
+        let local = x.local_specifier(m.file_name, import_mode, m.is_redirect || named, mut lookups)
         if local.is_empty() { continue }
         if m.is_redirect {
             if from_redirect.is_empty() { from_redirect = local }
@@ -98,12 +99,13 @@ pub fn SpecifierRequest.specifier_of(x: SpecifierRequest, module_file_name: str)
 /// `UpdateModuleSpecifier`: what to write instead of `old_specifier` for a module's file.
 pub fn SpecifierRequest.updated_specifier(x: SpecifierRequest, module_file_name: str) -> str from {} {
     let as_package = SpecifierRequest { p: x.p, file: x.file, override_mode: x.override_mode, new_file_name: x.new_file_name.clone() }
+    let lookups: Vec<str> = []
     for m in as_package.all_module_paths(module_file_name) {
-        let name = as_package.name_as_node_module(m)
+        let name = as_package.name_as_node_module(m, mut lookups)
         if !name.is_empty() { return name }
     }
     let import_mode = if x.override_mode == .None { x.p.get_default_resolution_mode_for_file(x.file) } else { x.override_mode }
-    x.local_specifier(module_file_name, import_mode, false)
+    x.local_specifier(module_file_name, import_mode, false, mut lookups)
 }
 
 /// What the file already imports one of these paths as.
@@ -233,19 +235,17 @@ pub fn find_directory_links(p: ts.Program, resolver: Resolver) -> Vec<DirectoryL
     out
 }
 
-/// The package.json files that loading the program didn't read, by the path key of their directory, for every directory between
-/// a file that a name can stand for and the root of its package. Loading a file reads only the nearest one, and a referenced
-/// project's source or output may not be loaded at all. `Cache` doesn't learn of them, because .tsbuildinfo lists what it has.
-pub fn read_package_jsons_of_names(p: ts.Program, resolver: Resolver) -> Vec<(str, PackageJson)> needs { ts.vfs.Fs, Cache } {
+/// Reads the package.json files that loading the program didn't, in every directory between a file that a name can stand for and
+/// the root of its package. Loading a file reads only the nearest one, and a referenced project's source or output may not be
+/// loaded at all.
+pub fn read_package_jsons_of_names(p: ts.Program, resolver: Resolver) needs { ts.vfs.Fs, Cache } {
     let directories: Set<str> = Set.new()
     for f in p.files { directories.insert(ts.get_directory_path(f.file_name)) }
     for f in p.references.files {
         directories.insert(ts.get_directory_path(f.source))
         if !f.output_dts.is_empty() { directories.insert(ts.get_directory_path(f.output_dts)) }
     }
-    let known: Set<str> = Set.new()
-    for (key, _) in Cache.package_json_entries() { known.insert(key.clone()) }
-    let unread: Set<str> = Set.new()
+    let seen: Set<str> = Set.new()
     directories.for_each { directory =>
         let root = ""
         if node_module_path_parts("$directory/x") is .Some(parts) { root = parts.package_root }
@@ -254,19 +254,23 @@ pub fn read_package_jsons_of_names(p: ts.Program, resolver: Resolver) -> Vec<(st
         }
         let at = directory.clone()
         while !root.is_empty() && ts.contains_rooted_path(root, at, p.case_sensitive) {
-            if !known.contains(ts.path_key(at, p.case_sensitive)) { unread.insert(at.clone()) }
+            if !seen.insert(at.clone()) { break }
+            let _ = resolver.get_package_scope_for_path(at)
             let parent = ts.get_directory_path(at)
             if parent == at { break }
             at = parent
         }
     }
-    let out: Vec<(str, PackageJson)> = []
-    provide { Cache.Live } {
-        unread.for_each { directory =>
-            if resolver.get_package_scope_for_path(directory) is .Some((found, json)) { out.push((ts.path_key(found, p.case_sensitive), json)) }
-        }
-    }
-    out
+}
+
+/// Makes the lookups that the reference makes while it names modules, so that `Cache` has them and `.tsbuildinfo` lists them:
+/// those upwards from `directories`, which `specifier_of` collected, and those for the linked directories, which it finds before
+/// it names the first module. The checker has its answers from the program and leaves this to whoever writes the file.
+pub fn look_up_package_jsons(p: ts.Program, directories: Set<str>) needs { ts.vfs.Fs, Cache } {
+    if directories.is_empty() { return }
+    let resolver = Resolver.new(p.options.clone(), p.base_directory.clone())
+    let _ = find_directory_links(p, resolver)
+    directories.for_each { directory => let _ = resolver.get_package_scope_for_path(directory) }
 }
 
 fn is_linked(links: [DirectoryLink], directory: str, case_sensitive: bool) -> bool {
@@ -487,7 +491,9 @@ fn add_index_directory(file_name: str, mut directories: Set<str>) {
 
 /// `getLocalModuleSpecifier`: a relative name, or one from `paths` or package.json's `imports` for a file of another project.
 /// With `paths_only`, only `paths` count.
-fn SpecifierRequest.local_specifier(x: SpecifierRequest, module_file_name: str, import_mode: ts.ModuleKind, paths_only: bool) -> str from {} {
+fn SpecifierRequest.local_specifier(
+    x: SpecifierRequest, module_file_name: str, import_mode: ts.ModuleKind, paths_only: bool, mut lookups: Vec<str>,
+) -> str from {} {
     let options = x.options()
     let has_paths = options.paths.is_some()
     if paths_only && !has_paths { return "" }
@@ -500,14 +506,14 @@ fn SpecifierRequest.local_specifier(x: SpecifierRequest, module_file_name: str, 
     let relative_to_base = ts.relative_path_from_directory(base_directory, module_file_name, x.p.case_sensitive) ?? ""
     if relative_to_base.is_empty() { return if paths_only { "" } else { relative } }
 
-    let non_relative = if paths_only { "" } else { x.name_from_package_json_imports(module_file_name, import_mode, prefers_ts_extension(endings)) }
+    let non_relative = if paths_only { "" } else { x.name_from_package_json_imports(module_file_name, import_mode, prefers_ts_extension(endings), mut lookups) }
     if non_relative.is_empty() && options.paths is .Some(paths) {
         non_relative = x.name_from_paths(relative_to_base, module_file_name, paths, endings, base_directory)
     }
     if paths_only { return non_relative }
     if non_relative.is_empty() { return relative }
     if !ts.path_is_relative(non_relative) {
-        return if !x.old_specifier.is_empty() || x.crosses_projects(module_file_name) { non_relative } else { relative }
+        return if !x.old_specifier.is_empty() || x.crosses_projects(module_file_name, mut lookups) { non_relative } else { relative }
     }
     // Prefer a relative import over a baseUrl import if it has fewer components.
     if non_relative.starts_with("..") || count_path_components(relative) < count_path_components(non_relative) { relative } else { non_relative }
@@ -525,7 +531,7 @@ fn SpecifierRequest.relative_specifier(x: SpecifierRequest, module_file_name: st
 
 /// `RelativePreferenceExternalNonRelative`: whether the file and the module are on different sides of the project's directory, or
 /// belong to different packages.
-fn SpecifierRequest.crosses_projects(x: SpecifierRequest, module_file_name: str) -> bool {
+fn SpecifierRequest.crosses_projects(x: SpecifierRequest, module_file_name: str, mut lookups: Vec<str>) -> bool {
     let config: view str = x.options().config_file_path
     let project_directory = if config.is_empty() { x.p.base_directory.clone() } else { ts.get_directory_path(config) }
     // The reference compares canonical keys.
@@ -534,8 +540,8 @@ fn SpecifierRequest.crosses_projects(x: SpecifierRequest, module_file_name: str)
     let source_is_internal = ts.contains_rooted_path(key, x.key(source_directory), true)
     let target_is_internal = ts.contains_rooted_path(key, x.key(module_file_name), true)
     if source_is_internal != target_is_internal { return true }
-    let target = x.nearest_package_json_directory(ts.get_directory_path(module_file_name))
-    let source = x.nearest_package_json_directory(source_directory)
+    let target = x.nearest_package_json_directory(ts.get_directory_path(module_file_name), mut lookups)
+    let source = x.nearest_package_json_directory(source_directory, mut lookups)
     target != source && (target.is_empty() || source.is_empty() || !x.same(target, source))
 }
 

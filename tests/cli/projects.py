@@ -411,6 +411,13 @@ FIXED = [
     # --watch builds from the .tsbuildinfo that it wrote, not from what became of the file, so there is nothing new to write.
     ({"tsconfig.json": '{"compilerOptions": {"composite": true}}', "a.ts": "export let a = 1;", "package.json": "{}"}, [],
      [("both", ["-b", "-w"]), ("change", [("write", "tsconfig.tsbuildinfo", "{ not json")]), ("change", [("write", "package.json", '{"name": "x"}')])]),
+    # a.d.ts names lib/deep/shape, and a package.json that comes later makes that lib/deep.
+    ({"tsconfig.json": '{"compilerOptions": {"composite": true, "module": "esnext", "moduleResolution": "bundler"}, "files": ["a.ts"]}',
+      "a.ts": 'import { make } from "lib";\nexport const s = make();\n', "lib/package.json": '{"name": "lib", "types": "index.d.ts"}',
+      "lib/index.d.ts": 'import { Shape } from "./deep/shape";\nexport declare function make(): Shape;\n',
+      "lib/deep/shape.d.ts": "export interface Shape { side: number }\n"}, ["lib"],
+     [("both", ["-b", "--verbose"]), ("both", ["-b", "--verbose"]), ("change", [("write", "lib/deep/package.json", '{"types": "shape.d.ts"}')]),
+      ("both", ["-b", "--verbose"]), ("both", ["-b", "--verbose"])]),
 ]
 
 

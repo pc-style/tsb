@@ -40,7 +40,6 @@ BENCHMARKS.md have the measured results.
 ## 4. Upkeep
 
 - [ ] Remove code that nothing calls. `blood lint` lists it.
-- [ ] Record `missingPackageJsons` in `.tsbuildinfo` for lookups that naming a module makes (29 has a fix ready).
 - [ ] Check the rules for what an edit makes stale with a model, using Blood's `verify` package. So far only runs beside `tsc` and
       random edits check them.
 
