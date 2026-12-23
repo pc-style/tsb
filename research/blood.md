@@ -69,5 +69,46 @@ last once:
 | 50,000 | 52 to 53, 18 to 20 | 10 to 11, 15 to 18 | 29, 15 |
 | 200,000 | 53 to 56, 21 to 23 | 14 to 15, 21 to 24 | 35, 19 |
 
-The last one makes up for its slower fill after 4 to 8 reads per entry, but takes 32 to 128 bytes per entry. Look at it again if a
-profile of the checker shows `U64Map.get`.
+The last one makes up for its slower fill after 4 to 8 reads per entry, but takes 32 to 128 bytes per entry. That gain doesn't show in
+the checker. With four checkers on 16 CPUs (9 runs, nothing else running), the single array took 1.24 s on zod against 1.17 s with
+`std.Map`, and 0.95 against 0.94 s on trpc, although it ran about 1.5% fewer instructions on zod. An earlier run showed the same.
+
+### Page size of `PagedMap`
+
+It stays at 64. Smaller pages change neither the time nor the peak memory of the checker by anything measurable.
+
+A checker has 71 of these maps. Smaller pages waste less room beside the keys, but the index covers every key up to the largest one,
+and it doubles with each step down. Index and values of all maps when checking ends, in MB:
+
+| | 64 | 32 | 16 | 8 | The best size for each map |
+|---|---|---|---|---|---|
+| effect, 4 checkers | 102.4 | 95.4 | 101.8 | 133.3 | 86.6 |
+| effect, 1 checker | 72.9 | 64.5 | 60.6 | 65.7 | 52.3 |
+| trpc, 4 checkers | 29.0 | 30.8 | 39.9 | 63.0 | 26.9 |
+| zod, 4 checkers | 31.7 | 30.2 | 33.8 | 45.6 | 28.1 |
+
+`value_symbol_links` has 50 keys in a page of 64 and takes the same at every size. Maps by node with few keys, such as
+`assertion_links` and `source_file_links`, grow with every step down. `deferred_nodes_seen`, `signature_links` and `node_links` shrink.
+
+The 7 MB that pages of 32 save on effect don't lower the peak of the process. Median of 9 runs each on 4 CPUs, in MiB:
+
+| | 4 checkers: 64, 32 | 1 checker: 64, 32 |
+|---|---|---|
+| effect | 701, 701 | 778, 764 |
+| trpc | 379, 376 | 342, 333 |
+| zod | 385, 388 | 329, 337 |
+
+Runs of one binary differ by 20 to 100 MiB.
+
+Pages of 32 were tried with an index that grows by 256 entries at a time instead of to the exact length. Without that, they cost 0.5 to
+2.3% more instructions. With it, one checker ran as many as before (-0.05 to +0.01%), and effect had 4% fewer last-level cache misses.
+Pages of 16 cost 0.06% more than 32 on zod, 0.13% on trpc and 0.17% on effect. Wall time with four checkers on 4 CPUs, runs interleaved, in ms:
+
+| | Runs | Median: 64, 32 | Mean of the paired differences |
+|---|---|---|---|
+| zod | 80 | 1002, 989 | +1.8% (standard error 1.5) |
+| trpc | 80 | 902, 878 | +2.0% (2.2) |
+| effect | 40 | 3549, 3483 | +1.2% (1.5) |
+
+The medians say a little faster and the means a little slower, so there is no difference to see. In 15 runs, pages of 16 didn't differ
+either.
