@@ -1,5 +1,5 @@
-// Checks the answers to an editor that doesn't wait: one that edits files while searches in several projects run, and one that opens a
-// new file before the file system tells of it.
+// Checks the answers to an editor that doesn't wait: one that edits files while searches in several projects run, one that asks for more
+// while a search needs all processes, and one that opens a new file before the file system tells of it.
 //   node tests/lsp/timing.mjs [--tsb PATH]
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -85,6 +85,29 @@ const now = await errors();
 // The file is in the program now, but not in the list of its config file.
 check(`the import leads to the new file: ${now}, not 6307,2322`, now === "6307,2322");
 await creator.close();
+
+// A search in more projects than run at once ends the process of the open file. Requests for that file need it again meanwhile.
+const many = join(root, "many"), names = Array.from({ length: 30 }, (_, i) => `user${i}`);
+const add = (name, text, config) => { mkdirSync(join(many, name), { recursive: true }); writeFileSync(join(many, name, "main.ts"), text); writeFileSync(join(many, name, "tsconfig.json"), JSON.stringify(config)); };
+const composite = { composite: true, outDir: "out" };
+add("base", texts.a, { compilerOptions: composite, files: ["main.ts"] });
+// Long enough that all processes are at work when a request comes.
+const functions = Array.from({ length: 10000 }, (_, i) => `export function f${i}(a: { x: number }) { return [a, { x: ${i} }].map(b => b.x); }\n`).join("");
+for (const name of names) add(name, `import { one } from "../base/main";\none;\n${functions}`, { compilerOptions: composite, files: ["main.ts"], references: [{ path: "../base" }] });
+writeFileSync(join(many, "tsconfig.json"), JSON.stringify({ files: [], references: ["base", ...names].map(path => ({ path })) }));
+const wait = ms => new Promise(done => setTimeout(() => done("no answer"), ms));
+const base = join(many, "base/main.ts"), at = { textDocument: { uri: uriOf(base) }, position: { line: 1, character: 1 } };
+for (let round = 0; round < 3; round++) {
+    const asker = await start(), hovers = [];
+    asker.open(base, texts.a);
+    let found;
+    const search = asker.request("textDocument/references", { ...at, context: { includeDeclaration: true } }).then(a => found = a);
+    for (const end = Date.now() + 20000; !found && Date.now() < end; await wait(3)) hovers.push(asker.request("textDocument/hover", at));
+    check(`the search finds ${found?.result?.length} places, not ${2 + 2 * names.length}`, found?.result?.length === 2 + 2 * names.length);
+    const answers = await Promise.race([Promise.all(hovers), wait(10000)]);
+    check(`all ${hovers.length} requests during the search are answered`, answers !== "no answer" && answers.every(a => a.result));
+    asker.process.kill("SIGKILL");
+}
 
 rmSync(root, { recursive: true });
 console.log(failed ? `${failed} wrong` : "all right");
