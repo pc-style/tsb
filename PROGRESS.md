@@ -102,7 +102,7 @@ All of them have finished their work. A finished thread keeps its context, so as
 - A `.tsbuildinfo` file doesn't record the lookups of `package.json` that naming a module made (`missingPackageJsons`). So `-b` can
   miss that a `package.json` was added later that would change a declaration file.
 - `--clean` leaves a file alone that `tsc` deletes although no build writes it, and a failed write is tried again by the next
-  build. COMPATIBILITY.md has both, under "Known differences in files and exit codes".
+  build. COMPATIBILITY.md has both, under "Known differences in files, exit codes and statistics".
 - `--extendedDiagnostics` has no "Bind time", because each file is bound right after it is parsed, and no times of content mappers.
   The traces of `--generateTrace` have no `bindSourceFiles` for the same reason, and miss some short events.
 - `--explainFiles` can list the importers of a referenced project's source in another order. `tsc`'s order varies between runs.
