@@ -24,7 +24,7 @@ examples/mistakes/orders.ts:10:55 - error TS2551: Property 'prize' does not exis
 
 ## Build
 
-You need Blood 0.0.19, which links with clang and lld, and about 16 GB of memory. On Debian or Ubuntu:
+You need Blood 0.0.19, which links with clang and lld, and a machine with more than 8 GB of memory. On Debian or Ubuntu:
 
 ```
 sudo apt-get install clang lld
