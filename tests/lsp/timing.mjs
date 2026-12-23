@@ -104,6 +104,29 @@ for (let round = 0; round < 5; round++) {
     await asker.close();
 }
 
+// Two searches fail because one project's process ends twice. Then the other processes end, which have the second search still to do, and
+// an edit and a third search after it. The new processes must take in the edit once.
+for (let round = 0; round < 3; round++) {
+    const asker = await start("b");
+    await ask(asker, "b", 0);
+    const old = processes(asker);
+    for (const p of old) process.kill(p, "SIGSTOP");
+    const failing = [ask(asker, "b", 0), ask(asker, "b", 0)];
+    addLine(asker, "b", 2);
+    const last = ask(asker, "b", 1);
+    // The server refuses this at once. By then it has passed on the first search.
+    await asker.request("tsb/unknown", {});
+    process.kill(old[0], "SIGKILL");
+    check("the first search fails with its process", (await failing[0]).error);
+    process.kill(newProcess(asker, old), "SIGKILL");
+    check("the second search fails with its process", (await failing[1]).error);
+    for (const p of old.slice(1)) process.kill(p, "SIGKILL");
+    for (const [what, answer] of [["third", await last], ["fourth", await ask(asker, "b", 1)]]) {
+        check(`the ${what} search is ${places(answer, { b: 1 })}, not ${right}`, places(answer, { b: 1 }) === right);
+    }
+    await asker.close();
+}
+
 // An import has looked for the folder of the new file.
 const creator = await start(), errors = async () => (await creator.request("textDocument/diagnostic", { textDocument: { uri: uriOf(file("b")) } })).result?.items.map(d => d.code).join();
 creator.open(file("b"), `import { two } from "./new/two";\nexport const one: string = two;\n`);
