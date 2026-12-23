@@ -66,9 +66,7 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
   - 08: formatting in content-mapped files (5 tests), after its speed work. Formatting and organizing imports are done;
     `src/ls/format*.blood` and `src/ls/organize_imports.blood` stay with 08.
   - 15: import fixes in code actions.
-  - 22: the import adder, which 29 lands together with the registry.
   - 27: the change tracker, and code actions other than import fixes and organizing imports.
-  - 29: the registry of what can be imported, completions that import a name, ignored preferences.
 
 macOS and Windows wait: testing on a Mac needs a machine that costs money.
 
@@ -162,7 +160,6 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 - The editor: of the code actions, `tsb --lsp` leaves out import fixes and implementing an interface whose members need an import,
   with a line on standard error. Content-mapped files can't be formatted, and a new import loads the whole program again. Titles of code
   actions are always in English.
-- Completions in the editor don't import names. A class member that needs an import gets `import("./a").T`, and such `case` clauses stay out.
 - The language server doesn't download type packages for JavaScript files (`js/ts.tsserver.automaticTypeAcquisition.enabled`, on by
   default). `tsc` runs `npm` for them, so names of an untyped package get types there and stay `any` in `tsb`.
 - Most requests of `--api`, the server that the npm package `typescript` talks to. It opens projects and sends their command lines,
