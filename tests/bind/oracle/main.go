@@ -426,7 +426,11 @@ func (d *dumper) resolveNames() {
 			log.WriteString(" f")
 		},
 		OnSuccessfullyResolvedSymbol: func(_ *ast.Node, _ *ast.Symbol, _ ast.SymbolFlags, last *ast.Node, associated *ast.Node, deferred bool) {
-			fmt.Fprintf(&log, " l=%s,%s,%t", d.node(last), d.node(associated), deferred)
+			fmt.Fprintf(&log, " l=%s,%s", d.node(last), d.node(associated))
+			// The checker reads it only with an associated declaration, and tsb works it out only then.
+			if associated != nil {
+				fmt.Fprintf(&log, ",%t", deferred)
+			}
 		},
 	}
 	r.ArgumentsSymbol = ast.NewSymbol()
