@@ -370,6 +370,17 @@ fn main() {
 
 `blood build` answers `BIR ownership rule BorrowedWrite: mutating or dropping a borrowed or lending slot`. Write `r.0.clone()`.
 
+The same answer comes for a field of a loop's variable that goes into an `Option` parameter:
+
+```blood
+struct D { text: str }
+fn f(t: Option<str>) -> u64 { if t is .Some(s) { s.len() } else { 0 } }
+fn all(v: Vec<D>) -> u64 { let n: u64 = 0; for d in v { n += f(.Some(d.text)) }; n }
+```
+
+Here `blood check` finds it, but not in `ComingFiles.add` of `src/vfs/held.blood`, where only `blood build` did. Take a `str` instead of the
+`Option`.
+
 ## Indexing or passing a field of a call's result copies the field
 
 ```blood
@@ -504,6 +515,28 @@ fn work(s: view Shards) { s.all[0].with { mut r => r.rows.push(1) } }
 `rejected worker_violation: parallel callbacks can only read captures`, also with `view Vec<Mutex<Rows>>` as the parameter and with a
 struct of two `Mutex` fields. A `[Mutex<Rows>]` parameter works, and so does a tuple of mutexes. `src/program/shared_files.blood` passes
 the slice.
+
+## `Tasks.Deterministic` runs a forked task at once, so one that waits never returns
+
+```blood
+fn wait_for_one() -> u64 needs { std.tasks.Tasks } {
+    let c: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    let got: u64 = 0
+    scope {
+        let t = fork { try { c.recv()? } catch { std.sync.ChannelClosed { .. } => 0 } }
+        let _ = c.send(7)
+        got = std.tasks.Task.join_ok(move t)
+    }
+    std.sync.Channel.release(move c)
+    got
+}
+```
+
+With `provide { std.tasks.PoolTasks }` it answers 7. With `std.tasks.Tasks.Deterministic` a built program stands still in `recv`, because the
+layer has fibers only in the interpreter that `blood test --engine vm` uses. So `-b` with several builders can't run under that layer.
+
+`PoolTasks` can only be provided in `main`, in a `test`, or where the function `needs` the service already. The `verify` package calls a
+model's `step` without it, so it can't walk a program that needs threads. `tests/model/threads.blood` walks the states itself instead.
 
 ## `retain` inside `Mutex.with` passes `blood check` and fails `blood build`
 

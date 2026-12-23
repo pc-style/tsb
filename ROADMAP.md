@@ -63,6 +63,10 @@ row says otherwise:
 
 - [x] Build projects that don't depend on each other at the same time with `-b`. 16 small projects take 1.57 s instead of 2.67 on
       4 CPUs. The TypeScript 5.9 solution is nearly a chain and gains nothing, on 4 CPUs or on 16.
+- [x] Start a project of `-b` before those that it refers to are checked. With `isolatedDeclarations` a declaration file follows from the
+      source alone, so it is printed first, and the projects that need it read it from memory. The TypeScript 5.9 solution takes 978 ms
+      instead of 1,178 on 4 CPUs without a profile, where tsrs takes 1,031. It needs 4% more CPU time and 347 MiB instead of 305. **Only
+      solutions that set the option gain**, and only projects without a usable `.tsbuildinfo` file. Check: `tests/model/run.sh early`.
 - [ ] Less memory and CPU time for `-b`. Check: the TypeScript 5.9 solution on 16 CPUs, 490 MiB and 7.8 s of CPU time at c4c4a78,
       where tsrs takes 168 MiB and 3.9 s.
 - [ ] Less memory with several checkers. Check: on 16 CPUs at 976fde0, no project over what `tsc` takes (8 of 17 are, all of them small), and
