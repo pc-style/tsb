@@ -91,3 +91,31 @@ export class Client {
         return this.exit;
     }
 }
+
+/** What the comparisons say that their client can do. */
+export const capabilities = {
+    experimental: { hoverVerbosityLevel: true },
+    textDocument: {
+        hover: { contentFormat: ["markdown", "plaintext"] },
+        publishDiagnostics: { relatedInformation: true, tagSupport: { valueSet: [1, 2] } },
+        diagnostic: { relatedInformation: true, tagSupport: { valueSet: [1, 2] } },
+        documentSymbol: { hierarchicalDocumentSymbolSupport: true },
+        definition: { linkSupport: true },
+        typeDefinition: { linkSupport: true },
+        implementation: { linkSupport: true },
+        rename: { prepareSupport: true },
+        foldingRange: { lineFoldingOnly: true, foldingRange: { collapsedText: true } },
+        semanticTokens: {
+            requests: { full: true, range: true },
+            tokenTypes: ["namespace", "type", "class", "enum", "interface", "struct", "typeParameter", "parameter", "variable", "property", "enumMember", "event", "function", "method", "macro", "keyword", "modifier", "comment", "string", "number", "regexp", "operator", "decorator"],
+            tokenModifiers: ["declaration", "definition", "readonly", "static", "deprecated", "abstract", "async", "modification", "documentation", "defaultLibrary", "local"],
+            formats: ["relative"],
+        },
+        signatureHelp: { signatureInformation: { documentationFormat: ["markdown"], parameterInformation: { labelOffsetSupport: true }, activeParameterSupport: true } },
+    },
+};
+
+/** JSON with sorted keys, so that only contents count. Each compiler has its lib files somewhere else. */
+export const canonical = value => JSON.stringify(value, (_, v) => v && typeof v === "object" && !Array.isArray(v)
+    ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a < b ? -1 : 1)) : v)
+    ?.replaceAll(/(?:file|bundled):\/\/[^"]*\/(lib\.[\w.]*d\.ts)/g, "$1");
