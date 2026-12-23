@@ -55,7 +55,14 @@ var pagedLinks = map[string]string{"SymbolNodeLinks": "Symbol", "AssertionLinks"
 
 var knownAtoms = map[string]string{}
 
+// unsignedConstants has the reference's integer types whose constants src/check/flags_gen.blood declares as u32.
+var unsignedConstants = map[string]bool{}
+
 func setupCheck(root string) {
+	flags, _ := os.ReadFile(filepath.Join(root, "src/check/flags_gen.blood"))
+	for _, m := range regexp.MustCompile(`(?m)^// \w+: (\w+)\npub const \w+: u32`).FindAllStringSubmatch(string(flags), -1) {
+		unsignedConstants[m[1]] = true
+	}
 	for n := range recPrefix {
 		if typeStructs[n] {
 			handles[n] = "NIL_TYPE"
@@ -213,7 +220,7 @@ func atomName(n string, f bool) bool {
 	if f {
 		return atomFunc.MatchString(n) && !strings.Contains(n, "TypeName") && !strings.HasPrefix(n, "symbol")
 	}
-	return atomParam.MatchString(n) && n != "fileName" && n != "typeName"
+	return (atomParam.MatchString(n) || n == "id") && n != "fileName" && n != "typeName"
 }
 
 func (g *gen) isAtom(e ast.Expr) bool {

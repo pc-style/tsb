@@ -330,7 +330,9 @@ func tyName(t types.Type, param bool) string {
 var typeNames = map[string]string{"NodeFactory": "EmitContext", "Tristate": "Tristate", "Builder": "std.bytes.Bytes"}
 var enumTypes = map[string]string{"Tristate": "TS", "ModuleKind": "ModuleKind", "ScriptTarget": "ScriptTarget", "JsxEmit": "JsxEmit", "NewLineKind": "NewLineKind", "ModuleResolutionKind": "ModuleResolutionKind", "ModuleDetectionKind": "ModuleDetectionKind"}
 
-func isFlagType(name string) bool { return strings.HasSuffix(name, "Flags") || flagTypes[name] }
+func isFlagType(name string) bool {
+	return strings.HasSuffix(name, "Flags") || flagTypes[name] || unsignedConstants[name]
+}
 
 var flagTypes = map[string]bool{"ListFormat": true, "OuterExpressionKinds": true}
 

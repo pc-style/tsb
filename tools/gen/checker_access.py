@@ -63,7 +63,9 @@ def main():
             if (rec, f) in HIDDEN or ty.startswith("Vec"):
                 continue
             n = accessor(prefix, f)
-            out.append(f"@inline\npub fn Checker.{n}(c: Checker, x: {handle}) -> {ty} {{ c.{col}[{row}].{f} }}")
+            # members.blood defines the getters that resolve lazy members; these read the raw fields.
+            raw = n.replace("structured_", "structured_own_") if n in ("structured_members", "structured_properties") else n
+            out.append(f"@inline\npub fn Checker.{raw}(c: Checker, x: {handle}) -> {ty} {{ c.{col}[{row}].{f} }}")
             out.append(f"pub fn Checker.set_{n}(mut c: Checker, x: {handle}, v: {ty}) {{")
             out.append(f"    let r = {mut_row or row}\n    c.{col}[r].{f} = v\n}}")
     open(f"{ROOT}/src/check/access_gen.blood", "w").write("\n".join(out) + "\n")
