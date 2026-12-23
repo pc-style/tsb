@@ -275,6 +275,9 @@ priv fn Checker.infer_from_types_worker(mut c: Checker, mut n: InferenceState, s
     if source_object_flags & c.type_object_flags(target) & ObjectFlagsReference != 0 && (c.object_target(source) == c.object_target(target) || c.is_array_type(source) && c.is_array_type(target)) && !(c.object_node(source).some() && c.object_node(target).some()) {
         // If source and target are references to the same generic type, infer from type arguments
         c.invoke_once(mut n, source, target, .ReferenceTypeArguments)
+    } else if source_flags & target_flags & TypeFlagsObject != 0 && source_object_flags & ObjectFlagsMapped == 0 {
+        // The common case of the last branch: such a source is its own reduced and apparent type.
+        c.invoke_once(mut n, source, target, .ObjectTypes)
     } else if source_flags & target_flags & TypeFlagsIndex != 0 {
         c.infer_from_contravariant_types(mut n, c.index_target(source), c.index_target(target))
     } else if target_flags & TypeFlagsIndex != 0 && (source_flags & TypeFlagsString != 0 || c.is_literal_type(source)) {
@@ -304,9 +307,6 @@ priv fn Checker.infer_from_types_worker(mut c: Checker, mut n: InferenceState, s
         }
     } else if target_flags & TypeFlagsTemplateLiteral != 0 {
         c.infer_to_template_literal_type(mut n, source, target)
-    } else if source_flags & TypeFlagsObject != 0 && source_object_flags & ObjectFlagsMapped == 0 {
-        // The common case of the next branch: such a type is its own reduced and apparent type.
-        c.invoke_once(mut n, source, target, .ObjectTypes)
     } else {
         source = c.get_reduced_type(source)
         if c.is_generic_mapped_type(source) && c.is_generic_mapped_type(target) {
@@ -474,14 +474,31 @@ priv fn Checker.inference_matches(mut c: Checker, matches: InferenceMatch, s: Ty
 }
 
 pub fn Checker.infer_from_matching_types(mut c: Checker, mut n: InferenceState, sources: List<Type>, targets: List<Type>, matches: InferenceMatch, sort: bool) -> (List<Type>, List<Type>) {
-    let matched_sources: Vec<Type> = []
-    let matched_targets: Vec<Type> = []
     let first_source = c.lists.any_place(sources.i)
     let first_target = c.lists.any_place(targets.i)
     let source_count = c.len(sources).to_u64()
     for i in 0..c.len(targets).to_u64() {
         let t = Type { i: c.lists.any_item(first_target + i) }
         for j in 0..source_count {
+            if c.inference_matches(matches, Type { i: c.lists.any_item(first_source + j) }, t) {
+                return c.infer_from_matching_types_after(mut n, sources, targets, i, j, matches, sort)
+            }
+        }
+    }
+    (sources, targets)
+}
+
+/// The rest of `infer_from_matching_types`, from the first match on. Five of six calls find none, and need no lists of matches.
+@inline(never)
+priv fn Checker.infer_from_matching_types_after(mut c: Checker, mut n: InferenceState, sources: List<Type>, targets: List<Type>, target_index: u64, source_index: u64, matches: InferenceMatch, sort: bool) -> (List<Type>, List<Type>) {
+    let matched_sources: Vec<Type> = []
+    let matched_targets: Vec<Type> = []
+    let first_source = c.lists.any_place(sources.i)
+    let first_target = c.lists.any_place(targets.i)
+    let source_count = c.len(sources).to_u64()
+    for i in target_index..c.len(targets).to_u64() {
+        let t = Type { i: c.lists.any_item(first_target + i) }
+        for j in (if i == target_index { source_index } else { 0 })..source_count {
             let s = Type { i: c.lists.any_item(first_source + j) }
             if c.inference_matches(matches, s, t) {
                 if !sort { c.infer_from_types(mut n, s, t) }
@@ -490,7 +507,6 @@ pub fn Checker.infer_from_matching_types(mut c: Checker, mut n: InferenceState, 
             }
         }
     }
-    if matched_sources.is_empty() { return (sources, targets) }
     if sort {
         // Sort target types by decreasing depth of generic instantiations. Intuitively, a successful
         // inference from a type argument with deeper nesting is of higher quality because we've stripped
@@ -990,7 +1006,7 @@ pub fn Checker.infer_from_properties(mut c: Checker, mut n: InferenceState, sour
     for i in 0..c.len(properties).to_u64() {
         let target_prop = Symbol { i: c.lists.any_item(first + i) }
         let source_prop = c.get_property_of_type(source, c.a.sym_name(target_prop))
-        if source_prop.some() && !c.has_skip_direct_inference_declaration(source_prop) {
+        if source_prop.some() && (c.skip_direct_inference_nodes.is_empty() || !c.has_skip_direct_inference_declaration(source_prop)) {
             let is_exact = c.exact_optional_property_types
             let source_type = c.get_type_of_symbol(source_prop)
             if is_exact { source_type = c.remove_missing_type(source_type, c.a.sym_flags(source_prop) & SymbolFlagsOptional != 0) }
@@ -1002,7 +1018,6 @@ pub fn Checker.infer_from_properties(mut c: Checker, mut n: InferenceState, sour
 }
 
 priv fn Checker.has_skip_direct_inference_declaration(c: Checker, symbol: Symbol) -> bool {
-    if c.skip_direct_inference_nodes.is_empty() { return false }
     let declarations = c.a.sym_declarations(symbol)
     for i in 0..c.a.len(declarations) { if c.is_skip_direct_inference_node(c.a.at(declarations, i)) { return true } }
     false
@@ -1455,15 +1470,6 @@ pub fn Checker.replace_indexed_access(mut c: Checker, instantiable: Type, t: Typ
     let zero = c.get_number_literal_type(0.0)
     let targets = c.list([zero, c.create_tuple_type(c.list([replacement]))])
     c.instantiate_type(instantiable, c.new_type_mapper(sources, targets))
-}
-
-pub fn Checker.find_types_definitely_unrelated(mut c: Checker, source: Type, target: Type) -> bool {
-    // Two tuple types with incompatible arities are definitely unrelated.
-    // Two object types that each have a property that is unmatched in the other are definitely unrelated.
-    if c.is_tuple_type(source) && c.is_tuple_type(target) {
-        return c.tuple_types_definitely_unrelated(source, target)
-    }
-    c.get_unmatched_property(source, target, false, true).some() && c.get_unmatched_property(target, source, false, false).some()
 }
 
 pub fn Checker.tuple_types_definitely_unrelated(c: Checker, source: Type, target: Type) -> bool {
