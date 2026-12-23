@@ -1221,5 +1221,5 @@ func (g *gen) stubOf(d *ast.FuncDecl, file string) stub {
 	if name == nil {
 		return stub{}
 	}
-	return stub{name[1], line, file}
+	return stub{name[1], line, file, d.Name.IsExported()}
 }
