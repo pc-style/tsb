@@ -1,0 +1,198 @@
+// The files that a package lets others import, and the names to import them by. Auto-imports offer them.
+// GetEntrypointsFromPackageJsonInfo in internal/module/resolver.go.
+namespace ts.module
+
+/// How much of an entry point's name can change without leading elsewhere.
+@derive(Copy, Eq)
+pub enum Ending {
+    Fixed
+    /// The extension came from a file on disk, so one that stands for the same file does too, such as `.js` for `.d.ts`.
+    ExtensionChangeable
+    /// The whole file name came from disk, and no pattern in `exports` limits it. `/index.d.ts` may go away, for one.
+    Changeable
+}
+
+pub struct ResolvedEntrypoint {
+    /// The path before links were followed, when there were any.
+    pub original_file_name: str
+    pub resolved_file_name: str
+    /// `resolved_file_name` as a key.
+    pub resolved_path: str
+    pub module_specifier: str
+    pub ending: Ending
+    /// The conditions that an importer must have, and those it must not have.
+    pub include_conditions: Vec<str>
+    pub exclude_conditions: Vec<str>
+}
+
+/// The entry points of the package in `directory`, with what its package.json says, if it has one. A package without `exports`
+/// has its main file and, with `enable_directory_search`, every other file outside of `node_modules`.
+pub fn Resolver.get_entrypoints(
+    r: Resolver, directory: str, move contents: Option<PackageJson>, package_name: str, enable_directory_search: bool,
+) -> Vec<ResolvedEntrypoint> from {} needs { ts.vfs.Fs, Cache } {
+    let state = new_state(r, r.project, "", directory, false, .None, false)
+    state.extensions = extensionsTypeScript | extensionsDeclaration
+    state.features = NodeResolutionFeaturesAll
+    state.esm_mode = false
+    let is_dynamic = ts.is_encoded_dynamic_file_name(directory)
+    let name = if is_dynamic { ts.dynamic_uri_path_to_module_specifier(package_name) } else { package_name.clone() }
+    let out: Vec<ResolvedEntrypoint> = []
+    let info: Option<PackageInfo> = .None
+    if move contents is .Some(found) {
+        let package = PackageInfo { directory: directory.clone(), contents: found }
+        let exports = package.contents.field(.Exports)
+        // Null counts here, though imports go past it.
+        if exports != ABSENT {
+            state.load_entrypoints_from_export_map(package, name, exports, mut out)
+            return out
+        }
+        info = .Some(move package)
+    }
+
+    let main = ""
+    if state.load_node_module_from_directory_worker(state.extensions, directory, info) is .Some(found) { main = found.path }
+    if !main.is_empty() { out.push(new_entrypoint(main, name, [], [], .Fixed, state.case_sensitive)) }
+    if !enable_directory_search { return out }
+    for file in ts.read_directory(directory, ts.SUPPORTED_TS_EXTENSIONS_FLAT, ["node_modules"], ["**/*"], .None) {
+        if !main.is_empty() && ts.compare_rooted_paths(file, main, state.case_sensitive) == .Equal { continue }
+        let relative = ""
+        if ts.relative_path_within_directory(directory, file, state.case_sensitive) is .Some(found) { relative = found.to_owned() }
+        if is_dynamic { relative = ts.dynamic_uri_path_to_module_specifier(relative) }
+        out.push(new_entrypoint(file, "$name/$relative", [], [], .Changeable, state.case_sensitive))
+    }
+    out
+}
+
+priv fn new_entrypoint(
+    file_name: str, module_specifier: str, include: Vec<str>, exclude: Vec<str>, ending: Ending, case_sensitive: bool,
+) -> ResolvedEntrypoint from {} needs { ts.vfs.Fs } {
+    let real = ts.vfs.Fs.realpath(file_name)
+    ResolvedEntrypoint {
+        original_file_name: if real == file_name { "" } else { file_name.clone() },
+        resolved_path: ts.path_key(real, case_sensitive), resolved_file_name: real,
+        module_specifier: module_specifier.clone(), ending,
+        include_conditions: include.clone(), exclude_conditions: exclude.clone(),
+    }
+}
+
+fn State.load_entrypoints_from_export_map(
+    mut r: State, package: PackageInfo, package_name: str, exports: Json, mut out: Vec<ResolvedEntrypoint>,
+) needs { ts.vfs.Fs, Cache } {
+    let p: view PackageJson = package.contents
+    if p.object_kind(exports) != .Subpaths {
+        return r.load_entrypoints_from_target(package, package_name, ".", [], [], exports, mut out)
+    }
+    let key = p.first(exports)
+    for _ in 0..p.len(exports) {
+        let target = p.next(key)
+        r.load_entrypoints_from_target(package, package_name, p.string(key).to_owned(), [], [], target, mut out)
+        key = p.next(target)
+    }
+}
+
+/// Adds what `subpath` leads to for every set of conditions.
+fn State.load_entrypoints_from_target(
+    mut r: State, package: PackageInfo, package_name: str, subpath: str, include: Vec<str>, exclude: Vec<str>, target: Json,
+    mut out: Vec<ResolvedEntrypoint>,
+) needs { ts.vfs.Fs, Cache } {
+    let p: view PackageJson = package.contents
+    match p.kind(target) {
+        .String => {
+            let path = p.string(target).to_owned()
+            if !path.starts_with("./") { return }
+            if path.contains("*") {
+                return r.load_entrypoints_from_pattern(package, package_name, subpath, include, exclude, path, mut out)
+            }
+            let parts = ts.get_path_components(path)
+            for i in 2..parts.len() { if parts[i] is ".." | "." | "node_modules" { return } }
+            let candidate = candidate_from_directory(package.directory, path)
+            if r.load_file_name_from_package_json_field(r.extensions, candidate, false) is .Some(found) {
+                let name = ts.resolve_path(package_name, [subpath.clone()])
+                out.push(new_entrypoint(found.path, name, include, exclude, .Fixed, r.case_sensitive))
+            }
+        }
+        .Array => {
+            let element = p.first(target)
+            for _ in 0..p.len(target) {
+                r.load_entrypoints_from_target(package, package_name, subpath, include, exclude, element, mut out)
+                element = p.next(element)
+            }
+        }
+        .Object => {
+            let excluded = exclude.clone()
+            let previous: Vec<str> = []
+            let key = p.first(target)
+            for _ in 0..p.len(target) {
+                let value = p.next(key)
+                let condition = p.string(key).to_owned()
+                key = p.next(value)
+                if excluded.contains(condition) { continue }
+                let always_matches = condition is "default" | "types" || is_applicable_versioned_types_key(condition)
+                let included = include.clone()
+                // As in the reference, a condition that always matches doesn't exclude the one right before it.
+                if !always_matches {
+                    push_new(mut included, condition)
+                    for c in previous { push_new(mut excluded, c) }
+                }
+                previous.push(condition)
+                r.load_entrypoints_from_target(package, package_name, subpath, included, excluded, value, mut out)
+                if always_matches { break }
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Adds the files that a target with a `*` matches.
+fn State.load_entrypoints_from_pattern(
+    r: State, package: PackageInfo, package_name: str, subpath: str, include: Vec<str>, exclude: Vec<str>, target: str,
+    mut out: Vec<ResolvedEntrypoint>,
+) needs { ts.vfs.Fs } {
+    let star = target.find("*") ?? 0
+    if (std.text.rfind(target, "*") ?? 0) != star { return }
+    let before = owned(target[2..star])
+    let after = owned(target[star + 1..])
+    let is_dynamic = ts.is_encoded_dynamic_file_name(package.directory)
+    let glob = if is_dynamic { "**/*" } else { ts.change_full_extension("./$before**/*$after", ".*") }
+    for file in ts.read_directory(package.directory, ts.SUPPORTED_TS_EXTENSIONS_FLAT, [], [glob], .None) {
+        let .Some(within) = ts.relative_path_within_directory(package.directory, file, r.case_sensitive) else { continue }
+        let relative = within.to_owned()
+        if is_dynamic { relative = ts.decode_dynamic_uri_path(relative) }
+        let .Some(matched) = r.get_matched_star(relative, before, after, is_dynamic || r.case_sensitive) else { continue }
+        if is_dynamic { matched = ts.encode_dynamic_logical_module_specifier(matched) }
+        let name = replace_star(subpath, matched)
+        if name.starts_with("./") { name = owned(name[2..]) }
+        if name.is_empty() { continue }
+        let ending: Ending = if after.is_empty() { .ExtensionChangeable } else { .Fixed }
+        out.push(new_entrypoint(file, "$package_name/$name", include, exclude, ending, r.case_sensitive))
+    }
+}
+
+priv fn replace_star(text: str, with: str) -> str from {} {
+    if !text.contains("*") { return text.clone() }
+    let at = text.find("*") ?? 0
+    "${text[..at]}$with${text[at + 1..]}"
+}
+
+/// The part of `file` that stands for the `*` between `before` and `after`, which may name the JavaScript of a declaration file.
+fn State.get_matched_star(r: State, file: str, before: str, after: str, case_sensitive: bool) -> Option<str> from {} {
+    let direct = text_between(file, before, after, case_sensitive)
+    if direct.is_some() { return direct }
+    let extension = try_get_js_extension_for_file(file, r.project.options)
+    if extension.is_empty() { return .None }
+    text_between(ts.change_full_extension(file, extension), before, after, case_sensitive)
+}
+
+priv fn text_between(text: str, before: str, after: str, case_sensitive: bool) -> Option<str> from {} {
+    if before.len() + after.len() > text.len() { return .None }
+    let end = text.len() - after.len()
+    if case_sensitive {
+        if !text.starts_with(before) || !text.ends_with(after) { return .None }
+    } else {
+        if !text.is_char_boundary(before.len()) || !text.is_char_boundary(end) { return .None }
+        if !ts.equate_string_case_insensitive(text[..before.len()], before) || !ts.equate_string_case_insensitive(text[end..], after) {
+            return .None
+        }
+    }
+    .Some(owned(text[before.len()..end]))
+}
