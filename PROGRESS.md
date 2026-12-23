@@ -40,7 +40,7 @@ error and needs a message to go on.
 
 ## Who owns what
 
-A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-23T15:00Z; the others are done:
+A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-23T15:30Z; the others are done:
 
 **The goal since 15:00Z is to be faster than tsrs.** The table under "Speed" in ROADMAP.md says which thread has which part of the work.
 
@@ -50,17 +50,22 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 27: the speed of unions, then of relations.
 - 01: the pages of `PagedMap`, then the CPU time of `-b`. Parsed declaration files are shared (d310d8e), which saves 7% CPU time.
 - 07: what loading keeps in memory, and loading speed.
-- 18: editor bugs that TypeScript's tests don't cover, found with random edits and requests; and the pass list of the editor tests.
+- 08: the speed of parsing and scanning.
+- 10: the speed of control flow and binding.
+- 17: the speed of `--incremental`.
+- 23: the speed of expressions, statements, contextual types and calls.
+- 24: a run of the whole suite after landings, then the speed of writing files.
+- 31: four checkers: page faults and memory.
+- 18: the pass list of the editor tests. Random edits and requests found 13 bugs that are still open: 26 has 8, 20 has 5.
 - 20: edits that change imports. Left: a file created after its import, and closing one.
 - 21: the `--api` server: symbols, types and signatures next. Then code that nothing calls in `src/ls`, once the editor threads are done.
-- 25: content mappers in the language server, and their other gaps.
+- 25: the speed of inference and conditional types. Content mappers in the language server are done (db62362).
 - 32: a model of what an edit makes stale, and a review of `--watch` and content mappers.
 - The groups of failing editor tests:
-  - 08: formatting in content-mapped files, once 25 can start a mapper. Formatting and organizing imports are done;
+  - 08: formatting in content-mapped files (5 tests), after its speed work. Formatting and organizing imports are done;
     `src/ls/format*.blood` and `src/ls/organize_imports.blood` stay with 08.
   - 15: import fixes in code actions.
   - 22: the import adder, which 29 lands together with the registry.
-  - 24: six editor tests that stopped passing by 1cc8828, then `workspaceSymbolNewInferredProject`.
   - 26: declaration maps, project references, file renames; also stopping requests, `locale`, and `src/lsp/server.blood`.
   - 27: the change tracker, and code actions other than import fixes and organizing imports.
   - 29: the registry of what can be imported, completions that import a name, ignored preferences.

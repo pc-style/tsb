@@ -33,11 +33,13 @@ On zod, tsb runs 12.2 billion instructions where tsrs runs 6.0. No function take
 | Expressions, statements, contextual types, calls | 23 | 1257, 666 |
 | Control flow; binding | 10 | 735, 434 |
 | Parsing and scanning | 08 | 705, 405 |
-| Inference, conditional types | 25, after content mappers | 782, 320 |
+| Inference, conditional types | 25 | 782, 320 |
 | Indexed and property access | 26, after the language server's open list | 543, 190 |
 | Start, loading files, output | 07 | 277, 51 |
 | Four checkers: waiting, repeated work, memory | 31 | |
 | `-b` | 01 | |
+| `--incremental` | 17 | |
+| Writing files | 24 | |
 
 - [ ] A check on one thread needs fewer instructions than tsrs, both without a profile. Check: `tools/profile/count.sh` on zod, trpc and effect.
 - [ ] A check with four checkers takes less time than tsrs, on 4 CPUs and on 16. Check: `benchmarks/`.
