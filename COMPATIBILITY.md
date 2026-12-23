@@ -563,7 +563,7 @@ No case has been attempted yet.
 
 | Where | Reference | tsb | Reason |
 |---|---|---|---|
-| A function in a TypeScript file with a JSDoc `@param` tag and a local variable named `arguments` | Reports TS2448 at the declaration, beside the strict mode error TS1100 or TS1210 | Reports only the strict mode error | The reference parses the comment when the checker asks for it. tsb parses comments of TypeScript files only for `@see` and `@link` |
+| A function in a TypeScript file with a JSDoc `@param` tag and a local variable named `arguments` | Reports TS2448 at the declaration, beside the strict mode error TS1100 or TS1210 | Reports only the strict mode error | The reference parses the comment when the checker asks for it. tsb parses comments of TypeScript files only for `@see`, `@link` and `@deprecated` |
 
 ## Known differences in files and exit codes
 
