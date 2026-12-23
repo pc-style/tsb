@@ -34,15 +34,16 @@ pub fn Checker.get_union_or_intersection_property(mut c: Checker, t: Type, name:
         // Complete non-augmented properties are also valid for augmented
         // lookup. Share the entry instead of retaining it in both tables.
         if unaugmented.some() && c.a.sym_check_flags(unaugmented) & CheckFlagsPartial == 0 { return unaugmented }
+        // In the reference the property is there already, from when the intersection was reduced.
+        if c.contains(c.union_reduced_names(t), name) {
+            let reduced = c.get_union_or_intersection_property(t, name, true)
+            if reduced.some() { return reduced }
+        }
     }
     let prop = c.create_union_or_intersection_property(t, name, skip_object_function_property_augment)
     if prop.some() {
         if skip_object_function_property_augment {
-            if c.union_property_cache_without_function_property_augment(t).i == 0 {
-                let table = c.a.new_table()
-                c.set_union_property_cache_without_function_property_augment(t, table)
-            }
-            c.a.set(c.union_property_cache_without_function_property_augment(t), name, prop)
+            c.keep_unaugmented_property(t, name, prop)
         } else {
             if c.union_property_cache(t).i == 0 {
                 let table = c.a.new_table()
@@ -52,6 +53,180 @@ pub fn Checker.get_union_or_intersection_property(mut c: Checker, t: Type, name:
         }
     }
     prop
+}
+
+priv fn Checker.keep_unaugmented_property(mut c: Checker, t: Type, name: Atom, prop: Symbol) {
+    if c.union_property_cache_without_function_property_augment(t).i == 0 {
+        let table = c.a.new_table()
+        c.set_union_property_cache_without_function_property_augment(t, table)
+    }
+    c.a.set(c.union_property_cache_without_function_property_augment(t), name, prop)
+}
+
+/// The property of one of the types of a union or an intersection, and that type's apparent type when the property had to be looked
+/// up there. The type is nil when it doesn't count.
+@inline
+priv fn Checker.get_property_of_constituent(mut c: Checker, t: Type, name: Atom, skip_object_function_property_augment: bool) -> (Symbol, Type) {
+    let (prop, found) = c.get_value_member_of_resolved_object_type(t, name, skip_object_function_property_augment)
+    if found { return (prop, t) }
+    let apparent = c.get_apparent_type(t)
+    if c.is_error_type(apparent) || c.type_flags(apparent) & TypeFlagsNever != 0 { return (NIL_SYMBOL, NIL_TYPE) }
+    (c.get_property_of_type_ex(apparent, name, skip_object_function_property_augment, false), apparent)
+}
+
+/// `get_value_member_of_resolved_object_type` for the layout property at `index`, or nil when only the full lookup can tell.
+priv fn Checker.get_value_member_at(mut c: Checker, t: Type, index: u32) -> Symbol {
+    if c.type_flags(t) != TypeFlagsObject ||
+        c.type_object_flags(t) & (ObjectFlagsMapped | ObjectFlagsMembersResolved) != ObjectFlagsMembersResolved ||
+        c.type_symbol(t).some() && c.a.sym_flags(c.type_symbol(t)) & SymbolFlagsValueModule != 0 {
+        return NIL_SYMBOL
+    }
+    let prop = c.structured_property_at(t, index)
+    if prop.some() && c.a.sym_flags(prop) & SymbolFlagsValue != 0 { prop } else { NIL_SYMBOL }
+}
+
+/// Whether two symbols are instances of one another with identical types: `compareProperties` with `compareTypesEqual`. Instances share
+/// the declarations and flags of the symbol they were made from, so that only their types can differ.
+priv fn Checker.are_equal_instances(mut c: Checker, a: Symbol, b: Symbol) -> bool {
+    if c.get_target_symbol(a) != c.get_target_symbol(b) { return false }
+    let t = c.get_non_missing_type_of_symbol(a)
+    t == c.get_non_missing_type_of_symbol(b)
+}
+
+/// Whether the class or interface of a property has type parameters of its own.
+priv fn Checker.has_generic_parent(mut c: Checker, prop: Symbol) -> bool {
+    let parent = c.a.sym_parent(prop)
+    if parent.nil() || !c.has_type_parameter_declarations(parent) { return false }
+    // With the type of the class or interface come those of its parameters. Without it they are made here, as in the reference.
+    if c.declared_type_links.rows[c.declared_type_links.peek(c.get_merged_symbol(parent).i)].declared_type.nil() {
+        c.get_local_type_parameters_of_class_or_interface_or_type_alias(parent)
+    }
+    true
+}
+
+priv fn Checker.has_type_parameter_declarations(c: Checker, symbol: Symbol) -> bool {
+    let declarations = c.a.sym_declarations(symbol)
+    for i in 0..c.a.len(declarations) {
+        let node = c.a.at(declarations, i)
+        if (c.a.kind(node) is .InterfaceDeclaration | .ClassDeclaration | .ClassExpression || c.a.is_type_or_js_type_alias_declaration(node))
+            && c.a.len(c.a.type_parameters(node)) != 0 { return true }
+    }
+    false
+}
+
+/// A name that several types of an intersection have. When it has only two types, also where the name is among the layout properties
+/// of each.
+@derive(Copy)
+pub struct RepeatedName { pub name: Atom, pub places: Option<(u32, u32)> }
+
+/// `isNeverReducedProperty` for the property that an intersection has by a name which several of its types have. Hardly any of these
+/// properties are asked for afterwards, so one that takes several symbols isn't made: `left_out` gets its name. All types are
+/// created as they are when the property is made.
+pub fn Checker.property_reduces_to_never(mut c: Checker, t: Type, repeated: RepeatedName, mut left_out: Vec<Atom>) -> bool {
+    let name = repeated.name
+    let known = c.a.get(c.union_property_cache_without_function_property_augment(t), name)
+    if known.some() { return c.is_never_reduced_property(known) }
+    let types = c.union_types(t)
+    let first = NIL_SYMBOL
+    let second = NIL_SYMBOL
+    let others: Vec<Symbol> = []
+    let optional: u32 = SymbolFlagsOptional
+    let merged_instantiations = false
+    for i in 0..c.len(types) {
+        let of = c.at(types, i)
+        let prop = NIL_SYMBOL
+        if repeated.places is .Some((at_first, at_second)) { prop = c.get_value_member_at(of, if i == 0 { at_first } else { at_second }) }
+        if prop.nil() {
+            let (found, _) = c.get_property_of_constituent(of, name, true)
+            if found.nil() { continue }
+            prop = found
+        }
+        let flags = c.a.sym_flags(prop)
+        if flags & SymbolFlagsClassMember != 0 { optional &= flags }
+        if first.nil() { first = prop }
+        else if prop == first { continue }
+        else if c.are_equal_instances(first, prop) { merged_instantiations = c.has_generic_parent(first) }
+        else if second.nil() { second = prop }
+        else if prop != second && !others.contains(prop) { others.push(prop) }
+    }
+    if first.nil() { return false }
+    if second.nil() && merged_instantiations {
+        // Most of these are asked for.
+        let clone = c.clone_merged_property(first, t)
+        c.keep_unaugmented_property(t, name, clone)
+        return false
+    }
+    left_out.push(name)
+    if second.nil() { return c.is_never_reduced_property(first) }
+    if !others.is_empty() {
+        let props: Vec<Symbol> = [first, second]
+        props.append_copy(others)
+        return c.several_reduce_to_never(props, optional)
+    }
+    let first_type = c.get_type_of_symbol(first)
+    let first_write_type = c.get_write_type_beside(first, first_type)
+    let second_type = c.get_type_of_symbol(second)
+    let second_write_type = c.get_write_type_beside(second, second_type)
+    let both = c.intersection_of([first_type, second_type], IntersectionFlagsNone, NIL_ALIAS)
+    if first_write_type != first_type || second_write_type != second_type {
+        let _ = c.intersection_of([first_write_type, second_write_type], IntersectionFlagsNone, NIL_ALIAS)
+    }
+    optional == 0 && c.type_flags(both) & TypeFlagsNever != 0 && c.are_discriminants([first_type, second_type])
+        || c.is_private_in_some([first, second])
+}
+
+/// `property_reduces_to_never` for more than two symbols, whose types are only intersected when that can matter.
+@inline(never)
+priv fn Checker.several_reduce_to_never(mut c: Checker, props: [Symbol], optional: u32) -> bool {
+    let types: Vec<Type> = []
+    for prop in props {
+        let t = c.get_type_of_symbol(prop)
+        types.push(t)
+        c.get_write_type_beside(prop, t)
+    }
+    if optional == 0 && c.are_discriminants(types) {
+        let all = c.intersection_of(types, IntersectionFlagsNone, NIL_ALIAS)
+        if c.type_flags(all) & TypeFlagsNever != 0 { return true }
+    }
+    c.is_private_in_some(props)
+}
+
+/// `get_write_type_of_symbol` for a symbol whose type is `t`.
+@inline
+priv fn Checker.get_write_type_beside(mut c: Checker, prop: Symbol, t: Type) -> Type {
+    let flags = c.a.sym_flags(prop)
+    let is_optional_property = flags & (SymbolFlagsProperty | SymbolFlagsOptional) == SymbolFlagsProperty | SymbolFlagsOptional
+    if flags & SymbolFlagsAccessor == 0 && !is_optional_property && c.a.sym_check_flags(prop) & CheckFlagsSyntheticProperty == 0 { return t }
+    c.get_write_type_of_symbol(prop)
+}
+
+/// Whether types of one property differ, one of them is a literal, and none is `never`.
+priv fn Checker.are_discriminants(c: Checker, types: [Type]) -> bool {
+    let differ = false
+    let has_literal = false
+    for t in types {
+        if c.type_flags(t) & TypeFlagsNever != 0 && t != c.unique_literal_type { return false }
+        if t != types[0] { differ = true }
+        if c.is_literal_type(t) || c.is_pattern_literal_type(t) { has_literal = true }
+    }
+    differ && has_literal
+}
+
+/// `isConflictingPrivateProperty` for the property that these symbols make.
+priv fn Checker.is_private_in_some(c: Checker, props: [Symbol]) -> bool {
+    let value_declaration = NIL
+    let is_uniform = true
+    for prop in props {
+        let declaration = c.a.sym_value_declaration(prop)
+        if value_declaration.nil() { value_declaration = declaration }
+        else if declaration.some() && declaration != value_declaration { is_uniform = false }
+    }
+    if is_uniform && value_declaration.some() { return false }
+    for prop in props {
+        let modifiers = c.get_declaration_modifier_flags_from_symbol(prop) & ModifierFlagsAccessibilityModifier
+        if modifiers == ModifierFlagsPrivate { return true }
+    }
+    false
 }
 
 pub fn Checker.create_union_or_intersection_property(mut c: Checker, containing_type: Type, name: Atom, skip_object_function_property_augment: bool) -> Symbol {
@@ -67,13 +242,8 @@ pub fn Checker.create_union_or_intersection_property(mut c: Checker, containing_
     let merged_instantiations = false
     let types = c.union_types(containing_type)
     for i in 0..c.len(types) {
-        let t = c.at(types, i)
-        let (prop, found) = c.get_value_member_of_resolved_object_type(t, name, skip_object_function_property_augment)
-        if !found {
-            t = c.get_apparent_type(t)
-            if c.is_error_type(t) || c.type_flags(t) & TypeFlagsNever != 0 { continue }
-            prop = c.get_property_of_type_ex(t, name, skip_object_function_property_augment, false)
-        }
+        let (prop, t) = c.get_property_of_constituent(c.at(types, i), name, skip_object_function_property_augment)
+        if t.nil() { continue }
         if prop.some() {
             let flags = c.a.sym_flags(prop)
             let modifiers = c.get_declaration_modifier_flags_from_symbol(prop)
@@ -90,20 +260,14 @@ pub fn Checker.create_union_or_intersection_property(mut c: Checker, containing_
                 single_prop = prop
                 prop_flags = if flags & SymbolFlagsAccessor != 0 { flags & SymbolFlagsAccessor } else { SymbolFlagsProperty }
             } else if prop != single_prop {
-                let is_instantiation = c.get_target_symbol(prop) == c.get_target_symbol(single_prop)
                 // If the symbols are instances of one another with identical types - consider the symbols
                 // equivalent and just use the first one, which thus allows us to avoid eliding private
                 // members when intersecting a (this-)instantiations of a class with its raw base or another instance
-                if is_instantiation && c.compare_properties(single_prop, prop, .Equal) == TernaryTrue {
+                if c.are_equal_instances(single_prop, prop) {
                     // If we merged instantiations of a generic type, we replicate the symbol parent resetting behavior we used
                     // to do when we recorded multiple distinct symbols so that we still get, eg, `Array<T>.length` printed
                     // back and not `Array<string>.length` when we're looking at a `.length` access on a `string[] | number[]`
-                    let parent = c.a.sym_parent(single_prop)
-                    merged_instantiations = false
-                    if parent.some() {
-                        let local = c.get_local_type_parameters_of_class_or_interface_or_type_alias(parent)
-                        merged_instantiations = c.len(local) != 0
-                    }
+                    merged_instantiations = c.has_generic_parent(single_prop)
                 } else {
                     if prop_set.is_empty() { prop_set.push(single_prop) }
                     if !prop_set.contains(prop) { prop_set.push(prop) }
@@ -176,25 +340,7 @@ pub fn Checker.create_union_or_intersection_property(mut c: Checker, containing_
     }
     if prop_set.is_empty() && check_flags & CheckFlagsReadPartial == 0 && index_types.is_empty() {
         if !merged_instantiations { return single_prop }
-        // No symbol from a union/intersection should have a `.parent` set (since unions/intersections don't act as symbol parents)
-        // Unless that parent is "reconstituted" from the "first value declaration" on the symbol (which is likely different than its instantiated parent!)
-        // They also have a `.containingType` set, which affects some services endpoints behavior, like `getRootSymbol`
-        let single_prop_type = NIL_TYPE
-        let single_prop_mapper = NIL_MAPPER
-        if c.a.sym_flags(single_prop) & SymbolFlagsTransient != 0 {
-            let links = c.value_symbol_links.peek(single_prop.i)
-            single_prop_type = c.value_symbol_links.rows[links].resolved_type
-            single_prop_mapper = c.value_symbol_links.rows[links].mapper
-        }
-        let clone = c.create_symbol_with_type(single_prop, single_prop_type)
-        let declaration = c.a.sym_value_declaration(single_prop)
-        if declaration.some() { c.a.set_sym_parent(clone, c.a.sym_parent(c.a.symbol(declaration))) }
-        let links = c.value_symbol_links.at(clone.i)
-        c.value_symbol_links.rows[links].containing_type = containing_type
-        c.value_symbol_links.rows[links].mapper = single_prop_mapper
-        let write_type = c.get_write_type_of_symbol(single_prop)
-        c.value_symbol_links.rows[links].write_type = write_type
-        return clone
+        return c.clone_merged_property(single_prop, containing_type)
     }
     if prop_set.is_empty() { prop_set.push(single_prop) }
     let declarations: Vec<Node> = []
@@ -266,6 +412,28 @@ pub fn Checker.create_union_or_intersection_property(mut c: Checker, containing_
         c.value_symbol_links.rows[links].write_type = write_type
     }
     result
+}
+
+priv fn Checker.clone_merged_property(mut c: Checker, single_prop: Symbol, containing_type: Type) -> Symbol {
+    // No symbol from a union/intersection should have a `.parent` set (since unions/intersections don't act as symbol parents)
+    // Unless that parent is "reconstituted" from the "first value declaration" on the symbol (which is likely different than its instantiated parent!)
+    // They also have a `.containingType` set, which affects some services endpoints behavior, like `getRootSymbol`
+    let single_prop_type = NIL_TYPE
+    let single_prop_mapper = NIL_MAPPER
+    if c.a.sym_flags(single_prop) & SymbolFlagsTransient != 0 {
+        let links = c.value_symbol_links.peek(single_prop.i)
+        single_prop_type = c.value_symbol_links.rows[links].resolved_type
+        single_prop_mapper = c.value_symbol_links.rows[links].mapper
+    }
+    let clone = c.create_symbol_with_type(single_prop, single_prop_type)
+    let declaration = c.a.sym_value_declaration(single_prop)
+    if declaration.some() { c.a.set_sym_parent(clone, c.a.sym_parent(c.a.symbol(declaration))) }
+    let links = c.value_symbol_links.at(clone.i)
+    c.value_symbol_links.rows[links].containing_type = containing_type
+    c.value_symbol_links.rows[links].mapper = single_prop_mapper
+    let write_type = c.get_write_type_of_symbol(single_prop)
+    c.value_symbol_links.rows[links].write_type = write_type
+    clone
 }
 
 pub fn Checker.get_target_symbol(c: Checker, s: Symbol) -> Symbol {
