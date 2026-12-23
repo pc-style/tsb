@@ -52,8 +52,9 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
   `src/ls/format*.blood` and `src/ls/organize_imports.blood` stay with 08.
 - 10: a comparison of main with tsc on repositories, packages and random edits. Binding is done (1a9f9b4).
 - 15: two bugs in completions that import: a `package.json` that doesn't parse, and a stale answer after an edit to one.
-- 15b: starting, finding and reading files, module resolution and printing: their speed. The speed of control flow (79ba6a9) and of symbols and
-  names (bf0e2bf) is done, and so are config, command line and `--watch` on Linux.
+- 15b: nothing at the moment. Finding, reading and resolving files takes 7 to 9% fewer instructions than before (81b2c62), but still 1.2 to
+  1.6 times those of tsrs. What is left is spread over copies of short paths and lookups by path. The loading time hardly changed. The
+  speed of control flow (79ba6a9) and of symbols and names (bf0e2bf) is done, and so are config, command line and `--watch` on Linux.
 - 17: giving back the memory of files that nobody imports once they are checked, which saves tsrs 700 MB on VS Code.
 - 20: listing the properties of unions and intersections. Reducing intersections is done (88f799a).
 - 21: `custom/initializeAPISession`, which lets editor extensions use the API, then the speed of snapshot updates and builds in `--api`, which take up

@@ -44,7 +44,7 @@ row says otherwise:
 | Parsing and scanning: done, counted before the last merge of a1dd6e2 | 08 | 381, 405 | 845, 912 | 1320, 1433 |
 | Inference, conditional types | 25 | 315, 314 | 168, 162 | 1750, 1448 |
 | Indexed and property access | 26 | 161, 178 | 97, 96 | 614, 619 |
-| Start, loading files, output | 15b | 131, 51 | 508, 257 | 362, 145 |
+| Start, loading files, output: at 8539494 | 15b | 81, 51 | 309, 257 | 218, 145 |
 | Instruction fetch: the build; the code | 23; 28 | | | |
 | Loading with several threads | 31 | | | |
 | Memory: huge pages; rows; columns | 07; 29; 08 | | | |
