@@ -175,11 +175,12 @@ def redraft():
 
 def use():
     """Merges the drafts into this checkout's stubs, dropping the ones that newer code breaks until `blood check` passes."""
+    shutil.rmtree("/tmp/use-db", ignore_errors=True)
     plain, pool = "\n".join(stub_lines(ROOT)), read_pool()
     for _ in range(12):
         open(f"{ROOT}/{STUBS}", "w").write(plain)
         used = merge(ROOT, pool)
-        r = subprocess.run(["blood", "check", "--all-errors"], cwd=ROOT, env=ENV, capture_output=True, text=True)
+        r = subprocess.run(["blood", "--db", "/tmp/use-db", "check", "--all-errors"], cwd=ROOT, env=ENV, capture_output=True, text=True)
         if r.returncode == 0:
             print(f"{used} of the stubs have a draft as their body")
             return
