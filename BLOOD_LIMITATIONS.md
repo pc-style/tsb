@@ -265,9 +265,10 @@ The manifest needs `ffi: Ffi { symbols: ["setrlimit"] }`. For workers, replacing
 an allowed linker flag. A 10-line C file in `c_sources` that maps 1 GiB per worker and calls `pthread_attr_setstack` did work
 (recursion used 256 MiB). `par_map` also runs work on the calling thread, so both limits matter.
 
-tsb does neither, because a worker has as much as the main thread gets by default and real code needs little. The most that a project
-in `benchmarks/` takes, all on one checker, is 381 KiB (`zod` and `trpc`). Generated code overflows somewhere between 3,000 and 10,000
-nested object types, or between 10,000 and 30,000 operands of `+` or nested parentheses, where tsc still answers.
+tsb has no C code. It raises the main thread's limit (`src/cli/stack.blood`), and a worker that meets a tree over 1,000 levels
+deep leaves the file to the main thread (`Parser.gives_up_when_deep`). A program with such a file, which `SourceFile.nests_deeply`
+marks, is checked on the main thread, one checker after another. Real code needs little: the most that a project in `benchmarks/` takes, all on one
+checker, is 381 KiB (`zod` and `trpc`).
 
 ## Many small heap blocks don't scale over threads
 

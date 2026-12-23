@@ -62,7 +62,8 @@ Nobody owns these yet: content mappers, completions in the language server.
 - The instantiation count should equal tsc's. tsrs matches tsc on the six projects we measured, so a different count means
   different work even when the errors agree.
 - Compiler code is Blood only. Worker stacks are fixed at 8 MiB, and the only known way around it is a C file, so we don't
-  take it. If deep recursion crashes a worker, check that program on the main thread, whose limit Blood can raise with `setrlimit`.
+  take it. The main thread's stack grows to 2 GiB. Files that nest over 1,000 levels are parsed there, and `SourceFile.nests_deeply`
+  marks them. A program with such a file is checked on the main thread as well, one checker after another.
 - `--generateTrace` is unsupported.
 
 ## Known differences from tsc
