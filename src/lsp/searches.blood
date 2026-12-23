@@ -8,6 +8,9 @@ namespace ts.lsp
 /// The server's question to a project for its part of an answer.
 pub const SEARCH_PROJECT: str = "$/searchProject"
 
+/// What the server asks first about incoming calls, instead of the client's method.
+const FIND_DECLARATIONS: str = "$/findDeclarations"
+
 /// Why a project is asked. The answers are merged in this order, and those of one kind by the name of the config file. The reference
 /// has no fixed order for the last two.
 @derive(Copy, Eq, Ord)
@@ -45,12 +48,19 @@ struct Search {
     looked_after: u64 = 0
     /// The files to rename are part of the answer.
     with_files: bool = false
+    /// For incoming calls: where the declarations are named whose callers are still to be found. `.None` until the project has said.
+    declarations: Option<Vec<str>> = .None
+    /// The callers of each declaration so far.
+    callers: Vec<Vec<str>> = []
 }
 
 /// What a project said to a `SEARCH_PROJECT`. Without a body, its process has ended.
 struct SearchAnswer { config_name: str, id: str, body: Option<std.bytes.Bytes> }
 
-fn is_cross_project_request(method: str) -> bool { method is "textDocument/implementation" | "textDocument/references" | "textDocument/rename" }
+fn is_cross_project_request(method: str) -> bool {
+    method is "callHierarchy/incomingCalls" | "codeLens/resolve" | "textDocument/_vs_references" | "textDocument/implementation"
+        | "textDocument/references" | "textDocument/rename"
+}
 
 fn search_id(number: u64) -> str { "\"search $number\"" }
 
@@ -70,12 +80,53 @@ fn Server.new_search(mut s: Server, id: str, method: str, params: [u8]) -> Searc
 
 fn Server.start_search(mut s: Server, m: Message, home: str) needs { std.os.Libc } {
     let params = m.params()
-    let .Some(position) = position_at(params, "position") else { return s.send(error_message(m.id, .InvalidParams, "InvalidParams: no position")) }
-    let place = place_json(string_at(params, "textDocument.uri") ?? "", position)
-    let q = s.new_search(m.id, m.method, params)
-    q.add_place(home, place, .IsDefault)
-    for name in s.projects_of_client() { q.add_place(name, place, .HasFile) }
-    s.searches.push(move q)
+    let (uri, position) = match m.method {
+        "callHierarchy/incomingCalls" => ("item.uri", "item.selectionRange.start"),
+        "codeLens/resolve" => ("data.uri", "range.start"),
+        _ => ("textDocument.uri", "position"),
+    }
+    let .Some(at) = position_at(params, position) else { return s.send(error_message(m.id, .InvalidParams, "InvalidParams: no $position")) }
+    let place = place_json(string_at(params, uri) ?? "", at)
+    let k = s.searches.len()
+    s.searches.push(s.new_search(m.id, m.method, params))
+    // Which declarations are called is up to the file's own project.
+    if m.method == "callHierarchy/incomingCalls" { s.searches[k].add_place(home, place, .IsDefault) } else { s.search_from(k, home, place) }
+}
+
+/// Has a search ask `home`, and the other projects as well.
+fn Server.search_from(mut s: Server, k: u64, home: str, place: str) {
+    s.searches[k].add_place(home, place, .IsDefault)
+    for name in s.projects_of_client() { s.searches[k].add_place(name, place, .HasFile) }
+}
+
+/// Goes on with the callers of the next declaration when those of one are found.
+fn Server.look_for_next_declaration(mut s: Server, k: u64) -> bool {
+    let left = s.searches[k].declarations.clone() ?? []
+    let next = left.remove(0) ?? return false
+    let found = combine_calls(s.searches[k].answers(), "from")
+    let home = s.searches[k].projects[0].config_name.clone()
+    s.searches[k].callers.push(move found)
+    s.searches[k].declarations = .Some(left)
+    s.searches[k].projects = []
+    s.searches[k].definition = []
+    s.searches[k].originals = Set.new()
+    s.searches[k].looked_after = 0
+    s.search_from(k, home, next)
+    true
+}
+
+/// Asks every project for the declarations that match, or those with the document if the user wants no others: `handleWorkspaceSymbol`.
+fn Server.start_symbol_search(mut s: Server, m: Message, libs: view ts.ParsedLibs)
+    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    let k = s.searches.len()
+    s.searches.push(s.new_search(m.id, m.method, m.params()))
+    let uri = string_at(m.params(), "textDocument.uri") ?? ""
+    if uri != "" && s.client.settings.symbols_of_one_project {
+        let home = s.find_home(file_name_of_uri(uri), libs) ?? return
+        return s.search_from(k, home, place_json(uri, Position { line: 0, character: 0 }))
+    }
+    for name in s.project_trees(s.projects_of_client(), .None) { s.searches[k].add_place(name, "null", .HasFile) }
 }
 
 /// Asks every project what else to change when files get other names: `handleWillRenameFilesWorker`. `params` are those of
@@ -106,7 +157,7 @@ fn Server.continue_searches(mut s: Server, libs: view ts.ParsedLibs)
             k += 1
             continue
         }
-        if s.look_for_more_projects(k) { continue }
+        if s.look_for_more_projects(k) || s.look_for_next_declaration(k) { continue }
         let q = s.searches.remove(k) ?? break
         s.send(q.finish(s.client, s.documents))
     }
@@ -139,7 +190,7 @@ fn Server.ask_projects(mut s: Server, k: u64, libs: view ts.ParsedLibs) -> bool
 fn Search.question(q: Search, i: u64) -> std.bytes.Bytes {
     let w = JsonWriter.new()
     w.open('{')
-    w.string_field("method", q.method)
+    w.string_field("method", if q.method == "callHierarchy/incomingCalls" && q.declarations.is_none() { FIND_DECLARATIONS } else { q.method })
     w.raw_field("params", q.params)
     w.raw_field("isDefault", if i == 0 { "true" } else { "false" })
     w.key("places")
@@ -181,6 +232,7 @@ fn Server.take_search_answer(mut s: Server, a: SearchAnswer, libs: view ts.Parse
     let place = (number_at(found, "place") ?? 0).to_u64()
     s.searches[k].projects[at].reason = s.searches[k].projects[at].places[place].1
     s.searches[k].projects[at].answer = .Some(std.text.from_utf8_lossy(field(found, "answer") ?? b"null"))
+    if field(found, "declarations") is .Some(list) { s.searches[k].declarations = .Some(elements(list)) }
     if at == 0 { s.searches[k].definition = elements(field(found, "definition") ?? b"[]") }
     for original in elements(field(found, "originals") ?? b"[]") {
         if !s.searches[k].originals.insert(original.clone()) { continue }
@@ -282,7 +334,8 @@ fn Server.configs_above_open_files(mut s: Server) -> Vec<(str, str)> needs { ts.
 
 // ---- One answer from several
 
-fn Search.finish(q: Search, client: Client, documents: Documents) -> std.bytes.Bytes {
+/// What the projects said, in the order in which to merge it.
+fn Search.answers(q: Search) -> Vec<str> {
     let rows: Vec<u64> = []
     for i in 0..q.projects.len() { if q.projects[i].answer.is_some() { rows.push(i) } }
     rows.sort_by { a, b =>
@@ -295,15 +348,34 @@ fn Search.finish(q: Search, client: Client, documents: Documents) -> std.bytes.B
     }
     let answers: Vec<str> = []
     for i in rows { if q.projects[i].answer is .Some(answer) { answers.push(answer.clone()) } }
+    answers
+}
+
+fn Search.finish(q: Search, client: Client, documents: Documents) -> std.bytes.Bytes {
+    let answers = q.answers()
+    if q.method == WORKSPACE_SYMBOL { return result_message(q.id, combine_workspace_symbols(answers, documents)) }
     if q.method == WILL_RENAME_FILES {
         let files: Vec<(str, str)> = if q.with_files { q.renamed_files() } else { Vec.new() }
         return result_message(q.id, combine_file_renames(answers, files, client.document_changes))
     }
     if answers.is_empty() {
-        return error_message(q.id, .InternalError, "no project found for URI ${string_at(q.params, "textDocument.uri") ?? ""}")
+        return no_project_message(q.id, q.method, string_at(q.projects[0].places[0].0, "uri") ?? "")
     }
-    if answers.len() == 1 { return result_message(q.id, answers[0]) }
-    result_message(q.id, if q.method == "textDocument/rename" { combine_renames(answers) } else { combine_locations(answers) })
+    match q.method {
+        "callHierarchy/incomingCalls" => {
+            let lists = q.callers.clone()
+            lists.push(combine_calls(answers, "from"))
+            result_message(q.id, join_calls(lists, "from"))
+        }
+        "codeLens/resolve" => {
+            let places = if answers.len() > 1 { elements(combine_locations(answers)) } else { elements(answers[0]) }
+            result_message(q.id, resolved_code_lens(q.params, places, client.show_locations_command, ts.Translation.for_locale(client.locale)))
+        }
+        "textDocument/_vs_references" => result_message(q.id, number_reference_items(answers)),
+        _ if answers.len() == 1 => result_message(q.id, answers[0]),
+        "textDocument/rename" => result_message(q.id, combine_renames(answers)),
+        _ => result_message(q.id, combine_locations(answers)),
+    }
 }
 
 /// The old and new URIs of the files that the request renames.
@@ -452,6 +524,16 @@ fn Project.search(p: Project, loaded: ts.LoadedProgram, files: ts.ReportedFiles,
         return result_message(m.id, w.out)
     }
     let places = elements(field(m.params(), "places") ?? b"[]")
+    if method == WORKSPACE_SYMBOL {
+        if string_at(places[0], "uri") is .Some(uri)
+            && loaded.program.get_source_file_by_path(ts.path_key(file_name_of_uri(uri), p.documents.case_sensitive)).is_none() {
+            return result_message(m.id, "null")
+        }
+        c.start()
+        w.raw_field("answer", p.workspace_symbols(loaded, files, c.a, string_at(params, "query") ?? ""))
+        w.close('}')
+        return result_message(m.id, w.out)
+    }
     for i in 0..places.len() {
         let path = ts.path_key(file_name_of_uri(string_at(places[i], "uri") ?? ""), p.documents.case_sensitive)
         let file = loaded.program.get_source_file_by_path(path) ?? continue
@@ -468,19 +550,38 @@ fn Project.search(p: Project, loaded: ts.LoadedProgram, files: ts.ReportedFiles,
             return result_message(m.id, w.out)
         }
         w.number_field("place", i.to_i64())
+        if method == FIND_DECLARATIONS {
+            w.raw_field("answer", "null")
+            w.key("declarations")
+            w.open('[')
+            for d in ts.ls.get_places_to_find_callers(mut c, file, pos) { w.raw(v.place_of_range(d)) }
+            w.close(']')
+            w.close('}')
+            return result_message(m.id, w.out)
+        }
+        let of_lens = method == "codeLens/resolve" && string_at(params, "data.kind") == .Some("implementations")
+        // The file may have changed since the client got the lens.
+        if method == "codeLens/resolve" && is_default { pos = (number_at(params, "data.position") ?? 0).to_u32() }
         let options = if is_rename { settings.search_options() }
-            else { ts.ls.ReferenceOptions { implementations: method == "textDocument/implementation" } }
+            else { ts.ls.ReferenceOptions { implementations: of_lens || method == "textDocument/implementation" } }
         let found = ts.ls.find_symbols_and_entries(loaded, mut c, file, pos, options)
         w.key("answer")
         match method {
+            "callHierarchy/incomingCalls" => v.push_calls(mut w, ts.ls.get_incoming_calls(mut c, found), "from", p.client.folders),
+            "textDocument/_vs_references" => {
+                let project_name = if p.config_name == "" { INFERRED_PROJECT.clone() } else { ts.path_key(p.config_name, p.documents.case_sensitive) }
+                v.push_reference_groups(mut w, ts.ls.get_reference_groups(loaded, mut c, file, pos, found, p.client.in_colors), project_name)
+            }
             "textDocument/implementation" => v.push_definitions(mut w, file, ts.ls.get_implementation_links(c, found), p.client.implementation_links),
             "textDocument/rename" => match ts.ls.get_rename_edits_of(loaded, mut c, file, pos, found, new_name, settings) {
                 .None => w.raw("null"),
                 .Some(edits) => v.push_workspace_edit(mut w, edits),
             }
             _ => {
+                let places = if of_lens { ts.ls.get_implementations_elsewhere(c.a, found, pos) }
+                    else { ts.ls.get_reference_places(c.a, found, true_at(params, "context.includeDeclaration")) }
                 w.open('[')
-                for place in ts.ls.get_reference_places(c.a, found, true_at(params, "context.includeDeclaration")) { v.push_source_location(mut w, place) }
+                for place in places { v.push_source_location(mut w, place) }
                 w.close(']')
             }
         }

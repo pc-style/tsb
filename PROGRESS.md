@@ -135,11 +135,9 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 
 ## Missing
 
-- The editor: in `tsb --lsp`, incoming calls, code lenses, workspace symbols and the grouped references of Visual Studio
-  (`_vs_references`) only look at one project. Of the code actions it offers only type annotations for
+- The editor: of the code actions, `tsb --lsp` offers only type annotations for
   `isolatedDeclarations`: import fixes, implementing an interface and organizing imports are left out of the answer, with a line on
-  standard error. Colored text for Visual Studio, the user's `locale`, stopping a request that is under way and content mappers are
-  missing too, and a new import loads the whole program again.
+  standard error. Content mappers are missing too, and a new import loads the whole program again.
 - Completions in the editor don't import names. A class member that needs an import gets `import("./a").T`, and such `case` clauses stay out.
 - `--api`, the server that the npm package `typescript` talks to. `ts.api` is a library for Blood programs and doesn't replace it.
 - `--watch` works on Linux only. Nothing has run on macOS or Windows.

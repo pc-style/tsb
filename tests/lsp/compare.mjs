@@ -47,6 +47,7 @@ const atIdentifiers = {
     signatureHelp: ["textDocument/signatureHelp", position],
     completion: ["textDocument/completion", position],
     selectionRange: ["textDocument/selectionRange", p => ({ positions: [p] })],
+    workspaceSymbol: ["workspace/symbol", (_, name) => ({ query: name })],
     semanticTokensRange: ["textDocument/semanticTokens/range", p => ({ range: { start: p, end: { line: p.line + 2, character: 0 } } })],
 };
 /** What to ask where an argument may start or end: after each `(`, `,` and `<`, and at each `)`. */
@@ -187,7 +188,14 @@ async function ask(server, root, file, text) {
 }
 
 /** Without the order of a list of places. The reference has none for what it finds in projects that it only loads for a request. */
-const unordered = answer => canonical(Array.isArray(answer?.result) ? answer.result.map(canonical).sort() : answer);
+const unordered = answer => canonical(Array.isArray(answer?.result) ? withoutNumbers(answer.result).map(canonical).sort() : answer);
+/** The references of Visual Studio by symbol: each heading with its references, and no numbers, which depend on the order. */
+function withoutNumbers(items) {
+    if (items[0]?._vs_id === undefined) return items;
+    const groups = new Map();
+    for (const { _vs_id: id, _vs_definitionId: heading, ...item } of items) heading === undefined ? groups.set(id, [item]) : groups.get(heading).push(item);
+    return [...groups.values()];
+}
 
 const totals = new Map();
 for (const file of files) {
@@ -207,7 +215,7 @@ for (const file of files) {
         const got = ours.get(key);
         const shown = answer => canonical(supported(kind, answer));
         if (shown(got) === shown(expected)) { total.same++; continue; }
-        if (/^(references|implementation)/.test(kind) && unordered(got) === unordered(expected)) { total.reordered++; continue; }
+        if (/^(references|implementation|groupedReferences)/.test(kind) && unordered(got) === unordered(expected)) { total.reordered++; continue; }
         total.different++;
         if (/panic/.test(got?.error?.message ?? "")) total.crashed++;
         if (showDiff) console.log(`${basename(file)} ${key}\n  tsb: ${canonical(got)?.slice(0, +options.width)}\n  ref: ${canonical(expected).slice(0, +options.width)}`);

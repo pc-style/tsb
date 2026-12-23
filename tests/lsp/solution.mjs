@@ -1,7 +1,7 @@
 // Asks tsb and the reference the same questions about a solution whose projects refer to each other, and prints how many answers
 // are the same. The solution is asked about before it's built, when it's built, and with disableSourceOfProjectReferenceRedirect,
 // where answers go through declaration maps.
-//   node tests/lsp/solution.mjs [--tsb PATH] [--ref PATH] [--only references,rename] [--diff]
+//   node tests/lsp/solution.mjs [--tsb PATH] [--ref PATH] [--only references,rename] [--diff [--width 600]]
 // With the redirect disabled, a few implementations differ: a parameter property has two places in the declaration file, and which of
 // them the reference takes depends on how its sort leaves equal elements.
 import { execFileSync, spawnSync } from "node:child_process";
@@ -9,7 +9,10 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-const options = { tsb: "build/tsb", ref: `${process.env.HOME}/ref/tsc/node_modules/.bin/tsc`, only: "diagnostic,documentSymbol,hover,definition,typeDefinition,implementation,references,referencesOnly,prepareRename,rename" };
+const options = { width: "600", tsb: "build/tsb", ref: `${process.env.HOME}/ref/tsc/node_modules/.bin/tsc`, only: "diagnostic,documentSymbol,hover,definition,typeDefinition,implementation,references,referencesOnly,prepareRename,rename,"
+    + "groupedReferences,prepareCallHierarchy,incomingCalls,outgoingCalls,codeLens,codeLensResolve,workspaceSymbol" };
+const settings = JSON.stringify({ "js/ts": { referencesCodeLens: { enabled: true, showOnAllFunctions: true },
+    implementationsCodeLens: { enabled: true, showOnInterfaceMethods: true, showOnAllClassMethods: true } } });
 const passed = [];
 for (let i = 2; i < process.argv.length; i++) {
     if (process.argv[i] === "--diff") passed.push("--diff");
@@ -72,7 +75,7 @@ for (const [title, more, build] of [["not built", {}, false], ["built", {}, true
     if (build) execFileSync(options.ref, ["-b", root]);
     const servers = ["--tsb", options.tsb, "--ref", options.ref, "--root", root], paths = files.map(name => join(root, name));
     console.log(`# ${title}`);
-    for (const args of [["compare.mjs", ...servers, "--serial", "--only", options.only, ...passed, ...paths], ["file_renames.mjs", ...servers, ...paths, join(root, "core/src")]]) {
+    for (const args of [["compare.mjs", ...servers, "--serial", "--only", options.only, "--settings", settings, "--width", options.width, ...passed, ...paths], ["file_renames.mjs", ...servers, ...paths, join(root, "core/src")]]) {
         const ran = spawnSync(process.execPath, [join(import.meta.dirname, args[0]), ...args.slice(1)], { encoding: "utf8", maxBuffer: 1 << 30 });
         failed ||= ran.status !== 0;
         console.log(passed.length ? ran.stdout.trimEnd() : ran.stdout.trimEnd().split("\n").filter(line => /^(\w+: )?\d+ same/.test(line)).join("\n"));
