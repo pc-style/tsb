@@ -53,7 +53,6 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 32: a model of what an edit makes stale, and a review of `--watch` and content mappers.
 - The groups of failing editor tests:
   - 08: organizing imports. Formatting is done; `src/ls/format*.blood` stays with 08.
-  - 15: source definition.
   - 22: the import adder, then the 11 completion tests that need it.
   - 24: call hierarchy, workspace symbols, linked editing, code lens, multi-document highlights, `_vs_*`.
   - 26: declaration maps, project references, file renames; also stopping requests, `locale`, and `src/lsp/server.blood`.
@@ -136,8 +135,8 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 
 ## Missing
 
-- The editor: `tsb --lsp` refuses requests for source definition. Incoming calls, code lenses, workspace symbols and the grouped
-  references of Visual Studio (`_vs_references`) only look at one project. Of the code actions it offers only type annotations for
+- The editor: in `tsb --lsp`, incoming calls, code lenses, workspace symbols and the grouped references of Visual Studio
+  (`_vs_references`) only look at one project. Of the code actions it offers only type annotations for
   `isolatedDeclarations`: import fixes, implementing an interface and organizing imports are left out of the answer, with a line on
   standard error. Colored text for Visual Studio, the user's `locale`, stopping a request that is under way and content mappers are
   missing too, and a new import loads the whole program again.

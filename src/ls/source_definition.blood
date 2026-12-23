@@ -1,0 +1,514 @@
+// From a name to the code behind it, where ordinary definitions stop at a declaration file: internal/ls/sourcedefinition.go.
+namespace ts.ls
+
+/// Set in the id of a file that the program doesn't have. The rest is its row in `SourceDefResolver.files`.
+const OUTSIDE_PROGRAM: u32 = 0x8000_0000
+
+/// A node of the program or of a file beside it.
+@derive(Copy)
+struct SourceNode { file: ts.FileId, node: ts.Node }
+
+/// What the place that was asked about says about the declarations to look for.
+struct Sought {
+    names: Vec<str>
+    is_default_import: bool
+    /// It's the name after a dot.
+    is_property: bool
+}
+
+/// Leads from declaration files to implementations. It works on syntax alone, without types: `sourceDefResolver`.
+struct SourceDefResolver {
+    p: view ts.Program
+    /// The program's nodes. Not the checker's store, so that the checker stays free for others.
+    a: ts.Ast
+    /// Passes over declaration files.
+    resolver: ts.module.Resolver
+    /// The file that was asked about.
+    resolve_from: str
+    maps: ts.DocumentPositionMappers = ts.DocumentPositionMappers {}
+    /// The files that the program doesn't have, and the id of each by name. One that can't be read has none.
+    files: Vec<ts.SourceFile> = []
+    /// The nodes of those files.
+    outside: ts.Ast = ts.Ast.new()
+    ids: Map<str, Option<ts.FileId>> = Map.new()
+}
+
+/// Where the code of what is at `pos` is. The files with it are added to `files` when the program doesn't have them.
+pub fn get_source_definitions(p: ts.LoadedProgram, mut c: ts.Checker, mut files: ts.DiagFileList, file: ts.FileId, pos: u32) -> Definitions
+    needs { ts.vfs.Fs, ts.module.Cache }
+{
+    let source: view ts.SourceFile = p.program.files[file.i.to_u64()]
+    let node = get_touching_property_name(mut c.a, source, pos)
+    let r = new_source_def_resolver(p.program, p.config, source.file_name)
+    if c.a.is_source_file(node) {
+        // Triple-slash directives are comments, not AST nodes, so
+        // get_touching_property_name returns the .SourceFile node.
+        let reference = get_reference_at_position(p, mut c.a, file, pos) ?? return Definitions {}
+        let entry = r.resolve_triple_slash_reference(reference) ?? return Definitions {}
+        return r.new_definitions(mut files, reference.place, [entry])
+    }
+    let origin = create_range_from_node(c.a, source, node)
+    let specifier = find_containing_module_specifier(c.a, node)
+    if specifier.some() && c.a.is_source_phase_import(c.a.parent(specifier)) { return get_definitions(p, mut c, file, pos) }
+    let implementation = ""
+    if specifier.some() {
+        implementation = r.resolve_implementation(c.a.str(c.a.text(specifier)), p.program.get_mode_for_usage_location(file, specifier))
+    }
+    if node == specifier {
+        if r.get_or_parse_source_file(implementation) is .Some(found) { return r.new_definitions(mut files, origin, [r.entry(found)]) }
+        return get_definitions(p, mut c, file, pos)
+    }
+
+    // Phase 1: Syntactic fast path — when the cursor is inside an
+    // import/require/export, forward-resolve the module specifier to an
+    // implementation file and search it directly.
+    let sought = Sought {
+        names: get_names_at_location(c.a, node), is_default_import: is_default_import_name(c.a, node), is_property: is_property_name(c.a, node),
+    }
+    let named = r.search_implementation_file(sought, implementation, sought.names)
+    if !named.is_empty() {
+        let is_type = c.a.is_part_of_type_node(node) || c.a.is_part_of_type_only_import_or_export_declaration(node)
+        if !is_type || r.has_concrete_source_declarations(named) { return r.new_definitions(mut files, origin, r.unique(named)) }
+    }
+
+    // Phase 2: Type checker path — use its declarations and module specifier to map to source
+    // implementations. This is the only point where the checker is used.
+    let (declarations, module_name) = get_source_def_checker_info(mut c, node)
+
+    // Phase 3: Map checker results to source definitions.
+    let found = r.resolve_from_checker_info(sought, implementation, declarations, module_name)
+    if !found.is_empty() { return r.new_definitions(mut files, origin, found) }
+    // If we resolved an implementation file from an import/export but
+    // couldn't find specific declarations, fall back to the file entry
+    // point rather than the standard definition provider — unless the
+    // checker found declarations that are all type-only (e.g. interfaces),
+    // in which case the .d.ts definition is more appropriate.
+    if !declarations.any({ d => is_concrete_source_declaration(c.a, d) }) && r.get_or_parse_source_file(implementation) is .Some(entry_file) {
+        return r.new_definitions(mut files, origin, [r.entry(entry_file)])
+    }
+    get_definitions(p, mut c, file, pos)
+}
+
+fn new_source_def_resolver(p: view ts.Program, config: ts.ParsedCommandLine, resolve_from: str) -> SourceDefResolver from { p } {
+    let options = p.options.clone()
+    options.no_dts_resolution = .True
+    let resolver = ts.module.Resolver.new(options, p.base_directory.clone())
+    if !config.content_mappers.is_empty() {
+        resolver.project.content_mapper_extensions = ts.contentmapper.extensions_of(config.content_mappers)
+        resolver.project.file_matcher = .Some(config.content_mapper_file_matcher())
+    }
+    SourceDefResolver { p, a: ts.Ast.over(p.ast), resolver, resolve_from: resolve_from.clone() }
+}
+
+// ---- Files
+
+fn SourceDefResolver.ast(r: SourceDefResolver, file: ts.FileId) -> view ts.Ast from { r } {
+    if file.i >= OUTSIDE_PROGRAM { r.outside } else { r.a }
+}
+
+fn SourceDefResolver.source(r: SourceDefResolver, file: ts.FileId) -> view ts.SourceFile from { r } {
+    if file.i >= OUTSIDE_PROGRAM { r.files[(file.i - OUTSIDE_PROGRAM).to_u64()] } else { r.p.files[file.i.to_u64()] }
+}
+
+/// `.None` when there is no such file, or no name.
+fn SourceDefResolver.get_or_parse_source_file(mut r: SourceDefResolver, file_name: str) -> Option<ts.FileId> needs { ts.vfs.Fs } {
+    if file_name.is_empty() { return .None }
+    if r.p.get_source_file(file_name) is .Some(file) { return .Some(file) }
+    if r.ids.get_cloned(file_name) is .Some(known) { return known }
+    let id: Option<ts.FileId> = .None
+    if ts.vfs.Fs.read_file(file_name) is .Some(text) {
+        let new = ts.FileId { i: OUTSIDE_PROGRAM + r.files.len().to_u32() }
+        id = .Some(new)
+        // A declaration map's `sources` entries are arbitrary strings, so the
+        // file name here may not have a recognized extension.
+        let script_kind = ts.ensure_script_kind_from_file_name(file_name)
+        let path = ts.path_key(file_name, r.p.case_sensitive)
+        // With all JSDoc comments, because the search for the token at a position reads them.
+        let parsed = ts.parse_source_file(file_name.clone(), path, text, script_kind, ts.ExternalModuleIndicatorOptions {}, true)
+        let ts.ParsedFile { ast, file } = ts.bind_source_file(parsed)
+        file.shift(r.outside.absorb(ts.Ast.into_parts(ast)))
+        r.files.push(file)
+    }
+    r.ids.insert(file_name.clone(), id)
+    id
+}
+
+/// What to show for a whole file: its first statement, or the file when it has none.
+fn SourceDefResolver.entry(r: SourceDefResolver, file: ts.FileId) -> SourceNode {
+    let own = r.ast(file)
+    let root = r.source(file).node
+    let first = own.first(own.statements(root))
+    SourceNode { file, node: if first.some() { first } else { root } }
+}
+
+fn SourceDefResolver.new_definitions(
+    r: SourceDefResolver, mut files: ts.DiagFileList, origin: (u32, u32), declarations: [SourceNode],
+) -> Definitions {
+    let links: Vec<DefinitionLink> = []
+    for d in declarations {
+        let source = r.source(d.file)
+        let file = d.file
+        if file.i >= OUTSIDE_PROGRAM { file = files.find(source.file_name) ?? files.add(source.file_name.clone(), source.text.clone()) }
+        push_definition(mut links, r.ast(d.file), source, file, d.node)
+    }
+    Definitions { origin, links }
+}
+
+// ---- From declarations to implementations
+
+/// Maps the declarations that the checker found to source implementations.
+fn SourceDefResolver.resolve_from_checker_info(
+    mut r: SourceDefResolver, sought: Sought, known_implementation: str, declarations: [ts.Node], module_name: str,
+) -> Vec<SourceNode> needs { ts.vfs.Fs, ts.module.Cache } {
+    // If we don't yet have a forward-resolved implementation file, try to
+    // recover a module specifier from the checker (e.g. from the import that
+    // brought the symbol into scope, or from the root of an access expression).
+    let implementation = known_implementation.clone()
+    if implementation == "" && module_name != "" { implementation = r.resolve_implementation(module_name, r.infer_implied_node_format(r.resolve_from)) }
+    // For property access where the checker found no declarations (e.g.
+    // mapped types), search the implementation file for the property name.
+    if declarations.is_empty() {
+        let found = r.search_implementation_file(sought, implementation, sought.names)
+        return r.unique(found)
+    }
+    let found: Vec<SourceNode> = []
+    for d in declarations { found.append_move(r.map_declaration_to_source(sought, d, implementation)) }
+    if r.has_concrete_source_declarations(found) { r.unique(found) } else { [] }
+}
+
+/// The declarations of `node`, and the module of the import that brought it into scope, or "".
+fn get_source_def_checker_info(mut c: ts.Checker, node: ts.Node) -> (Vec<ts.Node>, str) from {} {
+    let declarations = get_declarations_from_location(mut c, node)
+    let parent = c.a.parent(node)
+    let is_property = is_property_name(c.a, node)
+    if declarations.is_empty() && is_property {
+        let left = c.get_type_at_location(c.a.expression(parent))
+        let property = c.get_property_of_type(left, c.a.text(node))
+        if property.some() { declarations = c.a.nodes(c.a.sym_declarations(property)) }
+    }
+    let called = try_get_signature_declaration(mut c, node)
+    if called.some() {
+        let kept: Vec<ts.Node> = []
+        for d in declarations { if !c.a.is_function_like(d) { kept.push(d) } }
+        kept.push(called)
+        declarations = kept
+    }
+    // Extract module specifier from the import that brought this symbol into
+    // scope. For property access (obj.prop), walk up the access chain to the
+    // root expression's symbol.
+    let root = node
+    if is_property {
+        root = c.a.expression(parent)
+        while c.a.is_access_expression(root) { root = c.a.expression(root) }
+    }
+    let symbol = c.get_symbol_at_location(root, true)
+    if symbol.some() {
+        for d in c.a.nodes(c.a.sym_declarations(symbol)) {
+            if !(c.a.kind(d) is .ImportSpecifier | .ImportClause | .NamespaceImport | .ImportEqualsDeclaration) { continue }
+            let specifier = c.try_get_module_specifier_from_declaration(d)
+            if specifier.some() { return (declarations, c.a.str(c.a.text(specifier)).to_owned()) }
+        }
+    }
+    (declarations, "")
+}
+
+/// Where a `/// <reference path/types="..."/>` leads: to the file, or to the implementation of a declaration file.
+fn SourceDefResolver.resolve_triple_slash_reference(mut r: SourceDefResolver, reference: ReferencedFile) -> Option<SourceNode>
+    needs { ts.vfs.Fs, ts.module.Cache }
+{
+    let file = reference.file?
+    if !r.source(file).is_declaration_file { return .Some(r.entry(file)) }
+    let implementation = r.find_implementation_file_from_dts_file_name(reference.file_name)
+    let found = r.get_or_parse_source_file(implementation)?
+    .Some(r.entry(found))
+}
+
+/// The declarations of one of `names` in the file that suit what is sought. None when there is no such file.
+fn SourceDefResolver.search_implementation_file(mut r: SourceDefResolver, sought: Sought, implementation: str, names: [str])
+    -> Vec<SourceNode> needs { ts.vfs.Fs, ts.module.Cache }
+{
+    let file = r.get_or_parse_source_file(implementation) ?? return []
+    let seen: Set<str> = Set.new()
+    if !sought.is_default_import {
+        let found = r.find_declarations_in_file(implementation, names, mut seen)
+        return r.filter_preferred_source_declarations(sought, found)
+    }
+    // For default imports, only search for "default" declarations to avoid
+    // matching unrelated declarations with the same identifier name.
+    let found = r.find_declarations_in_file(implementation, ["default"], mut seen)
+    if found.is_empty() { [r.entry(file)] } else { r.filter_preferred_source_declarations(sought, found) }
+}
+
+/// Whether the node is `name` in `x.name`.
+fn is_property_name(a: ts.Ast, node: ts.Node) -> bool { a.is_access_expression(a.parent(node)) && a.name(a.parent(node)) == node }
+
+fn is_default_import_name(a: ts.Ast, node: ts.Node) -> bool {
+    let clause = a.parent(node)
+    a.is_import_clause(clause) && a.name(clause) == node && a.is_default_import(a.parent(clause))
+}
+
+fn SourceDefResolver.map_declaration_to_source(
+    mut r: SourceDefResolver, sought: Sought, declaration: ts.Node, implementation: str,
+) -> Vec<SourceNode> needs { ts.vfs.Fs, ts.module.Cache } {
+    let file = r.p.file_of(declaration)
+    let file_name = r.source(file).file_name.clone()
+    let name = r.a.get_name_of_declaration(declaration)
+    let (start, _) = get_range_of_node(r.a, r.source(file), if name.some() { name } else { declaration })
+    if r.maps.try_get_source_position(file_name, start) is .Some(mapped) && r.get_or_parse_source_file(mapped.file_name) is .Some(source) {
+        return [r.find_closest_declaration_node(source, mapped.pos)]
+    }
+    if !ts.is_declaration_file_name(file_name) { return [SourceNode { file, node: declaration }] }
+    // Reverse-resolve .d.ts path to implementation file. This path is only
+    // reached for declarations with no associated module specifier (e.g.
+    // globals, ambient declarations, or when forward resolution failed).
+    let names = get_names_of_declaration(mut r.a, declaration)
+    names.append_cloned(sought.names)
+    if implementation != "" { return r.search_implementation_file(sought, implementation, names) }
+    let reversed = r.find_implementation_file_from_dts_file_name(file_name)
+    r.search_implementation_file(sought, reversed, names)
+}
+
+/// The implementation beside a declaration file or in the package that the file belongs to, or "".
+fn SourceDefResolver.find_implementation_file_from_dts_file_name(r: SourceDefResolver, file_name: str) -> str from {}
+    needs { ts.vfs.Fs, ts.module.Cache }
+{
+    let extension = ts.module.try_get_js_extension_for_file(file_name, r.p.options)
+    if extension != "" {
+        let candidate = ts.change_extension(file_name, extension)
+        if ts.vfs.Fs.file_exists(candidate) { return candidate }
+    }
+    let .Some(parts) = ts.module.node_module_path_parts(file_name) else { return "" }
+    if parts.package_root == "" { return "" }
+    let directory_name = parts.package_root[parts.node_modules.len() + 1..].clone()
+    // A package inside a package has no name that would lead to it.
+    if directory_name.contains("/node_modules/") { return "" }
+    let package_name = ts.module.get_package_name_from_types_package_name(ts.module.unmangle_scoped_package_name(directory_name))
+    let mode = r.infer_implied_node_format(file_name)
+    // Try resolving as a package subpath first (e.g. "pkg/dist/utils"), then
+    // fall back to the bare package name (e.g. "pkg"). This covers both main
+    // entrypoints and deep imports without needing to inspect package.json
+    // entrypoints.
+    if parts.package_relative_path != "" {
+        let path = ts.resolve_path_without_trailing_directory_separator(package_name, [parts.package_relative_path])
+        let found = r.resolve_implementation(ts.remove_file_extension(path), mode)
+        if found != "" { return found }
+    }
+    r.resolve_implementation(package_name, mode)
+}
+
+/// The file with the code of a module, as the file that was asked about would import it, or "".
+fn SourceDefResolver.resolve_implementation(r: SourceDefResolver, module_name: str, preferred_mode: ts.ModuleKind) -> str from {}
+    needs { ts.vfs.Fs, ts.module.Cache }
+{
+    r.resolve_implementation_from(module_name, r.resolve_from, preferred_mode)
+}
+
+fn SourceDefResolver.resolve_implementation_from(r: SourceDefResolver, module_name: str, from_file: str, preferred_mode: ts.ModuleKind) -> str from {}
+    needs { ts.vfs.Fs, ts.module.Cache }
+{
+    for mode in [preferred_mode, .ESNext, .CommonJS] {
+        let (resolved, _) = r.resolver.resolve_module_name(module_name, from_file, mode, .None)
+        if resolved.is_resolved() && !ts.is_declaration_file_name(resolved.resolved_file_name) { return resolved.resolved_file_name }
+    }
+    ""
+}
+
+/// The module format of a file that may not be in the program.
+fn SourceDefResolver.infer_implied_node_format(r: SourceDefResolver, file_name: str) -> ts.ModuleKind needs { ts.vfs.Fs, ts.module.Cache } {
+    let package_type = ""
+    if r.resolver.get_package_scope_for_path(ts.get_directory_path(file_name)) is .Some((_, json)) { package_type = (json.string_field(.Type) ?? "").to_owned() }
+    ts.get_implied_node_format_for_file(file_name, package_type)
+}
+
+/// The string that names the module of the import, export or `require` around `node`, or nil.
+fn find_containing_module_specifier(a: ts.Ast, node: ts.Node) -> ts.Node {
+    let n = node
+    while n.some() {
+        if a.is_any_import_or_re_export(n) || a.is_require_call(n, true) || a.is_import_call(n) {
+            let specifier = a.get_external_module_name(n)
+            if specifier.some() && a.is_string_literal_like(specifier) { return specifier }
+        }
+        n = a.parent(n)
+    }
+    ts.NIL
+}
+
+// ---- Declarations by name
+
+/// The declarations of one of `names` in the file, or else in the files that it imports.
+fn SourceDefResolver.find_declarations_in_file(mut r: SourceDefResolver, file_name: str, names: [str], mut seen: Set<str>)
+    -> Vec<SourceNode> needs { ts.vfs.Fs, ts.module.Cache }
+{
+    if names.is_empty() || !seen.insert(file_name.clone()) { return [] }
+    let file = r.get_or_parse_source_file(file_name) ?? return []
+    let found = r.find_declaration_nodes_by_name(file, names)
+    if r.has_concrete_source_declarations(found) { return found }
+    let forwarded: Vec<SourceNode> = []
+    for imported in r.get_forwarded_implementation_files(file) { forwarded.append_move(r.find_declarations_in_file(imported, names, mut seen)) }
+    if !r.has_concrete_source_declarations(forwarded) {
+        found.append_move(forwarded)
+        forwarded = found
+    }
+    r.unique(forwarded)
+}
+
+/// The implementations of the modules that the file imports.
+fn SourceDefResolver.get_forwarded_implementation_files(r: SourceDefResolver, file: ts.FileId) -> Vec<str> from {}
+    needs { ts.vfs.Fs, ts.module.Cache }
+{
+    let source = r.source(file)
+    let own = r.ast(file)
+    let preferred_mode = r.infer_implied_node_format(source.file_name)
+    let out: Vec<str> = []
+    for specifier in source.imports {
+        let found = r.resolve_implementation_from(own.str(own.text(specifier)), source.file_name, preferred_mode)
+        if found != "" && !out.contains(found) { out.push(found) }
+    }
+    out
+}
+
+// The names by which the code of something could be declared: `getCandidateSourceDeclarationNames`, for a declaration of it and for the
+// place that was asked about.
+
+fn get_names_of_declaration(mut a: ts.Ast, declaration: ts.Node) -> Vec<str> from {} {
+    let names: Vec<str> = []
+    let name = a.get_name_of_declaration(declaration)
+    if name.some() {
+        let text = a.get_text_of_property_name(name)
+        if text != ts.Atom.EMPTY { names.push(a.str(text).to_owned()) }
+    }
+    if a.is_export_assignment(declaration) || is_default_export(a, declaration) { names.push("default") }
+    if a.kind(declaration) is .ImportSpecifier | .ExportSpecifier { push_property_name(a, declaration, mut names) }
+    names
+}
+
+fn get_names_at_location(a: ts.Ast, node: ts.Node) -> Vec<str> from {} {
+    let names: Vec<str> = []
+    if a.kind(node) is .Identifier | .PrivateIdentifier { names.push(a.str(a.text(node)).to_owned()) }
+    if is_default_import_name(a, node) { names.push("default") }
+    if a.kind(a.parent(node)) is .ImportSpecifier | .ExportSpecifier { push_property_name(a, a.parent(node), mut names) }
+    names
+}
+
+/// The other name in `{ name as other }`.
+fn push_property_name(a: ts.Ast, specifier: ts.Node, mut names: Vec<str>) {
+    if a.property_name(specifier).some() { names.push(a.str(a.text(a.property_name(specifier))).to_owned()) }
+}
+
+/// Whether the node is `export default function` or `export default class`.
+fn is_default_export(a: ts.Ast, node: ts.Node) -> bool {
+    a.kind(node) is .FunctionDeclaration | .ClassDeclaration
+        && a.modifier_flags(node) & ts.ModifierFlagsExportDefault == ts.ModifierFlagsExportDefault
+}
+
+/// Those with the fewest functions, classes and namespaces around them.
+fn SourceDefResolver.find_declaration_nodes_by_name(mut r: SourceDefResolver, file: ts.FileId, names: [str]) -> Vec<SourceNode> {
+    let root = r.source(file).node
+    let nodes = if file.i >= OUTSIDE_PROGRAM {
+        find_top_most_declarations(mut r.outside, root, names)
+    } else {
+        find_top_most_declarations(mut r.a, root, names)
+    }
+    let out: Vec<SourceNode> = []
+    for node in nodes { out.push(SourceNode { file, node }) }
+    r.unique(out)
+}
+
+fn find_top_most_declarations(mut a: ts.Ast, root: ts.Node, names: [str]) -> Vec<ts.Node> {
+    let wants_default = names.any({ n => n == "default" })
+    let found: Vec<ts.Node> = []
+    let least_depth: u32 = 0xffff_ffff
+    let open: Vec<ts.Children> = [a.child_cursor(root)]
+    while !open.is_empty() {
+        let last = open.len() - 1
+        let node = a.next_child(mut open[last])
+        if node.nil() {
+            let _ = open.pop() ?? break
+            continue
+        }
+        open.push(a.child_cursor(node))
+        let matches = wants_default && (a.is_export_assignment(node) || is_default_export(a, node))
+        let name = a.get_name_of_declaration(node)
+        if !matches && name.some() {
+            let atom = a.get_text_of_property_name(name)
+            let text = a.str(atom)
+            matches = text != "" && text != "default" && names.any({ n => n == text })
+        }
+        if !matches { continue }
+        let depth = get_container_depth(a, node)
+        if depth > least_depth { continue }
+        if depth < least_depth { found.clear() }
+        least_depth = depth
+        found.push(node)
+    }
+    found
+}
+
+/// How many functions, classes, namespaces and files are around the node, with itself.
+fn get_container_depth(a: ts.Ast, node: ts.Node) -> u32 {
+    let depth: u32 = 0
+    let n = node
+    while n.some() {
+        n = get_container_node(a, n)
+        depth += 1
+    }
+    depth
+}
+
+fn SourceDefResolver.filter_preferred_source_declarations(r: SourceDefResolver, sought: Sought, declarations: [SourceNode]) -> Vec<SourceNode> {
+    let members: Vec<SourceNode> = []
+    let concrete: Vec<SourceNode> = []
+    for d in declarations {
+        let own = r.ast(d.file)
+        if sought.is_property && is_member_declaration(own, d.node) { members.push(d) }
+        if is_concrete_source_declaration(own, d.node) { concrete.push(d) }
+    }
+    if declarations.len() <= 1 { return declarations.to_vec() }
+    if !members.is_empty() { members } else if !concrete.is_empty() { concrete } else { declarations.to_vec() }
+}
+
+/// Whether the node is a property, a method, an accessor or a member of an enum.
+fn is_member_declaration(a: ts.Ast, node: ts.Node) -> bool {
+    a.kind(node) is .PropertyAssignment | .ShorthandPropertyAssignment | .PropertyDeclaration | .PropertySignature | .MethodDeclaration
+        | .MethodSignature | .GetAccessor | .SetAccessor | .EnumMember
+}
+
+fn SourceDefResolver.has_concrete_source_declarations(r: SourceDefResolver, declarations: [SourceNode]) -> bool {
+    declarations.any({ d => is_concrete_source_declaration(r.ast(d.file), d.node) })
+}
+
+/// Whether the node declares something itself: not an alias, a parameter, or an assignment to a property.
+fn is_concrete_source_declaration(a: ts.Ast, node: ts.Node) -> bool {
+    if !a.is_declaration(node) || a.is_export_assignment(node) { return false }
+    if a.kind(node) is .BinaryExpression | .CallExpression && a.get_assignment_declaration_kind(node) != ts.JSDeclarationKindNone { return false }
+    !(a.kind(node) is .Parameter | .TypeParameter | .BindingElement | .ImportClause | .ImportSpecifier | .NamespaceImport | .ExportSpecifier
+        | .PropertyAccessExpression | .ElementAccessExpression)
+}
+
+/// The nodes without those at a place that an earlier one has.
+fn SourceDefResolver.unique(r: SourceDefResolver, nodes: [SourceNode]) -> Vec<SourceNode> {
+    let seen: Set<FileRange> = Set.new()
+    let out: Vec<SourceNode> = []
+    for n in nodes {
+        let own = r.ast(n.file)
+        if seen.insert(FileRange { file: n.file, pos: own.pos(n.node), end: own.end(n.node) }) { out.push(n) }
+    }
+    out
+}
+
+/// The declaration around a position, or else the first statement of the file.
+fn SourceDefResolver.find_closest_declaration_node(mut r: SourceDefResolver, file: ts.FileId, pos: u32) -> SourceNode {
+    // A copy, because Blood doesn't lend a file while the store beside it changes.
+    let source = r.source(file).to_owned()
+    let node = if file.i >= OUTSIDE_PROGRAM {
+        get_touching_property_name(mut r.outside, source, pos)
+    } else {
+        get_touching_property_name(mut r.a, source, pos)
+    }
+    let own = r.ast(file)
+    while node.some() {
+        if own.is_declaration(node) || own.is_export_assignment(node) { return SourceNode { file, node } }
+        node = own.parent(node)
+    }
+    r.entry(file)
+}

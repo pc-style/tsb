@@ -33,6 +33,7 @@ const atIdentifiers = {
     hoverExpanded: ["textDocument/hover", p => ({ position: p, verbosityLevel: 1 })],
     definition: ["textDocument/definition", position],
     typeDefinition: ["textDocument/typeDefinition", position],
+    sourceDefinition: ["custom/textDocument/sourceDefinition", position],
     implementation: ["textDocument/implementation", position],
     references: ["textDocument/references", p => ({ position: p, context: { includeDeclaration: true } })],
     referencesOnly: ["textDocument/references", p => ({ position: p, context: { includeDeclaration: false } })],
