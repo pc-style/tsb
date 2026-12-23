@@ -236,30 +236,45 @@ func (d *dumper) flowList(l *ast.FlowList) string {
 	return "[" + strings.Join(parts, ",") + "]"
 }
 
+// quote escapes every byte that isn't printable ASCII, which is easier to reproduce than Go's idea of printable.
+func quote(s string) string {
+	var sb strings.Builder
+	sb.WriteByte('"')
+	for i := range len(s) {
+		if c := s[i]; c < 0x20 || c > 0x7e || c == '"' || c == '\\' {
+			fmt.Fprintf(&sb, "\\x%02x", c)
+		} else {
+			sb.WriteByte(c)
+		}
+	}
+	sb.WriteByte('"')
+	return sb.String()
+}
+
 // Private names embed a symbol id and ambient module patterns a node id; print the canonical number instead.
 func (d *dumper) name(name string) string {
 	rest, ok := strings.CutPrefix(name, ast.InternalSymbolNamePrefix)
 	if !ok {
-		return strconv.Quote(name)
+		return quote(name)
 	}
 	if priv, ok := strings.CutPrefix(rest, "#"); ok {
 		id, desc, _ := strings.Cut(priv, "@")
 		for i := 0; i < len(d.symList); i++ {
 			if strconv.FormatUint(uint64(ast.GetSymbolId(d.symList[i])), 10) == id {
-				return "^" + strconv.Quote("#"+desc) + "@" + strconv.Itoa(i)
+				return "^" + quote("#"+desc) + "@" + strconv.Itoa(i)
 			}
 		}
-		return "^" + strconv.Quote("#"+desc) + "@?"
+		return "^" + quote("#"+desc) + "@?"
 	}
 	if at := strings.LastIndex(rest, "\"pattern@"); at >= 0 {
 		id := rest[at+len("\"pattern@"):]
 		for i, n := range d.list {
 			if strconv.FormatUint(uint64(ast.GetNodeId(n)), 10) == id {
-				return "^" + strconv.Quote(rest[:at+1]) + "@" + strconv.Itoa(i)
+				return "^" + quote(rest[:at+1]) + "@" + strconv.Itoa(i)
 			}
 		}
 	}
-	return "^" + strconv.Quote(rest)
+	return "^" + quote(rest)
 }
 
 func (d *dumper) diagnostic(prefix string, diag *ast.Diagnostic) {
@@ -342,7 +357,7 @@ func dumpFile(path string, text string) (result string) {
 		fmt.Fprintf(&d.sb, "G %s\n", d.table(file.GlobalExports))
 	}
 	for _, p := range file.PatternAmbientModules {
-		fmt.Fprintf(&d.sb, "P %q %d %s\n", p.Pattern.Text, p.Pattern.StarIndex, d.sym(p.Symbol))
+		fmt.Fprintf(&d.sb, "P %s %d %s\n", quote(p.Pattern.Text), p.Pattern.StarIndex, d.sym(p.Symbol))
 	}
 	for i := 0; i < len(d.symList); i++ {
 		s := d.symList[i]

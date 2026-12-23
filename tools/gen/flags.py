@@ -22,7 +22,8 @@ def py(e):
     e = re.sub(r"//.*", "", e).strip()
     e = re.sub(r"\b(ast|core|checker|nodebuilder|printer)\.", "", e)
     e = e.replace("&^", "& ~").replace("^", "~")
-    return e
+    # In Go a shift binds tighter than + and -.
+    return re.sub(r"(\w+)\s*<<\s*(\w+)", r"(\1 << \2)", e)
 
 
 def scan(pkg):

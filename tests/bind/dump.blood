@@ -1,0 +1,348 @@
+/// Binds files with `ts.bind_source_file` and writes what it computed in the format of oracle/main.go.
+namespace tsb_bind
+
+/// The flags the binder writes. The rest come from the parser.
+const BIND_FLAGS: u32 = ts.NodeFlagsExportContext | ts.NodeFlagsContainsThis | ts.NodeFlagsHasImplicitReturn
+    | ts.NodeFlagsHasExplicitReturn | ts.NodeFlagsHasAsyncFunctions | ts.NodeFlagsThisNodeOrAnySubNodesHasError
+    | ts.NodeFlagsUnreachable
+
+/// Numbers nodes in visit order, and symbols and flow nodes in the order they're met.
+struct Dumper {
+    a: ts.Ast
+    out: Vec<u8> = []
+    nodes: Vec<u32>
+    list: Vec<ts.Node> = []
+    symbols: Vec<u32>
+    sym_list: Vec<ts.Symbol> = []
+    flows: Vec<u32>
+    flow_list: Vec<ts.FlowNode> = []
+}
+
+const NONE: u32 = 0xffff_ffff
+
+fn Dumper.put(mut d: Dumper, s: str) { d.out.push_bytes(s) }
+
+fn Dumper.hex(mut d: Dumper, v: u32) {
+    let shift: u32 = 28
+    while shift > 0 && v >> shift == 0 { shift -= 4 }
+    loop {
+        d.out.push_byte("0123456789abcdef".byte((v >> shift & 15).to_u64()))
+        if shift == 0 { break }
+        shift -= 4
+    }
+}
+
+fn Dumper.quote(mut d: Dumper, bytes: [u8]) {
+    d.put("\"")
+    for c in bytes {
+        if c < 0x20 || c > 0x7e || c == '"' || c == '\\' {
+            d.put("\\x")
+            if c < 16 { d.put("0") }
+            d.hex(c.to_u32())
+        } else {
+            d.out.push_byte(c)
+        }
+    }
+    d.put("\"")
+}
+
+fn place(pos: u32) -> i32 { if pos == ts.NO_POS { -1 } else { pos.to_i32() } }
+
+fn Dumper.node(d: Dumper, n: ts.Node) -> str {
+    if n.nil() { return "-" }
+    if d.nodes[n.i] != NONE { return "${d.nodes[n.i]}" }
+    "?${d.a.kind(n).ix()}@${place(d.a.pos(n))}-${place(d.a.end(n))}"
+}
+
+fn Dumper.sym(mut d: Dumper, s: ts.Symbol) -> str {
+    if s.nil() { return "-" }
+    if d.symbols[s.i] == NONE {
+        d.symbols[s.i] = d.sym_list.len().to_u32()
+        d.sym_list.push(s)
+    }
+    "${d.symbols[s.i]}"
+}
+
+fn Dumper.flow(mut d: Dumper, f: ts.FlowNode) -> str {
+    if f.nil() { return "-" }
+    if d.flows[f.i] == NONE {
+        d.flows[f.i] = d.flow_list.len().to_u32()
+        d.flow_list.push(f)
+    }
+    "${d.flows[f.i]}"
+}
+
+fn Dumper.table(mut d: Dumper, t: ts.SymbolTable) {
+    if t.nil() {
+        d.put("-")
+        return
+    }
+    d.put("[")
+    for i in 0..d.a.table_len(t) {
+        if i > 0 { d.put(",") }
+        let s = d.a.table_symbol_at(t, i)
+        let key = d.a.table_name_at(t, i)
+        let shown = d.sym(s)
+        d.put(shown)
+        if key != d.a.sym_name(s) {
+            d.put("=")
+            d.name(key)
+        }
+    }
+    d.put("]")
+}
+
+fn Dumper.flow_cells(mut d: Dumper, first: u32) {
+    if first == 0 {
+        d.put("-")
+        return
+    }
+    let l = ts.FlowList { i: first }
+    d.put("[")
+    while l.i != 0 {
+        let cell = d.a.flow_cell(l)
+        let shown = d.flow(cell.flow)
+        d.put(shown)
+        l = cell.next
+        if l.i != 0 { d.put(",") }
+    }
+    d.put("]")
+}
+
+/// Private names hold their class's place and ambient module patterns that of their attributes; print the canonical
+/// number instead.
+fn Dumper.name(mut d: Dumper, name: ts.Atom) {
+    let bytes = d.a.atoms.bytes(name).to_vec()
+    if bytes.len() == 0 || bytes[0] != 0xfe {
+        d.quote(bytes)
+        return
+    }
+    d.put("^")
+    if bytes.len() > 1 && bytes[1] == '#' {
+        let at = bytes.view_of().find_byte(0, bytes.len(), '@')
+        let desc: Vec<u8> = ['#']
+        desc.push_bytes(bytes.view_range(at + 1, bytes.len()))
+        d.quote(desc)
+        d.put("@")
+        for i in 0..d.sym_list.len() {
+            let class = d.a.sym_value_declaration(d.sym_list[i])
+            if d.a.is_class_like(class) && d.a.symbol(class) == d.sym_list[i]
+                && d.a.get_symbol_name_for_private_identifier(d.sym_list[i], d.a.atoms.intern(bytes.view_range(at + 1, bytes.len()))) == name {
+                d.put("$i")
+                return
+            }
+        }
+        d.put("?")
+        return
+    }
+    if std.bytes.rfind(bytes, "\"pattern@") is .Some(at) {
+        d.quote(bytes.view_range(1, at + 1))
+        d.put("@")
+        let text = d.a.atoms.intern(bytes.view_range(2, at))
+        for i in 0..d.list.len() {
+            let n = d.list[i]
+            if d.a.get_symbol_name_for_pattern_module(text, n) == name {
+                d.put("$i")
+                return
+            }
+        }
+        return
+    }
+    d.quote(bytes.view_range(1, bytes.len()))
+}
+
+fn Dumper.visit(mut d: Dumper, n: ts.Node) {
+    d.nodes[n.i] = d.list.len().to_u32()
+    d.list.push(n)
+    let it = d.a.child_cursor(n)
+    loop {
+        let c = d.a.next_child(mut it)
+        if c.nil() { break }
+        d.visit(c)
+    }
+}
+
+fn Dumper.diagnostic(mut d: Dumper, prefix: str, g: ts.Diagnostic) {
+    d.put("$prefix ${g.pos} ${g.end} ${g.code()}")
+    for arg in g.args {
+        d.put(" ")
+        // An internal name such as "\xFEcall" is a display name when the declaration has none.
+        if arg.starts_with("__") && (arg == "__call" || arg == "__new" || arg == "__index" || arg == "__constructor") {
+            d.put("^")
+            d.quote(arg[2..])
+        } else {
+            d.quote(arg)
+        }
+    }
+    d.put("\n")
+    for r in g.related_information { d.diagnostic("${prefix}R", r) }
+}
+
+/// Everything the binder stored on `n`.
+fn Dumper.bound(mut d: Dumper, i: u64) {
+    let n = d.list[i]
+    let start = d.out.len()
+    d.put("B $i")
+    let empty = d.out.len()
+    let flags = d.a.node_flags(n) & BIND_FLAGS
+    if flags != 0 {
+        d.put(" b=")
+        d.hex(flags)
+    }
+    d.field(" s=", d.sym(d.a.symbol(n)))
+    d.field(" l=", d.sym(d.a.local_symbol(n)))
+    if d.a.locals(n).some() {
+        d.put(" t=")
+        d.table(d.a.locals(n))
+    }
+    d.field(" n=", d.node(d.a.next_container(n)))
+    d.field(" f=", d.flow(d.a.flow_node(n)))
+    d.field(" e=", d.flow(d.a.end_flow_node(n)))
+    d.field(" r=", d.flow(d.a.return_flow_node(n)))
+    d.field(" h=", d.flow(d.a.fallthrough_flow_node(n)))
+    if d.out.len() == empty { d.out.truncate(start) } else { d.put("\n") }
+}
+
+fn Dumper.field(mut d: Dumper, label: str, value: str) {
+    if value == "-" { return }
+    d.put(label)
+    d.put(value)
+}
+
+fn dump_file(path: str, move text: str) -> Vec<u8> {
+    let name = "/$path"
+    let kind = ts.get_script_kind_from_file_name(name)
+    let f = ts.parse_source_file(move name, path.clone(), move text, kind, ts.ExternalModuleIndicatorOptions {})
+    let ts.ParsedFile { ast, file } = ts.bind_source_file(move f)
+    let nodes: Vec<u32> = Vec.filled(ast.kinds.len(), NONE)
+    let symbols: Vec<u32> = Vec.filled(ast.syms.len(), NONE)
+    let flows: Vec<u32> = Vec.filled(ast.flows.len(), NONE)
+    let d = Dumper { a: move ast, nodes, symbols, flows }
+    d.visit(file.node)
+    d.put("H ${d.list.len()} ${d.node(file.external_module_indicator)} ${d.node(file.common_js_module_indicator)} ${file.diagnostics.len()}\n")
+    for i in 0..d.list.len() {
+        let n = d.list[i]
+        d.put("N $i ${d.a.kind(n).ix()} ${place(d.a.pos(n))} ${place(d.a.end(n))} ")
+        d.hex(d.a.node_flags(n) & ~BIND_FLAGS)
+        d.put("\n")
+    }
+    d.put("C ${file.symbol_count}\n")
+    for i in 0..d.list.len() { d.bound(i) }
+    if file.global_exports.some() {
+        d.put("G ")
+        d.table(file.global_exports)
+        d.put("\n")
+    }
+    for p in file.pattern_ambient_modules {
+        d.put("P ")
+        d.quote("${p.prefix}*${p.suffix}")
+        let s = d.sym(p.symbol)
+        d.put(" ${p.prefix.len()} $s\n")
+    }
+    // Number every symbol before printing one.
+    let kept = d.out.len()
+    let i: u64 = 0
+    while i < d.sym_list.len() {
+        let s = d.sym_list[i]
+        let _ = d.sym(d.a.sym_parent(s))
+        let _ = d.sym(d.a.sym_export_symbol(s))
+        d.table(d.a.sym_members(s))
+        d.table(d.a.sym_exports(s))
+        i += 1
+    }
+    d.out.truncate(kept)
+    for i in 0..d.sym_list.len() {
+        let s = d.sym_list[i]
+        d.put("S $i ")
+        d.name(d.a.sym_name(s))
+        d.put(" ")
+        d.hex(d.a.sym_flags(s))
+        d.put(" d=[")
+        let l = d.a.sym_declarations(s)
+        for j in 0..d.a.len(l) {
+            if j > 0 { d.put(",") }
+            d.put(d.node(d.a.at(l, j)))
+        }
+        d.put("] v=${d.node(d.a.sym_value_declaration(s))}")
+        let parent = d.sym(d.a.sym_parent(s))
+        let exported = d.sym(d.a.sym_export_symbol(s))
+        d.put(" p=$parent x=$exported m=")
+        d.table(d.a.sym_members(s))
+        d.put(" e=")
+        d.table(d.a.sym_exports(s))
+        d.put("\n")
+    }
+    i = 0
+    while i < d.flow_list.len() {
+        let r = d.a.flow(d.flow_list[i])
+        d.put("L $i ")
+        d.hex(r.flags)
+        if r.flags & ts.FlowFlagsSwitchClause != 0 {
+            d.put(" w=${d.node(r.node)},${r.x},${r.y}")
+        } else if r.flags & ts.FlowFlagsReduceLabel != 0 {
+            let target = d.flow(ts.FlowNode { i: r.x })
+            d.put(" r=$target,")
+            d.flow_cells(r.y)
+        } else {
+            d.field(" n=", d.node(r.node))
+        }
+        d.field(" a=", d.flow(r.antecedent))
+        if r.flags & ts.FlowFlagsLabel != 0 && r.x != 0 {
+            d.put(" as=")
+            d.flow_cells(r.x)
+        }
+        d.put("\n")
+        i += 1
+    }
+    for g in file.bind_diagnostics { d.diagnostic("D", g) }
+    d.put("E\n")
+    std.mem.take(mut d.out)
+}
+
+fn print(bytes: [u8]) needs { std.sys.Stdio } { std.sys.Stdio.write_out(bytes) catch { _ => {} } }
+
+/// usage: dump CORPUS LIST START     dumps the files of LIST from line START on, a header before each is parsed
+///        bench N FILE...            times parse and bind of each file
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() == 4 && args[0] == "dump" {
+        let list = std.text.from_utf8_lossy(std.sys.Fs.read(args[2])?)
+        let paths = list.lines()
+        for i in (std.num.parse_u64(args[3]) ?? 0)..paths.len() {
+            print("F ${paths[i]}\n")
+            print(dump_file(paths[i], std.text.from_utf8_lossy(std.sys.Fs.read("${args[1]}/${paths[i]}")?)))
+        }
+        return 0
+    }
+    if args.len() > 2 && args[0] == "bench" {
+        for path in args.view_of()[2..] {
+            let text = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+            std.sys.Stdio.eprintln(bench(path, text, std.num.parse_u64(args[1]) ?? 1))
+        }
+        return 0
+    }
+    std.sys.Stdio.eprintln("usage: tsb-bind dump CORPUS LIST START | bench N FILE...")
+    2
+}
+
+fn bench(path: str, text: str, runs: u64) -> str needs { std.sys.Clock } {
+    let parses: Vec<u64> = []
+    let binds: Vec<u64> = []
+    let nodes: u64 = 0
+    let symbols: u32 = 0
+    for _ in 0..runs {
+        let t0 = std.perf.now_ns()
+        let kind = ts.get_script_kind_from_file_name(path)
+        let f = ts.parse_source_file(path.clone(), path.clone(), text.clone(), kind, ts.ExternalModuleIndicatorOptions {})
+        let t1 = std.perf.now_ns()
+        let f = ts.bind_source_file(move f)
+        binds.push(std.perf.now_ns() - t1)
+        parses.push(t1 - t0)
+        nodes = f.ast.kinds.len()
+        symbols = f.file.symbol_count
+    }
+    parses.sort()
+    binds.sort()
+    let m = runs / 2
+    "$path bytes=${text.len()} nodes=$nodes symbols=$symbols parse_min=${parses[0] / 1000}us parse_med=${parses[m] / 1000}us bind_min=${binds[0] / 1000}us bind_med=${binds[m] / 1000}us n=$runs"
+}

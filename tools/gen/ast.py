@@ -255,6 +255,9 @@ pub fn slot_class(k: Kind, slot: u32) -> u8 { SLOT_CLASS[SLOT_START[k.ix()].to_u
                     f"    if s != 255 {{ return {dec.format('a.slot(n, s)')} }}\n    {FALLBACK[f]}\n}}\n\n")
         else:
             o.write(f"@inline\npub fn Ast.{f}(a: Ast, n: Node) -> {ty} {{ {dec.format(f'a.slot(n, SLOT_{f}[a.kind(n).ix()])')} }}\n\n")
+        if f in ("flow_node", "end_flow_node"):
+            o.write(f"/// Whether nodes of this kind have the field. Setting it on others traps.\n@inline\n"
+                    f"pub fn has_{f}(k: Kind) -> bool {{ SLOT_{f}[k.ix()] != 255 }}\n\n")
         o.write(f"pub fn Ast.set_{f}(mut a: Ast, n: Node, v: {ty}) {{ a.set_slot(n, SLOT_{f}[a.kind(n).ix()], {enc.format('v')}) }}\n\n")
     for name, ks, params, needs_kind, mask in factories:
         if name in ("Token", "KeywordExpression", "KeywordTypeNode"):

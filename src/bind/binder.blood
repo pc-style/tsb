@@ -1,0 +1,1165 @@
+// The binder: symbols, symbol tables, container chains and strict mode errors for one file. internal/binder/binder.go
+// in its order, except that the control flow half is in flow.blood and the strict mode checks are in strict.blood.
+//
+// It runs in the same task that parsed the file and touches nothing but that file's store. The parser has set every
+// parent. Merging declarations across files is the checker's work.
+namespace ts
+
+/// An assignment such as `f.x = 1`, bound after everything else because `f` may be declared later.
+@derive(Copy)
+priv struct ExpandoAssignmentInfo { node: Node, container: Node, block_scope_container: Node }
+
+/// A label around the current statement.
+@derive(Copy)
+priv struct ActiveLabel { name: Atom, break_target: FlowNode, continue_target: FlowNode, referenced: bool }
+
+pub struct Binder {
+    pub a: Ast
+    pub file: SourceFile
+    /// The `.SourceFile` node.
+    pub root: Node
+
+    pub container: Node = NIL
+    pub this_container: Node = NIL
+    pub block_scope_container: Node = NIL
+    pub last_container: Node = NIL
+
+    // Control flow. A nil target means there is nothing to jump to.
+    pub unreachable_flow: FlowNode = NIL_FLOW
+    pub current_flow: FlowNode = NIL_FLOW
+    pub current_break_target: FlowNode = NIL_FLOW
+    pub current_continue_target: FlowNode = NIL_FLOW
+    pub current_return_target: FlowNode = NIL_FLOW
+    pub current_true_target: FlowNode = NIL_FLOW
+    pub current_false_target: FlowNode = NIL_FLOW
+    pub current_exception_target: FlowNode = NIL_FLOW
+    pub pre_switch_case_flow: FlowNode = NIL_FLOW
+    /// The labels in scope are those from `first_label` on.
+    priv labels: Vec<ActiveLabel> = []
+    priv first_label: u64 = 0
+
+    pub emit_flags: u32 = 0
+    pub seen_this_keyword: bool = false
+    pub has_explicit_return: bool = false
+    pub has_flow_effects: bool = false
+    pub in_assignment_pattern: bool = false
+    pub seen_parse_error: bool = false
+    pub seen_commonjs_module_indicator: bool = false
+    pub symbol_count: u32 = 0
+    priv not_const_enum_only_modules: Vec<Symbol> = []
+    priv expando_assignments: Vec<ExpandoAssignmentInfo> = []
+}
+
+/// Fills in the file's symbols, flow graph and bind diagnostics. Diagnostics carry no file yet.
+pub fn bind_source_file(move f: ParsedFile) -> ParsedFile from {} {
+    assert !f.file.is_bound
+    let ParsedFile { ast, file } = move f
+    let root = file.node
+    let b = Binder { a: move ast, file: move file, root }
+    b.a.set_external_module_indicator(root, b.file.external_module_indicator)
+    b.a.set_commonjs_module_indicator(root, b.file.common_js_module_indicator)
+    b.a.set_file_path(root, b.a.intern(b.file.path))
+    b.unreachable_flow = b.new_flow_node(FlowFlagsUnreachable)
+    b.bind(root)
+    b.bind_deferred_expando_assignments()
+    b.file.symbol_count = b.symbol_count
+    b.file.is_bound = true
+    // Going through the parts shows the compiler that the result borrows nothing.
+    ParsedFile { ast: Ast.from_parts(Ast.into_parts(move b.a)), file: move b.file }
+}
+
+pub fn Binder.new_symbol(mut b: Binder, flags: u32, name: Atom) -> Symbol {
+    b.symbol_count += 1
+    b.a.new_symbol(flags, name)
+}
+
+// ---- Symbol tables, made when something is first put into them
+
+pub fn Ast.get_members(mut a: Ast, s: Symbol) -> SymbolTable {
+    let t = a.sym_members(s)
+    if t.some() { return t }
+    t = a.new_table()
+    a.set_sym_members(s, t)
+    t
+}
+
+pub fn Ast.get_exports(mut a: Ast, s: Symbol) -> SymbolTable {
+    let t = a.sym_exports(s)
+    if t.some() { return t }
+    t = a.new_table()
+    a.set_sym_exports(s, t)
+    t
+}
+
+pub fn Ast.get_locals(mut a: Ast, container: Node) -> SymbolTable {
+    let t = a.locals(container)
+    if t.some() { return t }
+    t = a.new_table()
+    a.set_locals(container, t)
+    t
+}
+
+// ---- Declaring symbols
+
+/// Declares a symbol for `node` and adds it to `table`. `includes` are the flags the node gives the symbol, `excludes`
+/// those it can't share a name with.
+pub fn Binder.declare_symbol(
+    mut b: Binder, table: SymbolTable, parent: Symbol, node: Node, includes: u32, excludes: u32
+) -> Symbol {
+    b.declare_symbol_ex(table, parent, node, includes, excludes, false, false)
+}
+
+pub fn Binder.declare_symbol_ex(
+    mut b: Binder, table: SymbolTable, parent: Symbol, node: Node, includes: u32, excludes: u32,
+    is_replaceable_by_method: bool, is_computed_name: bool
+) -> Symbol {
+    let is_default_export = b.a.has_syntactic_modifier(node, ModifierFlagsDefault)
+        || b.a.is_export_specifier(node) && b.a.module_export_name_is_default(b.a.name(node))
+    // The exported symbol for an export default function/class node is always named "default"
+    let name = if is_computed_name { Atom.INTERNAL_COMPUTED }
+        else if is_default_export && parent.some() { Atom.KW_DEFAULT }
+        else { b.get_declaration_name(node) }
+    let symbol = NIL_SYMBOL
+    if name == Atom.INTERNAL_MISSING {
+        symbol = b.new_symbol(SymbolFlagsNone, name)
+    } else {
+        // Take the symbol the table already has under this name, or add a new one without flags yet, so that it doesn't
+        // conflict with `excludes`. When an existing symbol does conflict, report it on every declaration and make a new
+        // symbol outside the table for this node. Otherwise the node becomes one more declaration of the symbol.
+        //
+        // A property that a JavaScript constructor assigns (`is_replaceable_by_method`) always loses to another symbol.
+        // This allows the common pattern `this.method = this.method.bind(this)`.
+        symbol = b.a.get(table, name)
+        let existing = b.a.sym_flags(symbol)
+        if symbol.nil() {
+            symbol = b.new_symbol(if is_replaceable_by_method { SymbolFlagsReplaceableByMethod } else { SymbolFlagsNone }, name)
+            b.a.table_append(table, name, symbol)
+        } else if is_replaceable_by_method && existing & SymbolFlagsReplaceableByMethod == 0 {
+            // A symbol already exists, so don't add this as a declaration.
+            return symbol
+        } else if existing & excludes != 0 {
+            if existing & SymbolFlagsReplaceableByMethod != 0 {
+                // Javascript constructor-declared symbols can be discarded in favor of prototype symbols like methods.
+                symbol = b.new_symbol(SymbolFlagsNone, name)
+                b.a.set(table, name, symbol)
+            } else if !(includes & SymbolFlagsVariable != 0 && existing & SymbolFlagsAssignment != 0
+                || includes & SymbolFlagsAssignment != 0 && existing & SymbolFlagsVariable != 0) {
+                // Assignment declarations are allowed to merge with variables, no matter what other flags they have.
+                b.report_duplicate(symbol, node, includes, is_default_export)
+                // An accessor that conflicts with anything but its counterpart becomes a full accessor, so that every
+                // later declaration conflicts too: a getter, a property and a setter of one name are all duplicates.
+                if existing & SymbolFlagsAccessor != 0 && existing & SymbolFlagsAccessor != includes & SymbolFlagsAccessor {
+                    b.a.add_sym_flags(symbol, SymbolFlagsAccessor)
+                }
+                symbol = b.new_symbol(SymbolFlagsNone, name)
+            }
+        }
+    }
+    b.add_declaration_to_symbol(symbol, node, includes)
+    if b.a.sym_parent(symbol).nil() {
+        b.a.set_sym_parent(symbol, parent)
+    } else {
+        assert b.a.sym_parent(symbol) == parent
+    }
+    symbol
+}
+
+/// Reports that `node` can't share a name with `symbol`, on the node and on every declaration the symbol has.
+@cold
+priv fn Binder.report_duplicate(mut b: Binder, symbol: Symbol, node: Node, includes: u32, is_default_export: bool) {
+    let flags = b.a.sym_flags(symbol)
+    let declarations = b.a.nodes(b.a.sym_declarations(symbol))
+    let message: Msg = if flags & SymbolFlagsBlockScopedVariable != 0 { .Cannot_redeclare_block_scoped_variable_0 }
+        else { .Duplicate_identifier_0 }
+    let needs_name = true
+    if flags & SymbolFlagsEnum != 0 || includes & SymbolFlagsEnum != 0 {
+        message = .Enum_declarations_can_only_merge_with_namespace_or_other_enum_declarations
+        needs_name = false
+    }
+    // `export default { }` after an exported default class or function has no `default` modifier of its own.
+    let multiple_default_exports = declarations.len() != 0
+        && (is_default_export || b.a.is_export_assignment(node) && !b.a.is_export_equals(node))
+    if multiple_default_exports {
+        message = .A_module_cannot_have_multiple_default_exports
+        needs_name = false
+    }
+    let declaration_name = b.a.get_name_of_declaration(node)
+    if declaration_name.nil() { declaration_name = node }
+    let args: Vec<str> = if needs_name { [b.get_display_name(node)] } else { [] }
+    let diag = b.create_diagnostic_for_node(declaration_name, message, move args)
+    if b.a.is_type_alias_declaration(node) && b.a.node_is_missing(b.a.ty(node))
+        && b.a.has_syntactic_modifier(node, ModifierFlagsExport)
+        && flags & (SymbolFlagsAlias | SymbolFlagsType | SymbolFlagsNamespace) != 0 {
+        // export type T; - may have meant export type { T }?
+        let suggestion = "export type { ${b.a.str(b.a.text(b.a.name(node)))} }"
+        diag.add_related_info(b.create_diagnostic_for_node(node, .Did_you_mean_0, [suggestion]))
+    }
+    for i in 0..declarations.len() {
+        let declaration = declarations[i]
+        let at = b.a.get_name_of_declaration(declaration)
+        if at.nil() { at = declaration }
+        let args: Vec<str> = if needs_name { [b.get_display_name(declaration)] } else { [] }
+        let d = b.create_diagnostic_for_node(at, message, move args)
+        if multiple_default_exports {
+            let note: Msg = if i == 0 { .Another_export_default_is_here } else { .X_and_here }
+            d.add_related_info(b.create_diagnostic_for_node(declaration_name, note, []))
+        }
+        b.file.bind_diagnostics.push(move d)
+        if multiple_default_exports {
+            diag.add_related_info(b.create_diagnostic_for_node(at, .The_first_export_default_is_here, []))
+        }
+    }
+    b.file.bind_diagnostics.push(move diag)
+}
+
+/// The name a declaration's symbol gets. A computed name must be a literal.
+pub fn Binder.get_declaration_name(mut b: Binder, node: Node) -> Atom {
+    if b.a.is_export_assignment(node) {
+        return if b.a.is_export_equals(node) { Atom.EXPORT_EQUALS } else { Atom.KW_DEFAULT }
+    }
+    let name = b.a.get_name_of_declaration(node)
+    if name.some() {
+        if b.a.is_ambient_module(node) {
+            if b.a.is_global_scope_augmentation(node) { return Atom.INTERNAL_GLOBAL }
+            let attributes = b.a.attributes(node)
+            let quoted = "\"${b.a.str(b.a.text(name))}\""
+            if attributes.some() && std.text.count(quoted, "*") == 1 {
+                return b.a.get_symbol_name_for_pattern_module(b.a.text(name), attributes)
+            }
+            return b.a.intern(quoted)
+        }
+        if b.a.is_private_identifier(name) {
+            let containing_class = b.a.get_containing_class(node)
+            // Outside a class it's a syntax error.
+            if containing_class.nil() { return Atom.INTERNAL_MISSING }
+            return b.a.get_symbol_name_for_private_identifier(b.a.symbol(containing_class), b.a.text(name))
+        }
+        if b.a.is_property_name_literal(name) { return b.a.text(name) }
+        if b.a.is_jsx_namespaced_name(name) { return b.a.jsx_namespaced_name_text(name) }
+        if b.a.is_computed_property_name(name) {
+            // treat computed property names where expression is string/numeric literal as just string/numeric literal
+            let e = b.a.expression(name)
+            if b.a.is_string_or_numeric_literal_like(e) { return b.a.text(e) }
+            assert b.a.is_signed_numeric_literal(e)
+            let text = "${token_to_string(b.a.operator(e))}${b.a.str(b.a.text(b.a.operand(e)))}"
+            return b.a.intern(text)
+        }
+        return Atom.INTERNAL_MISSING
+    }
+    match b.a.kind(node) {
+        .Constructor => Atom.INTERNAL_CONSTRUCTOR,
+        .FunctionType | .CallSignature => Atom.INTERNAL_CALL,
+        .ConstructorType | .ConstructSignature => Atom.INTERNAL_NEW,
+        .IndexSignature => Atom.INTERNAL_INDEX,
+        .ExportDeclaration => Atom.INTERNAL_EXPORT_STAR,
+        .SourceFile | .BinaryExpression => Atom.EXPORT_EQUALS,
+        _ => Atom.INTERNAL_MISSING,
+    }
+}
+
+priv fn Binder.get_display_name(mut b: Binder, node: Node) -> str {
+    let name_node = b.a.name(node)
+    if name_node.some() { return b.a.declaration_name_to_string(b.file, name_node) }
+    let name = b.get_declaration_name(node)
+    if name == Atom.INTERNAL_MISSING { "(Missing)" } else { b.a.str(name).to_owned() }
+}
+
+pub fn Binder.add_declaration_to_symbol(mut b: Binder, symbol: Symbol, node: Node, symbol_flags: u32) {
+    let flags = b.a.sym_flags(symbol) | symbol_flags
+    b.a.set_symbol(node, symbol)
+    if !b.a.list_contains(b.a.sym_declarations(symbol), node) { b.a.add_sym_declaration(symbol, node) }
+    // On merge of const enum module with class or function, reset const enum only flag (namespaces will already recalculate)
+    if flags & SymbolFlagsConstEnumOnlyModule != 0 && flags & (SymbolFlagsFunction | SymbolFlagsClass | SymbolFlagsRegularEnum) != 0 {
+        flags &= ~SymbolFlagsConstEnumOnlyModule
+        b.not_const_enum_only_modules.push(symbol)
+    }
+    b.a.set_sym_flags(symbol, flags)
+    if symbol_flags & SymbolFlagsValue != 0 { b.a.update_value_declaration(symbol, node) }
+}
+
+/// The reference's `SetValueDeclaration`: makes `node` the value declaration unless the symbol has a better one.
+pub fn Ast.update_value_declaration(mut a: Ast, symbol: Symbol, node: Node) {
+    let current = a.sym_value_declaration(symbol)
+    // Non-assignment declarations take precedence over assignment declarations and
+    // non-namespace declarations take precedence over namespace declarations.
+    if current.nil() || a.is_assignment_declaration(current) && !a.is_assignment_declaration(node)
+        || a.kind(current) != a.kind(node) && a.is_effective_module_declaration(current) {
+        a.set_sym_value_declaration(symbol, node)
+    }
+}
+
+priv fn Ast.is_assignment_declaration(a: Ast, n: Node) -> bool {
+    a.kind(n) is .BinaryExpression | .PropertyAccessExpression | .ElementAccessExpression | .Identifier | .CallExpression
+}
+
+priv fn Ast.is_effective_module_declaration(a: Ast, n: Node) -> bool { a.kind(n) is .ModuleDeclaration | .Identifier }
+
+// ---- Which table a declaration goes into
+
+priv fn Binder.declare_in_locals(mut b: Binder, container: Node, node: Node, flags: u32, excludes: u32) -> Symbol {
+    b.declare_symbol(b.a.get_locals(container), NIL_SYMBOL, node, flags, excludes)
+}
+
+priv fn Binder.declare_in_exports(mut b: Binder, container: Symbol, node: Node, flags: u32, excludes: u32) -> Symbol {
+    b.declare_symbol(b.a.get_exports(container), container, node, flags, excludes)
+}
+
+priv fn Binder.declare_in_members(mut b: Binder, container: Symbol, node: Node, flags: u32, excludes: u32) -> Symbol {
+    b.declare_symbol(b.a.get_members(container), container, node, flags, excludes)
+}
+
+pub fn Binder.declare_module_member(mut b: Binder, node: Node, symbol_flags: u32, symbol_excludes: u32) -> Symbol {
+    let container = b.container
+    let module = b.a.symbol(container)
+    let has_export_modifier = b.a.get_combined_modifier_flags(node) & ModifierFlagsExport != 0
+        || b.a.is_implicitly_exported_jsdoc_declaration(node)
+    if symbol_flags & SymbolFlagsAlias != 0 {
+        return if b.a.is_export_specifier(node) || b.a.is_import_equals_declaration(node) && has_export_modifier {
+            b.declare_in_exports(module, node, symbol_flags, symbol_excludes)
+        } else {
+            b.declare_in_locals(container, node, symbol_flags, symbol_excludes)
+        }
+    }
+    // Exported module members are given 2 symbols: A local symbol that is classified with an ExportValue flag,
+    // and an associated export symbol with all the correct flags set on it. There are 2 main reasons:
+    //
+    //   1. We treat locals and exports of the same name as mutually exclusive within a container.
+    //      That means the binder will issue a Duplicate Identifier error if you mix locals and exports
+    //      with the same name in the same container.
+    //   2. When we checkIdentifier in the checker, we set its resolved symbol to the local symbol,
+    //      but return the export symbol (by calling getExportSymbolOfValueSymbolIfExported). That way
+    //      when the emitter comes back to it, it knows not to qualify the name if it was found in a containing scope.
+    //
+    // Nested ambient modules always go to `locals`, which keeps the checker from merging them as globals. The only ones
+    // permitted inside another module are module augmentations, and those merge with the original module alone.
+    if !b.a.is_ambient_module(node) && (has_export_modifier || b.a.node_flags(container) & NodeFlagsExportContext != 0) {
+        // No local symbol for an unnamed default!
+        if !b.a.is_locals_container(container) || b.a.has_syntactic_modifier(node, ModifierFlagsDefault)
+            && b.get_declaration_name(node) == Atom.INTERNAL_MISSING {
+            return b.declare_in_exports(module, node, symbol_flags, symbol_excludes)
+        }
+        let export_kind = if symbol_flags & SymbolFlagsValue != 0 { SymbolFlagsExportValue } else { SymbolFlagsNone }
+        let local = b.declare_in_locals(container, node, export_kind, symbol_excludes)
+        let exported = b.declare_in_exports(module, node, symbol_flags, symbol_excludes)
+        b.a.set_sym_export_symbol(local, exported)
+        b.a.set_local_symbol(node, local)
+        return local
+    }
+    b.declare_in_locals(container, node, symbol_flags, symbol_excludes)
+}
+
+priv fn Binder.declare_class_member(mut b: Binder, node: Node, symbol_flags: u32, symbol_excludes: u32) -> Symbol {
+    let class = b.a.symbol(b.container)
+    if b.a.is_static(node) {
+        b.declare_in_exports(class, node, symbol_flags, symbol_excludes)
+    } else {
+        b.declare_in_members(class, node, symbol_flags, symbol_excludes)
+    }
+}
+
+priv fn Binder.declare_source_file_member(mut b: Binder, node: Node, symbol_flags: u32, symbol_excludes: u32) -> Symbol {
+    if b.a.is_external_module(b.root) { return b.declare_module_member(node, symbol_flags, symbol_excludes) }
+    b.declare_in_locals(b.root, node, symbol_flags, symbol_excludes)
+}
+
+pub fn Binder.declare_symbol_and_add_to_symbol_table(
+    mut b: Binder, node: Node, symbol_flags: u32, symbol_excludes: u32
+) -> Symbol {
+    let container = b.container
+    match b.a.kind(container) {
+        .ModuleDeclaration => b.declare_module_member(node, symbol_flags, symbol_excludes),
+        .SourceFile => b.declare_source_file_member(node, symbol_flags, symbol_excludes),
+        .ClassExpression | .ClassDeclaration => b.declare_class_member(node, symbol_flags, symbol_excludes),
+        .EnumDeclaration => b.declare_in_exports(b.a.symbol(container), node, symbol_flags, symbol_excludes),
+        .TypeLiteral | .ObjectLiteralExpression | .InterfaceDeclaration | .JsxAttributes => {
+            b.declare_in_members(b.a.symbol(container), node, symbol_flags, symbol_excludes)
+        }
+        .FunctionType | .ConstructorType | .CallSignature | .ConstructSignature | .IndexSignature | .MethodDeclaration
+        | .MethodSignature | .Constructor | .GetAccessor | .SetAccessor | .FunctionDeclaration | .FunctionExpression
+        | .ArrowFunction | .ClassStaticBlockDeclaration | .TypeAliasDeclaration | .JSTypeAliasDeclaration | .MappedType => {
+            b.declare_in_locals(container, node, symbol_flags, symbol_excludes)
+        }
+        _ => {
+            assert false
+            NIL_SYMBOL
+        }
+    }
+}
+
+// ---- The walk
+
+/// Declares what `node` declares, then binds its children.
+pub fn Binder.bind(mut b: Binder, node: Node) {
+    if node.nil() { return }
+    let kind = b.a.kind(node)
+    // A declaration's symbol goes into the exports or members of the container's symbol, or into the container's locals.
+    // Anonymous symbols, such as a type literal's, go into no table.
+    match kind {
+        .Identifier => {
+            b.a.set_flow_node(node, b.current_flow)
+            if b.a.text(node).is_keyword() { b.check_contextual_identifier(node) }
+        }
+        .ThisKeyword => {
+            b.seen_this_keyword = true
+            b.a.set_flow_node(node, b.current_flow)
+        }
+        .SuperKeyword | .MetaProperty => b.a.set_flow_node(node, b.current_flow),
+        .QualifiedName => {
+            if b.current_flow.some() && b.a.is_part_of_type_query(node) { b.a.set_flow_node(node, b.current_flow) }
+        }
+        .PrivateIdentifier => b.check_private_identifier(node),
+        .PropertyAccessExpression | .ElementAccessExpression => {
+            if b.current_flow.some() && b.a.is_narrowable_reference(node) { b.a.set_flow_node(node, b.current_flow) }
+        }
+        .BinaryExpression => {
+            match b.a.get_assignment_declaration_kind(node) {
+                JSDeclarationKindModuleExports => b.bind_module_exports_assignment(node),
+                JSDeclarationKindExportsProperty => b.bind_exports_or_object_define_property(node),
+                JSDeclarationKindProperty => b.bind_expando_property_assignment(node),
+                JSDeclarationKindThisProperty => b.bind_this_property_assignment(node),
+                _ => {}
+            }
+            b.check_strict_mode_binary_expression(node)
+        }
+        .CatchClause => b.check_strict_mode_catch_clause(node),
+        .DeleteExpression => b.check_strict_mode_delete_expression(node),
+        .PostfixUnaryExpression => b.check_strict_mode_postfix_unary_expression(node),
+        .PrefixUnaryExpression => b.check_strict_mode_prefix_unary_expression(node),
+        .WithStatement => b.check_strict_mode_with_statement(node),
+        .LabeledStatement => b.check_strict_mode_labeled_statement(node),
+        .ThisType => { b.seen_this_keyword = true }
+        .TypeParameter => b.bind_type_parameter(node),
+        .Parameter => b.bind_parameter(node),
+        .VariableDeclaration => b.bind_variable_declaration_or_binding_element(node),
+        .BindingElement => {
+            b.a.set_flow_node(node, b.current_flow)
+            b.bind_variable_declaration_or_binding_element(node)
+        }
+        .PropertyDeclaration | .PropertySignature => b.bind_property_worker(node),
+        .PropertyAssignment | .ShorthandPropertyAssignment => {
+            b.bind_property_or_method_or_accessor(node, SymbolFlagsProperty, SymbolFlagsPropertyExcludes)
+        }
+        .EnumMember => b.bind_property_or_method_or_accessor(node, SymbolFlagsEnumMember, SymbolFlagsEnumMemberExcludes),
+        .CallSignature | .ConstructSignature | .IndexSignature => {
+            let _ = b.declare_symbol_and_add_to_symbol_table(node, SymbolFlagsSignature, SymbolFlagsNone)
+        }
+        .MethodDeclaration | .MethodSignature => {
+            let excludes = if b.a.is_object_literal_method(node) { SymbolFlagsValue } else { SymbolFlagsMethodExcludes }
+            b.bind_property_or_method_or_accessor(node, SymbolFlagsMethod | b.a.get_optional_symbol_flag_for_node(node), excludes)
+        }
+        .FunctionDeclaration => b.bind_function_declaration(node),
+        .Constructor => {
+            let _ = b.declare_symbol_and_add_to_symbol_table(node, SymbolFlagsConstructor, SymbolFlagsNone)
+        }
+        .GetAccessor => b.bind_property_or_method_or_accessor(node, SymbolFlagsGetAccessor, SymbolFlagsGetAccessorExcludes),
+        .SetAccessor => b.bind_property_or_method_or_accessor(node, SymbolFlagsSetAccessor, SymbolFlagsSetAccessorExcludes),
+        .FunctionType | .ConstructorType => b.bind_function_or_constructor_type(node),
+        .TypeLiteral | .MappedType => b.bind_anonymous_declaration(node, SymbolFlagsTypeLiteral, Atom.INTERNAL_TYPE),
+        .ObjectLiteralExpression => b.bind_anonymous_declaration(node, SymbolFlagsObjectLiteral, Atom.INTERNAL_OBJECT),
+        .FunctionExpression | .ArrowFunction => b.bind_function_expression(node),
+        .ClassExpression | .ClassDeclaration => b.bind_class_like_declaration(node),
+        .InterfaceDeclaration => b.bind_block_scoped_declaration(node, SymbolFlagsInterface, SymbolFlagsInterfaceExcludes),
+        .CallExpression => {
+            match b.a.get_assignment_declaration_kind(node) {
+                JSDeclarationKindObjectDefinePropertyValue => b.bind_expando_property_assignment(node),
+                JSDeclarationKindObjectDefinePropertyExports => b.bind_exports_or_object_define_property(node),
+                _ => {}
+            }
+            if b.a.is_in_js_file(node) { b.bind_call_expression(node) }
+        }
+        .TypeAliasDeclaration => b.bind_block_scoped_declaration(node, SymbolFlagsTypeAlias, SymbolFlagsTypeAliasExcludes),
+        .JSTypeAliasDeclaration => {
+            // Top-level JSTypeAliasDeclaration nodes are processed in bind_container
+            if !b.a.is_source_file(b.block_scope_container) {
+                b.bind_block_scoped_declaration(node, SymbolFlagsTypeAlias, SymbolFlagsTypeAliasExcludes)
+            }
+        }
+        .EnumDeclaration => b.bind_enum_declaration(node),
+        .ModuleDeclaration => b.bind_module_declaration(node),
+        .ImportEqualsDeclaration | .NamespaceImport | .ImportSpecifier | .ExportSpecifier => {
+            let _ = b.declare_symbol_and_add_to_symbol_table(node, SymbolFlagsAlias, SymbolFlagsAliasExcludes)
+        }
+        .NamespaceExportDeclaration => b.bind_namespace_export_declaration(node),
+        .ImportClause => {
+            if b.a.name(node).some() {
+                let _ = b.declare_symbol_and_add_to_symbol_table(node, SymbolFlagsAlias, SymbolFlagsAliasExcludes)
+            }
+        }
+        .ExportDeclaration => b.bind_export_declaration(node),
+        .ExportAssignment => b.bind_export_assignment(node),
+        .SourceFile => b.bind_source_file_if_external_module(),
+        .JsxAttributes => b.bind_anonymous_declaration(node, SymbolFlagsObjectLiteral, Atom.INTERNAL_JSX_ATTRIBUTES),
+        .JsxAttribute => {
+            let _ = b.declare_symbol_and_add_to_symbol_table(node, SymbolFlagsProperty, SymbolFlagsPropertyExcludes)
+        }
+        _ => {}
+    }
+    // Tokens have no children.
+    let has_error = b.a.node_flags(node) & NodeFlagsThisNodeHasError != 0
+    if kind.ix() > KindLastToken {
+        let save_seen_parse_error = b.seen_parse_error
+        b.seen_parse_error = false
+        let container_flags = b.a.get_container_flags(node)
+        if container_flags == 0 { b.bind_children(node) } else { b.bind_container(node, container_flags) }
+        if b.seen_parse_error { has_error = true }
+        b.seen_parse_error = save_seen_parse_error
+    }
+    if has_error {
+        b.a.add_flags(node, NodeFlagsThisNodeOrAnySubNodesHasError)
+        b.seen_parse_error = true
+    }
+}
+
+// ---- Declarations
+
+priv fn Binder.bind_property_worker(mut b: Binder, node: Node) {
+    let optional = b.a.get_optional_symbol_flag_for_node(node)
+    if b.a.is_auto_accessor_property_declaration(node) {
+        b.bind_property_or_method_or_accessor(node, SymbolFlagsAccessor | optional, SymbolFlagsAccessorExcludes)
+    } else {
+        b.bind_property_or_method_or_accessor(node, SymbolFlagsProperty | optional, SymbolFlagsPropertyExcludes)
+    }
+}
+
+priv fn Ast.get_optional_symbol_flag_for_node(a: Ast, node: Node) -> u32 {
+    if a.kind(a.postfix_token(node)) is .QuestionToken { SymbolFlagsOptional } else { SymbolFlagsNone }
+}
+
+priv fn Binder.bind_source_file_if_external_module(mut b: Binder) {
+    b.set_export_context_flag(b.root)
+    if b.is_external_or_commonjs_module() {
+        b.bind_source_file_as_external_module()
+    } else if b.a.is_json_source_file(b.root) {
+        b.bind_source_file_as_external_module()
+        // Create symbol equivalent for the module.exports = {}
+        let original_symbol = b.a.symbol(b.root)
+        let _ = b.declare_in_exports(original_symbol, b.root, SymbolFlagsProperty, SymbolFlagsAll)
+        b.a.set_symbol(b.root, original_symbol)
+    }
+}
+
+priv fn Binder.bind_source_file_as_external_module(mut b: Binder) {
+    let name = b.a.intern("\"${remove_file_extension(b.file.file_name)}\"")
+    b.bind_anonymous_declaration(b.root, SymbolFlagsValueModule, name)
+}
+
+priv fn Binder.bind_module_declaration(mut b: Binder, node: Node) {
+    b.set_export_context_flag(node)
+    if b.a.is_ambient_module(node) {
+        if b.a.has_syntactic_modifier(node, ModifierFlagsExport) {
+            b.error_on_first_token(node, .X_export_modifier_cannot_be_applied_to_ambient_modules_and_module_augmentations_since_they_are_always_visible, [])
+        }
+        if b.a.is_module_augmentation_external(node) {
+            let _ = b.declare_module_symbol(node)
+            return
+        }
+        let name = b.a.name(node)
+        let symbol = b.declare_symbol_and_add_to_symbol_table(node, SymbolFlagsValueModule, SymbolFlagsValueModuleExcludes)
+        if !b.a.is_string_literal(name) { return }
+        let text = b.a.str(b.a.text(name)).to_owned()
+        match try_parse_pattern(text) {
+            // An invalid pattern - must have multiple wildcards.
+            .None => b.error_on_first_token(name, .Pattern_0_can_have_at_most_one_Asterisk_character, [text.clone()]),
+            .Some(pattern) => {
+                if pattern.star_index >= 0 {
+                    let (prefix, suffix) = split_pattern(pattern)
+                    b.file.pattern_ambient_modules.push(PatternAmbientModule { prefix, suffix, symbol })
+                } else if b.a.attributes(node).some() {
+                    b.error_on_node(name, .An_ambient_module_declaration_with_import_attributes_must_use_a_pattern_name_with_an_Asterisk_character, [])
+                }
+            }
+        }
+        return
+    }
+    let state = b.declare_module_symbol(node)
+    if state == ModuleInstanceStateNonInstantiated { return }
+    let symbol = b.a.symbol(node)
+    let flags = b.a.sym_flags(symbol)
+    // if module was already merged with some function, class or non-const enum, treat it as non-const-enum-only
+    if flags & (SymbolFlagsFunction | SymbolFlagsClass | SymbolFlagsRegularEnum) == 0
+        // Current must be `const enum` only
+        && state == ModuleInstanceStateConstEnumOnly
+        // An earlier declaration of the symbol may have ruled it out.
+        && !b.not_const_enum_only_modules.contains(symbol) {
+        b.a.set_sym_flags(symbol, flags | SymbolFlagsConstEnumOnlyModule)
+    } else {
+        b.a.set_sym_flags(symbol, flags & ~SymbolFlagsConstEnumOnlyModule)
+        // Only a module of nothing but const enums asks for this later.
+        if !b.not_const_enum_only_modules.contains(symbol) { b.not_const_enum_only_modules.push(symbol) }
+    }
+}
+
+/// The text before and after the asterisk.
+priv fn split_pattern(p: Pattern) -> (str, str) from {} {
+    let star = p.star_index.to_u64()
+    (p.text[..star].clone(), p.text[star + 1..].clone())
+}
+
+priv fn Binder.declare_module_symbol(mut b: Binder, node: Node) -> u32 {
+    let state = b.a.get_module_instance_state(node)
+    let _ = if state != ModuleInstanceStateNonInstantiated {
+        b.declare_symbol_and_add_to_symbol_table(node, SymbolFlagsValueModule, SymbolFlagsValueModuleExcludes)
+    } else {
+        b.declare_symbol_and_add_to_symbol_table(node, SymbolFlagsNamespaceModule, SymbolFlagsNamespaceModuleExcludes)
+    }
+    state
+}
+
+priv fn Binder.bind_namespace_export_declaration(mut b: Binder, node: Node) {
+    if b.a.modifiers(node).some() { b.error_on_node(node, .Modifiers_cannot_appear_here, []) }
+    let parent = b.a.parent(node)
+    if !b.a.is_source_file(parent) {
+        b.error_on_node(node, .Global_module_exports_may_only_appear_at_top_level, [])
+    } else if !b.a.is_external_module(parent) {
+        b.error_on_node(node, .Global_module_exports_may_only_appear_in_module_files, [])
+    } else if !b.file.is_declaration_file {
+        b.error_on_node(node, .Global_module_exports_may_only_appear_in_declaration_files, [])
+    } else {
+        if b.file.global_exports.nil() { b.file.global_exports = b.a.new_table() }
+        let _ = b.declare_symbol(b.file.global_exports, b.a.symbol(b.root), node, SymbolFlagsAlias, SymbolFlagsAliasExcludes)
+    }
+}
+
+priv fn Binder.bind_export_declaration(mut b: Binder, node: Node) {
+    let module = b.a.symbol(b.container)
+    let clause = b.a.export_clause(node)
+    if module.nil() {
+        // Export * in some sort of block construct
+        b.bind_anonymous_declaration(node, SymbolFlagsExportStar, Atom.INTERNAL_EXPORT_STAR)
+    } else if clause.nil() {
+        // All export * declarations are collected in an __export symbol
+        let _ = b.declare_in_exports(module, node, SymbolFlagsExportStar, SymbolFlagsNone)
+    } else if b.a.is_namespace_export(clause) {
+        let _ = b.declare_in_exports(module, clause, SymbolFlagsAlias, SymbolFlagsAliasExcludes)
+    }
+}
+
+priv fn Binder.bind_export_assignment(mut b: Binder, node: Node) {
+    let module = b.a.symbol(b.container)
+    if module.nil() {
+        // Incorrect export assignment in some sort of block construct
+        b.bind_anonymous_declaration(node, SymbolFlagsValue, b.get_declaration_name(node))
+        return
+    }
+    // If there is an `export default x;` alias declaration, can't `export default` anything else.
+    // (In contrast, you can still have `export default function f() {}` and `export default interface I {}`.)
+    let flags = if b.a.expression_is_alias(b.a.expression(node)) { SymbolFlagsAlias } else { SymbolFlagsProperty }
+    let symbol = b.declare_in_exports(module, node, flags, SymbolFlagsAll)
+    // Ensure export assignments have a ValueDeclaration set.
+    if b.a.is_export_equals(node) { b.a.update_value_declaration(symbol, node) }
+}
+
+/// A declaration source file or ambient module declaration that contains no export declarations (but possibly regular
+/// declarations with export modifiers) is an export context in which declarations are implicitly exported.
+priv fn Binder.set_export_context_flag(mut b: Binder, node: Node) {
+    let flags = b.a.node_flags(node)
+    if flags & NodeFlagsAmbient != 0 && !b.a.has_export_declarations(node) {
+        b.a.set_flags(node, flags | NodeFlagsExportContext)
+    } else {
+        b.a.set_flags(node, flags & ~NodeFlagsExportContext)
+    }
+}
+
+priv fn Ast.has_export_declarations(a: Ast, node: Node) -> bool {
+    // A module's body can also be another module declaration, which has no statements.
+    let l = a.statements(if a.is_source_file(node) { node } else { a.body(node) })
+    for i in 0..a.len(l) {
+        if a.kind(a.at(l, i)) is .ExportDeclaration | .ExportAssignment { return true }
+    }
+    false
+}
+
+priv fn Binder.note_async_function(mut b: Binder, node: Node) {
+    if !b.file.is_declaration_file && b.a.node_flags(node) & NodeFlagsAmbient == 0 && b.a.is_async_function(node) {
+        b.emit_flags |= NodeFlagsHasAsyncFunctions
+    }
+}
+
+priv fn Binder.bind_function_expression(mut b: Binder, node: Node) {
+    b.note_async_function(node)
+    b.a.set_flow_node(node, b.current_flow)
+    let name = b.a.name(node)
+    let binding_name = Atom.INTERNAL_FUNCTION
+    if name.some() && b.a.is_function_expression(node) {
+        b.check_strict_mode_function_name(node)
+        binding_name = b.a.text(name)
+    }
+    b.bind_anonymous_declaration(node, SymbolFlagsFunction, binding_name)
+}
+
+priv fn Binder.bind_call_expression(mut b: Binder, node: Node) {
+    // We're only inspecting call expressions to detect CommonJS modules, so we can skip
+    // this check if we've already seen the module indicator
+    if !b.seen_commonjs_module_indicator && b.a.is_require_call(node, false) { let _ = b.set_commonjs_module_indicator() }
+}
+
+/// Whether the file is a CommonJS module, which the parser has already determined. The file symbol is created at the
+/// first CommonJS construct in the walk, rather than up front, to preserve symbol creation order.
+priv fn Binder.set_commonjs_module_indicator(mut b: Binder) -> bool {
+    if b.file.common_js_module_indicator.nil() { return false }
+    if !b.seen_commonjs_module_indicator {
+        b.seen_commonjs_module_indicator = true
+        if b.file.external_module_indicator.nil() { b.bind_source_file_as_external_module() }
+    }
+    true
+}
+
+/// Unlike `Ast.is_external_or_commonjs_module`, a CommonJS file only counts once the walk has reached its first CommonJS
+/// construct.
+pub fn Binder.is_external_or_commonjs_module(b: Binder) -> bool {
+    b.file.external_module_indicator.some() || b.seen_commonjs_module_indicator
+}
+
+priv fn Binder.bind_class_like_declaration(mut b: Binder, node: Node) {
+    let name = b.a.name(node)
+    if b.a.node_flags(node) & NodeFlagsAmbient == 0 { b.check_strict_mode_eval_or_arguments(node, name) }
+    if b.a.is_class_declaration(node) {
+        b.bind_block_scoped_declaration(node, SymbolFlagsClass, SymbolFlagsClassExcludes)
+    } else {
+        b.bind_anonymous_declaration(node, SymbolFlagsClass, if name.some() { b.a.text(name) } else { Atom.INTERNAL_CLASS })
+    }
+    // TypeScript 1.0 spec (April 2014): 8.4
+    // Every class automatically contains a static property member named 'prototype', the
+    // type of which is an instantiation of the class type with type Any supplied as a type
+    // argument for each type parameter. It is an error to explicitly declare a static
+    // property member with the name 'prototype'.
+    //
+    // Note: we check for this here because this class may be merging into a module.  The
+    // module might have an exported variable called 'prototype'.  We can't allow that as
+    // that would clash with the built-in 'prototype' for the class.
+    let symbol = b.a.symbol(node)
+    let prototype_symbol = b.new_symbol(SymbolFlagsProperty | SymbolFlagsPrototype, Atom.PROTOTYPE)
+    let exports = b.a.get_exports(symbol)
+    let existing = b.a.get(exports, Atom.PROTOTYPE)
+    if existing.some() {
+        // A class that is declared twice has a prototype without a declaration already.
+        let declarations = b.a.sym_declarations(existing)
+        b.error_on_node(b.a.at(declarations, 0), .Duplicate_identifier_0, ["prototype"])
+    }
+    b.a.set(exports, Atom.PROTOTYPE, prototype_symbol)
+    b.a.set_sym_parent(prototype_symbol, symbol)
+}
+
+priv fn Binder.bind_property_or_method_or_accessor(mut b: Binder, node: Node, symbol_flags: u32, symbol_excludes: u32) {
+    b.note_async_function(node)
+    if b.current_flow.some() && b.a.is_object_literal_or_class_expression_method_or_accessor(node) {
+        b.a.set_flow_node(node, b.current_flow)
+    }
+    if b.a.has_dynamic_name(node) {
+        b.bind_anonymous_declaration(node, symbol_flags, Atom.INTERNAL_COMPUTED)
+    } else {
+        let _ = b.declare_symbol_and_add_to_symbol_table(node, symbol_flags, symbol_excludes)
+    }
+}
+
+/// `(...) => T` gets the symbols that `{ (...): T }` would have: an anonymous type literal whose only member is the
+/// signature.
+priv fn Binder.bind_function_or_constructor_type(mut b: Binder, node: Node) {
+    let name = b.get_declaration_name(node)
+    let symbol = b.new_symbol(SymbolFlagsSignature, name)
+    b.add_declaration_to_symbol(symbol, node, SymbolFlagsSignature)
+    let type_literal_symbol = b.new_symbol(SymbolFlagsTypeLiteral, Atom.INTERNAL_TYPE)
+    b.add_declaration_to_symbol(type_literal_symbol, node, SymbolFlagsTypeLiteral)
+    b.a.table_append(b.a.get_members(type_literal_symbol), name, symbol)
+}
+
+priv fn Binder.bind_enum_declaration(mut b: Binder, node: Node) {
+    if b.a.is_enum_const(node) {
+        b.bind_block_scoped_declaration(node, SymbolFlagsConstEnum, SymbolFlagsConstEnumExcludes)
+    } else {
+        b.bind_block_scoped_declaration(node, SymbolFlagsRegularEnum, SymbolFlagsRegularEnumExcludes)
+    }
+}
+
+priv fn Binder.bind_variable_declaration_or_binding_element(mut b: Binder, node: Node) {
+    let name = b.a.name(node)
+    b.check_strict_mode_eval_or_arguments(node, name)
+    if name.nil() || b.a.is_binding_pattern(name) { return }
+    if b.a.is_variable_declaration_initialized_to_require(node) {
+        let _ = b.declare_symbol_and_add_to_symbol_table(node, SymbolFlagsAlias, SymbolFlagsAliasExcludes)
+    } else if b.a.is_block_or_catch_scoped(node) {
+        b.bind_block_scoped_declaration(node, SymbolFlagsBlockScopedVariable, SymbolFlagsBlockScopedVariableExcludes)
+    } else {
+        // `function foo([a, a]) {}` declares `a` twice, which is an error for parameters and not for variables.
+        let excludes = if b.a.is_part_of_parameter_declaration(node) { SymbolFlagsParameterExcludes }
+            else { SymbolFlagsFunctionScopedVariableExcludes }
+        let _ = b.declare_symbol_and_add_to_symbol_table(node, SymbolFlagsFunctionScopedVariable, excludes)
+    }
+}
+
+priv fn Binder.bind_parameter(mut b: Binder, node: Node) {
+    let name = b.a.name(node)
+    if b.a.node_flags(node) & NodeFlagsAmbient == 0 {
+        // It is a SyntaxError if the identifier eval or arguments appears within a FormalParameterList of a
+        // strict mode FunctionLikeDeclaration or FunctionExpression(13.1)
+        b.check_strict_mode_eval_or_arguments(node, name)
+    }
+    let parent = b.a.parent(node)
+    if b.a.is_binding_pattern(name) {
+        let l = b.a.parameters(parent)
+        let index = 0
+        while index < b.a.len(l) && b.a.at(l, index) != node { index += 1 }
+        // The reference's `slices.Index` answers -1 for a parameter outside its parent's list.
+        let text = if index == b.a.len(l) { "__-1" } else { "__$index" }
+        b.bind_anonymous_declaration(node, SymbolFlagsFunctionScopedVariable, b.a.intern(text))
+    } else {
+        let _ = b.declare_symbol_and_add_to_symbol_table(node, SymbolFlagsFunctionScopedVariable, SymbolFlagsParameterExcludes)
+    }
+    // If this is a property-parameter, then also declare the property symbol into the
+    // containing class.
+    if b.a.is_parameter_property_declaration(node, parent) {
+        let class = b.a.symbol(b.a.parent(parent))
+        let flags = SymbolFlagsProperty | if b.a.question_token(node).some() { SymbolFlagsOptional } else { SymbolFlagsNone }
+        let _ = b.declare_in_members(class, node, flags, SymbolFlagsPropertyExcludes)
+    }
+}
+
+priv fn Binder.bind_function_declaration(mut b: Binder, node: Node) {
+    b.note_async_function(node)
+    b.check_strict_mode_function_name(node)
+    b.bind_block_scoped_declaration(node, SymbolFlagsFunction, SymbolFlagsFunctionExcludes)
+}
+
+/// The conditional type whose `extends` clause the node is in, or nil.
+priv fn Ast.get_infer_type_container(a: Ast, node: Node) -> Node {
+    let n = node
+    while n.some() {
+        let parent = a.parent(n)
+        if a.is_conditional_type_node(parent) && a.extends_type(parent) == n { return parent }
+        n = parent
+    }
+    NIL
+}
+
+pub fn Binder.bind_anonymous_declaration(mut b: Binder, node: Node, symbol_flags: u32, name: Atom) {
+    let symbol = b.new_symbol(symbol_flags, name)
+    if symbol_flags & (SymbolFlagsEnumMember | SymbolFlagsClassMember) != 0 {
+        b.a.set_sym_parent(symbol, b.a.symbol(b.container))
+    }
+    b.add_declaration_to_symbol(symbol, node, symbol_flags)
+}
+
+pub fn Binder.bind_block_scoped_declaration(mut b: Binder, node: Node, symbol_flags: u32, symbol_excludes: u32) {
+    let scope = b.block_scope_container
+    let _ = if b.a.is_module_declaration(scope) || b.a.is_source_file(scope) && b.is_external_or_commonjs_module() {
+        b.declare_module_member(node, symbol_flags, symbol_excludes)
+    } else {
+        b.declare_in_locals(scope, node, symbol_flags, symbol_excludes)
+    }
+}
+
+priv fn Binder.bind_type_parameter(mut b: Binder, node: Node) {
+    let parent = b.a.parent(node)
+    if !b.a.is_infer_type_node(parent) {
+        let _ = b.declare_symbol_and_add_to_symbol_table(node, SymbolFlagsTypeParameter, SymbolFlagsTypeParameterExcludes)
+        return
+    }
+    let container = b.a.get_infer_type_container(parent)
+    if container.some() {
+        let _ = b.declare_in_locals(container, node, SymbolFlagsTypeParameter, SymbolFlagsTypeParameterExcludes)
+    } else {
+        b.bind_anonymous_declaration(node, SymbolFlagsTypeParameter, b.get_declaration_name(node))
+    }
+}
+
+// ---- Assignments that declare: CommonJS exports, `this.x = ...`, and properties of functions
+
+priv fn Binder.bind_module_exports_assignment(mut b: Binder, node: Node) {
+    if !b.set_commonjs_module_indicator() { return }
+    let flags = if b.a.expression_is_alias(b.a.right(node)) { SymbolFlagsAlias } else { SymbolFlagsProperty }
+    let symbol = b.declare_in_exports(b.a.symbol(b.root), node, flags, SymbolFlagsNone)
+    b.a.update_value_declaration(symbol, node)
+}
+
+priv fn Binder.bind_exports_or_object_define_property(mut b: Binder, node: Node) {
+    if !b.set_commonjs_module_indicator() { return }
+    let flags = if b.a.is_binary_expression(node) && b.a.expression_is_alias(b.a.right(node)) { SymbolFlagsAlias }
+        else { SymbolFlagsFunctionScopedVariable }
+    let _ = b.declare_in_exports(b.a.symbol(b.root), node, flags, SymbolFlagsFunctionScopedVariableExcludes)
+}
+
+/// If the given module symbol has an export= symbol, promote exports with a type or namespace meaning
+/// from the module symbol onto the export= symbol and, if any such exports exist, mark the export=
+/// symbol as a namespace module.
+priv fn Binder.bind_commonjs_type_exports(mut b: Binder, module: Symbol) {
+    let module_exports = b.a.sym_exports(module)
+    let export_equals = b.a.get(module_exports, Atom.EXPORT_EQUALS)
+    if export_equals.nil() { return }
+    for i in 0..b.a.table_len(module_exports) {
+        let symbol = b.a.table_symbol_at(module_exports, i)
+        let name = b.a.sym_name(symbol)
+        if name != Atom.EXPORT_EQUALS && b.a.sym_flags(symbol) & (SymbolFlagsType | SymbolFlagsNamespace) != 0 {
+            b.a.set(b.a.get_exports(export_equals), name, symbol)
+            b.a.add_sym_flags(export_equals, SymbolFlagsNamespaceModule)
+        }
+    }
+}
+
+priv fn Binder.bind_expando_property_assignment(mut b: Binder, node: Node) {
+    b.expando_assignments.push(ExpandoAssignmentInfo {
+        node, container: b.container, block_scope_container: b.block_scope_container
+    })
+}
+
+priv fn Binder.bind_deferred_expando_assignments(mut b: Binder) {
+    for i in 0..b.expando_assignments.len() {
+        let info = b.expando_assignments[i]
+        b.container = info.container
+        b.block_scope_container = info.block_scope_container
+        b.bind_deferred_expando_assignment(info.node)
+    }
+}
+
+priv fn Binder.bind_deferred_expando_assignment(mut b: Binder, node: Node) {
+    // `f.x = 1` or `Object.defineProperty(f, "x", ...)`
+    let parent = if b.a.is_binary_expression(node) { b.a.expression(b.a.left(node)) } else { b.a.at(b.a.arguments(node), 0) }
+    let symbol = b.lookup_entity(parent, b.block_scope_container)
+    if symbol.nil() { symbol = b.lookup_entity(parent, b.container) }
+    symbol = b.a.get_initializer_symbol(symbol)
+    if symbol.nil() { return }
+    if b.a.has_dynamic_name(node) {
+        b.bind_anonymous_declaration(node, SymbolFlagsProperty | SymbolFlagsAssignment, Atom.INTERNAL_COMPUTED)
+        b.add_late_bound_assignment_declaration_to_symbol(node, symbol)
+        return
+    }
+    // We declare expandos only when there are no non-expando declarations for that name.
+    let exports = b.a.get_exports(symbol)
+    let name = b.get_declaration_name(node)
+    let existing = b.a.get(exports, name)
+    if existing.nil() || b.a.sym_flags(existing) & SymbolFlagsAssignment != 0 {
+        let _ = b.declare_symbol(exports, symbol, node, SymbolFlagsProperty | SymbolFlagsAssignment, SymbolFlagsPropertyExcludes)
+    }
+}
+
+/// Collects assignments with computed names under one symbol, for the checker to resolve.
+priv fn Binder.add_late_bound_assignment_declaration_to_symbol(mut b: Binder, node: Node, symbol: Symbol) {
+    let exports = b.a.get_exports(symbol)
+    let assignments = b.a.get(exports, Atom.INTERNAL_ASSIGNMENT_DECLARATION)
+    if assignments.nil() {
+        assignments = b.new_symbol(SymbolFlagsNone, Atom.INTERNAL_ASSIGNMENT_DECLARATION)
+        b.a.table_append(exports, Atom.INTERNAL_ASSIGNMENT_DECLARATION, assignments)
+    }
+    b.a.add_sym_declaration(assignments, node)
+}
+
+/// The symbol that properties assigned to a declaration go to: that of a function, or of the function or arrow function
+/// a `const` starts out as. In JavaScript files also of a class, of any variable, and of an empty object literal.
+priv fn Ast.get_initializer_symbol(a: Ast, symbol: Symbol) -> Symbol {
+    let declaration = a.sym_value_declaration(symbol)
+    if declaration.nil() { return NIL_SYMBOL }
+    let in_js = a.is_in_js_file(declaration)
+    match a.kind(declaration) {
+        .FunctionDeclaration => symbol,
+        .ClassDeclaration => if in_js { symbol } else { NIL_SYMBOL },
+        .VariableDeclaration => {
+            if !in_js && a.node_flags(a.parent(declaration)) & NodeFlagsConst == 0 { return NIL_SYMBOL }
+            let initializer = a.initializer(declaration)
+            if a.is_expando_initializer(declaration, initializer) { a.symbol(initializer) } else { NIL_SYMBOL }
+        }
+        .BinaryExpression => {
+            let initializer = a.right(declaration)
+            if in_js && a.is_expando_initializer(declaration, initializer) { a.symbol(initializer) } else { NIL_SYMBOL }
+        }
+        _ => NIL_SYMBOL,
+    }
+}
+
+priv fn Binder.bind_this_property_assignment(mut b: Binder, node: Node) {
+    if !b.a.is_in_js_file(node) || b.this_container.nil() { return }
+    let left = b.a.left(node)
+    if b.a.is_property_access_expression(left) && b.a.is_private_identifier(b.a.name(left)) { return }
+    let (class_symbol, table) = b.get_this_class_and_symbol_table()
+    if table.some() {
+        if b.a.has_dynamic_name(node) {
+            let _ = b.declare_symbol_ex(table, class_symbol, node, SymbolFlagsProperty, SymbolFlagsNone, true, true)
+            b.add_late_bound_assignment_declaration_to_symbol(node, class_symbol)
+        } else {
+            let _ = b.declare_symbol_ex(table, class_symbol, node, SymbolFlagsProperty | SymbolFlagsAssignment, SymbolFlagsNone, true, false)
+        }
+    } else {
+        // The reference has no constructor functions either.
+        assert b.a.kind(b.this_container) is .FunctionDeclaration | .FunctionExpression
+    }
+}
+
+/// The class `this` stands for and its table of static or instance members. Both nil in a plain function.
+priv fn Binder.get_this_class_and_symbol_table(mut b: Binder) -> (Symbol, SymbolTable) {
+    let c = b.this_container
+    match b.a.kind(c) {
+        .Constructor | .PropertyDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor | .ClassStaticBlockDeclaration => {
+            // this.property assignment in class member -- bind to the containing class
+            let class_symbol = b.a.symbol(b.a.parent(c))
+            (class_symbol, if b.a.is_static(c) { b.a.get_exports(class_symbol) } else { b.a.get_members(class_symbol) })
+        }
+        _ => (NIL_SYMBOL, NIL_TABLE),
+    }
+}
+
+/// The symbol of an identifier or a chain of property accesses, seen from `container`.
+priv fn Binder.lookup_entity(mut b: Binder, node: Node, container: Node) -> Symbol {
+    if b.a.is_identifier(node) { return b.a.lookup_name(b.a.text(node), container) }
+    let target = b.a.expression(node)
+    let table = NIL_TABLE
+    if b.a.kind(target) is .ThisKeyword {
+        let (_, members) = b.get_this_class_and_symbol_table()
+        table = members
+    } else {
+        let symbol = b.lookup_entity(target, container)
+        table = b.a.sym_exports(b.a.get_initializer_symbol(symbol))
+    }
+    let name = b.a.get_element_or_property_access_name(node)
+    if name.some() { b.a.get(table, b.a.text(name)) } else { NIL_SYMBOL }
+}
+
+priv fn Ast.lookup_name(a: Ast, name: Atom, container: Node) -> Symbol {
+    let local = a.get(a.locals(container), name)
+    if local.some() {
+        let exported = a.sym_export_symbol(local)
+        return if exported.some() { exported } else { local }
+    }
+    a.get(a.sym_exports(a.symbol(container)), name)
+}
+
+// ---- Containers
+
+/// Saves the containers, makes `node` one of them, binds its children and restores what was saved. A container that
+/// starts a control flow also saves everything flow.blood keeps.
+pub fn Binder.bind_container(mut b: Binder, node: Node, container_flags: u32) {
+    let save_container = b.container
+    let save_this_container = b.this_container
+    let save_block_scope_container = b.block_scope_container
+    if container_flags & ContainerFlagsIsContainer != 0 {
+        b.container = node
+        b.block_scope_container = node
+        if container_flags & ContainerFlagsHasLocals != 0 { b.add_to_container_chain(node) }
+    } else if container_flags & ContainerFlagsIsBlockScopedContainer != 0 {
+        b.block_scope_container = node
+        b.add_to_container_chain(node)
+    }
+    if container_flags & ContainerFlagsIsThisContainer != 0 { b.this_container = node }
+    if container_flags & ContainerFlagsIsControlFlowContainer != 0 {
+        b.bind_control_flow_container(node, container_flags)
+    } else if container_flags & ContainerFlagsIsInterface != 0 {
+        let save_seen_this_keyword = b.seen_this_keyword
+        b.seen_this_keyword = false
+        b.bind_children(node)
+        let flags = b.a.node_flags(node) & ~NodeFlagsContainsThis
+        b.a.set_flags(node, if b.seen_this_keyword { flags | NodeFlagsContainsThis } else { flags })
+        b.seen_this_keyword = save_seen_this_keyword
+    } else {
+        b.bind_children(node)
+    }
+    let is_file = node == b.root
+    if is_file && b.a.is_in_js_file(node) {
+        // Binding of top-level JSTypeAliasDeclaration nodes is deferred to ensure CommonJS module
+        // indicators, if any, are processed first.
+        let statements = b.a.statements(node)
+        for i in 0..b.a.len(statements) {
+            let statement = b.a.at(statements, i)
+            if b.a.is_js_type_alias_declaration(statement) {
+                b.bind_block_scoped_declaration(statement, SymbolFlagsTypeAlias, SymbolFlagsTypeAliasExcludes)
+            }
+        }
+        // The walk must have met the construct the parser took for a CommonJS module indicator.
+        assert b.seen_commonjs_module_indicator == b.file.common_js_module_indicator.some()
+        if b.seen_commonjs_module_indicator {
+            b.declare_commonjs_variable(Atom.KW_MODULE)
+            b.declare_commonjs_variable(Atom.EXPORTS)
+        }
+    }
+    if is_file && b.is_external_or_commonjs_module() || b.a.is_ambient_module(node) {
+        b.bind_commonjs_type_exports(b.a.symbol(node))
+    }
+    b.container = save_container
+    b.this_container = save_this_container
+    b.block_scope_container = save_block_scope_container
+}
+
+/// Containers with locals form a chain in declaration order, which the checker follows to see whether a local name is
+/// unique in one of them.
+priv fn Binder.add_to_container_chain(mut b: Binder, next: Node) {
+    if b.last_container.some() { b.a.set_next_container(b.last_container, next) }
+    b.last_container = next
+}
+
+/// Declares `module` or `exports` in a CommonJS module that doesn't declare them itself.
+priv fn Binder.declare_commonjs_variable(mut b: Binder, name: Atom) {
+    let locals = b.a.get_locals(b.root)
+    if b.a.get(locals, name).some() { return }
+    let symbol = b.new_symbol(SymbolFlagsFunctionScopedVariable | SymbolFlagsModuleExports, name)
+    b.a.add_sym_declaration(symbol, b.root)
+    b.a.set_sym_value_declaration(symbol, b.root)
+    if name == Atom.KW_MODULE {
+        let exports_property = b.new_symbol(SymbolFlagsModuleExports | SymbolFlagsProperty, Atom.EXPORTS)
+        b.a.add_sym_declaration(exports_property, b.root)
+        b.a.set_sym_value_declaration(exports_property, b.root)
+        b.a.set_sym_parent(exports_property, symbol)
+        b.a.table_append(b.a.get_members(symbol), Atom.EXPORTS, exports_property)
+    }
+    b.a.table_append(locals, name, symbol)
+}
+
+/// What binding does before it goes into a node:
+/// - `IsContainer` makes it the container and block scope container. Classes, object literals, type literals and
+///   interfaces are containers without `HasLocals`.
+/// - `IsBlockScopedContainer` makes it the block scope container only.
+/// - `IsControlFlowContainer` gives it a control flow of its own.
+/// - `PropagatesThisKeyword` lets a `this` inside it count for what is around it.
+pub fn Ast.get_container_flags(a: Ast, node: Node) -> u32 {
+    match a.kind(node) {
+        .ClassExpression | .ClassDeclaration | .EnumDeclaration | .ObjectLiteralExpression | .TypeLiteral | .JsxAttributes => {
+            ContainerFlagsIsContainer
+        }
+        .InterfaceDeclaration => ContainerFlagsIsContainer | ContainerFlagsIsInterface,
+        .ModuleDeclaration | .TypeAliasDeclaration | .JSTypeAliasDeclaration | .MappedType | .IndexSignature => {
+            ContainerFlagsIsContainer | ContainerFlagsHasLocals
+        }
+        .SourceFile => ContainerFlagsIsContainer | ContainerFlagsIsControlFlowContainer | ContainerFlagsHasLocals,
+        .GetAccessor | .SetAccessor | .MethodDeclaration => {
+            let method = if a.is_object_literal_or_class_expression_method_or_accessor(node) {
+                ContainerFlagsIsObjectLiteralOrClassExpressionMethodOrAccessor
+            } else { 0 }
+            FUNCTION_CONTAINER | ContainerFlagsIsThisContainer | method
+        }
+        .Constructor | .FunctionDeclaration | .ClassStaticBlockDeclaration => FUNCTION_CONTAINER | ContainerFlagsIsThisContainer,
+        .MethodSignature | .CallSignature | .FunctionType | .ConstructSignature | .ConstructorType => {
+            FUNCTION_CONTAINER | ContainerFlagsPropagatesThisKeyword
+        }
+        .FunctionExpression => FUNCTION_CONTAINER | ContainerFlagsIsFunctionExpression | ContainerFlagsIsThisContainer,
+        .ArrowFunction => FUNCTION_CONTAINER | ContainerFlagsIsFunctionExpression | ContainerFlagsPropagatesThisKeyword,
+        .ModuleBlock => ContainerFlagsIsControlFlowContainer,
+        .PropertyDeclaration => {
+            if a.initializer(node).some() { ContainerFlagsIsControlFlowContainer | ContainerFlagsIsThisContainer } else { 0 }
+        }
+        .CatchClause | .ForStatement | .ForInStatement | .ForOfStatement | .CaseBlock => {
+            ContainerFlagsIsBlockScopedContainer | ContainerFlagsHasLocals
+        }
+        .Block => {
+            // A function and its body are one scope.
+            if a.is_function_like_or_class_static_block_declaration(a.parent(node)) { 0 }
+                else { ContainerFlagsIsBlockScopedContainer | ContainerFlagsHasLocals }
+        }
+        _ => 0,
+    }
+}
+
+priv const FUNCTION_CONTAINER: u32 =
+    ContainerFlagsIsContainer | ContainerFlagsIsControlFlowContainer | ContainerFlagsHasLocals | ContainerFlagsIsFunctionLike
+
+// ---- Errors
+
+pub fn Binder.create_diagnostic_for_node(b: Binder, node: Node, msg: Msg, move args: Vec<str>) -> Diagnostic {
+    let (pos, end) = b.a.get_error_range_for_node(b.file, node)
+    new_diagnostic(NO_FILE, pos, end, msg, move args)
+}
+
+@cold
+pub fn Binder.error_on_node(mut b: Binder, node: Node, msg: Msg, move args: Vec<str>) {
+    b.file.bind_diagnostics.push(b.create_diagnostic_for_node(node, msg, move args))
+}
+
+@cold
+pub fn Binder.error_on_first_token(mut b: Binder, node: Node, msg: Msg, move args: Vec<str>) {
+    let (pos, end) = get_range_of_token_at_position(b.file, b.a.pos(node))
+    b.file.bind_diagnostics.push(new_diagnostic(NO_FILE, pos, end, msg, move args))
+}
