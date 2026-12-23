@@ -13,7 +13,7 @@ BENCHMARKS.md have the measured results.
 - [x] `-b`, `--incremental` and `--watch`. Check: the `tsc`, `tsbuild`, `tscWatch` and `tsbuildWatch` baselines, and the TypeScript 5.9
       solution built again after edits.
 - [x] What an edit makes stale. Check: `tests/model/run.sh`, which tries every order of edits, builds, killed builds and edits during
-      builds of eleven small projects with the real compiler.
+      builds of thirteen small projects with the real compiler.
 - [x] Content mappers, and `--generateTrace`.
 - [x] The language server, except for what PROGRESS.md lists under "Missing". Check: `tests/lsp/compare.mjs` and `tests/lsp/edits.mjs`.
 - [x] `ts.api`, a library for linters, codemods and editor tools, with two examples.

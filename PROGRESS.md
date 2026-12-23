@@ -63,7 +63,6 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 20: the speed of properties of unions and intersections. Edits that change imports are done; five findings of random edits are open.
 - 21: the `--api` server: the requests under "Missing". Then code that nothing calls in `src/ls`, once the editor threads are done.
 - 25: the speed of inference and conditional types. Content mappers in the language server are done (db62362).
-- 32: a model of what an edit makes stale.
 - The groups of failing editor tests:
   - 08: formatting in content-mapped files (5 tests), after its speed work. Formatting and organizing imports are done;
     `src/ls/format*.blood` and `src/ls/organize_imports.blood` stay with 08.
@@ -174,6 +173,8 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   from the projects at that time, while in `tsc` it depends on which is done first.
 - When a file is edited before such a request is answered, `tsb` finishes the answer for the text at the time of the request and takes in
   the edit then. `tsc` asks some projects about the new text, so its answer can mix the lines of both. Check: `tests/lsp/timing.mjs`.
+  Until then nothing that the editor asks after the edit is answered: 11 s while `tsb` looks for `pipe` of effect in all projects that
+  refer to it, and up to 2 s in `tsc`.
 - `--api`: with a file system of kind `full`, `tsc` doesn't find its own libraries, and `tsb` does. When a build is cleaned twice, only
   `tsc` names files the second time; we think that they are the ones it deleted before. A tree that the client changed can be printed
   with other line breaks after a comma. `getReferencedSymbolsForNode` answers with the symbols that other requests have, where `tsc` gives
