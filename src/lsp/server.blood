@@ -10,7 +10,13 @@ const OWN_QUESTION: str = "\"$\""
 const SETTINGS_QUESTION: str = "\"settings\""
 
 /// A message for a project that is still at work on an earlier one.
-struct Queued { id: str, method: str, body: std.bytes.Bytes }
+struct Queued {
+    id: str
+    method: str
+    /// The document of a request from the client.
+    uri: str = ""
+    body: std.bytes.Bytes
+}
 
 /// A project's process, as the server sees it.
 struct Worker {
@@ -24,6 +30,7 @@ struct Worker {
     /// The request it is at work on, or an empty id.
     running: str = ""
     running_method: str = ""
+    running_uri: str = ""
     /// The client has its answer already: it canceled the request.
     dropped: bool = false
     /// The answer to `CONTAINS_FILE`.
@@ -141,6 +148,7 @@ fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.Parse
             let event = s.documents.apply(m.method, params)
             let file_name = file_name_of_uri(string_at(params, "textDocument.uri") ?? "")
             if event is .None | .Saved { return }
+            if event == .Changed { s.give_up_outdated(string_at(params, "textDocument.uri") ?? "") }
             if file_name.ends_with(".json") {
                 s.configs.clear()
                 s.homes.clear()
@@ -177,7 +185,8 @@ fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.Parse
             }
             if is_cross_project_request(m.method) { return s.start_search(m, home) }
             let i = s.worker_for(home, libs)
-            s.workers[i].queue.push(Queued { id: m.id.clone(), method: m.method.clone(), body: m.body.clone() })
+            let uri = string_at(params, "textDocument.uri") ?? ""
+            s.workers[i].queue.push(Queued { id: m.id.clone(), method: m.method.clone(), uri, body: m.body.clone() })
             s.pump(i)
         }
     }
@@ -249,20 +258,55 @@ fn Server.cancel(mut s: Server, id: str) needs { std.os.Libc } {
             let queue = std.mem.take(mut s.workers[i].queue)
             queue.retain { q => q.id != question }
             s.workers[i].queue = move queue
+            if s.workers[i].running == question { s.stop_running(i) }
         }
         return s.send(error_message(id, .RequestCancelled, "RequestCancelled"))
     }
-    for w in mut s.workers {
-        if w.running == id && !id.is_empty() && !w.dropped {
-            w.dropped = true
+    for i in 0..s.workers.len() {
+        if s.workers[i].running == id && !id.is_empty() && !s.workers[i].dropped {
+            s.stop_running(i)
         } else {
-            let at = w.queue.len()
-            for i in 0..w.queue.len() { if w.queue[i].id == id { at = i } }
-            if at == w.queue.len() { continue }
-            let _ = w.queue.remove(at) ?? continue
+            let at = s.workers[i].queue.len()
+            for k in 0..s.workers[i].queue.len() { if s.workers[i].queue[k].id == id { at = k } }
+            if at == s.workers[i].queue.len() { continue }
+            let _ = s.workers[i].queue.remove(at) ?? continue
         }
-        let _ = write_frame(1, error_message(id, .RequestCancelled, "RequestCancelled"))
-        return
+        return s.send(error_message(id, .RequestCancelled, "RequestCancelled"))
+    }
+}
+
+/// Tells a project to give up what it is at work on. The client has its answer.
+fn Server.stop_running(mut s: Server, i: u64) needs { std.os.Libc } {
+    s.workers[i].dropped = true
+    let _ = write_frame(s.workers[i].to, call_message("", STOP_REQUEST, "{}"))
+}
+
+/// Answers the requests for all of a document that has another text now. Clients ask for these again after an edit, but not all of
+/// them cancel the earlier request. The reference does the work.
+fn Server.give_up_outdated(mut s: Server, uri: str) needs { std.os.Libc } {
+    for i in 0..s.workers.len() {
+        let w: view Worker = s.workers[i]
+        if w.running_uri == uri && !w.running.is_empty() && !w.dropped && outdated_message(w.running, w.running_method) is .Some(answer) {
+            s.send(answer)
+            s.stop_running(i)
+        }
+        let kept: Vec<Queued> = []
+        let queue = std.mem.take(mut s.workers[i].queue)
+        for q in move queue {
+            if q.uri == uri && outdated_message(q.id, q.method) is .Some(answer) { s.send(answer) } else { kept.push(q) }
+        }
+        s.workers[i].queue = kept
+    }
+}
+
+/// What to answer a request that an edit has made useless, if it is one.
+fn outdated_message(id: str, method: str) -> Option<std.bytes.Bytes> {
+    match method {
+        "textDocument/diagnostic" => .Some(error_message(id, .ServerCancelled, "ServerCancelled", "{\"retriggerRequest\":true}")),
+        "textDocument/inlayHint" | "textDocument/semanticTokens/full" | "textDocument/semanticTokens/range" => {
+            .Some(error_message(id, .ContentModified, "ContentModified"))
+        }
+        _ => .None,
     }
 }
 
@@ -285,6 +329,7 @@ fn Server.pump(mut s: Server, i: u64) needs { std.os.Libc } {
         let _ = write_frame(s.workers[i].to, q.body)
         s.workers[i].running = q.id.clone()
         s.workers[i].running_method = q.method.clone()
+        s.workers[i].running_uri = q.uri.clone()
         s.workers[i].dropped = false
     }
 }

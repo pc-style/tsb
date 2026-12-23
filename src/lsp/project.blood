@@ -7,6 +7,8 @@ namespace ts.lsp
 
 /// The server's own question to a project: how its program has a file, as the number of an `Inclusion`.
 pub const CONTAINS_FILE: str = "$/containsFile"
+/// Tells a project that nobody waits for the answer it is at work on.
+pub const STOP_REQUEST: str = "$/stopRequest"
 /// Tells the project of files without a config file which files it has.
 pub const SET_ROOTS: str = "$/setRoots"
 pub const WILL_RENAME_FILES: str = "workspace/willRenameFiles"
@@ -38,12 +40,48 @@ pub struct Project {
 pub fn Project.run(mut p: Project, libs: view ts.ParsedLibs, input: i32, output: i32)
     needs { std.os.Libc, ts.vfs.Fs, std.tasks.Tasks, ts.contentmapper.Tools }
 {
+    let interrupt = ts.Interrupt.new()
+    let messages: std.sync.Channel<Message> = std.sync.Channel.unbounded()
+    scope {
+        let reading = fork { read_messages(input, messages, interrupt) }
+        p.answer_messages(libs, messages, interrupt, output)
+        std.tasks.Task.join_ok(move reading)
+    }
+    std.sync.Channel.release(move messages)
+}
+
+/// Passes on the messages as they come. Those that stop a request don't wait for their turn.
+fn read_messages(input: i32, messages: view std.sync.Channel<Message>, interrupt: view ts.Interrupt) needs { std.os.Libc } {
     let reader = FrameReader.new(input)
+    let requests: u64 = 0
+    loop {
+        match reader.next() {
+            .Message(body) => {
+                let m = read_message(move body) ?? continue
+                if m.method == STOP_REQUEST {
+                    interrupt.stop(requests)
+                    continue
+                }
+                if !m.id.is_empty() { requests += 1 }
+                let _ = messages.send(move m)
+            }
+            .Partial => { if !reader.fill() { break } }
+            .Broken => break,
+        }
+    }
+    // The server is gone, or wants this project to end.
+    interrupt.stop(requests)
+    messages.close()
+}
+
+fn Project.answer_messages(mut p: Project, libs: view ts.ParsedLibs, messages: view std.sync.Channel<Message>, interrupt: view ts.Interrupt, output: i32)
+    needs { std.os.Libc, ts.vfs.Fs, std.tasks.Tasks, ts.contentmapper.Tools }
+{
     // As in the reference, the files that a config file includes are listed when its project is opened, and again only when some
     // may have come or gone. Their order depends on which of them are open at that time.
     let config_files = ts.DiagFileList {}
     let config = p.parse_config(mut config_files)
-    let next = p.next_request(mut reader, .None) ?? return
+    let next = p.next_request(messages, interrupt, .None) ?? return
     let kept = ts.KeptProgram { is_wanted: true }
     loop {
         if p.config_is_stale {
@@ -57,7 +95,7 @@ pub fn Project.run(mut p: Project, libs: view ts.ParsedLibs, input: i32, output:
         }
         // What imports lead to holds as long as the list of files.
         let goes_on = provide { ts.module.Cache.Live } {
-            p.serve(libs, mut config, mut config_files, mut kept, mut next, mut reader, output)
+            p.serve(libs, mut config, mut config_files, mut kept, mut next, messages, interrupt, output)
         }
         if !goes_on { return }
     }
@@ -66,7 +104,8 @@ pub fn Project.run(mut p: Project, libs: view ts.ParsedLibs, input: i32, output:
 /// Answers requests until the config file must be read again. Returns false when there are no more.
 fn Project.serve(
     mut p: Project, libs: view ts.ParsedLibs, mut config: ts.ParsedCommandLine, mut config_files: ts.DiagFileList,
-    mut kept: ts.KeptProgram, mut next: Message, mut reader: FrameReader, output: i32,
+    mut kept: ts.KeptProgram, mut next: Message, messages: view std.sync.Channel<Message>,
+    interrupt: view ts.Interrupt, output: i32,
 ) -> bool needs { std.os.Libc, ts.vfs.Fs, std.tasks.Tasks, ts.module.Cache, ts.contentmapper.Tools } {
     loop {
         if p.has_new_files {
@@ -89,13 +128,16 @@ fn Project.serve(
             if p.client.push_diagnostics && p.config_name != "" { p.publish(ts.ls.get_project_diagnostics(loaded, reported), reported, output) }
             // Some types print differently after a checker has done something else, so diagnostics have one of their own, as in the
             // reference's `checkerPool`.
-            let c = ts.Checker.blank(loaded.program)
-            let for_diagnostics = ts.Checker.blank(loaded.program)
+            let c = ts.Checker.interruptible(loaded.program, interrupt)
+            let for_diagnostics = ts.Checker.interruptible(loaded.program, interrupt)
             while !p.stale && p.edited.is_empty() {
-                let answer = if next.method == "textDocument/diagnostic" { p.answer(loaded, reported, mut for_diagnostics, next) }
+                let answer = if interrupt.is_stopped() { result_message(next.id, "null") }
+                    else if next.method == "textDocument/diagnostic" { p.answer(loaded, reported, mut for_diagnostics, next) }
                     else { p.answer(loaded, reported, mut c, next) }
                 if !write_frame(output, answer) { return false }
-                next = p.next_request(mut reader, .Some(loaded.program)) ?? return false
+                if c.was_canceled { c = ts.Checker.interruptible(loaded.program, interrupt) }
+                if for_diagnostics.was_canceled { for_diagnostics = ts.Checker.interruptible(loaded.program, interrupt) }
+                next = p.next_request(messages, interrupt, .Some(loaded.program)) ?? return false
             }
             if !p.replace_edited_files(mut loaded) { break }
         }
@@ -123,19 +165,16 @@ fn Project.text_of(p: Project, path: str, file_name: str) -> Option<str> needs {
 }
 
 /// Takes in messages up to the next request. `.None` when the server is gone.
-fn Project.next_request(mut p: Project, mut reader: FrameReader, program: Option<view ts.Program>) -> Option<Message>
-    needs { std.os.Libc, ts.vfs.Fs }
-{
+fn Project.next_request(
+    mut p: Project, messages: view std.sync.Channel<Message>, interrupt: view ts.Interrupt, program: Option<view ts.Program>,
+) -> Option<Message> needs { ts.vfs.Fs } {
     loop {
-        match reader.next() {
-            .Message(body) => {
-                let m = read_message(move body) ?? continue
-                if !m.id.is_empty() { return .Some(m) }
-                p.notice(m, program)
-            }
-            .Partial => { if !reader.fill() { return .None } }
-            .Broken => return .None,
+        let m = try { messages.recv()? } catch { std.sync.ChannelClosed { .. } => return .None }
+        if !m.id.is_empty() {
+            interrupt.start_next()
+            return .Some(m)
         }
+        p.notice(m, program)
     }
 }
 
