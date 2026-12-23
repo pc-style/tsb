@@ -6,35 +6,39 @@ measured results.
 ## Done
 
 - [x] Scanning, parsing, binding, module resolution, options and `tsconfig.json`.
-- [x] The checker, with no function left as a stub in code that `tsb` reaches. Check: the `errors`, `types` and `symbols` baselines.
-- [x] JavaScript for ES modules and CommonJS, for targets down to ES2015, and source maps.
+- [x] The checker. Check: every `errors`, `types` and `symbols` baseline that needs neither content mappers nor an editor.
+- [x] JavaScript down to ES2015, declaration files, source maps and declaration maps. Check: the `js`, `dts` and `map` baselines,
+      and equal files on the projects in benchmarks/.
+- [x] Several checkers at once, with the same errors in the same order as with one.
+- [x] `ts.api`, a library for linters, codemods and editor tools, with two examples.
+- [x] `tsb -b` for a first build, `--clean` and `--dry`, and `--incremental` without edits.
 
-## 1. Finish the compiler's output
+## 1. Builds after an edit
 
-- [ ] Declaration files and the errors they cause (27). They stop about 1,900 `errors` cases and all `dts` baselines.
-- [ ] ES decorators for older targets (24), and the last wrong JavaScript baselines (16).
-- [ ] Emit before checking in the conformance runner, as the reference's harness does (18). Four `errors` cases need it.
+- [ ] Signatures in `.tsbuildinfo` (17). Check: `tsc` and `tsb` write equal `.tsbuildinfo` files, and recheck the same files after
+      an edit.
+- [ ] `composite` projects under `-b` (15b). Check: the TypeScript 5.9 solution, built again after a change to a comment, a body
+      and an exported type.
+- [ ] `--watch` (15b).
+- [ ] Build projects that don't depend on each other at the same time. `tsc` builds four at once; `tsb` takes twice as long on the
+      TypeScript 5.9 solution.
 
-## 2. Speed
+## 2. Editors
 
-- [ ] Check with several checkers at once, as `tsc` does by default (01). Check: the same errors in the same order, and less wall
-      time than `tsc` on the projects in benchmarks/.
-- [ ] Profile one checker (01), and compare instantiation counts with `tsc`.
-- [ ] Publish comparable numbers in BENCHMARKS.md (19).
+- [ ] The language server (26): diagnostics, hover (29), definitions, references, rename.
+- [ ] Completions (20), signature help and inlay hints (22), highlights, folding and semantic tokens (28).
+- [ ] The 18 `@checkOrder: editorfirst` cases (22).
 
-## 3. Projects
+## 3. Content mappers
 
-- [ ] Project references (15b).
-- [ ] `--incremental` and `.tsbuildinfo` (17).
-- [ ] `tsb --build`, then `--watch` (15b).
-- [ ] Content mappers. They stop about 50 cases.
+- [ ] Run the mappers (25). About 50 cases of the suite need them.
 
-## 4. Editors
+## 4. Speed
 
-- [ ] A language server: diagnostics, hover, go to definition, references, rename (26).
-- [ ] Signature help, inlay hints and completions. The `@checkOrder: editorfirst` cases need the first two.
+- [ ] Load faster on one thread and on many (07, 01).
+- [ ] Faster checking on one thread (23).
+- [ ] Final numbers in BENCHMARKS.md (19).
 
 ## Not planned
 
-- `--generateTrace`.
 - The options TypeScript 7 removed, whose tests the reference's own runner skips too.

@@ -3,9 +3,9 @@
 A TypeScript compiler written in [Blood](https://blood-lang.org). It follows TypeScript 7.1.2: the same options, the same
 diagnostics and, in the end, the same output.
 
-It type-checks real projects and writes their JavaScript and source maps. On the TypeScript 5.9 compiler, zod, tRPC, effect,
-Hono, TanStack Query and a Next.js shop, its errors equal those of `tsc` 7.1.2, and on the five we compiled, so does every
-JavaScript file and source map.
+It type-checks real projects and writes their JavaScript, declaration files and source maps. On the TypeScript 5.9 compiler,
+zod, tRPC, effect, Hono, TanStack Query and a Next.js shop, its errors and every `.d.ts` file equal those of `tsc` 7.1.2, and on
+the five whose JavaScript we compared, so does that.
 
 One of the errors in [examples/mistakes](examples/mistakes/orders.ts):
 
@@ -16,8 +16,8 @@ examples/mistakes/orders.ts:10:55 - error TS2551: Property 'prize' does not exis
                                                          ~~~~~
 ```
 
-Still being written: the text of declaration files, `--build`, `--watch`, and most of the language server, which reports errors
-so far.
+Still being written: building again after an edit with `--incremental` and `-b`, `--watch`, content mappers, and much of the
+language server.
 [COMPATIBILITY.md](COMPATIBILITY.md) has the results of TypeScript's own test suite, with every test in the total.
 
 ## Build
