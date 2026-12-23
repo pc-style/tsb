@@ -1,0 +1,170 @@
+// Template literal and string mapping types (checker.go, `getTemplateLiteralType` to `getStringMappingTypeForGenericType`).
+namespace ts
+
+/// What `getTemplateLiteralType` has built so far: `text` is the segment after the last type.
+struct TemplateSpans {
+    text: Vec<u8> = []
+    texts: Vec<Atom> = []
+    types: Vec<Type> = []
+    /// The combined length of the segments already moved into `texts`.
+    text_length: u64 = 0
+    too_large: bool = false
+}
+priv fn TemplateSpans.push_text(mut s: TemplateSpans, text: [u8]) { for i in 0..text.len() { s.text.push(text[i]) } }
+/// The current segment as an atom. Starts the next one.
+priv fn TemplateSpans.take_text(mut s: TemplateSpans, mut a: Ast) -> Atom {
+    s.text_length += s.text.len()
+    combine_surrogate_pairs(mut s.text)
+    let text = a.atoms.intern(s.text)
+    s.text.clear()
+    text
+}
+
+pub fn Checker.get_template_literal_type(mut c: Checker, texts: List<Atom>, types: List<Type>) -> Type {
+    for i in 0..c.len(types) {
+        if c.type_flags(c.at(types, i)) & (TypeFlagsNever | TypeFlagsUnion) == 0 { continue }
+        if !c.check_cross_product_union(types) { return c.error_type }
+        return c.map_type_moving(c.at(types, i), move (texts, types, i), { mut c, move x, t =>
+            let replaced = c.vec(x.1)
+            replaced[x.2.to_u64()] = t
+            c.get_template_literal_type(x.0, c.list(replaced))
+        })
+    }
+    if c.contains(types, c.wildcard_type) { return c.wildcard_type }
+    let spans = TemplateSpans {}
+    spans.push_text(c.a.atoms.text(c.at(texts, 0)))
+    if !c.add_template_spans(mut spans, texts, types) {
+        if spans.too_large {
+            let _ = c.error(c.current_node.clone(), .Type_instantiation_is_excessively_deep_and_possibly_infinite, [])
+            return c.error_type
+        }
+        return c.string_type
+    }
+    let last = spans.take_text(mut c.a)
+    if spans.types.is_empty() { return c.string_literal_type(last) }
+    spans.texts.push(last)
+    let no_text = true
+    for text in spans.texts { if text != Atom.EMPTY { no_text = false } }
+    if no_text {
+        let only_strings = true
+        for t in spans.types { if c.type_flags(t) & TypeFlagsString == 0 { only_strings = false } }
+        if only_strings { return c.string_type }
+        // Normalize `${Mapping<xxx>}` into Mapping<xxx>
+        if spans.types.len() == 1 && c.is_pattern_literal_type(spans.types[0]) { return spans.types[0] }
+    }
+    let new_texts = c.list(spans.texts)
+    let new_types = c.list(spans.types)
+    let key = c.get_template_type_key(new_texts, new_types)
+    let t = Type { i: c.template_literal_types.get(key) }
+    if t.nil() {
+        t = c.new_template_literal_type(new_texts, new_types)
+        c.template_literal_types.set(key, t.i)
+    }
+    t
+}
+/// The `addSpans` closure of `getTemplateLiteralType`. False when a type can't be in a template, or there are too many.
+priv fn Checker.add_template_spans(mut c: Checker, mut spans: TemplateSpans, texts: List<Atom>, types: List<Type>) -> bool {
+    for i in 0..c.len(types) {
+        let t = c.at(types, i)
+        let flags = c.type_flags(t)
+        if flags & (TypeFlagsLiteral | TypeFlagsNull | TypeFlagsUndefined) != 0 {
+            let text = c.get_template_string_for_type(t)
+            spans.push_text(c.a.atoms.text(text))
+        } else if flags & TypeFlagsTemplateLiteral != 0 {
+            let inner = c.template_literal_texts(t)
+            spans.push_text(c.a.atoms.text(c.at(inner, 0)))
+            if !c.add_template_spans(mut spans, inner, c.template_literal_types(t)) { return false }
+        } else if c.is_generic_index_type(t) || c.is_pattern_literal_placeholder_type(t) {
+            spans.types.push(t)
+            let text = spans.take_text(mut c.a)
+            spans.texts.push(text)
+        } else {
+            return false
+        }
+        spans.push_text(c.a.atoms.text(c.at(texts, i + 1)))
+        if spans.text_length + spans.text.len() > maxTemplateLiteralTypeLength.to_u64() || spans.types.len() > maxTemplateLiteralTypeSpans.to_u64() {
+            spans.too_large = true
+            return false
+        }
+    }
+    true
+}
+pub fn Checker.get_template_string_for_type(mut c: Checker, t: Type) -> Atom {
+    let flags = c.type_flags(t)
+    if flags & (TypeFlagsStringLiteral | TypeFlagsNumberLiteral | TypeFlagsBooleanLiteral | TypeFlagsBigIntLiteral) != 0 {
+        let value = c.literal_value(t)
+        return c.any_to_string(value)
+    }
+    if flags & TypeFlagsNullable != 0 { return c.intrinsic_name(t) }
+    Atom.EMPTY
+}
+
+// ---- String mappings
+
+pub fn Checker.get_string_mapping_type(mut c: Checker, symbol: Symbol, t: Type) -> Type {
+    let flags = c.type_flags(t)
+    if flags & (TypeFlagsUnion | TypeFlagsNever) != 0 {
+        return c.map_type_by(t, NIL_TYPE, symbol.i, false, { mut c, _, symbol, t => c.get_string_mapping_type(Symbol { i: symbol }, t) })
+    }
+    if flags & TypeFlagsStringLiteral != 0 {
+        let text = c.apply_string_mapping(symbol, c.get_string_literal_value(t))
+        return c.string_literal_type(text)
+    }
+    if flags & TypeFlagsTemplateLiteral != 0 {
+        let (texts, types) = c.apply_template_string_mapping(symbol, c.template_literal_texts(t), c.template_literal_types(t))
+        return c.get_template_literal_type(texts, types)
+    }
+    // Mapping<Mapping<T>> === Mapping<T>
+    if flags & TypeFlagsStringMapping != 0 && symbol == c.type_symbol(t) { return t }
+    if flags & (TypeFlagsAny | TypeFlagsString | TypeFlagsStringMapping) != 0 || c.is_generic_index_type(t) {
+        return c.get_string_mapping_type_for_generic_type(symbol, t)
+    }
+    // This handles Mapping<`${number}`> and Mapping<`${bigint}`>
+    if c.is_pattern_literal_placeholder_type(t) {
+        let texts = c.list([Atom.EMPTY, Atom.EMPTY])
+        let types = c.list([t])
+        let template = c.get_template_literal_type(texts, types)
+        return c.get_string_mapping_type_for_generic_type(symbol, template)
+    }
+    t
+}
+pub fn Checker.apply_string_mapping(mut c: Checker, symbol: Symbol, text: Atom) -> Atom {
+    let kind = intrinsic_type_kind(c.a.sym_name(symbol))
+    if kind == IntrinsicTypeKindUnknown || text == Atom.EMPTY { return text }
+    let s = c.a.atoms.text(text)
+    let end = if kind == IntrinsicTypeKindUppercase || kind == IntrinsicTypeKindLowercase { s.len() } else { decode_js_string_rune(s, 0).size.to_u64() }
+    let upper = kind == IntrinsicTypeKindUppercase || kind == IntrinsicTypeKindCapitalize
+    let mapped = if upper { to_upper_js(s[..end]) } else { to_lower_js(s[..end]) }
+    for i in end..s.len() { mapped.push(s.byte(i)) }
+    c.a.atoms.intern(mapped)
+}
+pub fn Checker.apply_template_string_mapping(mut c: Checker, symbol: Symbol, texts: List<Atom>, types: List<Type>) -> (List<Atom>, List<Type>) {
+    let kind = intrinsic_type_kind(c.a.sym_name(symbol))
+    if kind == IntrinsicTypeKindUppercase || kind == IntrinsicTypeKindLowercase {
+        let new_texts: Vec<Atom> = []
+        for i in 0..c.len(texts) { new_texts.push(c.apply_string_mapping(symbol, c.at(texts, i))) }
+        let new_types: Vec<Type> = []
+        for i in 0..c.len(types) { new_types.push(c.get_string_mapping_type(symbol, c.at(types, i))) }
+        return (c.list(new_texts), c.list(new_types))
+    }
+    if kind == IntrinsicTypeKindCapitalize || kind == IntrinsicTypeKindUncapitalize {
+        if c.at(texts, 0) != Atom.EMPTY {
+            let new_texts = c.vec(texts)
+            new_texts[0] = c.apply_string_mapping(symbol, new_texts[0])
+            return (c.list(new_texts), types)
+        }
+        let new_types = c.vec(types)
+        new_types[0] = c.get_string_mapping_type(symbol, new_types[0])
+        return (texts, c.list(new_types))
+    }
+    (texts, types)
+}
+pub fn Checker.get_string_mapping_type_for_generic_type(mut c: Checker, symbol: Symbol, t: Type) -> Type {
+    let key = pair(symbol.i, t.i)
+    let result = Type { i: c.string_mapping_types.get(key) }
+    if result.nil() {
+        result = c.new_string_mapping_type(symbol, t)
+        c.string_mapping_types.set(key, result.i)
+    }
+    result
+}
