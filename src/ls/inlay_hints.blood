@@ -1,0 +1,670 @@
+// Types, parameter names and enum values that an editor shows between the code: internal/ls/inlay_hints.go.
+namespace ts.ls
+
+@derive(Copy)
+pub enum ParameterNameHints {
+    @std.Default(default) None
+    /// Only for arguments that are literals.
+    Literals
+    All
+}
+
+@derive(Copy)
+pub struct InlayHintsPreferences {
+    pub parameter_names: ParameterNameHints = .None
+    pub parameter_names_when_argument_matches_name: bool = false
+    pub function_parameter_types: bool = false
+    pub variable_types: bool = false
+    pub variable_types_when_type_matches_name: bool = false
+    pub property_declaration_types: bool = false
+    pub function_like_return_types: bool = false
+    pub enum_member_values: bool = false
+}
+
+@derive(Copy)
+pub enum InlayHintKind {
+    /// Padding goes on its left.
+    Type
+    /// Padding goes on its right.
+    Parameter
+    /// The one part is the whole label. The protocol has no name for this kind, and padding goes on its left.
+    EnumMemberValue
+}
+
+@derive(Copy)
+pub struct FileRange { pub file: ts.FileId, pub pos: u32, pub end: u32 }
+
+pub struct InlayHintPart {
+    pub text: str
+    /// The declaration that the text names.
+    pub target: Option<FileRange> = .None
+}
+
+pub struct InlayHint {
+    pub position: u32
+    pub kind: InlayHintKind
+    pub parts: Vec<InlayHintPart>
+}
+
+/// What the visit of one file shares.
+struct InlayHints {
+    file: ts.FileId
+    preferences: InlayHintsPreferences
+    single_quotes: bool
+    pos: u32
+    end: u32
+    out: Vec<InlayHint> = []
+}
+
+const INLAY_HINT_FLAGS: u32 =
+    ts.NodeBuilderFlagsIgnoreErrors | ts.NodeBuilderFlagsAllowUniqueESSymbolType | ts.NodeBuilderFlagsUseAliasDefinedOutsideCurrentScope
+
+/// The hints in the part of `file` from `pos` to `end`: `ProvideInlayHint`. Types show strings in single quotes if `single_quotes`.
+pub fn get_inlay_hints(
+    p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, pos: u32, end: u32, preferences: InlayHintsPreferences, single_quotes: bool,
+) -> Vec<InlayHint> {
+    let wanted = !(preferences.parameter_names is .None) || preferences.function_parameter_types || preferences.variable_types ||
+        preferences.property_declaration_types || preferences.function_like_return_types || preferences.enum_member_values
+    if !wanted { return [] }
+    c.start()
+    let s = InlayHints { file, preferences, single_quotes, pos, end }
+    s.visit(mut c, p.program.files[file.i.to_u64()].node)
+    std.mem.take(mut s.out)
+}
+
+fn InlayHints.visit(mut s: InlayHints, mut c: ts.Checker, node: ts.Node) {
+    if c.a.end(node) == c.a.pos(node) || c.a.node_flags(node) & ts.NodeFlagsReparsed != 0 { return }
+    if s.pos > c.a.end(node) || c.a.pos(node) > s.end { return }
+    if c.a.is_type_node(node) { return }
+    if s.preferences.variable_types && c.a.is_variable_declaration(node) || s.preferences.property_declaration_types && c.a.is_property_declaration(node) {
+        s.visit_variable_like_declaration(mut c, node)
+    } else if s.preferences.enum_member_values && c.a.is_enum_member(node) {
+        s.visit_enum_member(mut c, node)
+    } else if !(s.preferences.parameter_names is .None) && c.a.is_call_or_new_expression(node) {
+        s.visit_call_or_new_expression(mut c, node)
+    } else {
+        if s.preferences.function_parameter_types && c.a.is_function_like_declaration(node) && c.a.has_context_sensitive_parameters(node) {
+            s.visit_function_like_for_parameter_type(mut c, node)
+        }
+        if s.preferences.function_like_return_types &&
+            c.a.kind(node) is .ArrowFunction | .FunctionExpression | .FunctionDeclaration | .MethodDeclaration | .GetAccessor {
+            s.visit_function_declaration_like_for_return_type(mut c, node)
+        }
+    }
+    let children: Vec<ts.Node> = []
+    let _ = c.a.for_each_child(node, { child =>
+        children.push(child)
+        false
+    })
+    for child in children { s.visit(mut c, child) }
+}
+
+fn InlayHints.visit_function_declaration_like_for_return_type(mut s: InlayHints, mut c: ts.Checker, declaration: ts.Node) {
+    let file = s.file.i.to_u64()
+    if c.a.is_arrow_function(declaration) && find_child_of_kind(mut c.a, c.p.files[file], declaration, .OpenParenToken).nil() { return }
+    if c.a.ty(declaration).some() || c.a.body(declaration).nil() { return }
+    let signature = c.get_signature_from_declaration(declaration)
+    if signature.nil() { return }
+    let predicate = c.get_type_predicate_of_signature(signature)
+    let parts: Vec<InlayHintPart> = []
+    if predicate.some() && c.predicate_ty(predicate).some() {
+        c.e.keep_identifier_symbols()
+        let nb = c.get_node_builder()
+        let node = nb.type_predicate_to_type_predicate_node(mut c, predicate, ts.NIL, INLAY_HINT_FLAGS, ts.NodeBuilderInternalFlagsNone, .None)
+        add_text(mut parts, ": ")
+        s.add_label_parts(c, node, mut parts)
+        c.release_node_builder(move nb)
+        c.e.drop_identifier_symbols()
+    } else {
+        let t = c.get_return_type_of_signature(signature)
+        if is_module_reference_type(c, t) { return }
+        parts = s.type_parts(mut c, t)
+    }
+    let close_paren = find_child_of_kind(mut c.a, c.p.files[file], declaration, .CloseParenToken)
+    let position = if close_paren.some() { c.a.end(close_paren) } else { c.a.list_end(c.a.parameters(declaration)) }
+    s.out.push(InlayHint { position, kind: .Type, parts })
+}
+
+fn InlayHints.visit_call_or_new_expression(mut s: InlayHints, mut c: ts.Checker, node: ts.Node) {
+    let list = c.a.arguments(node)
+    let count = c.a.len(list).to_i32()
+    if count == 0 { return }
+    let signature = c.get_resolved_signature(node, false, ts.CheckModeNormal)
+    if signature.nil() { return }
+    // A spread makes the effective argument count unknown, but explicit arguments after the last
+    // spread still have a known offset from the end.
+    let argument_count = count
+    let last_spread_index = -1i32
+    for i in 0..count {
+        if c.a.is_spread_element(c.a.skip_parentheses(c.a.at(list, i.to_u32()))) {
+            argument_count = -1
+            last_spread_index = i
+        }
+    }
+    let parameter_pos = 0i32
+    let has_uncertain_tuple_spread = false
+    for i in 0..count {
+        let original = c.a.at(list, i.to_u32())
+        let argument = c.a.skip_parentheses(original)
+        let is_spread = c.a.is_spread_element(argument)
+        let spread_arguments = 0i32
+        let skip_spread_hint = false
+        if is_spread {
+            let t = c.get_type_at_location(c.a.expression(argument))
+            if c.is_tuple_type(t) {
+                let target = c.object_target(t)
+                spread_arguments = get_required_tuple_element_count(c, target).to_i32()
+                // Optional or variable tuple elements make subsequent positional hints ambiguous.
+                if spread_arguments < c.len(c.tuple_element_infos(target)).to_i32() { has_uncertain_tuple_spread = true }
+                skip_spread_hint = c.tuple_fixed_length(target) == 0
+            }
+        }
+        if s.preferences.parameter_names is .Literals && !is_hintable_literal(c.a, argument) {
+            parameter_pos += 1
+            continue
+        }
+        if skip_spread_hint { continue }
+        let offset_from_end = if last_spread_index >= 0 && i > last_spread_index { count - i } else { -1i32 }
+        let found = parameter_at_position(mut c, signature, parameter_pos, argument_count, offset_from_end, has_uncertain_tuple_spread && !is_spread)
+        parameter_pos += if spread_arguments > 0 { spread_arguments } else { 1i32 }
+        if found is .Some(parameter) {
+            let matches = if c.a.is_identifier(argument) {
+                c.a.text(argument) == parameter.name
+            } else {
+                c.a.is_property_access_expression(argument) && c.a.text(c.a.name(argument)) == parameter.name
+            }
+            if matches && !s.preferences.parameter_names_when_argument_matches_name && !parameter.is_rest { continue }
+            if leading_comments_contain_parameter_name(c.a, c.p.files[s.file.i.to_u64()], argument, parameter.name) { continue }
+            let name = c.a.atoms.text(parameter.name)
+            let text = if parameter.is_rest { "...$name" } else { name.to_owned() }
+            s.out.push(InlayHint {
+                position: get_start_of_node(c.a, c.p.files[s.file.i.to_u64()], original, false),
+                kind: .Parameter,
+                parts: [InlayHintPart { text, target: range_of(c, parameter.node) }, InlayHintPart { text: ":" }],
+            })
+        }
+    }
+}
+
+fn InlayHints.visit_enum_member(mut s: InlayHints, mut c: ts.Checker, member: ts.Node) {
+    if c.a.initializer(member).some() { return }
+    let value = c.get_constant_value(member)
+    if value is .None { return }
+    let text = c.any_to_string(value)
+    s.out.push(InlayHint { position: c.a.end(member), kind: .EnumMemberValue, parts: [InlayHintPart { text: "= ${c.a.atoms.text(text)}" }] })
+}
+
+fn InlayHints.visit_variable_like_declaration(mut s: InlayHints, mut c: ts.Checker, declaration: ts.Node) {
+    if c.a.initializer(declaration).nil() {
+        if !c.a.is_property_declaration(declaration) { return }
+        let declared = c.get_type_at_location(declaration)
+        if c.type_flags(declared) & ts.TypeFlagsAny != 0 { return }
+    }
+    let name = c.a.name(declaration)
+    if c.a.is_binding_pattern(name) || c.a.is_variable_declaration(declaration) && !is_hintable_declaration(c.a, declaration) { return }
+    if c.a.ty(declaration).some() { return }
+    let t = c.get_type_at_location(declaration)
+    if is_module_reference_type(c, t) { return }
+    let parts = s.type_parts(mut c, t)
+    if !s.preferences.variable_types_when_type_matches_name && !c.a.is_computed_property_name(name) {
+        let text = ""
+        for i in 1..parts.len() { text.push(parts[i].text) }
+        if ts.equate_string_case_insensitive(c.a.atoms.text(c.a.text(name)), text) { return }
+    }
+    let position = c.a.end(name)
+    s.out.push(InlayHint { position, kind: .Type, parts })
+}
+
+fn InlayHints.visit_function_like_for_parameter_type(mut s: InlayHints, mut c: ts.Checker, node: ts.Node) {
+    let signature = c.get_signature_from_declaration(node)
+    if signature.nil() { return }
+    let parameters = c.a.parameters(node)
+    let index = 0u32
+    for i in 0..c.a.len(parameters) {
+        let parameter = c.a.at(parameters, i)
+        let is_this = c.a.is_this_parameter(parameter)
+        if is_hintable_declaration(c.a, parameter) {
+            let symbol = if is_this { c.signature_this_parameter(signature) } else { c.at(c.signature_parameters(signature), index) }
+            s.add_parameter_type_hint(mut c, parameter, symbol)
+        }
+        if !is_this { index += 1 }
+    }
+}
+
+fn InlayHints.add_parameter_type_hint(mut s: InlayHints, mut c: ts.Checker, node: ts.Node, symbol: ts.Symbol) {
+    if c.a.ty(node).some() || symbol.nil() { return }
+    let declaration = c.a.sym_value_declaration(symbol)
+    if declaration.nil() || !c.a.is_parameter_declaration(declaration) { return }
+    let t = c.get_type_of_symbol_at_location(symbol, declaration)
+    if is_module_reference_type(c, t) { return }
+    let parts = s.type_parts(mut c, t)
+    let question = c.a.question_token(node)
+    let position = c.a.end(if question.some() { question } else { c.a.name(node) })
+    s.out.push(InlayHint { position, kind: .Type, parts })
+}
+
+/// `: ` and the type.
+fn InlayHints.type_parts(s: InlayHints, mut c: ts.Checker, t: ts.Type) -> Vec<InlayHintPart> from {} {
+    c.e.keep_identifier_symbols()
+    let nb = c.get_node_builder()
+    let node = nb.type_to_type_node(mut c, t, ts.NIL, INLAY_HINT_FLAGS, ts.NodeBuilderInternalFlagsNone, .None)
+    let parts: Vec<InlayHintPart> = [InlayHintPart { text: ": " }]
+    s.add_label_parts(c, node, mut parts)
+    c.release_node_builder(move nb)
+    c.e.drop_identifier_symbols()
+    parts
+}
+
+fn range_of(c: ts.Checker, node: ts.Node) -> Option<FileRange> {
+    let file = c.p.file_of(c.a.get_source_file_of_node(node))
+    .Some(FileRange { file, pos: get_start_of_node(c.a, c.p.files[file.i.to_u64()], node, false), end: c.a.end(node) })
+}
+
+fn is_hintable_declaration(a: ts.Ast, node: ts.Node) -> bool {
+    if a.initializer(node).nil() || !(a.is_part_of_parameter_declaration(node) || a.is_variable_declaration(node) && a.is_var_const(node)) { return true }
+    let initializer = a.skip_parentheses(a.initializer(node))
+    !(is_hintable_literal(a, initializer) || a.is_new_expression(initializer) || a.is_object_literal_expression(initializer) || a.is_assertion_expression(initializer))
+}
+
+fn is_hintable_literal(a: ts.Ast, node: ts.Node) -> bool {
+    match a.kind(node) {
+        .PrefixUnaryExpression => {
+            let operand = a.operand(node)
+            a.is_literal_expression(operand) || a.is_identifier(operand) && ts.is_infinity_or_na_n_string(a.atoms.text(a.text(operand)))
+        }
+        .TrueKeyword | .FalseKeyword | .NullKeyword | .NoSubstitutionTemplateLiteral | .TemplateExpression => true,
+        .Identifier => a.text(node) == ts.Atom.KW_UNDEFINED || ts.is_infinity_or_na_n_string(a.atoms.text(a.text(node))),
+        _ => a.is_literal_expression(node),
+    }
+}
+
+fn is_module_reference_type(c: ts.Checker, t: ts.Type) -> bool {
+    let symbol = c.type_symbol(t)
+    symbol.some() && c.a.sym_flags(symbol) & ts.SymbolFlagsModule != 0
+}
+
+// ---- Labels
+
+/// Adds the text of a type that the node builder made, with a target for each name: `getInlayHintLabelParts`.
+fn InlayHints.add_label_parts(s: InlayHints, c: ts.Checker, node: ts.Node, mut out: Vec<InlayHintPart>) {
+    if node.nil() { return }
+    let a: view ts.Ast = c.a
+    let kind = a.kind(node)
+    let token = ts.token_to_string(kind)
+    if !token.is_empty() {
+        add_text(mut out, token)
+        return
+    }
+    if a.is_literal_expression(node) {
+        add_text(mut out, s.literal_text(a, node))
+        return
+    }
+    match kind {
+        .Identifier => {
+            let symbol = c.e.identifier_symbol(node)
+            let name = if symbol.some() && a.len(a.sym_declarations(symbol)) != 0 { a.get_name_of_declaration(a.at(a.sym_declarations(symbol), 0)) } else { ts.NIL }
+            out.push(InlayHintPart { text: a.atoms.text(a.text(node)).to_owned(), target: if name.some() { range_of(c, name) } else { .None } })
+        }
+        .QualifiedName => {
+            s.add_label_parts(c, a.left(node), mut out)
+            add_text(mut out, ".")
+            s.add_label_parts(c, a.right(node), mut out)
+        }
+        .TypePredicate => {
+            if a.asserts_modifier(node).some() { add_text(mut out, "asserts ") }
+            s.add_label_parts(c, a.parameter_name(node), mut out)
+            s.add_optional_part(c, " is ", a.ty(node), mut out)
+        }
+        .TypeReference => {
+            s.add_label_parts(c, a.type_name(node), mut out)
+            s.add_optional_list(c, "<", a.type_arguments(node), ",", ">", mut out)
+        }
+        .TypeParameter => {
+            s.add_list(c, a.modifiers(node), "", mut out)
+            s.add_label_parts(c, a.name(node), mut out)
+            s.add_optional_part(c, " extends ", a.constraint(node), mut out)
+            s.add_optional_part(c, " = ", a.default_type(node), mut out)
+        }
+        .Parameter => {
+            s.add_list(c, a.modifiers(node), " ", mut out)
+            if a.dot_dot_dot_token(node).some() { add_text(mut out, "...") }
+            s.add_label_parts(c, a.name(node), mut out)
+            if a.question_token(node).some() { add_text(mut out, "?") }
+            s.add_optional_part(c, ": ", a.ty(node), mut out)
+        }
+        .ConstructorType => {
+            add_text(mut out, "new ")
+            s.add_parameters(c, node, mut out)
+            add_text(mut out, " => ")
+            s.add_label_parts(c, a.ty(node), mut out)
+        }
+        .TypeQuery => {
+            add_text(mut out, "typeof ")
+            s.add_label_parts(c, a.expr_name(node), mut out)
+            s.add_optional_list(c, "<", a.type_arguments(node), ", ", ">", mut out)
+        }
+        .TypeLiteral => {
+            add_text(mut out, "{")
+            s.add_optional_list(c, " ", a.members(node), "; ", " ", mut out)
+            add_text(mut out, "}")
+        }
+        .ArrayType => {
+            s.add_label_parts(c, a.element_type(node), mut out)
+            add_text(mut out, "[]")
+        }
+        .TupleType | .ArrayBindingPattern => {
+            add_text(mut out, "[")
+            s.add_list(c, a.elements(node), ", ", mut out)
+            add_text(mut out, "]")
+        }
+        .NamedTupleMember => {
+            if a.dot_dot_dot_token(node).some() { add_text(mut out, "...") }
+            s.add_label_parts(c, a.name(node), mut out)
+            if a.question_token(node).some() { add_text(mut out, "?") }
+            add_text(mut out, ": ")
+            s.add_label_parts(c, a.ty(node), mut out)
+        }
+        .OptionalType => {
+            s.add_label_parts(c, a.ty(node), mut out)
+            add_text(mut out, "?")
+        }
+        .RestType => {
+            add_text(mut out, "...")
+            s.add_label_parts(c, a.ty(node), mut out)
+        }
+        .UnionType => s.add_list(c, a.types(node), " | ", mut out),
+        .IntersectionType => s.add_list(c, a.types(node), " & ", mut out),
+        .ConditionalType => {
+            s.add_label_parts(c, a.check_type(node), mut out)
+            add_text(mut out, " extends ")
+            s.add_label_parts(c, a.extends_type(node), mut out)
+            add_text(mut out, " ? ")
+            s.add_label_parts(c, a.true_type(node), mut out)
+            add_text(mut out, " : ")
+            s.add_label_parts(c, a.false_type(node), mut out)
+        }
+        .InferType => {
+            add_text(mut out, "infer ")
+            s.add_label_parts(c, a.type_parameter(node), mut out)
+        }
+        .ParenthesizedType => {
+            add_text(mut out, "(")
+            s.add_label_parts(c, a.ty(node), mut out)
+            add_text(mut out, ")")
+        }
+        .TypeOperator => {
+            // The reference puts no space after the operator.
+            add_text(mut out, ts.token_to_string(a.operator(node)))
+            s.add_label_parts(c, a.ty(node), mut out)
+        }
+        .IndexedAccessType => {
+            s.add_label_parts(c, a.object_type(node), mut out)
+            add_text(mut out, "[")
+            s.add_label_parts(c, a.index_type(node), mut out)
+            add_text(mut out, "]")
+        }
+        .MappedType => {
+            add_text(mut out, "{ ")
+            if a.readonly_token(node).some() {
+                add_sign(mut out, a.kind(a.readonly_token(node)))
+                add_text(mut out, "readonly ")
+            }
+            add_text(mut out, "[")
+            s.add_label_parts(c, a.type_parameter(node), mut out)
+            s.add_optional_part(c, " as ", a.name_type(node), mut out)
+            add_text(mut out, "]")
+            if a.question_token(node).some() {
+                add_sign(mut out, a.kind(a.question_token(node)))
+                add_text(mut out, "?")
+            }
+            add_text(mut out, ": ")
+            s.add_label_parts(c, a.ty(node), mut out)
+            add_text(mut out, "; }")
+        }
+        .LiteralType => s.add_label_parts(c, a.literal(node), mut out),
+        .FunctionType => {
+            s.add_parameters(c, node, mut out)
+            add_text(mut out, " => ")
+            s.add_label_parts(c, a.ty(node), mut out)
+        }
+        .ImportType => {
+            if a.is_type_of(node) { add_text(mut out, "typeof ") }
+            add_text(mut out, "import(")
+            s.add_label_parts(c, a.argument(node), mut out)
+            add_text(mut out, ")")
+            s.add_optional_part(c, ".", a.qualifier(node), mut out)
+            s.add_optional_list(c, "<", a.type_arguments(node), ", ", ">", mut out)
+        }
+        .PropertySignature => {
+            s.add_member_name(c, node, mut out)
+            s.add_optional_part(c, ": ", a.ty(node), mut out)
+        }
+        .IndexSignature => {
+            add_text(mut out, "[")
+            s.add_list(c, a.parameters(node), ", ", mut out)
+            add_text(mut out, "]")
+            s.add_optional_part(c, ": ", a.ty(node), mut out)
+        }
+        .MethodSignature => {
+            s.add_member_name(c, node, mut out)
+            s.add_parameters(c, node, mut out)
+            s.add_optional_part(c, ": ", a.ty(node), mut out)
+        }
+        .GetAccessor | .SetAccessor => {
+            s.add_modifiers(c, node, mut out)
+            add_text(mut out, if kind is .GetAccessor { "get " } else { "set " })
+            s.add_label_parts(c, a.name(node), mut out)
+            s.add_parameters(c, node, mut out)
+            s.add_optional_part(c, ": ", a.ty(node), mut out)
+        }
+        .CallSignature | .ConstructSignature => {
+            if kind is .ConstructSignature { add_text(mut out, "new ") }
+            s.add_parameters(c, node, mut out)
+            s.add_optional_part(c, ": ", a.ty(node), mut out)
+        }
+        .ObjectBindingPattern => {
+            add_text(mut out, "{")
+            s.add_optional_list(c, " ", a.elements(node), ", ", " ", mut out)
+            add_text(mut out, "}")
+        }
+        .BindingElement => s.add_label_parts(c, a.name(node), mut out),
+        .PrefixUnaryExpression => {
+            add_text(mut out, ts.token_to_string(a.operator(node)))
+            s.add_label_parts(c, a.operand(node), mut out)
+        }
+        .TemplateLiteralType => {
+            s.add_label_parts(c, a.head(node), mut out)
+            s.add_list(c, a.template_spans(node), "", mut out)
+        }
+        .TemplateHead | .TemplateMiddle | .TemplateTail => add_text(mut out, s.literal_text(a, node)),
+        .TemplateLiteralTypeSpan => {
+            s.add_label_parts(c, a.ty(node), mut out)
+            s.add_label_parts(c, a.literal(node), mut out)
+        }
+        .ThisType => add_text(mut out, "this"),
+        .ComputedPropertyName => {
+            add_text(mut out, "[")
+            s.add_label_parts(c, a.expression(node), mut out)
+            add_text(mut out, "]")
+        }
+        .PropertyAccessExpression => {
+            s.add_label_parts(c, a.expression(node), mut out)
+            add_text(mut out, ".")
+            s.add_label_parts(c, a.name(node), mut out)
+        }
+        .ElementAccessExpression => {
+            s.add_label_parts(c, a.expression(node), mut out)
+            add_text(mut out, "[")
+            s.add_label_parts(c, a.argument_expression(node), mut out)
+            add_text(mut out, "]")
+        }
+        // The reference fails the whole request here.
+        _ => {}
+    }
+}
+
+fn add_text(mut out: Vec<InlayHintPart>, text: str) { out.push(InlayHintPart { text: text.clone() }) }
+
+fn add_sign(mut out: Vec<InlayHintPart>, kind: ts.Kind) {
+    if kind is .PlusToken { add_text(mut out, "+") }
+    if kind is .MinusToken { add_text(mut out, "-") }
+}
+
+/// `before` and the text of `node`, if there is a node.
+fn InlayHints.add_optional_part(s: InlayHints, c: ts.Checker, before: str, node: ts.Node, mut out: Vec<InlayHintPart>) {
+    if node.nil() { return }
+    add_text(mut out, before)
+    s.add_label_parts(c, node, mut out)
+}
+
+fn InlayHints.add_list(s: InlayHints, c: ts.Checker, nodes: ts.NodeList, separator: str, mut out: Vec<InlayHintPart>) {
+    for i in 0..c.a.len(nodes) {
+        if i > 0 { add_text(mut out, separator) }
+        s.add_label_parts(c, c.a.at(nodes, i), mut out)
+    }
+}
+
+/// The list between `open` and `close`, or nothing for an empty one.
+fn InlayHints.add_optional_list(s: InlayHints, c: ts.Checker, open: str, nodes: ts.NodeList, separator: str, close: str, mut out: Vec<InlayHintPart>) {
+    if c.a.len(nodes) == 0 { return }
+    add_text(mut out, open)
+    s.add_list(c, nodes, separator, mut out)
+    add_text(mut out, close)
+}
+
+fn InlayHints.add_modifiers(s: InlayHints, c: ts.Checker, node: ts.Node, mut out: Vec<InlayHintPart>) {
+    if c.a.len(c.a.modifiers(node)) == 0 { return }
+    s.add_list(c, c.a.modifiers(node), " ", mut out)
+    add_text(mut out, " ")
+}
+
+/// The modifiers, name and `?` or `!` of a member.
+fn InlayHints.add_member_name(s: InlayHints, c: ts.Checker, node: ts.Node, mut out: Vec<InlayHintPart>) {
+    s.add_modifiers(c, node, mut out)
+    s.add_label_parts(c, c.a.name(node), mut out)
+    let postfix = c.a.postfix_token(node)
+    if postfix.some() { add_text(mut out, ts.token_to_string(c.a.kind(postfix))) }
+}
+
+fn InlayHints.add_parameters(s: InlayHints, c: ts.Checker, node: ts.Node, mut out: Vec<InlayHintPart>) {
+    s.add_optional_list(c, "<", c.a.type_parameters(node), ", ", ">", mut out)
+    add_text(mut out, "(")
+    s.add_list(c, c.a.parameters(node), ", ", mut out)
+    add_text(mut out, ")")
+}
+
+fn InlayHints.literal_text(s: InlayHints, a: ts.Ast, node: ts.Node) -> str {
+    let text: view str = a.atoms.text(a.text(node))
+    match a.kind(node) {
+        .StringLiteral => if s.single_quotes { "'${ts.escape_string(text, '\'')}'" } else { "\"${ts.escape_string(text, '"')}\"" },
+        .TemplateHead => "`${template_text(a, node)}$${",
+        .TemplateMiddle => "}${template_text(a, node)}$${",
+        .TemplateTail => "}${template_text(a, node)}`",
+        _ => text.to_owned(),
+    }
+}
+
+fn template_text(a: ts.Ast, node: ts.Node) -> str {
+    let raw = a.raw_text(node)
+    if raw == ts.Atom.EMPTY { ts.escape_string(a.atoms.text(a.text(node)), '`') } else { a.atoms.text(raw).to_owned() }
+}
+
+// ---- Parameter names
+
+@derive(Copy)
+struct ParameterAtPosition { node: ts.Node, name: ts.Atom, is_rest: bool }
+
+/// The parameter that takes the argument at `pos`, if its name is known: `getParameterIdentifierInfoAtPosition`. `argument_count`
+/// and `offset_from_end` are -1 when unknown.
+fn parameter_at_position(
+    mut c: ts.Checker, signature: ts.Signature, pos: i32, argument_count: i32, offset_from_end: i32, uncertain_tuple_spread: bool,
+) -> Option<ParameterAtPosition> {
+    let parameters = c.signature_parameters(signature)
+    let has_rest = c.signature_has_rest_parameter(signature)
+    let parameter_count = c.len(parameters).to_i32() - (if has_rest { 1i32 } else { 0 })
+    if pos < parameter_count {
+        // In g(a, b?, ...rest), g(...x, "end") can't assign "end" to b when x is [number, number?].
+        if uncertain_tuple_spread { return .None }
+        let node = get_parameter_declaration_identifier(c.a, c.at(parameters, pos.to_u32()))
+        if node.nil() { return .None }
+        return .Some(ParameterAtPosition { node, name: c.a.text(node), is_rest: false })
+    }
+    if !has_rest { return .None }
+    let rest = c.last(parameters)
+    let rest_node = get_parameter_declaration_identifier(c.a, rest)
+    if rest_node.nil() { return .None }
+    let rest_type = c.get_type_of_symbol(rest)
+    if !c.is_tuple_type(rest_type) {
+        // In g(...x, "end") with x: [number, number?], the rest position of "end" is uncertain.
+        if uncertain_tuple_spread || pos != parameter_count { return .None }
+        return .Some(ParameterAtPosition { node: rest_node, name: c.a.sym_name(rest), is_rest: true })
+    }
+    let target = c.object_target(rest_type)
+    let infos = c.tuple_element_infos(target)
+    let element_count = c.len(infos).to_i32()
+    let index = pos - parameter_count
+    let rest_argument_count = argument_count - parameter_count
+    let first_variable_index = c.tuple_fixed_length(target).to_i32()
+    let trailing_fixed_count = c.get_end_element_count(target, ts.ElementFlagsFixed)
+    // Optional trailing elements may be omitted, so only required ones can be aligned from the end.
+    let required_trailing_count = c.get_end_element_count(target, ts.ElementFlagsRequired)
+    // With [...head: T, first?: number], optional<T>(...x, 1) might consume 1 in T.
+    if uncertain_tuple_spread && (offset_from_end <= 0 || offset_from_end > required_trailing_count) { return .None }
+    let variable_count = element_count - first_variable_index - trailing_fixed_count
+    if trailing_fixed_count > 0 && variable_count > 0 {
+        if offset_from_end > 0 && offset_from_end <= required_trailing_count {
+            // In [...middle: string[], last: string], f(...xs, "end") has a known last argument.
+            index = element_count - offset_from_end
+        } else if offset_from_end > trailing_fixed_count {
+            // In f(...xs, "middle", "end"), "middle" cannot be the trailing last element.
+            return .None
+        } else if argument_count >= 0 && rest_argument_count >= first_variable_index + trailing_fixed_count {
+            // With no spread, [...middle: string[], last: string] assigns the last argument to last.
+            if index >= rest_argument_count - trailing_fixed_count {
+                // fn(true, 1, "a", "b", "end") associates "end" with last, not middle.
+                index = element_count - (rest_argument_count - index)
+            } else if index >= first_variable_index && (variable_count > 1 || index > first_variable_index) {
+                // In [...middle: string[], last: string], only the first middle argument gets a hint;
+                // with multiple variadics, none can be assigned to a particular rest element.
+                return .None
+            }
+        }
+    }
+    if index >= element_count { return .None }
+    let declaration = c.at(infos, index.to_u32()).labeled_declaration()
+    if declaration.nil() { return .None }
+    let node = c.a.name(declaration)
+    .Some(ParameterAtPosition { node, name: c.a.text(node), is_rest: c.a.dot_dot_dot_token(declaration).some() })
+}
+
+fn get_parameter_declaration_identifier(a: ts.Ast, symbol: ts.Symbol) -> ts.Node {
+    let declaration = a.sym_value_declaration(symbol)
+    if declaration.some() && a.is_parameter_declaration(declaration) && a.is_identifier(a.name(declaration)) { a.name(declaration) } else { ts.NIL }
+}
+
+/// Whether a comment before the argument already names the parameter, as in `f(/* name */ 1)`.
+fn leading_comments_contain_parameter_name(a: ts.Ast, source: ts.SourceFile, node: ts.Node, name: ts.Atom) -> bool {
+    let text: [u8] = a.atoms.bytes(name)
+    if !ts.is_identifier_text(text, source.language_variant == ts.LanguageVariantJSX) { return false }
+    for range in get_leading_comment_ranges_of_node(a, source, node) {
+        if trim_comment(source.text[range.pos.to_u64()..range.end.to_u64()]) == text { return true }
+    }
+    false
+}
+
+/// Without the comment markers and the white space around the text.
+fn trim_comment(text: [u8]) -> [u8] {
+    let from = 0u64
+    let to = text.len()
+    while from < to {
+        let r = ts.decode_rune(text, from)
+        if !ts.is_go_space(r.ch) && r.ch != '/' && r.ch != '*' { break }
+        from += r.size.to_u64()
+    }
+    while to > from {
+        let r = ts.decode_last_rune(text, to)
+        if !ts.is_go_space(r.ch) && r.ch != '/' && r.ch != '*' { break }
+        to -= r.size.to_u64()
+    }
+    text[from..to]
+}
