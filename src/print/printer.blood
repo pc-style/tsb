@@ -1,0 +1,952 @@
+// The printer (printer/printer.go): turns a tree back into text, with the comments and positions of its source.
+//
+// A `Printer` holds the text and the state of the walk; what it prints comes through a `PrintContext`, which it never
+// changes. The reference's hooks and write kinds serve its language service and have no counterpart here.
+namespace ts
+
+@derive(Copy)
+pub struct PrinterOptions {
+    pub remove_comments: bool = false
+    pub crlf: bool = false
+    pub omit_trailing_semicolon: bool = false
+    pub no_emit_helpers: bool = false
+    /// The `target` option as given.
+    pub target: ScriptTarget = .None
+    pub inline_sources: bool = false
+    pub omit_brace_source_map_positions: bool = false
+    pub only_print_jsdoc_style: bool = false
+    pub never_ascii_escape: bool = false
+    pub preserve_source_newlines: bool = false
+    pub terminate_unterminated_literals: bool = false
+}
+
+pub struct Printer {
+    pub options: PrinterOptions
+    pub w: TextWriter = TextWriter {}
+    /// The `.SourceFile` node being printed and the parsed file its text and comments come from; both nil when printing a
+    /// node on its own.
+    current_source_file: Node = NIL
+    file: FileId = NO_FILE_ID
+    /// A helper's name to the unique name it goes by in this file, when the file renames any.
+    unique_helper_names: Vec<(Atom, str)> = []
+    has_unique_helper_names: bool = false
+    external_helpers_module_name: Node = NIL
+    next_list_element_pos: i32 = 0
+    container_pos: i32 = -1
+    container_end: i32 = -1
+    declaration_list_container_end: i32 = -1
+    detached_comments_info: Vec<DetachedCommentsInfo> = []
+    comments_disabled: bool = false
+    /// Whether this is inside the `extends` clause of a ConditionalTypeNode or InferTypeNode.
+    in_extends: bool = false
+    /// The expression that goes in parentheses because a comment before it would end the statement.
+    parenthesize: Node = NIL
+    names: NameGenerator
+    source_maps_disabled: bool = true
+    source_map: SourceMapState
+    scratch: Vec<u8> = []
+}
+
+@derive(Copy)
+struct DetachedCommentsInfo { node_pos: i32, detached_comment_end_pos: i32 }
+
+/// The notes `enter_node` makes for `exit_node`.
+@derive(Copy)
+struct PrinterState {
+    comments: CommentScope = CommentScope {}
+    source_maps: SourceMapScope = SourceMapScope {}
+}
+
+pub fn Printer.new(options: PrinterOptions) -> Printer {
+    Printer {
+        options,
+        w: TextWriter { crlf: options.crlf, omit_trailing_semicolon: options.omit_trailing_semicolon },
+        comments_disabled: options.remove_comments,
+        names: NameGenerator.new(),
+        source_map: SourceMapState.new(),
+    }
+}
+
+/// Prints one node, such as a type for a message. With a file, literals keep their source text and comments are printed.
+pub fn Printer.emit(mut p: Printer, c: PrintContext, node: Node, source_file: Node) -> str {
+    p.write_node(c, node, source_file)
+    p.w.take()
+}
+
+/// Prints a node on one line, as error messages show types.
+pub fn print_on_single_line(c: PrintContext, node: Node, source_file: Node, options: PrinterOptions) -> str {
+    let p = Printer.new(options)
+    p.w.single_line = true
+    p.emit(c, node, source_file)
+}
+
+pub fn Printer.emit_source_file(mut p: Printer, c: PrintContext, source_file: Node) -> str {
+    p.emit(c, source_file, source_file)
+}
+
+fn Printer.set_source_file(mut p: Printer, c: PrintContext, source_file: Node) {
+    p.current_source_file = source_file
+    p.file = c.file_of(source_file)
+    p.unique_helper_names.clear()
+    p.has_unique_helper_names = false
+    p.external_helpers_module_name = NIL
+    if source_file.some() {
+        p.has_unique_helper_names = c.emit_flags(c.most_original(source_file)) & EFExternalHelpers != 0
+        p.external_helpers_module_name = c.e.get_external_helpers_module_name(source_file)
+        p.set_source_map_source(c, p.file)
+    }
+}
+
+/// Prints any node into the writer, which the caller empties.
+pub fn Printer.write_node(mut p: Printer, c: PrintContext, node: Node, source_file: Node) {
+    let saved_current_source_file = p.current_source_file
+    let saved_file = p.file
+    p.set_source_file(c, source_file)
+    if source_file.some() && node == source_file { p.w.out.reserve(c.file_text(p.file).len()) }
+    match c.a.kind(node) {
+        // Pseudo-literals
+        .TemplateHead | .TemplateMiddle | .TemplateTail => p.emit_literal_node(c, node),
+        // Names
+        .Identifier => p.emit_identifier_name(c, node),
+        .PrivateIdentifier => p.emit_private_identifier(c, node),
+        .QualifiedName => p.emit_qualified_name(c, node),
+        .ComputedPropertyName => p.emit_computed_property_name(c, node),
+        // Signature elements
+        .TypeParameter => p.emit_type_parameter(c, node),
+        .Parameter => p.emit_parameter(c, node),
+        .Decorator => p.emit_decorator(c, node),
+        // Type members
+        .PropertySignature => p.emit_property_signature(c, node),
+        .PropertyDeclaration => p.emit_property_declaration(c, node),
+        .MethodSignature => p.emit_method_signature(c, node),
+        .MethodDeclaration => p.emit_method_declaration(c, node),
+        .ClassStaticBlockDeclaration => p.emit_class_static_block_declaration(c, node),
+        .Constructor => p.emit_constructor(c, node),
+        .GetAccessor => p.emit_get_accessor_declaration(c, node),
+        .SetAccessor => p.emit_set_accessor_declaration(c, node),
+        .CallSignature => p.emit_call_signature(c, node),
+        .ConstructSignature => p.emit_construct_signature(c, node),
+        .IndexSignature => p.emit_index_signature(c, node),
+        // Binding patterns
+        .ObjectBindingPattern => p.emit_object_binding_pattern(c, node),
+        .ArrayBindingPattern => p.emit_array_binding_pattern(c, node),
+        .BindingElement => p.emit_binding_element(c, node),
+        // Misc
+        .TemplateSpan => p.emit_template_span(c, node),
+        .SemicolonClassElement => p.emit_semicolon_class_element(c, node),
+        // Declarations (non-statement)
+        .VariableDeclaration => p.emit_variable_declaration(c, node),
+        .VariableDeclarationList => p.emit_variable_declaration_list(c, node),
+        .ModuleBlock => p.emit_module_block(c, node),
+        .CaseBlock => p.emit_case_block(c, node),
+        .ImportClause => p.emit_import_clause(c, node),
+        .NamespaceImport => p.emit_namespace_import(c, node),
+        .NamespaceExport => p.emit_namespace_export(c, node),
+        .NamedImports => p.emit_named_imports(c, node),
+        .ImportSpecifier => p.emit_import_specifier(c, node),
+        .NamedExports => p.emit_named_exports(c, node),
+        .ExportSpecifier => p.emit_export_specifier(c, node),
+        .ImportAttributes => p.emit_import_attributes(c, node),
+        .ImportAttribute => p.emit_import_attribute(c, node),
+        // Module references
+        .ExternalModuleReference => p.emit_external_module_reference(c, node),
+        // JSX (non-expression)
+        .JsxText => p.emit_jsx_text(c, node),
+        .JsxOpeningElement => p.emit_jsx_opening_element(c, node),
+        .JsxOpeningFragment => p.emit_jsx_opening_fragment(c, node),
+        .JsxClosingElement => p.emit_jsx_closing_element(c, node),
+        .JsxClosingFragment => p.emit_jsx_closing_fragment(c, node),
+        .JsxAttribute => p.emit_jsx_attribute(c, node),
+        .JsxAttributes => p.emit_jsx_attributes(c, node),
+        .JsxSpreadAttribute => p.emit_jsx_spread_attribute(c, node),
+        .JsxExpression => p.emit_jsx_expression(c, node),
+        .JsxNamespacedName => p.emit_jsx_namespaced_name(c, node),
+        // Clauses
+        .CaseClause => p.emit_case_clause(c, node),
+        .DefaultClause => p.emit_default_clause(c, node),
+        .HeritageClause => p.emit_heritage_clause(c, node),
+        .CatchClause => p.emit_catch_clause(c, node),
+        // Property assignments
+        .PropertyAssignment => p.emit_property_assignment(c, node),
+        .ShorthandPropertyAssignment => p.emit_shorthand_property_assignment(c, node),
+        .SpreadAssignment => p.emit_spread_assignment(c, node),
+        // Enum
+        .EnumMember => p.emit_enum_member(c, node),
+        // Top-level nodes
+        .SourceFile => p.emit_source_file_node(c, node),
+        // Transformation nodes
+        .NotEmittedTypeElement => p.emit_not_emitted_type_element(c, node),
+        _ => {
+            let k = c.a.kind(node)
+            if is_type_node_kind(k) {
+                p.emit_type_node_outside_extends(c, node)
+            } else if c.a.is_statement(node) {
+                p.emit_statement(c, node)
+            } else if c.a.is_expression(node) {
+                p.emit_expression(c, node, OperatorPrecedenceLowest)
+            } else if is_keyword_or_punctuation(k) {
+                p.emit_token_node(c, node)
+            } else {
+                unreachable<()>("unhandled Node: ${k.name()}")
+            }
+        }
+    }
+    p.current_source_file = saved_current_source_file
+    p.file = saved_file
+}
+
+// ---- Low-level writing
+
+@inline
+fn Printer.has_file(p: Printer) -> bool { p.file != NO_FILE_ID }
+
+/// Writes text that may hold line breaks; `write_token` is for text that can't.
+@inline
+fn Printer.write(mut p: Printer, text: [u8]) { p.w.write(text) }
+
+@inline
+fn Printer.write_token(mut p: Printer, text: [u8]) { p.w.write_token(text) }
+
+@inline
+fn Printer.write_space(mut p: Printer) { p.w.write_token(" ") }
+
+@inline
+fn Printer.write_line(mut p: Printer) { p.w.write_line() }
+
+fn Printer.write_line_repeat(mut p: Printer, count: i32) {
+    for _ in 0..count { p.w.write_line() }
+}
+
+/// Writes a block of script text line by line, without the indentation its lines share.
+fn Printer.write_lines(mut p: Printer, text: [u8]) {
+    let lines = split_lines(text)
+    let indentation = guess_indentation(text, lines)
+    for l in lines {
+        let line = text[l.0.to_u64()..l.1.to_u64()]
+        if indentation > 0 { line = line[std.num.min(indentation, line.len())..] }
+        if !line.is_empty() {
+            p.write_line()
+            p.write_token(line)
+        }
+    }
+}
+
+@inline
+fn Printer.write_trailing_semicolon(mut p: Printer) { p.w.write_trailing_semicolon() }
+
+@inline
+fn Printer.increase_indent(mut p: Printer) { p.w.increase_indent() }
+
+@inline
+fn Printer.decrease_indent(mut p: Printer) { p.w.decrease_indent() }
+
+fn Printer.increase_indent_if(mut p: Printer, indent_requested: bool) {
+    if indent_requested { p.increase_indent() }
+}
+
+fn Printer.decrease_indent_if(mut p: Printer, indent_requested: bool) {
+    if indent_requested { p.decrease_indent() }
+}
+
+fn Printer.write_line_or_space(mut p: Printer, c: PrintContext, parent_node: Node, prev_child_node: Node, next_child_node: Node) {
+    if c.should_emit_on_single_line(parent_node) {
+        p.write_space()
+    } else if p.options.preserve_source_newlines {
+        let lines = p.get_lines_between_nodes(c, parent_node, prev_child_node, next_child_node)
+        if lines > 0 { p.write_line_repeat(lines) } else { p.write_space() }
+    } else {
+        p.write_line()
+    }
+}
+
+fn Printer.write_lines_and_indent(mut p: Printer, line_count: i32, write_space_if_not_indenting: bool) {
+    if line_count > 0 {
+        p.increase_indent()
+        p.write_line_repeat(line_count)
+    } else if write_space_if_not_indenting {
+        p.write_space()
+    }
+}
+
+fn Printer.write_line_separators_and_indent_before(mut p: Printer, c: PrintContext, node: Node, parent: Node) -> bool {
+    if p.options.preserve_source_newlines {
+        let leading_newlines = p.get_leading_line_terminator_count(c, parent, node, LFNone)
+        if leading_newlines > 0 {
+            p.write_lines_and_indent(leading_newlines, false)
+            return true
+        }
+    }
+    false
+}
+
+fn Printer.write_line_separators_after(mut p: Printer, c: PrintContext, node: Node, parent: Node) {
+    if p.options.preserve_source_newlines {
+        p.write_line_repeat(p.get_closing_line_terminator_count(c, parent, node, LFNone, NO_RANGE))
+    }
+}
+
+/// The measured number of lines, or, when comments made it 0, the number without them: `node1; // comment` before
+/// `node2;` is still one line apart.
+@inline
+priv fn effective_lines(with_comments: i32, without_comments: i32) -> i32 {
+    if with_comments == 0 { without_comments } else { with_comments }
+}
+
+fn Printer.get_lines_between_nodes(p: Printer, c: PrintContext, parent: Node, node1: Node, node2: Node) -> i32 {
+    if c.should_elide_indentation(parent) { return 0 }
+    let node2 = c.a.skip_synthesized_parentheses(node2)
+    // Always use a newline for synthesized code if the synthesizer desires it.
+    if c.should_emit_on_new_line(node2, LFNone) { return 1 }
+    p.get_lines_between_ranges(c, parent, c.loc(c.a.skip_synthesized_parentheses(node1)), c.loc(node2))
+}
+
+fn Printer.get_lines_between_ranges(p: Printer, c: PrintContext, parent: Node, range1: TextRange, range2: TextRange) -> i32 {
+    if !p.has_file() || range_is_synthesized(range1) || range_is_synthesized(range2)
+        || c.a.node_is_synthesized(c.a.skip_synthesized_parentheses(parent)) {
+        return 0
+    }
+    if p.options.preserve_source_newlines {
+        return effective_lines(
+            c.get_lines_between_range_end_and_range_start(range1, range2, p.file, true),
+            c.get_lines_between_range_end_and_range_start(range1, range2, p.file, false),
+        )
+    }
+    if c.range_end_is_on_same_line_as_range_start(range1, range2, p.file) { 0 } else { 1 }
+}
+
+fn Printer.get_leading_line_terminator_count(p: Printer, c: PrintContext, parent_node: Node, first_child: Node, format: u32) -> i32 {
+    if format & LFPreserveLines != 0 || p.options.preserve_source_newlines {
+        if format & LFPreferNewLine != 0 { return 1 }
+        if first_child.nil() {
+            return if parent_node.nil() || p.has_file() && c.range_is_on_single_line(c.loc(parent_node), p.file) { 0 } else { 1 }
+        }
+        // A child that starts where a list item of a parent list does, such as the modifiers of a class member, follows
+        // the separator that list wrote.
+        if p.next_list_element_pos > 0 && c.pos(first_child) == p.next_list_element_pos { return 0 }
+        // JsxText will be written with its leading whitespace, so don't add more manually.
+        if c.a.kind(first_child) is .JsxText { return 0 }
+        if p.has_file() && parent_node.some() && c.pos(parent_node) >= 0
+            && !c.a.node_is_synthesized(first_child) && c.a.parent(first_child).nil() {
+            if p.options.preserve_source_newlines {
+                return effective_lines(
+                    c.get_lines_between_position_and_preceding_non_whitespace_character(c.pos(first_child), c.pos(parent_node), p.file, true),
+                    c.get_lines_between_position_and_preceding_non_whitespace_character(c.pos(first_child), c.pos(parent_node), p.file, false),
+                )
+            }
+            return if c.range_start_positions_are_on_same_line(c.loc(parent_node), c.loc(first_child), p.file) { 0 } else { 1 }
+        }
+        if c.should_emit_on_new_line(first_child, format) { return 1 }
+    }
+    if format & LFMultiLine != 0 { 1 } else { 0 }
+}
+
+fn Printer.get_separating_line_terminator_count(p: Printer, c: PrintContext, previous_node: Node, next_node: Node, format: u32) -> i32 {
+    if format & LFPreserveLines != 0 || p.options.preserve_source_newlines {
+        if previous_node.nil() || next_node.nil() { return 0 }
+        if c.a.kind(next_node) is .JsxText {
+            // JsxText will be written with its leading whitespace, so don't add more manually.
+            return 0
+        } else if p.has_file() && !c.a.node_is_synthesized(previous_node) && !c.a.node_is_synthesized(next_node) {
+            if p.options.preserve_source_newlines && c.sibling_node_positions_are_comparable(previous_node, next_node) {
+                return effective_lines(
+                    c.get_lines_between_range_end_and_range_start(c.loc(previous_node), c.loc(next_node), p.file, true),
+                    c.get_lines_between_range_end_and_range_start(c.loc(previous_node), c.loc(next_node), p.file, false),
+                )
+            } else if !p.options.preserve_source_newlines && c.original_nodes_have_same_parent(previous_node, next_node) {
+                // Without `preserveSourceNewlines`, keep one line break where the source has any.
+                return if c.range_end_is_on_same_line_as_range_start(c.loc(previous_node), c.loc(next_node), p.file) { 0 } else { 1 }
+            }
+            // If the two nodes are not comparable, the format says whether a new line is preferred.
+            return if format & LFPreferNewLine != 0 { 1 } else { 0 }
+        } else if c.should_emit_on_new_line(previous_node, format) || c.should_emit_on_new_line(next_node, format) {
+            return 1
+        }
+    } else if c.should_emit_on_new_line(next_node, LFNone) {
+        return 1
+    }
+    if format & LFMultiLine != 0 { 1 } else { 0 }
+}
+
+fn Printer.get_closing_line_terminator_count(p: Printer, c: PrintContext, parent_node: Node, last_child: Node, format: u32, children_text_range: TextRange) -> i32 {
+    if format & LFPreserveLines != 0 || p.options.preserve_source_newlines {
+        if format & LFPreferNewLine != 0 { return 1 }
+        if last_child.nil() {
+            return if parent_node.nil() || p.has_file() && c.range_is_on_single_line(c.loc(parent_node), p.file) { 0 } else { 1 }
+        }
+        if p.has_file() && parent_node.some() && c.pos(parent_node) >= 0 && !c.a.node_is_synthesized(last_child)
+            && (c.a.parent(last_child).nil() || c.a.parent(last_child) == parent_node) {
+            if p.options.preserve_source_newlines {
+                let end = std.num.max(c.end(last_child), children_text_range.end)
+                return effective_lines(
+                    c.get_lines_between_position_and_next_non_whitespace_character(end, c.end(parent_node), p.file, true),
+                    c.get_lines_between_position_and_next_non_whitespace_character(end, c.end(parent_node), p.file, false),
+                )
+            }
+            return if c.range_end_positions_are_on_same_line(c.loc(parent_node), c.loc(last_child), p.file) { 0 } else { 1 }
+        }
+        if c.should_emit_on_new_line(last_child, format) { return 1 }
+    }
+    if format & LFMultiLine != 0 && format & LFNoTrailingNewLine == 0 { 1 } else { 0 }
+}
+
+// ---- What flags and options ask for
+
+@inline
+fn PrintContext.should_emit_indented(c: PrintContext, node: Node) -> bool { c.emit_flags(node) & EFIndented != 0 }
+@inline
+fn PrintContext.should_elide_indentation(c: PrintContext, node: Node) -> bool { c.emit_flags(node) & EFNoIndentation != 0 }
+@inline
+fn PrintContext.should_emit_on_single_line(c: PrintContext, node: Node) -> bool { c.emit_flags(node) & EFSingleLine != 0 }
+@inline
+fn PrintContext.should_emit_on_multiple_lines(c: PrintContext, node: Node) -> bool { c.emit_flags(node) & EFMultiLine != 0 }
+@inline
+fn PrintContext.should_emit_leading_comments(c: PrintContext, node: Node) -> bool { c.emit_flags(node) & EFNoLeadingComments == 0 }
+@inline
+fn PrintContext.should_emit_trailing_comments(c: PrintContext, node: Node) -> bool { c.emit_flags(node) & EFNoTrailingComments == 0 }
+@inline
+fn PrintContext.should_emit_indirect_call(c: PrintContext, node: Node) -> bool { c.emit_flags(node) & EFIndirectCall != 0 }
+
+fn PrintContext.should_emit_on_new_line(c: PrintContext, node: Node, format: u32) -> bool {
+    c.emit_flags(node) & EFStartOnNewLine != 0 || format & LFPreferNewLine != 0
+}
+
+/// A function body goes on one line when it says so, or when nothing in it starts a line: it isn't marked multi-line, it
+/// starts and ends on one line of the source, and none of its statements starts on a new line.
+fn Printer.should_emit_block_function_body_on_single_line(p: Printer, c: PrintContext, body: Node) -> bool {
+    if c.should_emit_on_single_line(body) { return true }
+    if c.a.multi_line(body) { return false }
+    if !c.a.node_is_synthesized(body) && p.has_file() && !c.range_is_on_single_line(c.loc(body), p.file) { return false }
+    let l = c.a.statements(body)
+    if p.get_leading_line_terminator_count(c, body, c.a.first(l), LFPreserveLines) > 0
+        || p.get_closing_line_terminator_count(c, body, c.a.last(l), LFPreserveLines, c.list_loc(l)) > 0 {
+        return false
+    }
+    let previous_statement: Node = NIL
+    for i in 0..c.a.len(l) {
+        let statement = c.a.at(l, i)
+        if p.get_separating_line_terminator_count(c, previous_statement, statement, LFPreserveLines) > 0 { return false }
+        previous_statement = statement
+    }
+    true
+}
+
+fn Printer.should_allow_trailing_comma(p: Printer, c: PrintContext, node: Node, list: NodeList) -> bool {
+    if !p.has_file() || c.p.files[p.file.i].script_kind == ScriptKindJSON { return false }
+    match c.a.kind(node) {
+        .ObjectLiteralExpression | .ArrayLiteralExpression | .ArrowFunction | .Constructor | .GetAccessor | .SetAccessor
+            | .TypeAliasDeclaration | .JSTypeAliasDeclaration | .FunctionType | .ConstructorType | .CallSignature
+            | .ConstructSignature | .TaggedTemplateExpression | .ObjectBindingPattern | .ArrayBindingPattern
+            | .NamedImports | .NamedExports | .ImportAttributes | .FunctionDeclaration | .FunctionExpression
+            | .MethodDeclaration | .CallExpression | .NewExpression => true,
+        .ClassExpression | .ClassDeclaration | .InterfaceDeclaration => list == c.a.type_parameters(node),
+        _ => false,
+    }
+}
+
+fn Printer.has_comments_at_position(p: Printer, c: PrintContext, pos: i32) -> bool {
+    if !p.has_file() { return false }
+    let text = c.file_text(p.file)
+    let at = unsigned_pos(pos + 1)
+    get_trailing_comment_ranges(text, at).len() != 0 || get_leading_comment_ranges(text, at).len() != 0
+}
+
+// ---- Scopes
+
+fn Printer.enter_node(mut p: Printer, c: PrintContext, node: Node) -> PrinterState {
+    let comments = p.emit_comments_before_node(c, node)
+    PrinterState { comments, source_maps: p.emit_source_maps_before_node(c, node) }
+}
+
+fn Printer.exit_node(mut p: Printer, c: PrintContext, node: Node, previous_state: PrinterState) {
+    p.emit_source_maps_after_node(c, node, previous_state.source_maps)
+    p.emit_comments_after_node(c, node, previous_state.comments)
+}
+
+fn Printer.enter_token_node(mut p: Printer, c: PrintContext, node: Node, flags: u32) -> PrinterState {
+    let comments = if flags & tefNoComments == 0 { p.emit_comments_before_node(c, node) } else { CommentScope {} }
+    PrinterState {
+        comments,
+        source_maps: if flags & tefNoSourceMaps == 0 { p.emit_source_maps_before_node(c, node) } else { SourceMapScope {} },
+    }
+}
+
+fn Printer.enter_token(mut p: Printer, c: PrintContext, token: Kind, pos: i32, context_node: Node, flags: u32) -> (PrinterState, i32) {
+    let (comments, at) = p.emit_comments_before_token(c, pos, context_node, flags)
+    (PrinterState { comments, source_maps: p.emit_source_maps_before_token(c, token, at, context_node, flags) }, at)
+}
+
+fn Printer.exit_token(mut p: Printer, c: PrintContext, pos: i32, context_node: Node, previous_state: PrinterState) {
+    p.emit_source_maps_after_token(c, pos, previous_state.source_maps)
+    p.emit_comments_after_token(c, pos, context_node, previous_state.comments)
+}
+
+// ---- Tokens and keywords
+
+/// Writes a token and answers the position after it.
+fn Printer.write_token_text(mut p: Printer, token: Kind, pos: i32) -> i32 {
+    let text = token_to_string(token)
+    p.write_token(text)
+    if pos < 0 { pos } else { pos + text.len().to_i32() }
+}
+
+fn Printer.emit_token(mut p: Printer, c: PrintContext, token: Kind, pos: i32, context_node: Node) -> i32 {
+    p.emit_token_ex(c, token, pos, context_node, tefNone)
+}
+
+fn Printer.emit_token_ex(mut p: Printer, c: PrintContext, token: Kind, pos: i32, context_node: Node, flags: u32) -> i32 {
+    let (state, start) = p.enter_token(c, token, pos, context_node, flags)
+    let end = p.write_token_text(token, start)
+    p.exit_token(c, end, context_node, state)
+    end
+}
+
+fn Printer.emit_token_node(mut p: Printer, c: PrintContext, node: Node) { p.emit_token_node_ex(c, node, tefNone) }
+
+fn Printer.emit_token_node_ex(mut p: Printer, c: PrintContext, node: Node, flags: u32) {
+    if node.nil() { return }
+    let state = p.enter_token_node(c, node, flags)
+    let _ = p.write_token_text(c.a.kind(node), c.pos(node))
+    p.exit_node(c, node, state)
+}
+
+// ---- Literals
+
+/// Writes a literal's text, without its comments.
+fn Printer.emit_literal(mut p: Printer, c: PrintContext, node: Node, extra_flags: u32) {
+    let flags = extra_flags
+    if p.options.never_ascii_escape { flags |= GetLiteralTextFlagsNeverAsciiEscape }
+    if p.options.terminate_unterminated_literals { flags |= GetLiteralTextFlagsTerminateUnterminatedLiterals }
+    let b = std.mem.take(mut p.scratch)
+    b.clear()
+    p.push_literal_text_of_node(mut b, c, node, p.file, flags)
+    p.write(b)
+    p.scratch = move b
+}
+
+/// A literal of any kind: number, bigint, string, template piece or regular expression.
+fn Printer.emit_literal_node(mut p: Printer, c: PrintContext, node: Node) {
+    let state = p.enter_node(c, node)
+    p.emit_literal(c, node, GetLiteralTextFlagsNone)
+    p.exit_node(c, node, state)
+}
+
+/// Appends a literal as it should be printed: the text of the node it stands for if it has one, its own otherwise.
+fn Printer.push_literal_text_of_node(mut p: Printer, mut b: Vec<u8>, c: PrintContext, node: Node, file: FileId, literal_flags: u32) {
+    let flags = literal_flags
+    if c.a.is_string_literal(node) {
+        let source = c.e.text_source(node)
+        if source.some() {
+            let text: Vec<u8> = []
+            match c.a.kind(source) {
+                .NumericLiteral => { text.push_bytes(c.text(source)) }
+                .Identifier | .PrivateIdentifier | .JsxNamespacedName => p.push_text_of_node(mut text, c, source, false),
+                _ => {
+                    p.push_literal_text_of_node(mut b, c, source, c.file_of(source), flags)
+                    return
+                }
+            }
+            let escapes = if flags & GetLiteralTextFlagsJsxAttributeEscape != 0 {
+                GetLiteralTextFlagsJsxAttributeEscape | GetLiteralTextFlagsNeverAsciiEscape
+            } else if flags & GetLiteralTextFlagsNeverAsciiEscape != 0 || c.emit_flags(node) & EFNoAsciiEscaping != 0 {
+                GetLiteralTextFlagsNeverAsciiEscape
+            } else {
+                GetLiteralTextFlagsNone
+            }
+            b.push('"')
+            escape_string_worker(text, '"', escapes, mut b)
+            b.push('"')
+            return
+        }
+    }
+    if c.emit_flags(node) & EFNoAsciiEscaping != 0 { flags |= GetLiteralTextFlagsNeverAsciiEscape }
+    if p.options.target >= .ES2021 { flags |= GetLiteralTextFlagsAllowNumericSeparator }
+    push_literal_text(mut b, c, node, if file == NO_FILE_ID { p.file } else { file }, flags)
+}
+
+/// Appends the text of an identifier, private identifier, JSX namespaced name or literal. A generated name gets its
+/// text here.
+fn Printer.push_text_of_node(mut p: Printer, mut b: Vec<u8>, c: PrintContext, node: Node, include_trivia: bool) {
+    let k = c.a.kind(node)
+    if k is .Identifier | .PrivateIdentifier && c.e.has_auto_generate_info(node) {
+        let name = p.generate_name(c, node)
+        b.push_bytes(name)
+        return
+    }
+    if k is .StringLiteral {
+        let source = c.e.text_source(node)
+        if source.some() {
+            p.push_text_of_node(mut b, c, source, include_trivia)
+            return
+        }
+    }
+    match k {
+        .Identifier | .PrivateIdentifier | .JsxNamespacedName => {
+            if p.has_file() && c.a.parent(node).some() && !c.a.node_is_synthesized(node) && c.file_of(node) == p.file {
+                b.push_bytes(get_source_text_of_node(c, p.file, node, include_trivia))
+            } else {
+                push_entity_text(mut b, c, node)
+            }
+        }
+        .StringLiteral | .NumericLiteral | .BigIntLiteral | .NoSubstitutionTemplateLiteral | .TemplateHead
+            | .TemplateMiddle | .TemplateTail => p.push_literal_text_of_node(mut b, c, node, NO_FILE_ID, GetLiteralTextFlagsNone),
+        _ => unreachable("unexpected node: ${k.name()}"),
+    }
+}
+
+/// Appends the value of a name: the reference's `node.Text()`, which joins the parts of a JSX namespaced name.
+fn push_entity_text(mut b: Vec<u8>, c: PrintContext, node: Node) {
+    if c.a.kind(node) is .JsxNamespacedName {
+        b.push_bytes(c.text(c.a.ns(node)))
+        b.push(':')
+        b.push_bytes(c.text(c.a.name(node)))
+    } else {
+        b.push_bytes(c.text(node))
+    }
+}
+
+/// `push_text_of_node` as a string.
+fn Printer.get_text_of_node(mut p: Printer, c: PrintContext, node: Node) -> str {
+    let b: Vec<u8> = []
+    p.push_text_of_node(mut b, c, node, false)
+    std.text.from_utf8_lossy(b)
+}
+
+// ---- Lists
+
+/// How to print an item of a list; the reference passes the method.
+@derive(Copy, Eq)
+enum ListItem {
+    Argument, ArrayLiteralExpressionElement, BindingElement, CaseOrDefaultClause, ClassElement, DisplayTypeArgument,
+    EnumMember, ExportSpecifier, HeritageClause, HeritageClauseElement, ImportAttribute, ImportSpecifier,
+    IntersectionTypeConstituent, JsxAttributeLike, JsxChild, Keyword, ModifierLike, ObjectLiteralElement, Parameter,
+    Statement, TemplateSpan, TemplateTypeSpan, TupleElementType, TypeArgument, TypeElement, TypeParameter,
+    UnionTypeConstituent, Variable,
+}
+
+fn Printer.emit_list_item(mut p: Printer, c: PrintContext, item: ListItem, node: Node) {
+    match item {
+        .Argument => p.emit_argument(c, node),
+        .ArrayLiteralExpressionElement => p.emit_array_literal_expression_element(c, node),
+        .BindingElement => p.emit_binding_element(c, node),
+        .CaseOrDefaultClause => p.emit_case_or_default_clause_node(c, node),
+        .ClassElement => p.emit_class_element(c, node),
+        .DisplayTypeArgument => p.emit_display_type_argument(c, node),
+        .EnumMember => p.emit_enum_member(c, node),
+        .ExportSpecifier => p.emit_export_specifier(c, node),
+        .HeritageClause => p.emit_heritage_clause(c, node),
+        .HeritageClauseElement => p.emit_heritage_clause_element(c, node),
+        .ImportAttribute => p.emit_import_attribute(c, node),
+        .ImportSpecifier => p.emit_import_specifier(c, node),
+        .IntersectionTypeConstituent => p.emit_intersection_type_constituent(c, node),
+        .JsxAttributeLike => p.emit_jsx_attribute_like(c, node),
+        .JsxChild => p.emit_jsx_child(c, node),
+        .Keyword => p.emit_token_node(c, node),
+        .ModifierLike => p.emit_modifier_like(c, node),
+        .ObjectLiteralElement => p.emit_object_literal_element(c, node),
+        .Parameter => p.emit_parameter(c, node),
+        .Statement => p.emit_statement(c, node),
+        .TemplateSpan => p.emit_template_span(c, node),
+        .TemplateTypeSpan => p.emit_template_type_span(c, node),
+        .TupleElementType => p.emit_type_node_outside_extends(c, node),
+        .TypeArgument => p.emit_type_node_outside_extends(c, node),
+        .TypeElement => p.emit_type_element(c, node),
+        .TypeParameter => p.emit_type_parameter(c, node),
+        .UnionTypeConstituent => p.emit_union_type_constituent(c, node),
+        .Variable => p.emit_variable_declaration(c, node),
+    }
+}
+
+fn Printer.emit_list(mut p: Printer, c: PrintContext, item: ListItem, parent_node: Node, children: NodeList, format: u32) {
+    let multi_line = c.should_emit_on_multiple_lines(parent_node)
+    p.emit_list_range(c, item, parent_node, children, if multi_line { format | LFPreferNewLine | LFIndented } else { format }, 0)
+}
+
+/// Emits the items from `start` on, with the brackets the format asks for.
+fn Printer.emit_list_range(mut p: Printer, c: PrintContext, item: ListItem, parent_node: Node, children: NodeList, format: u32, start: u32) {
+    let is_nil = children.nil()
+    if is_nil && format & LFOptionalIfNil != 0 { return }
+    let length = c.a.len(children)
+    let is_empty = start >= length
+    if is_empty && format & LFOptionalIfEmpty != 0 { return }
+    if format & LFBracketsMask != 0 {
+        p.write_token(get_opening_bracket(format))
+        if is_empty && !is_nil { p.emit_trailing_comments(c, c.list_pos(children), commentSeparatorBefore) }
+    }
+    if is_empty {
+        // Write a line terminator if the parent node was multi-line
+        if format & LFMultiLine != 0 && !(p.options.preserve_source_newlines
+            && (parent_node.nil() || p.has_file() && c.range_is_on_single_line(c.loc(parent_node), p.file))) {
+            p.write_line()
+        } else if format & LFSpaceBetweenBraces != 0 && format & LFNoSpaceIfEmpty == 0 {
+            p.write_space()
+        }
+    } else {
+        p.emit_list_items(c, item, parent_node, children, start, length, format, has_trailing_comma(c, parent_node, children), c.list_loc(children))
+    }
+    if format & LFBracketsMask != 0 {
+        if is_empty && !is_nil { let _ = p.emit_leading_comments(c, c.list_end(children), false) }
+        p.write_token(get_closing_bracket(format))
+    }
+}
+
+/// Whether the list's text ended with a comma. A transform may have dropped items, so for a changed node this asks the
+/// same list of the original.
+fn has_trailing_comma(c: PrintContext, parent_node: Node, children: NodeList) -> bool {
+    let a = c.a
+    if !list_has_trailing_comma(c, children) { return false }
+    let original_parent = c.most_original(parent_node)
+    if original_parent == parent_node { return true }
+    let k = a.kind(original_parent)
+    if k != a.kind(parent_node) { return false }
+    // The reference names the lists that may have a trailing comma; for the others it trusts the list at hand.
+    let original_list = children
+    match k {
+        .ObjectLiteralExpression => { original_list = a.properties(original_parent) }
+        .ArrayLiteralExpression | .NamedImports | .NamedExports => { original_list = a.elements(original_parent) }
+        .CallExpression | .NewExpression => {
+            if children == a.type_arguments(parent_node) {
+                original_list = a.type_arguments(original_parent)
+            } else if children == a.arguments(parent_node) {
+                original_list = a.arguments(original_parent)
+            }
+        }
+        .Constructor | .MethodDeclaration | .GetAccessor | .SetAccessor | .FunctionDeclaration | .FunctionExpression
+            | .ArrowFunction | .FunctionType | .ConstructorType | .CallSignature | .ConstructSignature => {
+            if children == a.type_parameters(parent_node) {
+                original_list = a.type_parameters(original_parent)
+            } else if children == a.parameters(parent_node) {
+                original_list = a.parameters(original_parent)
+            }
+        }
+        .ClassDeclaration | .ClassExpression | .InterfaceDeclaration | .TypeAliasDeclaration | .JSTypeAliasDeclaration => {
+            if children == a.type_parameters(parent_node) { original_list = a.type_parameters(original_parent) }
+        }
+        .ObjectBindingPattern | .ArrayBindingPattern => {
+            if children == a.elements(parent_node) { original_list = a.elements(original_parent) }
+        }
+        .ImportAttributes => { original_list = a.attribute_list(original_parent) }
+        _ => {}
+    }
+    original_list.some() && list_has_trailing_comma(c, original_list)
+}
+
+/// Whether the list ends after its last item, which only a comma can make it do.
+fn list_has_trailing_comma(c: PrintContext, l: NodeList) -> bool {
+    c.a.len(l) > 0 && c.end(c.a.last(l)) < c.list_end(l)
+}
+
+fn is_array_hole(c: PrintContext, node: Node) -> bool {
+    c.a.is_omitted_expression(node) || c.a.is_binding_element(node) && c.a.name(node).nil()
+}
+
+fn Printer.write_delimiter(mut p: Printer, format: u32) {
+    match format & LFDelimitersMask {
+        LFCommaDelimited => p.write_token(","),
+        LFBarDelimited => p.write_token(" |"),
+        LFAsteriskDelimited => p.write_token(" * "),
+        LFAmpersandDelimited => p.write_token(" &"),
+        _ => {}
+    }
+}
+
+/// Emits the items `from..to` of a list without its brackets. Use `emit_list` instead.
+fn Printer.emit_list_items(mut p: Printer, c: PrintContext, item: ListItem, parent_node: Node, children: NodeList, from: u32, to: u32, format: u32, has_trailing_comma: bool, children_text_range: TextRange) {
+    // Write the opening line terminator or leading whitespace.
+    let may_emit_intervening_comments = format & LFNoInterveningComments == 0
+    let should_emit_intervening_comments = may_emit_intervening_comments
+    let leading_line_terminator_count = p.get_leading_line_terminator_count(c, parent_node, c.a.at(children, from), format)
+    if leading_line_terminator_count > 0 {
+        p.write_line_repeat(leading_line_terminator_count)
+        should_emit_intervening_comments = false
+    } else if format & LFSpaceBetweenBraces != 0 {
+        p.write_space()
+    }
+    if format & LFIndented != 0 { p.increase_indent() }
+    let parent_end = if parent_node.nil() { -1 } else { c.end(parent_node) }
+    // Emit each child.
+    let previous_sibling: Node = NIL
+    let should_decrease_indent_after_emit = false
+    for i in from..to {
+        let child = c.a.at(children, i)
+        // Write the delimiter if this is not the first node.
+        if format & LFAsteriskDelimited != 0 {
+            // always write JSDoc in the format "\n *"
+            p.write_line()
+            p.write_delimiter(format)
+        } else if previous_sibling.some() {
+            // A comment on the line after an item and before its comma is a leading comment of the comma:
+            //      a
+            //      /* End of parameter a */
+            //      ,
+            if format & LFDelimitersMask != 0 && c.end(previous_sibling) != parent_end
+                && !p.comments_disabled && c.should_emit_trailing_comments(previous_sibling) {
+                let _ = p.emit_leading_comments(c, c.end(previous_sibling), false)
+            }
+            p.write_delimiter(format)
+            // Write either a line terminator or whitespace to separate the elements.
+            let separating_line_terminator_count = p.get_separating_line_terminator_count(c, previous_sibling, child, format)
+            if separating_line_terminator_count > 0 {
+                // If a synthesized node in a single-line list starts on a new
+                // line, we should increase the indent.
+                if format & (LFLinesMask | LFIndented) == LFSingleLine {
+                    p.increase_indent()
+                    should_decrease_indent_after_emit = true
+                }
+                if should_emit_intervening_comments && format & LFDelimitersMask != 0
+                    && c.pos(child) >= 0 && c.should_emit_leading_comments(child) {
+                    p.emit_trailing_comments_of_position(c, c.comment_range(child).pos, format & LFSpaceBetweenSiblings != 0, true)
+                }
+                p.write_line_repeat(separating_line_terminator_count)
+                should_emit_intervening_comments = false
+            } else if format & LFSpaceBetweenSiblings != 0 {
+                p.write_space()
+            }
+        }
+        // Emit this child.
+        if should_emit_intervening_comments && c.should_emit_leading_comments(child) {
+            p.emit_trailing_comments_of_position(c, c.comment_range(child).pos, false, false)
+        } else {
+            should_emit_intervening_comments = may_emit_intervening_comments
+        }
+        p.next_list_element_pos = c.pos(child)
+        p.emit_list_item(c, item, child)
+        if should_decrease_indent_after_emit {
+            p.decrease_indent()
+            should_decrease_indent_after_emit = false
+        }
+        previous_sibling = child
+    }
+    // Write a trailing comma, if requested.
+    let skip_trailing_comments = p.comments_disabled || !c.should_emit_trailing_comments(previous_sibling)
+    // A trailing hole is only an element if it is followed by a comma.
+    let emit_trailing_comma = (has_trailing_comma || is_array_hole(c, previous_sibling))
+        && format & LFAllowTrailingComma != 0 && format & LFCommaDelimited != 0
+    if emit_trailing_comma {
+        if !skip_trailing_comments {
+            let _ = p.emit_token(c, .CommaToken, c.end(previous_sibling), previous_sibling)
+        } else {
+            p.write_token(",")
+        }
+    }
+    // Emit any trailing comment of the last element in the list, such as `[2 /* end of element 2 */]` over lines.
+    if parent_end != c.end(previous_sibling) && format & LFDelimitersMask != 0 && !skip_trailing_comments {
+        let comments_pos = if emit_trailing_comma && children_text_range.end > 0 { children_text_range.end } else { c.end(previous_sibling) }
+        let _ = p.emit_leading_comments(c, comments_pos, false)
+    }
+    if format & LFIndented != 0 { p.decrease_indent() }
+    // Write the closing line terminator or closing whitespace.
+    let closing_line_terminator_count = p.get_closing_line_terminator_count(c, parent_node, c.a.at(children, to - 1), format, children_text_range)
+    if closing_line_terminator_count > 0 {
+        p.write_line_repeat(closing_line_terminator_count)
+    } else if format & (LFSpaceAfterList | LFSpaceBetweenBraces) != 0 {
+        p.write_space()
+    }
+}
+
+fn get_opening_bracket(format: u32) -> str {
+    match format & LFBracketsMask {
+        LFBraces => "{",
+        LFParenthesis => "(",
+        LFAngleBrackets => "<",
+        LFSquareBrackets => "[",
+        _ => unreachable("Unexpected bracket"),
+    }
+}
+
+fn get_closing_bracket(format: u32) -> str {
+    match format & LFBracketsMask {
+        LFBraces => "}",
+        LFParenthesis => ")",
+        LFAngleBrackets => ">",
+        LFSquareBrackets => "]",
+        _ => unreachable("Unexpected bracket"),
+    }
+}
+
+// ---- Top-level nodes
+
+fn Printer.emit_shebang_if_needed(mut p: Printer, c: PrintContext, node: Node) {
+    if c.a.node_is_synthesized(node) { return }
+    let shebang = get_shebang(c.file_text(p.file))
+    if !shebang.is_empty() {
+        p.w.write_comment(shebang)
+        p.write_line()
+    }
+}
+
+/// Emits the directives, such as `"use strict"`, that start a list of statements, and answers how many there are.
+fn Printer.emit_prologue_directives(mut p: Printer, c: PrintContext, statements: NodeList) -> u32 {
+    for i in 0..c.a.len(statements) {
+        let statement = c.a.at(statements, i)
+        if !c.a.is_prologue_directive(statement) { return i }
+        p.write_line()
+        p.emit_statement(c, statement)
+    }
+    c.a.len(statements)
+}
+
+fn Printer.emit_helpers(mut p: Printer, c: PrintContext, node: Node) {
+    let helpers = c.e.get_emit_helpers(node).to_vec()
+    if helpers.is_empty() { return }
+    // A helper is left out when `noEmitHelpers` says so or `importHelpers` imports it, unless only this scope has it.
+    let should_skip = p.options.no_emit_helpers
+        || p.current_source_file.some() && c.e.has_recorded_external_helpers(p.current_source_file)
+    helpers.sort_by({ (x: EmitHelper, y: EmitHelper) -> Ordering => compare_emit_helpers(x, y) })
+    for h in helpers {
+        if h.scoped() {
+            let super_index = p.make_file_level_optimistic_unique_name(c, "_superIndex")
+            p.write_lines(h.scoped_text(super_index))
+        } else if !should_skip {
+            p.write_lines(h.text())
+        }
+    }
+}
+
+fn Printer.emit_source_file_node(mut p: Printer, c: PrintContext, node: Node) {
+    let saved_current_source_file = p.current_source_file
+    let saved_comments_disabled = p.comments_disabled
+    p.current_source_file = node
+    p.write_line()
+    p.push_name_generation_scope(c, node)
+    let statements = c.a.statements(node)
+    p.generate_all_names(c, statements)
+    let index: u32 = 0
+    let state = CommentScope {}
+    if p.has_file() && c.p.files[p.file.i].script_kind == ScriptKindJSON {
+        state = p.emit_detached_comments_before_statement_list(c, node, c.list_loc(statements))
+    } else {
+        p.emit_shebang_if_needed(c, node)
+        index = p.emit_prologue_directives(c, statements)
+        if !p.w.is_at_start_of_line() { p.write_line() }
+        state = p.emit_detached_comments_before_statement_list(c, node, c.list_loc(statements))
+        p.emit_helpers(c, node)
+        if p.has_file() && c.p.files[p.file.i].is_declaration_file { p.emit_triple_slash_directives(c) }
+    }
+    p.emit_list_range(c, .Statement, node, statements, LFMultiLine, index)
+    p.pop_name_generation_scope(c, node)
+    p.emit_detached_comments_after_statement_list(c, c.list_loc(statements), state)
+    p.current_source_file = saved_current_source_file
+    p.comments_disabled = saved_comments_disabled
+}
+
+fn Printer.emit_triple_slash_directives(mut p: Printer, c: PrintContext) {
+    let f = c.p.files[p.file.i]
+    p.emit_directive("path", f.referenced_files)
+    p.emit_directive("types", f.type_reference_directives)
+    p.emit_directive("lib", f.lib_reference_directives)
+}
+
+fn Printer.emit_directive(mut p: Printer, kind: str, refs: [FileReference]) {
+    for r in refs {
+        let mode: str = if r.resolution_mode == 0 {
+            ""
+        } else if r.resolution_mode == 99 {
+            "resolution-mode=\"import\" "
+        } else {
+            "resolution-mode=\"require\" "
+        }
+        let preserve: str = if r.preserve { "preserve=\"true\" " } else { "" }
+        p.w.write_comment("/// <reference $kind=\"${r.file_name}\" $mode$preserve/>")
+        p.write_line()
+    }
+}

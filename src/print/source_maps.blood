@@ -1,0 +1,134 @@
+namespace ts
+
+@derive(Copy)
+struct SourceMapScope {
+    on: bool = false
+    emit_flags: u32 = 0
+    /// The node's range, or the one set for the token.
+    source_map_range: TextRange = NO_RANGE
+    has_token_source_map_range: bool = false
+}
+
+/// The map being written beside the text, and where the last mapping fell.
+struct SourceMapState {
+    generator: SourceMapGenerator
+    source: FileId = NO_FILE_ID
+    source_index: u32 = 0
+    source_is_json: bool = false
+    most_recent_source: FileId = NO_FILE_ID
+    most_recent_source_index: u32 = 0
+    // The line and UTF-16 column of the last position asked for. Positions mostly grow, so counting on from it keeps long
+    // lines linear.
+    cached_line: u32 = 0
+    cached_pos: u32 = 0
+    cached_character: u32 = 0
+    has_cached: bool = false
+}
+
+fn SourceMapState.new() -> SourceMapState { SourceMapState { generator: SourceMapGenerator.empty() } }
+
+/// Prints a file and records a source map beside it.
+pub fn Printer.emit_source_file_with_map(mut p: Printer, c: PrintContext, source_file: Node, move generator: SourceMapGenerator) -> (str, SourceMapGenerator) {
+    p.source_map = SourceMapState { generator: move generator }
+    p.source_maps_disabled = false
+    let text = p.emit(c, source_file, source_file)
+    p.source_maps_disabled = true
+    let state = std.mem.replace(mut p.source_map, SourceMapState.new())
+    (text, move state.generator)
+}
+
+fn Printer.set_source_map_source(mut p: Printer, c: PrintContext, file: FileId) {
+    if p.source_maps_disabled || file == NO_FILE_ID { return }
+    p.source_map.source = file
+    p.source_map.has_cached = false
+    if p.source_map.most_recent_source == file {
+        p.source_map.source_index = p.source_map.most_recent_source_index
+        return
+    }
+    let f = c.p.files[file.i]
+    p.source_map.source_is_json = f.script_kind == ScriptKindJSON
+    if p.source_map.source_is_json { return }
+    let index = p.source_map.generator.add_source(f.file_name)
+    p.source_map.source_index = index
+    if p.options.inline_sources { p.source_map.generator.set_source_content(index, f.text) }
+    p.source_map.most_recent_source = file
+    p.source_map.most_recent_source_index = index
+}
+
+@inline
+fn Printer.should_emit_source_maps(p: Printer, c: PrintContext, node: Node) -> bool {
+    !p.source_maps_disabled && p.source_map.source != NO_FILE_ID && !p.source_map.source_is_json && !(c.a.kind(node) is .SourceFile)
+}
+
+/// Maps the place the writer has reached to a position of the source.
+@inline
+fn Printer.emit_pos(mut p: Printer, c: PrintContext, pos: i32) {
+    if !p.source_maps_disabled { p.emit_source_pos(c, pos) }
+}
+
+priv fn Printer.emit_source_pos(mut p: Printer, c: PrintContext, pos: i32) {
+    if p.source_map.source == NO_FILE_ID || p.source_map.source_is_json || pos < 0 { return }
+    let (line, character) = p.source_map.get_line_and_character(c, pos.to_u32())
+    p.source_map.generator.add_source_mapping(p.w.line(), p.w.column(), p.source_map.source_index, line, character)
+}
+
+priv fn SourceMapState.get_line_and_character(mut s: SourceMapState, c: PrintContext, pos: u32) -> (u32, u32) {
+    let f = c.p.files[s.source.i]
+    let line = compute_line_of_position(f.line_starts, pos)
+    let text: [u8] = f.text
+    // A token that is missing at the end of the file may lie past it; the rest counts as one column per byte.
+    let end = std.num.min(pos, text.len().to_u32())
+    let character = if s.has_cached && line == s.cached_line && end >= s.cached_pos {
+        s.cached_character + utf16_len(text[s.cached_pos.to_u64()..end.to_u64()]).to_u32()
+    } else {
+        utf16_len(text[f.line_starts[line].to_u64()..end.to_u64()]).to_u32()
+    }
+    s.cached_line = line
+    s.cached_pos = end
+    s.cached_character = character
+    s.has_cached = true
+    (line, character + (pos - end))
+}
+
+fn Printer.emit_source_maps_before_node(mut p: Printer, c: PrintContext, node: Node) -> SourceMapScope {
+    if !p.should_emit_source_maps(c, node) { return SourceMapScope {} }
+    let emit_flags = c.emit_flags(node)
+    let loc = c.source_map_range(node)
+    if !(c.a.kind(node) is .NotEmittedStatement) && emit_flags & EFNoLeadingSourceMap == 0 && loc.pos >= 0 {
+        p.emit_pos(c, skip_trivia_at(c.file_text(p.file), loc.pos))
+    }
+    if emit_flags & EFNoNestedSourceMaps != 0 { p.source_maps_disabled = true }
+    SourceMapScope { on: true, emit_flags, source_map_range: loc }
+}
+
+fn Printer.emit_source_maps_after_node(mut p: Printer, c: PrintContext, node: Node, previous_state: SourceMapScope) {
+    if !previous_state.on { return }
+    if previous_state.emit_flags & EFNoNestedSourceMaps != 0 { p.source_maps_disabled = false }
+    if !(c.a.kind(node) is .NotEmittedStatement) && previous_state.emit_flags & EFNoTrailingSourceMap == 0 {
+        p.emit_pos(c, previous_state.source_map_range.end)
+    }
+}
+
+/// Of the tokens, only braces get entries, so that tools such as istanbul can map branches; a declaration file has none.
+fn Printer.emit_source_maps_before_token(mut p: Printer, c: PrintContext, token: Kind, token_pos: i32, context_node: Node, flags: u32) -> SourceMapScope {
+    if p.source_maps_disabled || !(token is .OpenBraceToken | .CloseBraceToken) || flags & tefNoSourceMaps != 0
+        || p.options.omit_brace_source_map_positions || !p.should_emit_source_maps(c, context_node) {
+        return SourceMapScope {}
+    }
+    let emit_flags = c.emit_flags(context_node)
+    let scope = SourceMapScope { on: true, emit_flags }
+    let pos = token_pos
+    if c.e.token_source_map_range(context_node, token) is .Some(r) {
+        scope.source_map_range = r
+        scope.has_token_source_map_range = true
+        pos = r.pos
+    }
+    if emit_flags & EFNoTokenLeadingSourceMaps == 0 && pos >= 0 { p.emit_pos(c, skip_trivia_at(c.file_text(p.file), pos)) }
+    scope
+}
+
+fn Printer.emit_source_maps_after_token(mut p: Printer, c: PrintContext, pos: i32, previous_state: SourceMapScope) {
+    if previous_state.on && previous_state.emit_flags & EFNoTokenTrailingSourceMaps == 0 {
+        p.emit_pos(c, if previous_state.has_token_source_map_range { previous_state.source_map_range.end } else { pos })
+    }
+}

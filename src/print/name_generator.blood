@@ -1,0 +1,402 @@
+namespace ts
+
+/// No preferred name.
+const TempFlagsAuto: u32 = 0
+/// Temp variable counter
+const TempFlagsCountMask: u32 = 0x0fff_ffff
+/// Use/preference flag for '_i'
+const TempFlags_i: u32 = 0x1000_0000
+
+/// Makes the text of generated names (printer/namegenerator.go): temp variables `_a`, `_b`, unique names `x_1`, and
+/// names after a node.
+struct NameGenerator {
+    node_to_generated_name: Map<Node, str>
+    node_to_generated_private_name: Map<Node, str>
+    auto_generated_id_to_generated_name: Map<u32, str>
+    /// Scopes of temp variable counters, innermost last. Private names have scopes of their own.
+    scopes: Vec<NameGenerationScope> = []
+    private_scopes: Vec<NameGenerationScope> = []
+    generated_names: Set<str>
+    /// The file the identifiers below were collected from, and whether each atom names one of them.
+    identifiers_file: FileId = NO_FILE_ID
+    identifiers: Vec<bool> = []
+}
+
+struct NameGenerationScope {
+    temp_flags: u32 = 0
+    /// The counters of temp names with a prefix or suffix, by the parts that stay the same.
+    formatted_name_temp_flags: Vec<(str, u32)> = []
+    /// Names reserved in nested name generation scopes.
+    reserved_names: Vec<str> = []
+}
+
+fn NameGenerator.new() -> NameGenerator {
+    NameGenerator {
+        node_to_generated_name: Map.new(),
+        node_to_generated_private_name: Map.new(),
+        auto_generated_id_to_generated_name: Map.new(),
+        generated_names: Set.new(),
+    }
+}
+
+/// Which names a unique name must differ from: those of the file and those generated so far, or only the file's.
+@derive(Copy, Eq)
+enum UniqueNameCheck { Unique, FileLevel }
+
+fn NameGenerator.push_scope(mut g: NameGenerator, reuse_temp_variable_scope: bool) {
+    g.private_scopes.push(NameGenerationScope {})
+    if !reuse_temp_variable_scope { g.scopes.push(NameGenerationScope {}) }
+}
+
+fn NameGenerator.pop_scope(mut g: NameGenerator, reuse_temp_variable_scope: bool) {
+    g.private_scopes.truncate(g.private_scopes.len() - 1)
+    if !reuse_temp_variable_scope { g.scopes.truncate(g.scopes.len() - 1) }
+}
+
+/// Makes the outermost scope when there is none yet.
+priv fn NameGenerator.ensure_scope(mut g: NameGenerator, private_name: bool) {
+    if private_name {
+        if g.private_scopes.is_empty() { g.private_scopes.push(NameGenerationScope {}) }
+    } else if g.scopes.is_empty() {
+        g.scopes.push(NameGenerationScope {})
+    }
+}
+
+/// The counter for names with this key; the empty key is that of plain names.
+priv fn NameGenerator.get_temp_flags(g: NameGenerator, private_name: bool, key: str) -> u32 {
+    let scopes: [NameGenerationScope] = if private_name { g.private_scopes.view_of() } else { g.scopes.view_of() }
+    if scopes.is_empty() { return TempFlagsAuto }
+    let s = scopes[scopes.len() - 1]
+    if key.is_empty() { return s.temp_flags }
+    for f in s.formatted_name_temp_flags {
+        if f.0 == key { return f.1 }
+    }
+    TempFlagsAuto
+}
+
+priv fn NameGenerator.set_temp_flags(mut g: NameGenerator, private_name: bool, key: str, flags: u32) {
+    g.ensure_scope(private_name)
+    if private_name {
+        let last = g.private_scopes.len() - 1
+        g.private_scopes[last].set_temp_flags(key, flags)
+    } else {
+        let last = g.scopes.len() - 1
+        g.scopes[last].set_temp_flags(key, flags)
+    }
+}
+
+priv fn NameGenerationScope.set_temp_flags(mut s: NameGenerationScope, key: str, flags: u32) {
+    if key.is_empty() {
+        s.temp_flags = flags
+        return
+    }
+    for f in mut s.formatted_name_temp_flags {
+        if f.0 == key {
+            f.1 = flags
+            return
+        }
+    }
+    s.formatted_name_temp_flags.push((key.clone(), flags))
+}
+
+priv fn NameGenerator.reserve_name(mut g: NameGenerator, name: str, private_name: bool, scoped: bool, temp: bool) {
+    if private_name || scoped {
+        g.ensure_scope(private_name)
+        if private_name {
+            let last = g.private_scopes.len() - 1
+            g.private_scopes[last].reserved_names.push(name.clone())
+        } else {
+            let last = g.scopes.len() - 1
+            g.scopes[last].reserved_names.push(name.clone())
+        }
+    } else if !temp {
+        let _ = g.generated_names.insert(name.clone())
+    }
+}
+
+priv fn NameGenerator.is_reserved_name(g: NameGenerator, name: str, private_name: bool) -> bool {
+    // As the reference does, this looks through the names of every scope, not only the enclosing ones.
+    if g.generated_names.contains(name) { return true }
+    let scopes: [NameGenerationScope] = if private_name { g.private_scopes.view_of() } else { g.scopes.view_of() }
+    for s in scopes {
+        if s.reserved_names.contains(name) { return true }
+    }
+    false
+}
+
+fn Printer.should_reuse_temp_variable_scope(p: Printer, c: PrintContext, node: Node) -> bool {
+    node.some() && c.emit_flags(node) & EFReuseTempVariableScope != 0
+}
+
+fn Printer.push_name_generation_scope(mut p: Printer, c: PrintContext, node: Node) {
+    p.names.push_scope(p.should_reuse_temp_variable_scope(c, node))
+}
+
+fn Printer.pop_name_generation_scope(mut p: Printer, c: PrintContext, node: Node) {
+    p.names.pop_scope(p.should_reuse_temp_variable_scope(c, node))
+}
+
+/// Whether the file that is being printed has no identifier of this name.
+fn Printer.is_file_level_unique_name_in_current_file(mut p: Printer, c: PrintContext, name: str) -> bool {
+    if !p.has_file() { return true }
+    if p.names.identifiers_file != p.file {
+        let f = c.p.files[p.file.i]
+        let seen: Vec<bool> = []
+        for i in f.node_lo..f.node_hi {
+            let n = Node { i }
+            if !(c.p.ast.kind(n) is .Identifier | .PrivateIdentifier) { continue }
+            let x = c.p.ast.text(n).i.to_u64()
+            while seen.len() <= x { seen.push(false) }
+            seen[x] = true
+        }
+        p.names.identifiers = move seen
+        p.names.identifiers_file = p.file
+    }
+    let x = c.p.ast.atoms.find(name)
+    x == Atom.NONE || x.i.to_u64() >= p.names.identifiers.len() || !p.names.identifiers[x.i]
+}
+
+priv fn Printer.is_unique_name(mut p: Printer, c: PrintContext, name: str, private_name: bool) -> bool {
+    p.is_file_level_unique_name_in_current_file(c, name) && !p.names.is_reserved_name(name, private_name)
+}
+
+/// The text of a generated identifier or private identifier; the same name always gets the same text.
+fn Printer.generate_name(mut p: Printer, c: PrintContext, name: Node) -> str {
+    let info = c.e.get_auto_generate_info(name)
+    if info.id == 0 { return p.get_text_of_node(c, name) }
+    if info.flags & GeneratedIdentifierFlagsKindMask == GeneratedIdentifierFlagsNode {
+        // Node names generate unique names based on their original node and are cached based on that node.
+        return p.generate_name_for_node_cached(c, c.get_node_for_generated_name(name), c.a.is_private_identifier(name), info.flags, info.prefix, info.suffix)
+    }
+    // Auto, Loop, and Unique names are cached based on their unique autoGenerateId.
+    if p.names.auto_generated_id_to_generated_name.get_cloned(info.id) is .Some(done) { return done }
+    let text = p.make_name(c, name, info)
+    p.names.auto_generated_id_to_generated_name.insert(info.id, text.clone())
+    text
+}
+
+priv fn Printer.make_name(mut p: Printer, c: PrintContext, name: Node, info: AutoGenerateInfo) -> str {
+    let private_name = c.a.is_private_identifier(name)
+    let scoped = info.flags & GeneratedIdentifierFlagsReservedInNestedScopes != 0
+    match info.flags & GeneratedIdentifierFlagsKindMask {
+        GeneratedIdentifierFlagsAuto => p.make_temp_variable_name(c, TempFlagsAuto, scoped, private_name, info.prefix, info.suffix),
+        GeneratedIdentifierFlagsLoop => p.make_temp_variable_name(c, TempFlags_i, scoped, false, info.prefix, info.suffix),
+        _ => {
+            let check: UniqueNameCheck = if info.flags & GeneratedIdentifierFlagsFileLevel != 0 { .FileLevel } else { .Unique }
+            p.make_unique_name(c, c.text(name), check, info.flags & GeneratedIdentifierFlagsOptimistic != 0, scoped, private_name, info.prefix, info.suffix)
+        }
+    }
+}
+
+priv fn Printer.generate_name_for_node_cached(mut p: Printer, c: PrintContext, node: Node, private_name: bool, flags: u32, prefix: Atom, suffix: Atom) -> str {
+    let done = if private_name { p.names.node_to_generated_private_name.get_cloned(node) } else { p.names.node_to_generated_name.get_cloned(node) }
+    if done is .Some(text) { return text.clone() }
+    let text = p.generate_name_for_node(c, node, private_name, flags, prefix, suffix)
+    if private_name {
+        p.names.node_to_generated_private_name.insert(node, text.clone())
+    } else {
+        p.names.node_to_generated_name.insert(node, text.clone())
+    }
+    text
+}
+
+priv fn Printer.generate_name_for_node(mut p: Printer, c: PrintContext, node: Node, private_name: bool, flags: u32, prefix: Atom, suffix: Atom) -> str {
+    let scoped = flags & GeneratedIdentifierFlagsReservedInNestedScopes != 0
+    match c.a.kind(node) {
+        .Identifier | .PrivateIdentifier => {
+            let base = p.get_text_of_node(c, node)
+            p.make_unique_name(c, base, .Unique, flags & GeneratedIdentifierFlagsOptimistic != 0, scoped, private_name, prefix, suffix)
+        }
+        .ModuleDeclaration | .EnumDeclaration => {
+            // Use module/enum name itself if it is unique, otherwise make a unique variation
+            let name = p.get_text_of_node(c, c.a.name(node))
+            if is_unique_local_name(c, name, node) { name } else { p.make_plain_unique_name(c, name) }
+        }
+        .ImportDeclaration | .JSImportDeclaration | .ExportDeclaration => {
+            let expr = c.a.get_external_module_name(node)
+            if expr.some() && c.a.is_string_literal(expr) {
+                p.make_plain_unique_name(c, make_identifier_from_module_name(c.text(expr)))
+            } else {
+                p.make_plain_unique_name(c, "module")
+            }
+        }
+        .FunctionDeclaration | .ClassDeclaration => {
+            let name = c.a.name(node)
+            if name.some() && !c.e.has_auto_generate_info(name) {
+                return p.generate_name_for_node(c, name, false, flags, prefix, suffix)
+            }
+            p.make_plain_unique_name(c, "default")
+        }
+        .ExportAssignment => p.make_plain_unique_name(c, "default"),
+        .ClassExpression => p.make_plain_unique_name(c, "class"),
+        .MethodDeclaration | .GetAccessor | .SetAccessor => {
+            let name = c.a.name(node)
+            if c.a.is_identifier(name) {
+                return p.generate_name_for_node_cached(c, name, private_name, GeneratedIdentifierFlagsNone, prefix, suffix)
+            }
+            p.make_temp_variable_name(c, TempFlagsAuto, false, private_name, prefix, suffix)
+        }
+        .ComputedPropertyName => p.make_temp_variable_name(c, TempFlagsAuto, true, private_name, prefix, suffix),
+        _ => p.make_temp_variable_name(c, TempFlagsAuto, false, private_name, prefix, suffix),
+    }
+}
+
+/// The next free name in the pattern _a ... _z, _0, _1, ... `TempFlags_i` prefers `_i`. These never conflict with the
+/// names of `make_unique_name`.
+priv fn Printer.make_temp_variable_name(mut p: Printer, c: PrintContext, flags: u32, reserved_in_nested_scopes: bool, private_name: bool, prefix: Atom, suffix: Atom) -> str {
+    let before = c.a.atoms.bytes(prefix)
+    let after = c.a.atoms.bytes(suffix)
+    let key: str = if before.is_empty() && after.is_empty() { "" } else { format_generated_name(private_name, before, "", after) }
+    let temp_flags = p.names.get_temp_flags(private_name, key)
+    if flags != 0 && temp_flags & flags == 0 {
+        let full_name = format_generated_name(private_name, before, "_i", after)
+        if p.is_unique_name(c, full_name, private_name) {
+            p.names.reserve_name(full_name, private_name, reserved_in_nested_scopes, true)
+            p.names.set_temp_flags(private_name, key, temp_flags | flags)
+            return full_name
+        }
+    }
+    loop {
+        let count = temp_flags & TempFlagsCountMask
+        temp_flags += 1
+        // Skip over 'i' and 'n'
+        if count == 8 || count == 13 { continue }
+        let name: Vec<u8> = ['_']
+        if count < 26 { name.push('a' + count.to_u8()) } else { name.push_u64((count - 26).to_u64()) }
+        let full_name = format_generated_name(private_name, before, name, after)
+        if p.is_unique_name(c, full_name, private_name) {
+            p.names.reserve_name(full_name, private_name, reserved_in_nested_scopes, true)
+            p.names.set_temp_flags(private_name, key, temp_flags)
+            return full_name
+        }
+    }
+}
+
+priv fn Printer.make_plain_unique_name(mut p: Printer, c: PrintContext, base: [u8]) -> str {
+    p.make_unique_name(c, base, .Unique, false, false, false, Atom { i: 0 }, Atom { i: 0 })
+}
+
+/// The base name with the first `_n`, n from 1, that makes it unique; an optimistic name tries the base name first.
+priv fn Printer.make_unique_name(mut p: Printer, c: PrintContext, base: [u8], check: UniqueNameCheck, optimistic: bool, scoped: bool, private_name: bool, prefix: Atom, suffix: Atom) -> str {
+    let before = c.a.atoms.bytes(prefix)
+    let after = c.a.atoms.bytes(suffix)
+    if optimistic {
+        let full_name = format_generated_name(private_name, before, base, after)
+        if p.check_unique_name(c, full_name, private_name, check) {
+            p.names.reserve_name(full_name, private_name, scoped, false)
+            return full_name
+        }
+    }
+    // Find the first unique 'name_n', where n is a positive integer
+    let stem = remove_leading_hash(base).to_vec()
+    if stem.len() != 0 && stem[stem.len() - 1] != '_' { stem.push('_') }
+    let n: u64 = 1
+    loop {
+        let name = stem.clone()
+        name.push_u64(n)
+        let full_name = format_generated_name(private_name, before, name, after)
+        if p.check_unique_name(c, full_name, private_name, check) {
+            p.names.reserve_name(full_name, private_name, scoped, false)
+            return full_name
+        }
+        n += 1
+    }
+}
+
+priv fn Printer.check_unique_name(mut p: Printer, c: PrintContext, name: str, private_name: bool, check: UniqueNameCheck) -> bool {
+    if check == .FileLevel { p.is_file_level_unique_name_in_current_file(c, name) } else { p.is_unique_name(c, name, private_name) }
+}
+
+fn Printer.make_file_level_optimistic_unique_name(mut p: Printer, c: PrintContext, name: [u8]) -> str {
+    p.make_unique_name(c, name, .FileLevel, true, false, false, Atom { i: 0 }, Atom { i: 0 })
+}
+
+/// Whether nothing the container declares, nor any container in it, has this name.
+fn is_unique_local_name(c: PrintContext, name: str, container: Node) -> bool {
+    let x = c.a.atoms.find(name)
+    let node = container
+    while node.some() && c.a.is_node_descendant_of(node, container) {
+        let locals = c.a.locals(node)
+        if locals.some() && x != Atom.NONE {
+            // We conservatively include alias symbols to cover cases where they're emitted as locals
+            let local = c.a.get(locals, x)
+            if local.some() && c.a.sym_flags(local) & (SymbolFlagsValue | SymbolFlagsExportValue | SymbolFlagsAlias) != 0 { return false }
+        }
+        node = c.a.next_container(node)
+    }
+    true
+}
+
+// ---- Names that must be generated before the text that uses them
+
+fn Printer.generate_all_names(mut p: Printer, c: PrintContext, nodes: NodeList) {
+    for i in 0..c.a.len(nodes) { p.generate_names(c, c.a.at(nodes, i)) }
+}
+
+/// Generates the names a statement declares, so that they get the first free numbers.
+fn Printer.generate_names(mut p: Printer, c: PrintContext, node: Node) {
+    if node.nil() { return }
+    let a = c.a
+    match a.kind(node) {
+        .Block | .CaseClause | .DefaultClause => p.generate_all_names(c, a.statements(node)),
+        .LabeledStatement | .WithStatement | .DoStatement | .WhileStatement => p.generate_names(c, a.statement(node)),
+        .IfStatement => {
+            p.generate_names(c, a.then_statement(node))
+            p.generate_names(c, a.else_statement(node))
+        }
+        .ForStatement | .ForOfStatement | .ForInStatement => {
+            p.generate_names(c, a.initializer(node))
+            p.generate_names(c, a.statement(node))
+        }
+        .SwitchStatement => p.generate_names(c, a.case_block(node)),
+        .CaseBlock => p.generate_all_names(c, a.clauses(node)),
+        .TryStatement => {
+            p.generate_names(c, a.try_block(node))
+            p.generate_names(c, a.catch_clause(node))
+            p.generate_names(c, a.finally_block(node))
+        }
+        .CatchClause => {
+            p.generate_names(c, a.variable_declaration(node))
+            p.generate_names(c, a.block(node))
+        }
+        .VariableStatement => p.generate_names(c, a.declaration_list(node)),
+        .VariableDeclarationList => p.generate_all_names(c, a.declarations(node)),
+        .VariableDeclaration | .Parameter | .BindingElement | .ClassDeclaration => p.generate_name_if_needed(c, a.name(node)),
+        .FunctionDeclaration => {
+            p.generate_name_if_needed(c, a.name(node))
+            if p.should_reuse_temp_variable_scope(c, node) {
+                p.generate_all_names(c, a.parameters(node))
+                p.generate_names(c, a.body(node))
+            }
+        }
+        .ObjectBindingPattern | .ArrayBindingPattern => p.generate_all_names(c, a.elements(node)),
+        .ImportDeclaration | .JSImportDeclaration => p.generate_names(c, a.import_clause(node)),
+        .ImportClause => {
+            p.generate_name_if_needed(c, a.name(node))
+            p.generate_names(c, a.named_bindings(node))
+        }
+        .NamespaceImport | .NamespaceExport => p.generate_name_if_needed(c, a.name(node)),
+        .NamedImports => p.generate_all_names(c, a.elements(node)),
+        .ImportSpecifier => p.generate_name_if_needed(c, if a.property_name(node).some() { a.property_name(node) } else { a.name(node) }),
+        _ => {}
+    }
+}
+
+fn Printer.generate_all_member_names(mut p: Printer, c: PrintContext, nodes: NodeList) {
+    for i in 0..c.a.len(nodes) {
+        let node = c.a.at(nodes, i)
+        if c.a.kind(node) is .PropertyAssignment | .ShorthandPropertyAssignment | .PropertyDeclaration | .PropertySignature
+            | .MethodDeclaration | .MethodSignature | .GetAccessor | .SetAccessor {
+            p.generate_name_if_needed(c, c.a.name(node))
+        }
+    }
+}
+
+fn Printer.generate_name_if_needed(mut p: Printer, c: PrintContext, name: Node) {
+    if name.nil() { return }
+    if c.e.has_auto_generate_info(name) {
+        let _ = p.generate_name(c, name)
+    } else if c.a.is_binding_pattern(name) {
+        p.generate_names(c, name)
+    }
+}

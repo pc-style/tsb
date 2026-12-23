@@ -102,7 +102,9 @@ for where, pkgs in PKGS.items():
             if ty != group:
                 group = ty
                 lines.append(f"\n// {pkg}: {ty or 'untyped'}")
-            t = "i32" if ty in neg or (v < 0 and not ty) else "u32"
+            # An alias such as `OperatorPrecedenceLowest = OperatorPrecedenceComma` has the type its name says.
+            signed = ty in neg if ty else v < 0 or any(name.startswith(n) and not name.startswith(n + "Flags") for n in neg)
+            t = "i32" if signed else "u32"
             if t == "u32":
                 v &= 0xFFFFFFFF
             lines.append(f"pub const {name}: {t} = {v}" + (f"  // {comment}" if comment else ""))
