@@ -54,6 +54,10 @@ pub struct Parser {
 
     /// The elements of every list being parsed, innermost last. A list copies its own to the store when it ends.
     pub scratch: Vec<Node> = []
+    /// The pieces of the source that make up the JSDoc texts being parsed. An inner text takes its own off the end.
+    comment_text: Vec<Span> = []
+    /// Room for putting those pieces together.
+    joined_text: std.bytes.Bytes = std.bytes.Bytes.new()
 
     /// How many statements, expressions, types and patterns the parser is inside of.
     depth: u32 = 0
@@ -204,17 +208,80 @@ fn Parser.took(mut p: Parser, token: Kind) -> Kind {
     token
 }
 
+@inline
 pub fn Parser.next_token(mut p: Parser) -> Kind {
-    if p.scanner.has_flag(TokenFlagsUnicodeEscape | TokenFlagsExtendedUnicodeEscape) { p.check_keyword_escapes() }
-    p.took(p.scanner.scan())
+    p.advance()
+    p.token
+}
+
+/// Goes to the next token. It and what it ends with always answer true, so that `parse_expected` can end with them too: a function
+/// that calls nothing before its end saves no registers.
+@inline(never)
+pub fn Parser.advance(mut p: Parser) -> bool { p.advance_here() }
+
+@inline(always)
+priv fn Parser.advance_here(mut p: Parser) -> bool {
+    if p.scanner.has_flag(TokenFlagsUnicodeEscape | TokenFlagsExtendedUnicodeEscape) { return p.advance_from_escapes() }
+    p.advance_without_check()
 }
 
 @cold
-priv fn Parser.check_keyword_escapes(mut p: Parser) {
+priv fn Parser.advance_from_escapes(mut p: Parser) -> bool {
     if is_keyword_kind(p.token) { let _ = p.parse_error_at_current_token(.Keywords_cannot_contain_escape_characters) }
+    p.advance_without_check()
 }
 
-pub fn Parser.next_token_without_check(mut p: Parser) -> Kind { p.took(p.scanner.scan()) }
+/// `advance`, but a keyword with escapes is fine as the token before.
+@inline(always)
+pub fn Parser.advance_without_check(mut p: Parser) -> bool {
+    let (step, at) = p.scanner.scan_start()
+    match step {
+        .Done => {
+            p.token = p.scanner.token()
+            true
+        }
+        .Word => p.advance_to_word(at)
+        .Operator => p.advance_to_operator(at)
+        .Rest => p.advance_over_trivia()
+    }
+}
+
+@inline(never)
+priv fn Parser.advance_to_word(mut p: Parser, at: u64) -> bool {
+    match p.scanner.scan_short_word_at(at) {
+        .Done => {
+            p.token = p.scanner.token()
+            true
+        }
+        .Long => p.advance_to_long_word(at)
+        .Other => p.advance_from(at)
+    }
+}
+
+@inline(never)
+priv fn Parser.advance_to_long_word(mut p: Parser, at: u64) -> bool {
+    p.took(p.scanner.scan_word_at(at))
+    true
+}
+
+@inline(never)
+priv fn Parser.advance_to_operator(mut p: Parser, at: u64) -> bool {
+    if !p.scanner.scan_single_operator(at) { return p.advance_from(at) }
+    p.token = p.scanner.token()
+    true
+}
+
+@inline(never)
+priv fn Parser.advance_from(mut p: Parser, at: u64) -> bool {
+    p.took(p.scanner.scan_rest_from(at))
+    true
+}
+
+@inline(never)
+priv fn Parser.advance_over_trivia(mut p: Parser) -> bool {
+    p.took(p.scanner.scan_after_trivia())
+    true
+}
 pub fn Parser.next_token_jsdoc(mut p: Parser) -> Kind { p.took(p.scanner.scan_jsdoc_token()) }
 pub fn Parser.next_jsdoc_comment_text_token(mut p: Parser, in_backticks: bool) -> Kind {
     p.took(p.scanner.scan_jsdoc_comment_text_token(in_backticks))
@@ -239,8 +306,11 @@ pub fn Parser.token_start(p: Parser) -> u32 { p.scanner.token_start() }
 pub fn Parser.has_preceding_line_break(p: Parser) -> bool { p.scanner.has_preceding_line_break() }
 
 /// Which kinds of JSDoc comment stand before the current token; `with_jsdoc` takes the answer.
-pub fn Parser.jsdoc_scanner_info(p: Parser) -> u32 {
-    if !p.scanner.has_preceding_jsdoc_comment() { return 0 }
+@inline
+pub fn Parser.jsdoc_scanner_info(p: Parser) -> u32 { if p.scanner.has_preceding_jsdoc_comment() { p.jsdoc_kinds() } else { 0 } }
+
+@inline(never)
+priv fn Parser.jsdoc_kinds(p: Parser) -> u32 {
     JsdocScannerInfoHasJSDoc |
         (if p.scanner.has_flag(TokenFlagsPrecedingJSDocWithDeprecated) { JsdocScannerInfoHasDeprecated } else { 0 }) |
         (if p.scanner.has_flag(TokenFlagsPrecedingJSDocWithSeeOrLink) { JsdocScannerInfoHasSeeOrLink } else { 0 })
@@ -269,10 +339,15 @@ priv fn Parser.intern_token_name(mut p: Parser, slot: u64) -> Atom {
 }
 
 @inline
-priv fn intern_token_value(mut atoms: Atoms, scanner: Scanner) -> Atom { atoms.intern(scanner.token_value()) }
+priv fn intern_token_value(mut atoms: Atoms, scanner: Scanner) -> Atom {
+    let s = scanner.state
+    if s.value_built { atoms.intern(scanner.token_value()) } else { atoms.intern_text(scanner.text[s.value_start..s.value_end]) }
+}
 
 @inline
-fn intern_range(mut atoms: Atoms, scanner: Scanner, start: u32, end: u32) -> Atom { atoms.intern(bytes_of(scanner.text)[start..end]) }
+fn intern_range(mut atoms: Atoms, scanner: Scanner, start: u32, end: u32) -> Atom {
+    atoms.intern_text(scanner.text[start.to_u64()..end.to_u64()])
+}
 
 /// The text of `n` without its leading trivia, for a message.
 pub fn Parser.get_text_of_node(p: Parser, n: Node) -> str {
@@ -286,16 +361,11 @@ pub fn Parser.token_value_text(p: Parser) -> str { std.text.from_utf8_lossy(p.sc
 /// The current token as written, for a message.
 pub fn Parser.token_text(p: Parser) -> str { std.text.from_utf8_lossy(p.scanner.token_text()) }
 
-pub fn Parser.parse_optional(mut p: Parser, token: Kind) -> bool {
-    if p.token == token {
-        p.next_token()
-        return true
-    }
-    false
-}
+pub fn Parser.parse_optional(mut p: Parser, token: Kind) -> bool { p.token == token && p.advance() }
 
 pub fn Parser.parse_expected(mut p: Parser, kind: Kind) -> bool {
-    p.parse_expected_with_diagnostic(kind, .None, true)
+    if p.token != kind { return p.parse_expected_with_diagnostic(kind, .None, true) }
+    p.advance_here()
 }
 
 pub fn Parser.parse_expected_without_advancing(mut p: Parser, kind: Kind) -> bool {
@@ -378,8 +448,7 @@ pub fn Parser.rewind(mut p: Parser, state: ParserState) {
     p.scanner.rewind(state.scanner)
     p.token = state.token
     p.context_flags = state.context_flags
-    p.diagnostics.truncate(state.diagnostics_len)
-    p.js_diagnostics.truncate(state.js_diagnostics_len)
+    if p.diagnostics.len() + p.js_diagnostics.len() != state.diagnostics_len + state.js_diagnostics_len { p.forget_errors(state) }
     p.ast.jsdoc_hosts.truncate(state.jsdoc_hosts_len)
     p.ast.jsdoc_lists.truncate(state.jsdoc_hosts_len)
     p.reparsed_clones.truncate(state.reparsed_clones_len)
@@ -387,6 +456,12 @@ pub fn Parser.rewind(mut p: Parser, state: ParserState) {
     p.has_parse_error = state.has_parse_error
     p.common_js_module_indicator = state.common_js_module_indicator
     p.jsdoc_has_common_js_construct = state.jsdoc_has_common_js_construct
+}
+
+@cold
+priv fn Parser.forget_errors(mut p: Parser, state: ParserState) {
+    p.diagnostics.truncate(state.diagnostics_len)
+    p.js_diagnostics.truncate(state.js_diagnostics_len)
 }
 
 /// Runs `callback` and forgets everything it did but its answer.

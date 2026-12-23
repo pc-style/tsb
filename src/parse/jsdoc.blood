@@ -24,24 +24,48 @@ priv const PROPERTY_LIKE_PROPERTY: u32 = 1
 priv const PROPERTY_LIKE_PARAMETER: u32 = 2
 priv const PROPERTY_LIKE_CALLBACK_PARAMETER: u32 = 4
 
-/// Comment text being collected: spans of the source, the column the next one starts at, and the margin to strip
-/// from later lines (-1 until the first text fixes it).
+/// Comment text being collected, whose pieces of the source are `Parser.comment_text` from `start` on: the column the next one
+/// starts at, and the margin to strip from later lines (-1 until the first text fixes it).
+@derive(Copy)
 priv struct JSDocCommentText {
-    parts: Vec<Span>
+    start: u64
     indent: i32
     margin: i32 = -1
+    /// Where the piece that was added last starts. It may have become part of the one before.
+    last: u32 = 0
 }
 
-fn JSDocCommentText.push(mut c: JSDocCommentText, text: Span) {
+/// Adds text after the margin.
+fn Parser.save_comment_text(mut p: Parser, mut c: JSDocCommentText, text: Span) {
     if c.margin == -1 { c.margin = c.indent }
-    c.parts.push(text)
+    p.add_comment_text(mut c, text)
     c.indent += text.len().to_i32()
+}
+
+/// Adds a piece of the source, to the one before it if it follows that directly. Line breaks at the start stay pieces of their own,
+/// since `remove_leading_newlines` drops whole pieces.
+fn Parser.add_comment_text(mut p: Parser, mut c: JSDocCommentText, text: Span) {
+    c.last = text.pos
+    let count = p.comment_text.len()
+    if count > c.start {
+        let before = p.comment_text[count - 1]
+        if before.end == text.pos && !(p.scanner.source()[before.pos.to_u64()] is '\n' | '\r') {
+            p.comment_text[count - 1].end = text.end
+            return
+        }
+    }
+    p.comment_text.push(text)
 }
 
 // ---- Attaching comments to nodes
 
+@inline(always)
 pub fn Parser.with_jsdoc(mut p: Parser, node: Node, info: u32) {
-    if info & JsdocScannerInfoHasJSDoc == 0 { return }
+    if info & JsdocScannerInfoHasJSDoc != 0 { p.attach_jsdoc(node, info) }
+}
+
+@inline(never)
+priv fn Parser.attach_jsdoc(mut p: Parser, node: Node, info: u32) {
     // The reference parses the comments of TS/TSX files on first access, unless one contains @see/@link (needed for
     // unused-identifier checks). A finished tree can't grow here, so a comment that may contain @deprecated is parsed too,
     // for the checker, and `all_jsdoc` asks for the rest.
@@ -248,8 +272,8 @@ fn Parser.parse_jsdoc_comment_worker(mut p: Parser, start: u32, end: u32, full_s
     let tags: Vec<Node> = []
     let tags_pos: u32 = 0
     let tags_end: u32 = 0
-    let comment_parts: Vec<Node> = []
-    let comments = JSDocCommentText { parts: [], indent }
+    let first_part = p.scratch.len()
+    let comments = JSDocCommentText { start: p.comment_text.len(), indent }
     let comments_pos = NO_POS
     let link_end = start
     let backtick_count: u32 = 0
@@ -273,9 +297,9 @@ fn Parser.parse_jsdoc_comment_worker(mut p: Parser, start: u32, end: u32, full_s
             .AtToken => {
                 if in_fenced_code_block || !p.scanner.can_follow_jsdoc_at() {
                     state = saving
-                    comments.push(p.token_span())
+                    p.save_comment_text(mut comments, p.token_span())
                 } else {
-                    p.remove_trailing_whitespace(mut comments.parts)
+                    p.remove_trailing_whitespace(comments.start)
                     if comments_pos == NO_POS { comments_pos = p.node_pos() }
                     let tag = p.parse_tag(tags, comments.indent)
                     if tags.len() == 0 { tags_pos = p.ast.pos(tag) }
@@ -289,15 +313,16 @@ fn Parser.parse_jsdoc_comment_worker(mut p: Parser, start: u32, end: u32, full_s
                 }
             }
             .NewLineTrivia => {
-                comments.parts.push(p.token_span())
+                p.add_comment_text(mut comments, p.token_span())
                 state = .BeginningOfLine
-                comments.indent = 0
+                comments.indent = p.scanner.skip_jsdoc_line_start(comments.margin)
+                if comments.indent > 0 { state = .SawAsterisk }
             }
             .AsteriskToken => {
                 if state == JSDocState.SawAsterisk {
                     // If we've already seen an asterisk, then we can no longer parse a tag on this line
                     state = .SavingComments
-                    comments.push(p.token_span())
+                    p.save_comment_text(mut comments, p.token_span())
                 } else {
                     // Ignore the first asterisk on a line
                     assert state == JSDocState.BeginningOfLine
@@ -314,26 +339,26 @@ fn Parser.parse_jsdoc_comment_worker(mut p: Parser, start: u32, end: u32, full_s
                     let existing_indent = comments.margin - comments.indent
                     if existing_indent < 0 { existing_indent += width }
                     if existing_indent < 0 { existing_indent = 0 }
-                    comments.parts.push(Span.new(whitespace.pos + existing_indent.to_u32(), whitespace.end))
+                    p.add_comment_text(mut comments, Span.new(whitespace.pos + existing_indent.to_u32(), whitespace.end))
                 }
                 comments.indent += width
             }
             .BacktickToken => {
                 backtick_count += 1
                 state = if state == JSDocState.SavingBackticks { JSDocState.SavingComments } else { JSDocState.SavingBackticks }
-                comments.push(p.token_span())
+                p.save_comment_text(mut comments, p.token_span())
             }
             .OpenBraceToken => {
                 state = saving
                 let comment_end = p.scanner.token_full_start()
                 let link = if in_fenced_code_block { NIL } else { p.parse_jsdoc_link() }
                 if link.nil() {
-                    comments.push(p.token_span())
+                    p.save_comment_text(mut comments, p.token_span())
                 } else {
-                    if link_end == start { p.remove_leading_newlines(mut comments.parts) }
-                    comment_parts.push(p.new_jsdoc_text(comments.parts, link_end, comment_end))
-                    comment_parts.push(link)
-                    comments.parts.clear()
+                    if link_end == start { p.remove_leading_newlines(comments.start) }
+                    let text = p.new_jsdoc_text(comments.start, link_end, comment_end)
+                    p.scratch.push(text)
+                    p.scratch.push(link)
                     link_end = p.scanner.token_end()
                 }
             }
@@ -342,25 +367,28 @@ fn Parser.parse_jsdoc_comment_worker(mut p: Parser, start: u32, end: u32, full_s
                 // wasn't a tag, we can no longer parse a tag on this line until we hit the next
                 // line break.
                 if state != JSDocState.SavingBackticks { state = saving }
-                comments.push(p.token_span())
+                p.save_comment_text(mut comments, p.token_span())
             }
         }
         p.next_token_after_jsdoc_text(state)
     }
 
     if comments_pos == NO_POS { comments_pos = p.scanner.token_full_start() }
-    if comments.parts.len() > 0 {
-        let last = comments.parts.len() - 1
-        comments.parts[last].end = trim_end_space(p.scanner.source(), comments.parts[last].pos, comments.parts[last].end)
-        comment_parts.push(p.new_jsdoc_text(comments.parts, link_end, comments_pos))
+    if p.comment_text.len() > comments.start {
+        let last = p.comment_text.len() - 1
+        // Only the piece that was added last loses the white space at its end.
+        p.comment_text[last].end = trim_end_space(p.scanner.source(), comments.last, p.comment_text[last].end)
+        let text = p.new_jsdoc_text(comments.start, link_end, comments_pos)
+        p.scratch.push(text)
     }
     let tags_list = if tags.len() > 0 { p.new_node_list(tags_pos, tags_end, tags) } else { NIL_LIST }
-    let comment_list = p.new_node_list(start, comments_pos, comment_parts)
+    let comment_list = p.list_from_scratch(first_part, start, comments_pos)
     let node = p.ast.new_jsdoc(comment_list, tags_list)
     p.finish_node_with_end(node, full_start, end)
 }
 
 /// Scans on: text runs to the next thing that can end it once text is being saved, single tokens before that.
+@inline(always)
 fn Parser.next_token_after_jsdoc_text(mut p: Parser, state: JSDocState) {
     let _ = if state.is_saving() {
         p.next_jsdoc_comment_text_token(state == JSDocState.SavingBackticks)
@@ -369,35 +397,40 @@ fn Parser.next_token_after_jsdoc_text(mut p: Parser, state: JSDocState) {
     }
 }
 
-/// A JSDocText node over `pos..end` with the text of `parts`.
-fn Parser.new_jsdoc_text(mut p: Parser, parts: Vec<Span>, pos: u32, end: u32) -> Node {
+/// A JSDocText node over `pos..end` with the comment text from piece `start` on, which it takes away.
+fn Parser.new_jsdoc_text(mut p: Parser, start: u64, pos: u32, end: u32) -> Node {
     let atom = Atom.EMPTY
-    if parts.len() == 1 {
-        atom = intern_span(mut p.ast.atoms, p.scanner, parts[0])
+    let count = p.comment_text.len()
+    if count == start + 1 {
+        atom = intern_span(mut p.ast.atoms, p.scanner, p.comment_text[start])
     } else {
-        let text = std.bytes.Bytes.new()
-        for part in parts { text.push_bytes(p.source_bytes(part)) }
+        let text = std.mem.take(mut p.joined_text)
+        text.clear()
+        for i in start..count { text.push_bytes(p.source_bytes(p.comment_text[i])) }
         atom = p.ast.atoms.intern(text.view_of())
+        p.joined_text = move text
     }
+    p.comment_text.truncate(start)
     let node = p.ast.new_jsdoc_text(atom)
     p.finish_node_with_end(node, pos, end)
 }
 
 /// Takes the parts of the parser as arguments because a slice of `p` can't be lent while `p.a` changes.
 fn intern_span(mut atoms: Atoms, scanner: Scanner, s: Span) -> Atom {
-    atoms.intern(bytes_of(scanner.text)[s.pos.to_u64()..s.end.to_u64()])
+    atoms.intern_text(scanner.text[s.pos.to_u64()..s.end.to_u64()])
 }
 
 fn Parser.source_bytes(p: Parser, s: Span) -> [u8] {
     p.scanner.source()[s.pos.to_u64()..s.end.to_u64()]
 }
 
-fn Parser.remove_leading_newlines(p: Parser, mut parts: Vec<Span>) {
-    let count: u64 = 0
-    while count < parts.len() && p.is_only_newlines(parts[count]) { count += 1 }
-    if count == 0 { return }
-    for i in count..parts.len() { parts[i - count] = parts[i] }
-    parts.truncate(parts.len() - count)
+fn Parser.remove_leading_newlines(mut p: Parser, start: u64) {
+    let from = start
+    let count = p.comment_text.len()
+    while from < count && p.is_only_newlines(p.comment_text[from]) { from += 1 }
+    if from == start { return }
+    for i in from..count { p.comment_text[start + i - from] = p.comment_text[i] }
+    p.comment_text.truncate(start + count - from)
 }
 
 fn Parser.is_only_newlines(p: Parser, part: Span) -> bool {
@@ -405,17 +438,17 @@ fn Parser.is_only_newlines(p: Parser, part: Span) -> bool {
     true
 }
 
-/// Drops the blank parts at the end and the white space at the end of the last part left.
-fn Parser.remove_trailing_whitespace(p: Parser, mut parts: Vec<Span>) {
-    while parts.len() > 0 {
-        let last = parts.len() - 1
-        let part = parts[last]
+/// Drops the blank pieces at the end and the white space at the end of the last one left.
+fn Parser.remove_trailing_whitespace(mut p: Parser, start: u64) {
+    while p.comment_text.len() > start {
+        let last = p.comment_text.len() - 1
+        let part = p.comment_text[last]
         let end = trim_end_white_space(p.scanner.source(), part.pos, part.end)
         if end > part.pos {
-            parts[last] = Span.new(part.pos, end)
+            p.comment_text[last].end = end
             return
         }
-        parts.truncate(last)
+        p.comment_text.truncate(last)
     }
 }
 
@@ -533,15 +566,15 @@ fn Parser.parse_trailing_tag_comments(mut p: Parser, pos: u32, end: u32, margin:
 fn Parser.parse_tag_comments(mut p: Parser, indent: i32, initial_margin: Option<Span>) -> NodeList {
     assert indent >= 0
     let comments_pos = p.node_pos()
-    let comments = JSDocCommentText { parts: [], indent }
-    let parts: Vec<Node> = []
+    let comments = JSDocCommentText { start: p.comment_text.len(), indent }
+    let first_part = p.scratch.len()
     let text_start = comments_pos // the end of the last link, once there is one
     let state = JSDocState.BeginningOfLine
     let backtick_count: u32 = 0
     let in_fenced_code_block = false
     if initial_margin is .Some(text) {
         // jump straight to saving comments if there is some initial indentation
-        if text.len() > 0 { comments.push(text) }
+        if text.len() > 0 { p.save_comment_text(mut comments, text) }
         state = .SawAsterisk
     }
     while p.token != Kind.EndOfFile {
@@ -556,8 +589,9 @@ fn Parser.parse_tag_comments(mut p: Parser, indent: i32, initial_margin: Option<
             .NewLineTrivia => {
                 state = .BeginningOfLine
                 // don't use push here because we want to keep the margin unchanged
-                comments.parts.push(p.token_span())
-                comments.indent = 0
+                p.add_comment_text(mut comments, p.token_span())
+                comments.indent = p.scanner.skip_jsdoc_line_start(comments.margin)
+                if comments.indent > 0 { state = .SawAsterisk }
             }
             .AtToken => {
                 if !in_fenced_code_block && p.scanner.can_follow_jsdoc_at() {
@@ -566,7 +600,7 @@ fn Parser.parse_tag_comments(mut p: Parser, indent: i32, initial_margin: Option<
                     break
                 }
                 state = saving
-                comments.push(p.token_span())
+                p.save_comment_text(mut comments, p.token_span())
             }
             .WhitespaceTrivia => {
                 assert !state.is_saving()
@@ -575,7 +609,7 @@ fn Parser.parse_tag_comments(mut p: Parser, indent: i32, initial_margin: Option<
                 // if the whitespace crosses the margin, take only the whitespace that passes the margin
                 if comments.margin > -1 && comments.indent + width > comments.margin {
                     let skip = std.num.max(comments.margin - comments.indent, 0)
-                    comments.parts.push(Span.new(whitespace.pos + skip.to_u32(), whitespace.end))
+                    p.add_comment_text(mut comments, Span.new(whitespace.pos + skip.to_u32(), whitespace.end))
                     state = saving
                 }
                 comments.indent += width
@@ -585,18 +619,18 @@ fn Parser.parse_tag_comments(mut p: Parser, indent: i32, initial_margin: Option<
                 let comment_end = p.scanner.token_full_start()
                 let link = if in_fenced_code_block { NIL } else { p.parse_jsdoc_link() }
                 if link.nil() {
-                    comments.push(p.token_span())
+                    p.save_comment_text(mut comments, p.token_span())
                 } else {
-                    parts.push(p.new_jsdoc_text(comments.parts, text_start, comment_end))
-                    parts.push(link)
-                    comments.parts.clear()
+                    let text = p.new_jsdoc_text(comments.start, text_start, comment_end)
+                    p.scratch.push(text)
+                    p.scratch.push(link)
                     text_start = p.scanner.token_end()
                 }
             }
             .BacktickToken => {
                 backtick_count += 1
                 state = if state == JSDocState.SavingBackticks { JSDocState.SavingComments } else { JSDocState.SavingBackticks }
-                comments.push(p.token_span())
+                p.save_comment_text(mut comments, p.token_span())
             }
             .AsteriskToken if state == JSDocState.BeginningOfLine => {
                 // leading asterisks start recording on the *next* (non-whitespace) token
@@ -606,20 +640,21 @@ fn Parser.parse_tag_comments(mut p: Parser, indent: i32, initial_margin: Option<
             _ => {
                 // leading identifiers start recording as well
                 if state != JSDocState.SavingBackticks { state = saving }
-                comments.push(p.token_span())
+                p.save_comment_text(mut comments, p.token_span())
             }
         }
         p.next_token_after_jsdoc_text(state)
     }
-    p.remove_leading_newlines(mut comments.parts)
-    p.remove_trailing_whitespace(mut comments.parts)
-    if comments.parts.len() > 0 {
+    p.remove_leading_newlines(comments.start)
+    p.remove_trailing_whitespace(comments.start)
+    if p.comment_text.len() > comments.start {
         let end = p.node_pos()
-        parts.push(p.new_jsdoc_text(comments.parts, text_start, end))
+        let text = p.new_jsdoc_text(comments.start, text_start, end)
+        p.scratch.push(text)
     }
-    if parts.len() == 0 { return NIL_LIST }
+    if p.scratch.len() == first_part { return NIL_LIST }
     let end = p.scanner.token_end()
-    p.new_node_list(comments_pos, end, parts)
+    p.list_from_scratch(first_part, comments_pos, end)
 }
 
 /// Parses `{@link name text}` from its open brace, or answers NIL and leaves the parser where it was.

@@ -2,6 +2,7 @@ namespace ts
 
 /// Scans plain comment text up to the end of the line, a backtick, a `{` or a tag, as one `.JSDocCommentTextToken`; when
 /// none is there, the token `scan_jsdoc_token` finds. Between backticks only the line's end and a backtick stop it.
+@inline(never)
 pub fn Scanner.scan_jsdoc_comment_text_token(mut s: Scanner, in_backticks: bool) -> Kind {
     let start = s.state.pos
     s.state.full_start_pos = start
@@ -10,9 +11,10 @@ pub fn Scanner.scan_jsdoc_comment_text_token(mut s: Scanner, in_backticks: bool)
         s.state.token = .EndOfFile
         return s.state.token
     }
+    let end = find_jsdoc_text_end(s.source(), start, in_backticks)
+    if end == start { return s.scan_jsdoc_token() }
     s.state.token_start = start
-    s.state.pos = find_jsdoc_text_end(s.source(), start, in_backticks)
-    if s.state.pos == start { return s.scan_jsdoc_token() }
+    s.state.pos = end
     s.set_value(start, s.state.pos)
     s.state.token = .JSDocCommentTextToken
     s.state.token
@@ -20,21 +22,53 @@ pub fn Scanner.scan_jsdoc_comment_text_token(mut s: Scanner, in_backticks: bool)
 
 priv fn find_jsdoc_text_end(text: [u8], start: u64, in_backticks: bool) -> u64 {
     let at = start
-    while at < text.len() {
+    loop {
+        at = find_jsdoc_stop(text, at)
+        if at >= text.len() { return at }
         let b = text[at]
         if b >= 0x80 {
             let r = decode_rune(text, at)
-            if is_line_break(r.ch) { break }
+            if is_line_break(r.ch) { return at }
             at += r.size.to_u64()
             continue
         }
-        if b == '\n' || b == '\r' || b == '`' || b == '{' && !in_backticks { break }
+        if b == '\n' || b == '\r' || b == '`' || b == '{' && !in_backticks { return at }
         // `@` starts a tag only after white space and before an identifier.
         if b == '@' && !in_backticks && is_white_space_single_line(decode_last_rune(text, at).ch)
-            && is_identifier_start(decode_rune(text, at + 1).ch) { break }
+            && is_identifier_start(decode_rune(text, at + 1).ch) { return at }
         at += 1
     }
-    at
+}
+
+/// The first byte from `at` on that can end comment text or start a character outside ASCII, or the end.
+@inline
+priv fn find_jsdoc_stop(text: [u8], at: u64) -> u64 {
+    let p = at
+    while p + 32 <= text.len() {
+        let v = std.simd.u8x32.load(text, p)
+        let hits: u32 = std.simd.boolx32.bitmask(
+            (v == '\n') | (v == '\r') | (v == '`') | (v == '{') | (v == '@') | std.simd.u8x32.in_range(v, 0x80, 0xff))
+        if hits != 0 { return p + hits.trailing_zeros().to_u64() }
+        p += 32
+    }
+    while p < text.len() && text[p] < 0x80 && text[p] != '\n' && text[p] != '\r' && text[p] != '`' && text[p] != '{' && text[p] != '@' {
+        p += 1
+    }
+    p
+}
+
+/// Moves past the spaces and the asterisk that most lines of a comment start with, which the parser would only count, and answers how
+/// many characters they are. When something else is there, or white space that reaches past `margin` and so belongs to the text, it
+/// answers 0 and stays.
+pub fn Scanner.skip_jsdoc_line_start(mut s: Scanner, margin: i32) -> i32 {
+    let (start, end) = (s.state.pos, s.state.text_end)
+    let text = bytes_of(s.text)[0..end]
+    let at = start
+    while at < end && text[at] == ' ' { at += 1 }
+    let width = (at - start).to_i32()
+    if at >= end || text[at] != '*' || margin > -1 && width > margin { return 0 }
+    s.state.pos = at + 1
+    width + 1
 }
 
 /// Whether a tag can follow the `@` just scanned: a name, or white space or the end where one is yet to be typed.
@@ -44,54 +78,99 @@ pub fn Scanner.can_follow_jsdoc_at(s: Scanner) -> bool {
     is_identifier_start(ch) || is_white_space_like(ch)
 }
 
-/// Scans a token of the JSDoc grammar, where white space and line breaks are tokens of their own.
+/// The token that a byte is in the JSDoc grammar when it alone decides; `.Unknown` for the others.
+priv const JSDOC_BYTE: [Kind; 256] = jsdoc_byte_kinds()
+
+priv fn jsdoc_byte_kinds() -> [Kind; 256] {
+    let kinds: [Kind; 256] = [.Unknown; 256]
+    kinds['\t'] = .WhitespaceTrivia
+    kinds[0x0b] = .WhitespaceTrivia
+    kinds[0x0c] = .WhitespaceTrivia
+    kinds[' '] = .WhitespaceTrivia
+    kinds['\n'] = .NewLineTrivia
+    kinds['@'] = .AtToken
+    kinds['*'] = .AsteriskToken
+    kinds['{'] = .OpenBraceToken
+    kinds['}'] = .CloseBraceToken
+    kinds['['] = .OpenBracketToken
+    kinds[']'] = .CloseBracketToken
+    kinds['('] = .OpenParenToken
+    kinds[')'] = .CloseParenToken
+    kinds['<'] = .LessThanToken
+    kinds['>'] = .GreaterThanToken
+    kinds['='] = .EqualsToken
+    kinds[','] = .CommaToken
+    kinds['.'] = .DotToken
+    kinds['`'] = .BacktickToken
+    kinds['#'] = .HashToken
+    kinds
+}
+
+/// Scans a token of the JSDoc grammar, where white space and line breaks are tokens of their own. This is the short way for
+/// most tokens, which goes into each caller.
+@inline
 pub fn Scanner.scan_jsdoc_token(mut s: Scanner) -> Kind {
     s.state.full_start_pos = s.state.pos
     s.state.token_flags = 0
-    if s.state.pos >= s.state.text_end {
+    let end = s.state.text_end
+    if scan_common_jsdoc(bytes_of(s.text)[0..end], mut s.state) { return s.state.token }
+    s.scan_jsdoc_rest()
+}
+
+/// Scans the token at the current position when `JSDOC_BYTE` decides what it is. Otherwise returns false, having done nothing.
+@inline
+priv fn scan_common_jsdoc(text: [u8], mut t: ScannerState) -> bool {
+    let at = t.pos
+    if at >= text.len() { return false }
+    let kind = JSDOC_BYTE[text[at].to_u64()]
+    if kind == .Unknown { return false }
+    let end = at + 1
+    if kind == .WhitespaceTrivia {
+        while end < text.len() && JSDOC_BYTE[text[end].to_u64()] == .WhitespaceTrivia { end += 1 }
+        // It may go on with white space outside ASCII.
+        if end < text.len() && text[end] >= 0x80 { return false }
+    } else if kind == .NewLineTrivia {
+        t.token_flags = TokenFlagsPrecedingLineBreak
+    }
+    t.token_start = at
+    t.pos = end
+    t.token = kind
+    true
+}
+
+@inline(never)
+priv fn Scanner.scan_jsdoc_rest(mut s: Scanner) -> Kind {
+    let (start, end) = (s.state.pos, s.state.text_end)
+    if start >= end {
         s.state.token = .EndOfFile
         return s.state.token
     }
-    s.state.token_start = s.state.pos
+    s.state.token_start = start
     let r = s.char_and_size()
+    if r.ch < 0x80 && FIRST_BYTE[r.ch.to_u64()] == .Identifier && scan_ascii_word(bytes_of(s.text)[0..end], start, mut s.state) {
+        // Names may hold hyphens here.
+        if s.char_and_size().ch != '-' { return s.state.token }
+        s.state.pos = start
+    }
     s.state.pos += r.size.to_u64()
-    s.state.token = match r.ch {
-        '\t' | 0x0b | 0x0c | ' ' => {
-            loop {
-                let next = s.char_and_size()
-                if next.size == 0 || !is_white_space_single_line(next.ch) { break }
-                s.state.pos += next.size.to_u64()
-            }
-            .WhitespaceTrivia
+    s.state.token = if r.ch == '\r' {
+        if s.char() == '\n' { s.state.pos += 1 }
+        s.state.token_flags |= TokenFlagsPrecedingLineBreak
+        .NewLineTrivia
+    } else if r.ch < 0x80 && JSDOC_BYTE[r.ch.to_u64()] == .WhitespaceTrivia {
+        loop {
+            let next = s.char_and_size()
+            if next.size == 0 || !is_white_space_single_line(next.ch) { break }
+            s.state.pos += next.size.to_u64()
         }
-        '\r' | '\n' => {
-            if r.ch == '\r' && s.char() == '\n' { s.state.pos += 1 }
-            s.state.token_flags |= TokenFlagsPrecedingLineBreak
-            .NewLineTrivia
-        }
-        '@' => .AtToken,
-        '*' => .AsteriskToken,
-        '{' => .OpenBraceToken,
-        '}' => .CloseBraceToken,
-        '[' => .OpenBracketToken,
-        ']' => .CloseBracketToken,
-        '(' => .OpenParenToken,
-        ')' => .CloseParenToken,
-        '<' => .LessThanToken,
-        '>' => .GreaterThanToken,
-        '=' => .EqualsToken,
-        ',' => .CommaToken,
-        '.' => .DotToken,
-        '`' => .BacktickToken,
-        '#' => .HashToken,
-        _ => {
-            s.state.pos = s.state.token_start
-            if s.scan_identifier(0, .JSX) {
-                get_identifier_token(s.token_value())
-            } else {
-                s.state.pos = s.state.token_start + r.size.to_u64()
-                .Unknown
-            }
+        .WhitespaceTrivia
+    } else {
+        s.state.pos = start
+        if s.scan_identifier(0, .JSX) {
+            get_identifier_token(s.token_value())
+        } else {
+            s.state.pos = start + r.size.to_u64()
+            .Unknown
         }
     }
     s.state.token
