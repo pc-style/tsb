@@ -1,0 +1,840 @@
+// Binary operators, destructuring assignment and what syntax alone says about truthiness (checker.go).
+namespace ts
+
+/// The callbacks the reference passes to `reportOperatorError`: when two operand types go together.
+@derive(Copy, Eq)
+pub enum OperandTest { None, BothBigIntLike, CloseEnough, Ordered, Equality }
+
+priv fn Checker.operands_match(mut c: Checker, test_: OperandTest, left: Type, right: Type) -> bool {
+    match test_ {
+        .None => false,
+        .BothBigIntLike => c.both_are_big_int_like(left, right),
+        .CloseEnough => {
+            // Types that have a reasonably good chance of being a valid operand type.
+            // If both types have an awaited type of one of these, we'll assume the user
+            // might be missing an await without doing an exhaustive check that inserting
+            // await(s) will actually be a completely valid binary expression.
+            let close_enough_kind = TypeFlagsNumberLike | TypeFlagsBigIntLike | TypeFlagsStringLike | TypeFlagsAnyOrUnknown
+            c.is_type_assignable_to_kind(left, close_enough_kind) && c.is_type_assignable_to_kind(right, close_enough_kind)
+        }
+        .Ordered => {
+            if c.is_type_any(left) || c.is_type_any(right) { return true }
+            let left_assignable_to_number = c.is_type_assignable_to(left, c.number_or_big_int_type)
+            let right_assignable_to_number = c.is_type_assignable_to(right, c.number_or_big_int_type)
+            left_assignable_to_number && right_assignable_to_number
+                || !left_assignable_to_number && !right_assignable_to_number && c.are_types_comparable(left, right)
+        }
+        .Equality => c.is_type_equality_comparable_to(left, right) || c.is_type_equality_comparable_to(right, left),
+    }
+}
+
+pub fn Checker.check_binary_expression(mut c: Checker, node: Node, check_mode: u32) -> Type {
+    let binary = node
+    c.check_binary_like_expression(c.a.left(binary), c.a.operator_token(binary), c.a.right(binary), check_mode, node)
+}
+
+pub fn Checker.check_binary_like_expression(mut c: Checker, left: Node, operator_token: Node, right: Node, check_mode: u32, error_node: Node) -> Type {
+    let operator = c.a.kind(operator_token)
+    if operator is .EqualsToken && (c.a.kind(left) is .ObjectLiteralExpression || c.a.kind(left) is .ArrayLiteralExpression) {
+        return c.check_destructuring_assignment(left, c.check_expression_ex(right, check_mode), check_mode, c.a.kind(right) is .ThisKeyword)
+    }
+    let left_type = c.check_expression_ex(left, check_mode)
+    let right_type = c.check_expression_ex(right, check_mode)
+    if is_logical_or_coalescing_binary_operator(operator) {
+        let parent = c.a.parent(c.a.parent(left))
+        while c.a.is_parenthesized_expression(parent) || c.a.is_logical_or_coalescing_binary_expression(parent) {
+            parent = c.a.parent(parent)
+        }
+        if operator is .AmpersandAmpersandToken || c.a.is_if_statement(parent) {
+            let body: Node = NIL
+            if c.a.is_if_statement(parent) {
+                body = c.a.then_statement(parent)
+            }
+            c.check_testing_known_truthy_callable_or_awaitable_or_enum_member_type(left, left_type, body)
+        }
+        if is_logical_binary_operator(operator) {
+            c.check_truthiness_of_type(left_type, left)
+        }
+    }
+    match operator {
+        .AsteriskToken | .AsteriskAsteriskToken | .AsteriskEqualsToken | .AsteriskAsteriskEqualsToken
+            | .SlashToken | .SlashEqualsToken | .PercentToken | .PercentEqualsToken | .MinusToken
+            | .MinusEqualsToken | .LessThanLessThanToken | .LessThanLessThanEqualsToken
+            | .GreaterThanGreaterThanToken | .GreaterThanGreaterThanEqualsToken
+            | .GreaterThanGreaterThanGreaterThanToken | .GreaterThanGreaterThanGreaterThanEqualsToken | .BarToken
+            | .BarEqualsToken | .CaretToken | .CaretEqualsToken | .AmpersandToken | .AmpersandEqualsToken => {
+            if left_type == c.silent_never_type || right_type == c.silent_never_type {
+                return c.silent_never_type
+            }
+            left_type = c.check_non_null_type(left_type, left)
+            right_type = c.check_non_null_type(right_type, right)
+            // if a user tries to apply a bitwise operator to 2 boolean operands
+            // try and return them a helpful suggestion
+            if c.type_flags(left_type) & TypeFlagsBooleanLike != 0 && c.type_flags(right_type) & TypeFlagsBooleanLike != 0 {
+                let suggested_operator = c.get_suggested_boolean_operator(operator)
+                if !(suggested_operator is .Unknown) {
+                    c.error(operator_token, .The_0_operator_is_not_allowed_for_boolean_types_Consider_using_1_instead, [token_to_string(c.a.kind(operator_token)), token_to_string(suggested_operator)])
+                    return c.number_type
+                }
+            }
+            // otherwise just check each operand separately and report errors as normal
+            let left_ok = c.check_arithmetic_operand_type(left, left_type, .The_left_hand_side_of_an_arithmetic_operation_must_be_of_type_any_number_bigint_or_an_enum_type, true)
+            let right_ok = c.check_arithmetic_operand_type(right, right_type, .The_right_hand_side_of_an_arithmetic_operation_must_be_of_type_any_number_bigint_or_an_enum_type, true)
+            let result_type: Type = NIL_TYPE
+            // If both are any or unknown, allow operation; assume it will resolve to number
+            if c.is_type_assignable_to_kind(left_type, TypeFlagsAnyOrUnknown) && c.is_type_assignable_to_kind(right_type, TypeFlagsAnyOrUnknown) || !c.maybe_type_of_kind(left_type, TypeFlagsBigIntLike) && !c.maybe_type_of_kind(right_type, TypeFlagsBigIntLike) {
+                result_type = c.number_type
+            } else if c.both_are_big_int_like(left_type, right_type) {
+                match operator {
+                    .GreaterThanGreaterThanGreaterThanToken | .GreaterThanGreaterThanGreaterThanEqualsToken => c.report_operator_error(left_type, operator, right_type, error_node, .None),
+                    .AsteriskAsteriskToken | .AsteriskAsteriskEqualsToken => {
+                        if c.language_version < .ES2016 {
+                            c.error(error_node, .Exponentiation_cannot_be_performed_on_bigint_values_unless_the_target_option_is_set_to_es2016_or_later, [])
+                        }
+                    }
+                    _ => {}
+                }
+                result_type = c.bigint_type
+            } else {
+                c.report_operator_error(left_type, operator, right_type, error_node, .BothBigIntLike)
+                result_type = c.error_type
+            }
+            if left_ok && right_ok {
+                c.check_assignment_operator(left, operator, right, left_type, result_type)
+                match operator {
+                    .LessThanLessThanToken | .LessThanLessThanEqualsToken | .GreaterThanGreaterThanToken
+                        | .GreaterThanGreaterThanEqualsToken | .GreaterThanGreaterThanGreaterThanToken
+                        | .GreaterThanGreaterThanGreaterThanEqualsToken => {
+                        let rhs_eval = c.evaluate(right, right)
+                        let num_value = rhs_eval.value.as_number()
+                        if rhs_eval.value is .Num(_) && num_value.abs() >= 32.0 {
+                            // Elevate from suggestion to error within an enum member
+                            c.error_or_suggestion(c.a.is_enum_member(c.a.walk_up_parenthesized_expressions(c.a.parent(c.a.parent(right)))), error_node, .This_operation_can_be_simplified_This_shift_is_identical_to_0_1_2, [c.get_text_of_node(left), token_to_string(operator), number_to_string(number_remainder(num_value, 32.0))])
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return result_type
+        }
+        .PlusToken | .PlusEqualsToken => {
+            if left_type == c.silent_never_type || right_type == c.silent_never_type {
+                return c.silent_never_type
+            }
+            if !c.is_type_assignable_to_kind(left_type, TypeFlagsStringLike) && !c.is_type_assignable_to_kind(right_type, TypeFlagsStringLike) {
+                left_type = c.check_non_null_type(left_type, left)
+                right_type = c.check_non_null_type(right_type, right)
+            }
+            let result_type: Type = NIL_TYPE
+            if c.is_type_assignable_to_kind_ex(left_type, TypeFlagsNumberLike, true) && c.is_type_assignable_to_kind_ex(right_type, TypeFlagsNumberLike, true) {
+                // Operands of an enum type are treated as having the primitive type Number.
+                // If both operands are of the Number primitive type, the result is of the Number primitive type.
+                result_type = c.number_type
+            } else if c.is_type_assignable_to_kind_ex(left_type, TypeFlagsBigIntLike, true) && c.is_type_assignable_to_kind_ex(right_type, TypeFlagsBigIntLike, true) {
+                // If both operands are of the BigInt primitive type, the result is of the BigInt primitive type.
+                result_type = c.bigint_type
+            } else if c.is_type_assignable_to_kind_ex(left_type, TypeFlagsStringLike, true) || c.is_type_assignable_to_kind_ex(right_type, TypeFlagsStringLike, true) {
+                // If one or both operands are of the String primitive type, the result is of the String primitive type.
+                result_type = c.string_type
+            } else if c.is_type_any(left_type) || c.is_type_any(right_type) {
+                // Otherwise, the result is of type Any.
+                // NOTE: unknown type here denotes error type. Old compiler treated this case as any type so do we.
+                if c.is_error_type(left_type) || c.is_error_type(right_type) {
+                    result_type = c.error_type
+                } else {
+                    result_type = c.any_type
+                }
+            }
+            // Symbols are not allowed at all in arithmetic expressions
+            if result_type.some() && !c.check_for_disallowed_es_symbol_operand(left, right, left_type, right_type, operator) {
+                return result_type
+            }
+            if result_type.nil() {
+                c.report_operator_error(left_type, operator, right_type, error_node, .CloseEnough)
+                return c.any_type
+            }
+            if operator is .PlusEqualsToken {
+                c.check_assignment_operator(left, operator, right, left_type, result_type)
+            }
+            return result_type
+        }
+        .LessThanToken | .GreaterThanToken | .LessThanEqualsToken | .GreaterThanEqualsToken => {
+            if c.check_for_disallowed_es_symbol_operand(left, right, left_type, right_type, operator) {
+                left_type = c.get_base_type_of_literal_type_for_comparison(c.check_non_null_type(left_type, left))
+                right_type = c.get_base_type_of_literal_type_for_comparison(c.check_non_null_type(right_type, right))
+                c.report_operator_error_unless(left_type, operator, right_type, error_node, .Ordered)
+            }
+            return c.boolean_type
+        }
+        .EqualsEqualsToken | .ExclamationEqualsToken | .EqualsEqualsEqualsToken | .ExclamationEqualsEqualsToken => {
+            // We suppress errors in CheckMode.TypeOnly (meaning the invocation came from getTypeOfExpression). During
+            // control flow analysis it is possible for operands to temporarily have narrower types, and those narrower
+            // types may cause the operands to not be comparable. We don't want such errors reported (see #46475).
+            if check_mode & CheckModeTypeOnly == 0 {
+                if (c.is_literal_expression_of_object(left) || c.is_literal_expression_of_object(right)) && (!c.a.is_in_js_file(left) || (operator is .EqualsEqualsEqualsToken || operator is .ExclamationEqualsEqualsToken)) {
+                    let eq_type = operator is .EqualsEqualsToken || operator is .EqualsEqualsEqualsToken
+                    c.error(error_node, .This_condition_will_always_return_0_since_JavaScript_compares_objects_by_reference_not_value, [(if eq_type { "false" } else { "true" })])
+                }
+                c.check_na_n_equality(error_node, operator, left, right)
+                c.report_operator_error_unless(left_type, operator, right_type, error_node, .Equality)
+            }
+            return c.boolean_type
+        }
+        .InstanceOfKeyword => {
+            return c.check_instance_of_expression(left, right, left_type, right_type, check_mode)
+        }
+        .InKeyword => {
+            return c.check_in_expression(left, right, left_type, right_type)
+        }
+        .AmpersandAmpersandToken | .AmpersandAmpersandEqualsToken => {
+            let result_type = left_type
+            if c.has_type_facts(left_type, TypeFactsTruthy) {
+                let t = left_type
+                if !c.strict_null_checks {
+                    t = c.get_base_type_of_literal_type(right_type)
+                }
+                result_type = c.get_union_type(c.list([c.extract_definitely_falsy_types(t), right_type]))
+            }
+            if operator is .AmpersandAmpersandEqualsToken {
+                c.check_assignment_operator(left, operator, right, left_type, right_type)
+            }
+            return result_type
+        }
+        .BarBarToken | .BarBarEqualsToken => {
+            let result_type = left_type
+            if c.has_type_facts(left_type, TypeFactsFalsy) {
+                result_type = c.get_union_type_ex(c.list([c.get_non_nullable_type(c.remove_definitely_falsy_types(left_type)), right_type]), UnionReductionSubtype, NIL_ALIAS, NIL_TYPE)
+            }
+            if operator is .BarBarEqualsToken {
+                c.check_assignment_operator(left, operator, right, left_type, right_type)
+            }
+            return result_type
+        }
+        .QuestionQuestionToken | .QuestionQuestionEqualsToken => {
+            if operator is .QuestionQuestionToken {
+                c.check_nullish_coalesce_operands(left, right)
+            }
+            let result_type = left_type
+            if c.has_type_facts(left_type, TypeFactsEQUndefinedOrNull) {
+                result_type = c.get_union_type_ex(c.list([c.get_non_nullable_type(left_type), right_type]), UnionReductionSubtype, NIL_ALIAS, NIL_TYPE)
+            }
+            if operator is .QuestionQuestionEqualsToken {
+                c.check_assignment_operator(left, operator, right, left_type, right_type)
+            }
+            return result_type
+        }
+        .EqualsToken => {
+            c.check_assignment_operator(left, operator, right, left_type, right_type)
+            return right_type
+        }
+        .CommaToken => {
+            if !c.options.allow_unreachable_code.is_true() && c.is_side_effect_free(left) && !c.is_indirect_call(c.a.parent(left)) {
+                let start = skip_trivia(c.file(left).text, c.a.pos(left))
+                let is_in_diag2657 = false
+                for d in c.file(left).diagnostics {
+                    if d.msg == Msg.JSX_expressions_must_have_one_parent_element && d.pos <= start && start < d.end { is_in_diag2657 = true }
+                }
+                if !is_in_diag2657 {
+                    c.error(left, .Left_side_of_comma_operator_is_unused_and_has_no_side_effects, [])
+                }
+            }
+            return right_type
+        }
+        _ => {}
+    }
+    unreachable("Unhandled case in checkBinaryLikeExpression")
+}
+
+pub fn Checker.check_destructuring_assignment(mut c: Checker, node: Node, assigned_type: Type, check_mode: u32, right_is_this: bool) -> Type {
+    let source_type = assigned_type
+    let target: Node = NIL
+    if c.a.is_shorthand_property_assignment(node) {
+        let initializer = c.a.object_assignment_initializer(node)
+        if initializer.some() {
+            // In strict null checking mode, if a default value of a non-undefined type is specified, remove
+            // undefined from the final type.
+            if c.strict_null_checks && !c.has_type_facts(c.check_expression(initializer), TypeFactsIsUndefined) {
+                source_type = c.get_type_with_facts(source_type, TypeFactsNEUndefined)
+            }
+            c.check_binary_like_expression(c.a.name(node), c.a.equals_token(node), initializer, check_mode, NIL)
+        }
+        target = c.a.name(node)
+    } else {
+        target = node
+    }
+    if c.a.is_binary_expression(target) && c.a.kind(c.a.operator_token(target)) is .EqualsToken {
+        c.check_binary_expression(target, check_mode)
+        target = c.a.left(target)
+        // A default value is specified, so remove undefined from the final type.
+        if c.strict_null_checks {
+            source_type = c.get_type_with_facts(source_type, TypeFactsNEUndefined)
+        }
+    }
+    if c.a.is_object_literal_expression(target) {
+        return c.check_object_literal_assignment(target, source_type, right_is_this)
+    }
+    if c.a.is_array_literal_expression(target) {
+        return c.check_array_literal_assignment(target, source_type, check_mode)
+    }
+    c.check_reference_assignment(target, source_type, check_mode)
+}
+
+pub fn Checker.check_object_literal_assignment(mut c: Checker, node: Node, source_type: Type, right_is_this: bool) -> Type {
+    let properties = c.a.properties(node)
+    if c.strict_null_checks && c.a.len(properties) == 0 {
+        return c.check_non_null_type(source_type, node)
+    }
+    for i in 0..c.a.len(properties) {
+        c.check_object_literal_destructuring_property_assignment(node, source_type, i, properties, right_is_this)
+    }
+    source_type
+}
+
+pub fn Checker.check_object_literal_destructuring_property_assignment(mut c: Checker, node: Node, object_literal_type: Type, property_index: u32, all_properties: NodeList, right_is_this: bool) -> Type {
+    let properties = c.list(c.a.nodes(c.a.properties(node)))
+    let property = c.at(properties, property_index)
+    if c.a.is_property_assignment(property) || c.a.is_shorthand_property_assignment(property) {
+        let name = c.a.name(property)
+        if name.some() && c.a.is_private_identifier(name) {
+            c.grammar_error_on_node(name, .Private_identifiers_cannot_be_used_in_destructuring_patterns, [])
+        }
+        let expr_type = c.get_literal_type_from_property_name(name)
+        if c.is_type_usable_as_property_name(expr_type) {
+            let text = c.get_property_name_from_type(expr_type)
+            let prop = c.get_property_of_type(object_literal_type, text)
+            if prop.some() {
+                c.mark_property_as_referenced(prop, property, right_is_this)
+                c.check_property_accessibility(property, false, true, object_literal_type, prop)
+            }
+        }
+        let element_type = c.get_indexed_access_type_ex(object_literal_type, expr_type, AccessFlagsExpressionPosition | (if c.has_default_value(property) { AccessFlagsAllowMissing } else { 0 }), name, NIL_ALIAS)
+        let t = c.get_flow_type_of_destructuring(property, element_type)
+        let expr = property
+        if c.a.is_property_assignment(property) {
+            expr = c.a.initializer(property)
+        }
+        return c.check_destructuring_assignment(expr, t, CheckModeNormal, false)
+    }
+    if c.a.is_spread_assignment(property) {
+        if property_index + 1 < c.len(properties) {
+            c.error(property, .A_rest_element_must_be_last_in_a_destructuring_pattern, [])
+            return NIL_TYPE
+        }
+        if c.language_version < LANGUAGE_FEATURE_MINIMUM_TARGET.object_spread_rest {
+            c.check_external_emit_helpers(property, ExternalEmitHelpersRest)
+        }
+        let non_rest_names: Vec<Node> = []
+        if all_properties.some() {
+            for i108 in 0..c.a.len(all_properties) {
+                let other_property = c.a.at(all_properties, i108)
+                if !c.a.is_spread_assignment(other_property) {
+                    non_rest_names.push(c.a.name(other_property))
+                }
+            }
+        }
+        let t = c.get_rest_type(object_literal_type, c.list(non_rest_names), c.type_symbol(object_literal_type))
+        c.check_grammar_for_disallowed_trailing_comma(all_properties, .A_rest_parameter_or_binding_pattern_may_not_have_a_trailing_comma)
+        return c.check_destructuring_assignment(c.a.expression(property), t, CheckModeNormal, false)
+    }
+    c.error(property, .Property_assignment_expected, [])
+    NIL_TYPE
+}
+
+pub fn Checker.check_array_literal_assignment(mut c: Checker, node: Node, source_type: Type, check_mode: u32) -> Type {
+    let elements = c.list(c.a.nodes(c.a.elements(node)))
+    // This elementType will be used if the specific property corresponding to this index is not
+    // present (aka the tuple element property). This call also checks that the parentType is in
+    // fact an iterable or array (depending on target language).
+    let possibly_out_of_bounds_type = or_else(c.check_iterated_type_or_element_type(IterationUseDestructuring | IterationUsePossiblyOutOfBounds, source_type, c.undefined_type, node), c.error_type)
+    let in_bounds_type = (if c.options.no_unchecked_indexed_access == .True { NIL_TYPE } else { possibly_out_of_bounds_type })
+    for i in 0..c.len(elements) {
+        let t = possibly_out_of_bounds_type
+        if c.a.kind(c.at(elements, i)) is .SpreadElement {
+            if in_bounds_type.nil() {
+                in_bounds_type = or_else(c.check_iterated_type_or_element_type(IterationUseDestructuring, source_type, c.undefined_type, node), c.error_type)
+            }
+            t = in_bounds_type
+        }
+        c.check_array_literal_destructuring_element_assignment(node, source_type, i, t, check_mode)
+    }
+    source_type
+}
+
+pub fn Checker.check_array_literal_destructuring_element_assignment(mut c: Checker, node: Node, source_type: Type, element_index: u32, element_type: Type, check_mode: u32) -> Type {
+    let elements = c.a.elements(node)
+    let element = c.a.at(elements, element_index)
+    if !c.a.is_omitted_expression(element) {
+        if !c.a.is_spread_element(element) {
+            let index_type = c.get_number_literal_type(element_index.to_f64())
+            if c.is_array_like_type(source_type) {
+                // We create a synthetic expression so that getIndexedAccessType doesn't get confused
+                // when the element is a SyntaxKind.ElementAccessExpression.
+                let access_flags = AccessFlagsExpressionPosition | (if c.has_default_value(element) { AccessFlagsAllowMissing } else { 0 })
+                let element_type = or_else(c.get_indexed_access_type_or_undefined(source_type, index_type, access_flags, c.create_synthetic_expression(element, index_type, false, NIL), NIL_ALIAS), c.error_type)
+                let assigned_type = element_type
+                if c.has_default_value(element) {
+                    assigned_type = c.get_type_with_facts(element_type, TypeFactsNEUndefined)
+                }
+                let t = c.get_flow_type_of_destructuring(element, assigned_type)
+                return c.check_destructuring_assignment(element, t, check_mode, false)
+            }
+            return c.check_destructuring_assignment(element, element_type, check_mode, false)
+        }
+        if element_index + 1 < c.a.len(elements) {
+            c.error(element, .A_rest_element_must_be_last_in_a_destructuring_pattern, [])
+        } else {
+            let rest_expression = c.a.expression(element)
+            if c.a.is_binary_expression(rest_expression) && c.a.kind(c.a.operator_token(rest_expression)) is .EqualsToken {
+                c.error(c.a.operator_token(rest_expression), .A_rest_element_cannot_have_an_initializer, [])
+            } else {
+                c.check_grammar_for_disallowed_trailing_comma(elements, .A_rest_parameter_or_binding_pattern_may_not_have_a_trailing_comma)
+                let t: Type = NIL_TYPE
+                if c.every_type(source_type, { mut c, t => c.is_tuple_type(t) }) {
+                    let types = c.types_to_map(source_type)
+                    let mapped: Vec<Type> = []
+                    for i in 0..c.len(types) { mapped.push(c.slice_tuple_type(c.at(types, i), element_index.to_i32(), 0)) }
+                    t = c.mapped_union_type(source_type, types, mapped)
+                } else {
+                    t = c.create_array_type(element_type)
+                }
+                return c.check_destructuring_assignment(rest_expression, t, check_mode, false)
+            }
+        }
+    }
+    NIL_TYPE
+}
+
+pub fn Checker.check_reference_assignment(mut c: Checker, target: Node, source_type: Type, check_mode: u32) -> Type {
+    let target_type = c.check_expression_ex(target, check_mode)
+    let message: Msg = (if c.a.is_spread_assignment(c.a.parent(target)) { .The_target_of_an_object_rest_assignment_must_be_a_variable_or_a_property_access } else { .The_left_hand_side_of_an_assignment_expression_must_be_a_variable_or_a_property_access })
+    let optional_message: Msg = (if c.a.is_spread_assignment(c.a.parent(target)) { .The_target_of_an_object_rest_assignment_may_not_be_an_optional_property_access } else { .The_left_hand_side_of_an_assignment_expression_may_not_be_an_optional_property_access })
+    if c.check_reference_expression(target, message, optional_message) {
+        c.check_type_assignable_to_and_optionally_elaborate(source_type, target_type, target, target, .None, NO_OUT)
+    }
+    source_type
+}
+
+pub fn Checker.report_operator_error(mut c: Checker, left_type: Type, operator: Kind, right_type: Type, error_node: Node, is_related: OperandTest) {
+    let would_work_with_await = false
+    if is_related != OperandTest.None {
+        let awaited_left_type = c.get_awaited_type_no_alias(left_type)
+        let awaited_right_type = c.get_awaited_type_no_alias(right_type)
+        would_work_with_await = !(awaited_left_type == left_type && awaited_right_type == right_type) && awaited_left_type.some() && awaited_right_type.some() && c.operands_match(is_related, awaited_left_type, awaited_right_type)
+    }
+    let effective_left = left_type
+    let effective_right = right_type
+    if !would_work_with_await && is_related != OperandTest.None {
+        let (t110_0, t110_1) = c.get_base_types_if_unrelated(left_type, right_type, is_related)
+        effective_left = t110_0
+        effective_right = t110_1
+    }
+    let (left_str, right_str) = c.get_type_names_for_error_display(effective_left, effective_right)
+    match operator {
+        .EqualsEqualsEqualsToken | .EqualsEqualsToken | .ExclamationEqualsEqualsToken | .ExclamationEqualsToken => {
+            let _ = c.error_and_maybe_suggest_await(error_node, would_work_with_await, .This_comparison_appears_to_be_unintentional_because_the_types_0_and_1_have_no_overlap, [left_str.clone(), right_str.clone()])
+        }
+        _ => {
+            let _ = c.error_and_maybe_suggest_await(error_node, would_work_with_await, .Operator_0_cannot_be_applied_to_types_1_and_2, [token_to_string(operator), left_str.clone(), right_str.clone()])
+        }
+    }
+}
+
+pub fn Checker.report_operator_error_unless(mut c: Checker, left_type: Type, operator: Kind, right_type: Type, error_node: Node, types_are_compatible: OperandTest) {
+    if !c.operands_match(types_are_compatible, left_type, right_type) {
+        c.report_operator_error(left_type, operator, right_type, error_node, types_are_compatible)
+    }
+}
+
+pub fn Checker.get_base_types_if_unrelated(mut c: Checker, left_type: Type, right_type: Type, is_related: OperandTest) -> (Type, Type) {
+    let effective_left = left_type
+    let effective_right = right_type
+    let left_base = c.get_base_type_of_literal_type(left_type)
+    let right_base = c.get_base_type_of_literal_type(right_type)
+    if !c.operands_match(is_related, left_base, right_base) {
+        effective_left = left_base
+        effective_right = right_base
+    }
+    (effective_left, effective_right)
+}
+
+pub fn Checker.check_assignment_operator(mut c: Checker, left: Node, operator: Kind, right: Node, target_type: Type, right_type: Type) {
+    let left_type = target_type
+    if is_assignment_operator(operator) {
+        // We ignore assignments of undefined to CommonJS exports when there are multiple assignment declarations
+        if c.a.is_declaration_node(c.a.parent(left)) && c.a.get_assignment_declaration_kind(c.a.parent(left)) == JSDeclarationKindExportsProperty {
+            let symbol = Symbol { i: c.symbol_node_links.get(left.i) }
+            if symbol.some() && c.a.len(c.a.sym_declarations(symbol)) > 1 && c.type_flags(right_type) & TypeFlagsUndefined != 0 {
+                return
+            }
+        }
+        // getters can be a subtype of setters, so to check for assignability we use the setter's type instead
+        if is_compound_assignment(operator) && c.a.is_property_access_expression(left) {
+            left_type = c.check_property_access_expression(left, CheckModeNormal, true)
+        }
+        if c.check_reference_expression(left, .The_left_hand_side_of_an_assignment_expression_must_be_a_variable_or_a_property_access, .The_left_hand_side_of_an_assignment_expression_may_not_be_an_optional_property_access) {
+            let head_message: Msg = .None
+            if c.exact_optional_property_types && c.a.is_property_access_expression(left) && c.maybe_type_of_kind(right_type, TypeFlagsUndefined) {
+                let target = c.get_type_of_property_of_type(c.get_type_of_expression(c.a.expression(left)), c.a.text(c.a.name(left)))
+                if c.is_exact_optional_property_mismatch(right_type, target) {
+                    head_message = .Type_0_is_not_assignable_to_type_1_with_exactOptionalPropertyTypes_Colon_true_Consider_adding_2412
+                }
+            }
+            // to avoid cascading errors check assignability only if 'isReference' check succeeded and no errors were reported
+            let _ = c.check_type_assignable_to_and_optionally_elaborate(right_type, left_type, left, right, head_message, NO_OUT)
+        }
+    }
+}
+
+pub fn Checker.both_are_big_int_like(mut c: Checker, left: Type, right: Type) -> bool {
+    c.is_type_assignable_to_kind(left, TypeFlagsBigIntLike) && c.is_type_assignable_to_kind(right, TypeFlagsBigIntLike)
+}
+
+pub fn Checker.get_suggested_boolean_operator(mut c: Checker, operator: Kind) -> Kind {
+    match operator {
+        .BarToken | .BarEqualsToken => {
+            return Kind.BarBarToken
+        }
+        .CaretToken | .CaretEqualsToken => {
+            return Kind.ExclamationEqualsEqualsToken
+        }
+        .AmpersandToken | .AmpersandEqualsToken => {
+            return Kind.AmpersandAmpersandToken
+        }
+        _ => {}
+    }
+    Kind.Unknown
+}
+
+pub fn Checker.check_arithmetic_operand_type(mut c: Checker, operand: Node, t: Type, diagnostic: Msg, is_await_valid: bool) -> bool {
+    if !c.is_type_assignable_to(t, c.number_or_big_int_type) {
+        let awaited_type: Type = NIL_TYPE
+        if is_await_valid {
+            awaited_type = c.get_awaited_type_of_promise(t)
+        }
+        c.error_and_maybe_suggest_await(operand, awaited_type.some() && c.is_type_assignable_to(awaited_type, c.number_or_big_int_type), diagnostic, [])
+        return false
+    }
+    true
+}
+
+pub fn Checker.check_for_disallowed_es_symbol_operand(mut c: Checker, left: Node, right: Node, left_type: Type, right_type: Type, operator: Kind) -> bool {
+    let offending_symbol_operand: Node = NIL
+    if c.maybe_type_of_kind_considering_base_constraint(left_type, TypeFlagsESSymbolLike) {
+        offending_symbol_operand = left
+    } else if c.maybe_type_of_kind_considering_base_constraint(right_type, TypeFlagsESSymbolLike) {
+        offending_symbol_operand = right
+    }
+    if offending_symbol_operand.some() {
+        c.error(offending_symbol_operand, .The_0_operator_cannot_be_applied_to_type_symbol, [token_to_string(operator)])
+        return false
+    }
+    true
+}
+
+pub fn Checker.check_na_n_equality(mut c: Checker, error_node: Node, operator: Kind, left: Node, right: Node) {
+    let is_left_na_n = c.is_global_na_n(c.a.skip_parentheses(left))
+    let is_right_na_n = c.is_global_na_n(c.a.skip_parentheses(right))
+    if is_left_na_n || is_right_na_n {
+        let err = c.error(error_node, .This_condition_will_always_return_0, [token_to_string((if operator is .EqualsEqualsEqualsToken || operator is .EqualsEqualsToken { .FalseKeyword } else { .TrueKeyword }))])
+        if is_left_na_n && is_right_na_n {
+            return
+        }
+        let operator_string: str = ""
+        if operator is .ExclamationEqualsEqualsToken || operator is .ExclamationEqualsToken {
+            operator_string = token_to_string(.ExclamationToken)
+        }
+        let location = left
+        if is_left_na_n {
+            location = right
+        }
+        let expression = c.a.skip_parentheses(location)
+        let entity_name: str = "..."
+        if c.a.is_entity_name_expression(expression) {
+            entity_name = c.entity_name_to_string(expression)
+        }
+        let suggestion = "${operator_string}Number.isNaN(${entity_name})"
+        c.diag_add_related_info(err, c.create_diagnostic_for_node(location, .Did_you_mean_0, [suggestion.clone()]))
+    }
+}
+
+pub fn Checker.is_global_na_n(mut c: Checker, expr: Node) -> bool {
+    if c.a.is_identifier(expr) && c.a.text(expr) == Atom.G_NA_N {
+        let global_na_n_symbol = c.get_global_na_n_symbol_or_nil()
+        return global_na_n_symbol.some() && global_na_n_symbol == c.get_resolved_symbol(expr)
+    }
+    false
+}
+
+pub fn Checker.is_type_equality_comparable_to(mut c: Checker, source: Type, target: Type) -> bool {
+    c.type_flags(target) & TypeFlagsNullable != 0 || c.is_type_comparable_to(source, target)
+}
+
+pub fn Checker.check_truthiness_of_type(mut c: Checker, t: Type, node: Node) -> Type {
+    if c.type_flags(t) & TypeFlagsVoid != 0 {
+        c.error(node, .An_expression_of_type_void_cannot_be_tested_for_truthiness, [])
+        return t
+    }
+    let semantics = c.get_syntactic_truthy_semantics(node)
+    if semantics != PredicateSemanticsSometimes {
+        c.error(node, (if semantics == PredicateSemanticsAlways { .This_kind_of_expression_is_always_truthy } else { .This_kind_of_expression_is_always_falsy }), [])
+    }
+    t
+}
+
+pub fn Checker.get_syntactic_truthy_semantics(mut c: Checker, expression: Node) -> u32 {
+    let node = c.a.skip_outer_expressions(expression, OEKAll)
+    match c.a.kind(node) {
+        .NumericLiteral => {
+            // Allow `while(0)` or `while(1)`
+            if c.a.str(c.a.text(node)) == "0" || c.a.str(c.a.text(node)) == "1" {
+                return PredicateSemanticsSometimes
+            }
+            return PredicateSemanticsAlways
+        }
+        .ArrayLiteralExpression | .ArrowFunction | .BigIntLiteral | .ClassExpression | .FunctionExpression
+            | .JsxElement | .JsxSelfClosingElement | .ObjectLiteralExpression | .RegularExpressionLiteral => {
+            return PredicateSemanticsAlways
+        }
+        .VoidExpression | .NullKeyword => {
+            return PredicateSemanticsNever
+        }
+        .NoSubstitutionTemplateLiteral | .StringLiteral => {
+            if c.a.text(node) != Atom.EMPTY {
+                return PredicateSemanticsAlways
+            }
+            return PredicateSemanticsNever
+        }
+        .ConditionalExpression => {
+            return c.get_syntactic_truthy_semantics(c.a.when_true(node)) | c.get_syntactic_truthy_semantics(c.a.when_false(node))
+        }
+        .Identifier => {
+            if c.get_resolved_symbol(node) == c.undefined_symbol {
+                return PredicateSemanticsNever
+            }
+        }
+        _ => {}
+    }
+    PredicateSemanticsSometimes
+}
+
+pub fn Checker.check_nullish_coalesce_operands(mut c: Checker, left: Node, right: Node) {
+    if c.a.is_binary_expression(c.a.parent(c.a.parent(left))) {
+        let grandparent_left = c.a.left(c.a.parent(c.a.parent(left)))
+        let grandparent_operator_token = c.a.operator_token(c.a.parent(c.a.parent(left)))
+        if c.a.is_binary_expression(grandparent_left) && c.a.kind(grandparent_operator_token) is .BarBarToken {
+            c.grammar_error_on_node(grandparent_left, .X_0_and_1_operations_cannot_be_mixed_without_parentheses, [token_to_string(.QuestionQuestionToken), token_to_string(c.a.kind(grandparent_operator_token))])
+        }
+    } else if c.a.is_binary_expression(left) {
+        let operator_token = c.a.operator_token(left)
+        if c.a.kind(operator_token) is .BarBarToken || c.a.kind(operator_token) is .AmpersandAmpersandToken {
+            c.grammar_error_on_node(left, .X_0_and_1_operations_cannot_be_mixed_without_parentheses, [token_to_string(c.a.kind(operator_token)), token_to_string(.QuestionQuestionToken)])
+        }
+    } else if c.a.is_binary_expression(right) {
+        let operator_token = c.a.operator_token(right)
+        if c.a.kind(operator_token) is .AmpersandAmpersandToken {
+            c.grammar_error_on_node(right, .X_0_and_1_operations_cannot_be_mixed_without_parentheses, [token_to_string(.QuestionQuestionToken), token_to_string(c.a.kind(operator_token))])
+        }
+    }
+    let _ = c.check_nullish_coalesce_operand_left(left)
+}
+
+pub fn Checker.check_nullish_coalesce_operand_left(mut c: Checker, left: Node) {
+    let left_target = c.a.skip_outer_expressions(left, OEKAll)
+    let nullish_semantics = c.get_syntactic_nullishness_semantics(left_target)
+    if nullish_semantics != PredicateSemanticsSometimes {
+        if nullish_semantics == PredicateSemanticsAlways {
+            let _ = c.error(left_target, .This_expression_is_always_nullish, [])
+        } else {
+            let _ = c.error(left_target, .Right_operand_of_is_unreachable_because_the_left_operand_is_never_nullish, [])
+        }
+    }
+}
+
+pub fn Checker.get_syntactic_nullishness_semantics(mut c: Checker, expression: Node) -> u32 {
+    let node = c.a.skip_outer_expressions(expression, OEKAll)
+    match c.a.kind(node) {
+        .AwaitExpression | .CallExpression | .TaggedTemplateExpression | .ElementAccessExpression | .MetaProperty
+            | .NewExpression | .PropertyAccessExpression | .YieldExpression | .ThisKeyword => {
+            return PredicateSemanticsSometimes
+        }
+        .BinaryExpression => {
+            // List of operators that can produce null/undefined:
+            // || ||= && &&= ?? ??=
+            match c.a.kind(c.a.operator_token(node)) {
+                .BarBarToken | .BarBarEqualsToken | .AmpersandAmpersandToken | .AmpersandAmpersandEqualsToken => {
+                    return PredicateSemanticsSometimes
+                }
+                // For these operator kinds, the right operand is effectively controlling
+                .CommaToken | .EqualsToken => {
+                    return c.get_syntactic_nullishness_semantics(c.a.right(node))
+                }
+                // For nullish coalescing: result is the left operand when left is non-null,
+                // or the right operand when left is null/undefined. The nullishness of the
+                // result combines both paths: the left's non-null path contributes Never,
+                // and when left can be null, the right's semantics are also included.
+                .QuestionQuestionToken | .QuestionQuestionEqualsToken => {
+                    let left_semantics = c.get_syntactic_nullishness_semantics(c.a.left(node))
+                    // The non-null path (left is non-null): left branch taken, result has Never bit
+                    let result = left_semantics & PredicateSemanticsNever
+                    // The null path (left is null/undefined): right branch taken, result inherits right's semantics
+                    if left_semantics & PredicateSemanticsAlways != 0 {
+                        result |= c.get_syntactic_nullishness_semantics(c.a.right(node))
+                    }
+                    return result
+                }
+                _ => {}
+            }
+            return PredicateSemanticsNever
+        }
+        .ConditionalExpression => {
+            return c.get_syntactic_nullishness_semantics(c.a.when_true(node)) | c.get_syntactic_nullishness_semantics(c.a.when_false(node))
+        }
+        .NullKeyword => {
+            return PredicateSemanticsAlways
+        }
+        .Identifier => {
+            if c.get_resolved_symbol(node) == c.undefined_symbol {
+                return PredicateSemanticsAlways
+            }
+            return PredicateSemanticsSometimes
+        }
+        _ => {}
+    }
+    PredicateSemanticsNever
+}
+
+pub fn Checker.is_side_effect_free(mut c: Checker, expression: Node) -> bool {
+    let node = c.a.skip_parentheses(expression)
+    match c.a.kind(node) {
+        .Identifier | .StringLiteral | .RegularExpressionLiteral | .TaggedTemplateExpression
+            | .TemplateExpression | .NoSubstitutionTemplateLiteral | .NumericLiteral | .BigIntLiteral
+            | .TrueKeyword | .FalseKeyword | .NullKeyword | .UndefinedKeyword | .FunctionExpression
+            | .ClassExpression | .ArrowFunction | .ArrayLiteralExpression | .ObjectLiteralExpression
+            | .TypeOfExpression | .NonNullExpression | .JsxSelfClosingElement | .JsxElement => {
+            return true
+        }
+        .ConditionalExpression => {
+            return c.is_side_effect_free(c.a.when_true(node)) && c.is_side_effect_free(c.a.when_false(node))
+        }
+        .BinaryExpression => {
+            if is_assignment_operator(c.a.kind(c.a.operator_token(node))) {
+                return false
+            }
+            return c.is_side_effect_free(c.a.left(node)) && c.is_side_effect_free(c.a.right(node))
+        }
+        .PrefixUnaryExpression => {
+            // Unary operators ~, !, +, and - have no side effects.
+            // The rest do.
+            match c.a.operator(node) {
+                .ExclamationToken | .PlusToken | .MinusToken | .TildeToken => {
+                    return true
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+pub fn Checker.is_indirect_call(mut c: Checker, node: Node) -> bool {
+    let left = c.a.left(node)
+    let right = c.a.right(node)
+    c.a.is_parenthesized_expression(c.a.parent(node)) && c.a.is_numeric_literal(left) && c.a.str(c.a.text(left)) == "0" && (c.a.is_call_expression(c.a.parent(c.a.parent(node))) && c.a.expression(c.a.parent(c.a.parent(node))) == c.a.parent(node) || c.a.is_tagged_template_expression(c.a.parent(c.a.parent(node)))) && (c.a.is_access_expression(right) || c.a.is_identifier(right) && c.a.text(right) == Atom.EVAL)
+}
+
+pub fn Checker.check_instance_of_expression(mut c: Checker, left: Node, right: Node, left_type: Type, right_type: Type, check_mode: u32) -> Type {
+    if left_type == c.silent_never_type || right_type == c.silent_never_type {
+        return c.silent_never_type
+    }
+    // TypeScript 1.0 spec (April 2014): 4.15.4
+    // The instanceof operator requires the left operand to be of type Any, an object type, or a type parameter type,
+    // and the right operand to be of type Any, a subtype of the 'Function' interface type, or have a call or construct signature.
+    // The result is always of the Boolean primitive type.
+    // NOTE: do not raise error if leftType is unknown as related error was already reported
+    if !c.is_type_any(left_type) && c.all_types_assignable_to_kind(left_type, TypeFlagsPrimitive) {
+        c.error(left, .The_left_hand_side_of_an_instanceof_expression_must_be_of_type_any_an_object_type_or_a_type_parameter, [])
+    }
+    let signature = c.get_resolved_signature(c.a.parent(left), List { i: 0 }, check_mode)
+    if signature == c.resolving_signature {
+        // CheckMode.SkipGenericFunctions is enabled and this is a call to a generic function that
+        // returns a function type. We defer checking and return silentNeverType.
+        return c.silent_never_type
+    }
+    // If rightType has a `[Symbol.hasInstance]` method that is not `(value: unknown) => boolean`, we
+    // must check the expression as if it were a call to `right[Symbol.hasInstance](left)`. The call to
+    // `getResolvedSignature`, below, will check that leftType is assignable to the type of the first
+    // parameter.
+    let return_type = c.get_return_type_of_signature(signature)
+    // We also verify that the return type of the `[Symbol.hasInstance]` method is assignable to
+    // `boolean`. According to the spec, the runtime will actually perform `ToBoolean` on the result,
+    // but this is more type-safe.
+    c.check_type_assignable_to(return_type, c.boolean_type, right, .An_object_s_Symbol_hasInstance_method_must_return_a_boolean_value_for_it_to_be_used_on_the_right_2861)
+    c.boolean_type
+}
+
+pub fn Checker.check_in_expression(mut c: Checker, left: Node, right: Node, left_type: Type, right_type: Type) -> Type {
+    if left_type == c.silent_never_type || right_type == c.silent_never_type {
+        return c.silent_never_type
+    }
+    if c.a.is_private_identifier(left) {
+        if c.language_version < LANGUAGE_FEATURE_MINIMUM_TARGET.private_names_and_class_static_blocks || c.language_version < LANGUAGE_FEATURE_MINIMUM_TARGET.class_and_class_element_decorators || !c.options.get_use_define_for_class_fields() {
+            c.check_external_emit_helpers(left, ExternalEmitHelpersClassPrivateFieldIn)
+        }
+        // Unlike in 'checkPrivateIdentifierExpression' we now have access to the RHS type
+        // which provides us with the opportunity to emit more detailed errors
+        if (Symbol { i: c.symbol_node_links.get(left.i) }).nil() && c.a.get_containing_class(left).some() {
+            let is_unchecked_js = c.is_unchecked_js_suggestion(left, c.type_symbol(right_type), true)
+            c.report_nonexistent_property(left, right_type, is_unchecked_js)
+        }
+    } else {
+        // The type of the left operand must be assignable to string, number, or symbol.
+        c.check_type_assignable_to(c.check_non_null_type(left_type, left), c.string_number_symbol_type, left, .None)
+    }
+    // The type of the right operand must be assignable to 'object'.
+    if c.check_type_assignable_to(c.check_non_null_type(right_type, right), c.non_primitive_type, right, .None) {
+        // The {} type is assignable to the object type, yet {} might represent a primitive type. Here we
+        // detect and error on {} that results from narrowing the unknown type, as well as intersections
+        // that include {} (we know that the other types in such intersections are assignable to object
+        // since we already checked for that).
+        if c.has_empty_object_intersection(right_type) {
+            c.error(right, .Type_0_may_represent_a_primitive_value_which_is_not_permitted_as_the_right_operand_of_the_in_operator, [c.type_to_string(right_type)])
+        }
+    }
+    // The result is always of the Boolean primitive type.
+    c.boolean_type
+}
+
+pub fn Checker.has_empty_object_intersection(mut c: Checker, t: Type) -> bool {
+    c.some_type(t, { mut c, t => t == c.unknown_empty_object_type || c.type_flags(t) & TypeFlagsIntersection != 0 && c.is_empty_anonymous_object_type(c.get_base_constraint_or_type(t)) })
+}
+
+pub fn Checker.get_exact_optional_unassignable_properties(mut c: Checker, source: Type, target: Type) -> List<Symbol> {
+    if c.is_tuple_type(source) && c.is_tuple_type(target) { return List { i: 0 } }
+    let properties = c.get_properties_of_type(target)
+    let unassignable: Vec<Symbol> = []
+    for i in 0..c.len(properties) {
+        let target_prop = c.at(properties, i)
+        let source_type = c.get_type_of_property_of_type(source, c.a.sym_name(target_prop))
+        if c.is_exact_optional_property_mismatch(source_type, c.get_type_of_symbol(target_prop)) { unassignable.push(target_prop) }
+    }
+    c.list(unassignable)
+}
+
+pub fn Checker.is_exact_optional_property_mismatch(mut c: Checker, source: Type, target: Type) -> bool {
+    source.some() && target.some() && c.maybe_type_of_kind(source, TypeFlagsUndefined) && c.contains_missing_type(target)
+}
+
+pub fn Checker.check_reference_expression(mut c: Checker, expr: Node, invalid_reference_message: Msg, invalid_optional_chain_message: Msg) -> bool {
+    // References are combinations of identifiers, parentheses, and property accesses.
+    let node = c.a.skip_outer_expressions(expr, OEKAssertions | OEKParentheses)
+    if !(c.a.kind(node) is .Identifier) && !c.a.is_access_expression(node) {
+        c.error(expr, invalid_reference_message, [])
+        return false
+    }
+    if c.a.node_flags(node) & NodeFlagsOptionalChain != 0 {
+        c.error(expr, invalid_optional_chain_message, [])
+        return false
+    }
+    true
+}
