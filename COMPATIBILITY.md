@@ -10,7 +10,8 @@ cases divided by discovered ones.
 - Discovered: every case for the three kinds of errors, including the cases that aren't run. For the other kinds, the cases with a
   baseline: a test without `declaration` has no declarations to compare. Writing something there is a failure.
 - Attempted: ran to an answer, crashed or timed out.
-- Unsupported: reached code that isn't ported yet, or needs output that tsb can't produce yet.
+- Unsupported: reached code that isn't ported yet, needs output that tsb can't produce yet, or has no answer from the TypeScript
+  binary to compare with.
 - Skipped: the reference's own runner skips the case too, mostly for options that TypeScript 7 removed.
 - Regressions: listed in `tests/conformance/passing.txt` but no longer passing.
 
@@ -20,17 +21,17 @@ cases divided by discovered ones.
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
 | Syntax errors | 15896 | 14181 | 14181 | 89.2% | 0 | 0 | 0 | 0 | 1715 | 0 |
 | Errors before type checking | 15896 | 14080 | 14080 | 88.5% | 0 | 53 | 0 | 0 | 1763 | 0 |
-| Errors | 15896 | 14109 | 14065 | 88.4% | 44 | 24 | 0 | 0 | 1763 | 0 |
-| Types | 13379 | 13355 | 13327 | 99.6% | 28 | 24 | 0 | 0 | 0 | 0 |
-| Symbols | 13379 | 13355 | 13327 | 99.6% | 28 | 24 | 0 | 0 | 0 | 0 |
-| JavaScript | 12358 | 12338 | 12317 | 99.6% | 21 | 11 | 0 | 0 | 9 | 0 |
-| Declarations | 1841 | 1825 | 1821 | 98.9% | 4 | 7 | 0 | 0 | 9 | 0 |
-| Source maps | 153 | 151 | 150 | 98.0% | 1 | 2 | 0 | 0 | 0 | 0 |
-| Module resolution traces | 157 | 157 | 156 | 99.3% | 1 | 0 | 0 | 0 | 0 | 0 |
-| Commands (`tsc`) | 367 | 359 | 350 | 95.3% | 9 | 8 | 0 | 0 | 0 | 0 |
-| Builds (`tsc -b`) | 301 | 300 | 298 | 99.0% | 2 | 1 | 0 | 0 | 0 | 0 |
-| Watching (`tsc -w`) | 42 | 3 | 3 | 7.1% | 0 | 39 | 0 | 0 | 0 | 0 |
-| Watching builds (`tsc -b -w`) | 65 | 0 | 0 | 0.0% | 0 | 65 | 0 | 0 | 0 | 0 |
+| Errors | 15896 | 14133 | 14133 | 88.9% | 0 | 0 | 0 | 0 | 1763 | 0 |
+| Types | 13379 | 13379 | 13379 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| Symbols | 13379 | 13379 | 13379 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| JavaScript | 12353 | 12344 | 12344 | 99.9% | 0 | 0 | 0 | 0 | 9 | 0 |
+| Declarations | 1841 | 1832 | 1832 | 99.5% | 0 | 0 | 0 | 0 | 9 | 0 |
+| Source maps | 153 | 153 | 153 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| Module resolution traces | 157 | 157 | 157 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| Commands (`tsc`) | 367 | 367 | 367 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| Builds (`tsc -b`) | 301 | 301 | 301 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| Watching (`tsc -w`) | 42 | 42 | 42 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| Watching builds (`tsc -b -w`) | 65 | 65 | 65 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | Transpiling one file | 41 | 41 | 41 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 
 ## Syntax errors by area
@@ -159,7 +160,7 @@ cases divided by discovered ones.
 
 | Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| `compiler` | 8156 | 7450 | 7406 | 90.8% | 44 | 24 | 0 | 0 | 682 | 0 |
+| `compiler` | 8156 | 7474 | 7474 | 91.6% | 0 | 0 | 0 | 0 | 682 | 0 |
 | `conformance` | 4 | 4 | 4 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/Symbols` | 16 | 8 | 8 | 50.0% | 0 | 0 | 0 | 0 | 8 | 0 |
 | `conformance/additionalChecks` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -220,7 +221,7 @@ cases divided by discovered ones.
 
 | Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| `compiler` | 7242 | 7218 | 7190 | 99.2% | 28 | 24 | 0 | 0 | 0 | 0 |
+| `compiler` | 7242 | 7242 | 7242 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance` | 4 | 4 | 4 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/Symbols` | 8 | 8 | 8 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/additionalChecks` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -281,7 +282,7 @@ cases divided by discovered ones.
 
 | Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| `compiler` | 7242 | 7218 | 7190 | 99.2% | 28 | 24 | 0 | 0 | 0 | 0 |
+| `compiler` | 7242 | 7242 | 7242 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance` | 4 | 4 | 4 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/Symbols` | 8 | 8 | 8 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/additionalChecks` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -342,7 +343,7 @@ cases divided by discovered ones.
 
 | Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| `compiler` | 6346 | 6331 | 6310 | 99.4% | 21 | 11 | 0 | 0 | 4 | 0 |
+| `compiler` | 6341 | 6337 | 6337 | 99.9% | 0 | 0 | 0 | 0 | 4 | 0 |
 | `conformance` | 3 | 3 | 3 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/Symbols` | 8 | 8 | 8 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/additionalChecks` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -401,7 +402,7 @@ cases divided by discovered ones.
 
 | Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| `compiler` | 1057 | 1046 | 1042 | 98.5% | 4 | 7 | 0 | 0 | 4 | 0 |
+| `compiler` | 1057 | 1053 | 1053 | 99.6% | 0 | 0 | 0 | 0 | 4 | 0 |
 | `conformance/ambient` | 3 | 3 | 3 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/classes` | 30 | 30 | 30 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/constEnums` | 4 | 4 | 4 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -432,7 +433,7 @@ cases divided by discovered ones.
 
 | Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| `compiler` | 132 | 130 | 129 | 97.7% | 1 | 2 | 0 | 0 | 0 | 0 |
+| `compiler` | 132 | 132 | 132 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/classes` | 2 | 2 | 2 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/es6` | 4 | 4 | 4 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/esDecorators` | 3 | 3 | 3 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -444,7 +445,7 @@ cases divided by discovered ones.
 
 | Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| `compiler` | 79 | 79 | 78 | 98.7% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `compiler` | 79 | 79 | 79 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/declarationEmit` | 4 | 4 | 4 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/externalModules` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/moduleResolution` | 41 | 41 | 41 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -459,17 +460,17 @@ cases divided by discovered ones.
 | `tsc/commandLine` | 56 | 56 | 56 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tsc/compilerOptionChanges` | 105 | 105 | 105 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tsc/composite` | 7 | 7 | 7 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
-| `tsc/contentMapperEmit` | 1 | 1 | 0 | 0.0% | 1 | 0 | 0 | 0 | 0 | 0 |
-| `tsc/contentMapperExplainFiles` | 1 | 1 | 0 | 0.0% | 1 | 0 | 0 | 0 | 0 | 0 |
-| `tsc/contentMapperFailures` | 3 | 3 | 0 | 0.0% | 3 | 0 | 0 | 0 | 0 | 0 |
-| `tsc/contentMapperInclusion` | 2 | 0 | 0 | 0.0% | 0 | 2 | 0 | 0 | 0 | 0 |
-| `tsc/contentMapperOptionDiagnostics` | 2 | 2 | 0 | 0.0% | 2 | 0 | 0 | 0 | 0 | 0 |
-| `tsc/contentMapperProjectReferences` | 1 | 1 | 0 | 0.0% | 1 | 0 | 0 | 0 | 0 | 0 |
-| `tsc/contentMapperSynthesized` | 1 | 1 | 0 | 0.0% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `tsc/contentMapperEmit` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tsc/contentMapperExplainFiles` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tsc/contentMapperFailures` | 3 | 3 | 3 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tsc/contentMapperInclusion` | 2 | 2 | 2 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tsc/contentMapperOptionDiagnostics` | 2 | 2 | 2 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tsc/contentMapperProjectReferences` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tsc/contentMapperSynthesized` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tsc/declarationEmit` | 7 | 7 | 7 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tsc/extends` | 8 | 8 | 8 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tsc/forceConsistentCasingInFileNames` | 5 | 5 | 5 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
-| `tsc/generateTrace` | 6 | 0 | 0 | 0.0% | 0 | 6 | 0 | 0 | 0 | 0 |
+| `tsc/generateTrace` | 6 | 6 | 6 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tsc/ignoreConfig` | 16 | 16 | 16 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tsc/incremental` | 47 | 47 | 47 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tsc/libraryResolution` | 4 | 4 | 4 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -490,9 +491,9 @@ cases divided by discovered ones.
 | `tsbuild/commandLine` | 13 | 13 | 13 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tsbuild/compilerOptionChanges` | 105 | 105 | 105 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tsbuild/configFileErrors` | 4 | 4 | 4 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
-| `tsbuild/contentMapperIdentity` | 1 | 1 | 0 | 0.0% | 1 | 0 | 0 | 0 | 0 | 0 |
-| `tsbuild/contentMapperOptionDiagnostics` | 1 | 1 | 0 | 0.0% | 1 | 0 | 0 | 0 | 0 | 0 |
-| `tsbuild/contentMapperProjectReferences` | 1 | 0 | 0 | 0.0% | 0 | 1 | 0 | 0 | 0 | 0 |
+| `tsbuild/contentMapperIdentity` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/contentMapperOptionDiagnostics` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuild/contentMapperProjectReferences` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tsbuild/declarationEmit` | 6 | 6 | 6 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tsbuild/declarationEmitForReferencedProjectTypesSubpath` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `tsbuild/demo` | 4 | 4 | 4 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -528,12 +529,26 @@ cases divided by discovered ones.
 | Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
 | `tscWatch/commandLine` | 3 | 3 | 3 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
-| `tscWatch/commandLineWatch` | 35 | 0 | 0 | 0.0% | 0 | 35 | 0 | 0 | 0 | 0 |
-| `tscWatch/noEmit` | 4 | 0 | 0 | 0.0% | 0 | 4 | 0 | 0 | 0 | 0 |
+| `tscWatch/commandLineWatch` | 35 | 35 | 35 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tscWatch/noEmit` | 4 | 4 | 4 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 
 ## Watching builds (`tsc -b -w`) by area
 
-No case has been attempted yet.
+| Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| `tsbuildWatch/configFileErrors` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuildWatch/demo` | 2 | 2 | 2 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuildWatch/dependencyUpdate` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuildWatch/extends` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuildWatch/libraryResolution` | 2 | 2 | 2 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuildWatch/moduleResolution` | 5 | 5 | 5 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuildWatch/noEmit` | 14 | 14 | 14 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuildWatch/noEmitOnError` | 4 | 4 | 4 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuildWatch/programUpdates` | 9 | 9 | 9 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuildWatch/projectsBuilding` | 8 | 8 | 8 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuildWatch/reexport` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuildWatch/roots` | 2 | 2 | 2 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `tsbuildWatch/sample` | 15 | 15 | 15 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 
 ## Transpiling one file by area
 
@@ -545,12 +560,14 @@ No case has been attempted yet.
 
 | Cases | Reason | Example |
 |--:|---|---|
-| 65 | todo Orchestrator.Watch | `tsbuildWatch/configFileErrors/reports-syntax-errors-in-config-file.js` |
 | 53 | content mappers, which the binary's API doesn't take | `compiler/contentMapperAliasDiagnostic.ts` |
-| 39 | todo createWatcher | `tscWatch/commandLineWatch/watch-detects-at-types-package-installed-later.js` |
-| 18 | @checkOrder: editorfirst needs signature help, inlay hints and hover | `compiler/circularBaseTypesCheckOrder(checkorder=editorfirst).ts` |
-| 6 | todo StartTracing | `tsc/generateTrace/generateTrace-computes-display-text-only-for-anonymous-and-literal-types.js` |
-| 3 | todo rewriteContentMappedModuleSpecifier | `tsbuild/contentMapperProjectReferences/build.js` |
+
+## Baselines outside of these tables
+
+`tests/config/compare.py` covers the reference's `config` and `tsoptions` baselines, for reading `tsconfig.json` files and command lines.
+All 237 `config` baselines match, and 62 of the 70 `tsoptions` baselines. The other 8 of `tsoptions` aren't run and count as unsupported:
+they use `--optionName`, an option that only the reference's test defines. Nothing here counts the `api`, `astnav`, `fourslash`, `lsp` and
+`project` baselines, which are for editors and tools.
 
 ## Known differences in parse trees
 
@@ -565,10 +582,11 @@ No case has been attempted yet.
 |---|---|---|---|
 | A function in a TypeScript file with a JSDoc `@param` tag and a local variable named `arguments` | Reports TS2448 at the declaration, beside the strict mode error TS1100 or TS1210 | Reports only the strict mode error | The reference parses the comment when the checker asks for it. tsb parses comments of TypeScript files only for `@see`, `@link` and `@deprecated` |
 
-## Known differences in files and exit codes
+## Known differences in files, exit codes and statistics
 
 | Where | Reference | tsb | Reason |
 |---|---|---|---|
 | `-b --clean` in a project with a source file outside of `rootDir` | Deletes `outDir/../x.js`, where no build writes, whoever made it | Leaves that file alone. Neither deletes the real output beside the source | It can be a file that someone wrote by hand |
 | The build after one that couldn't write an output with `incremental` or `composite`, on a full disk for example | Counts the output as written: `tsc` repeats the old TS5033 error, and `tsc -b` can say that the project is up to date | Writes the output | The missing or half-written file would stay until its source changes |
 | Output to a pipe that closes early, as in `tsb --listFiles \| head` | Dies of SIGPIPE, status 141 in a shell | Ends with its usual exit code | Files are written before the output in both, so nothing else changes |
+| `--extendedDiagnostics` and `--diagnostics` | Have a `Bind time` line, and lines for the time that content mappers took | Have neither, but every other line | tsb binds each file right after parsing it, so `Parse time` includes binding. It doesn't measure content mappers apart |
