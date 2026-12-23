@@ -134,9 +134,10 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 
 ## Missing
 
-- The editor: `tsb --lsp` refuses requests for formatting, code actions (import fixes, organize imports and other fixes), source
-  definition, call hierarchy, workspace symbols, linked editing, code lens and multi-document highlights. Completions don't import
-  a name or insert a snippet for a member or a JSX attribute. Colored text for Visual Studio, the user's `locale`, stopping a
+- The editor: `tsb --lsp` refuses requests for formatting, source definition, call hierarchy, workspace symbols, linked editing,
+  code lens and multi-document highlights. It answers a request for code actions only when there is nothing to offer: import fixes,
+  type annotations for `isolatedDeclarations`, implementing an interface and organizing imports each fail with an error. Completions
+  don't import a name or insert a snippet for a member or a JSX attribute. Colored text for Visual Studio, the user's `locale`, stopping a
   request that is under way and content mappers are missing too, and a new import loads the whole program again.
 - TypeScript's `lsp`, `api`, `astnav` and `project` baselines, 14 files, aren't run. The editor tests (`fourslash`) are: see
   `tests/conformance/editor/README.md`.
