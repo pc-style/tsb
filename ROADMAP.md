@@ -56,9 +56,9 @@ On zod, tsb runs 12.2 billion instructions where tsrs runs 6.0. No function take
 - [x] After a new import, keep the files that didn't change. It takes 14 to 16 ms in zod and 15 to 18 in tRPC at 86a8f27, where `tsc`
       takes 13 to 15 and 20 to 27. Check: `tests/lsp/edits.mjs`.
 - [x] Stop requests that nobody waits for, and follow the user's `locale`.
-- [ ] Pass TypeScript's own editor tests: 3,815 of 4,726 did at 2327b77 on December 23, and the reference skips 408. Of the 503 left,
-      427 need `tsb` to import names: 261 code fixes and 166 completions. 64 look inside the reference's server. Check:
-      `tests/conformance/editor/failing.txt`, which should end up with only those 64.
+- [ ] Pass TypeScript's own editor tests: 3,987 of 4,726 did at 788420e on December 23, and the reference skips 408. Of the 331 left,
+      262 need code actions that write imports, 5 need formatting in content-mapped files, and 64 look inside the reference's server.
+      Check: `tests/conformance/editor/failing.txt`, which should end up with only those 64.
 - [ ] Answers that agree with `tsc --lsp`, and with a freshly started `tsb --lsp`, after random edits of real projects.
 
 ## 3. JavaScript tools

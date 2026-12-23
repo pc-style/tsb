@@ -37,7 +37,7 @@ cases divided by discovered ones.
 | Watching (`tsc -w`) | 42 | 42 | 42 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | Watching builds (`tsc -b -w`) | 65 | 65 | 65 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | Transpiling one file | 41 | 41 | 41 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
-| Editor tests (`fourslash`) | 4726 | 3988 | 3815 | 80.7% | 173 | 330 | 0 | 0 | 408 | 0 |
+| Editor tests (`fourslash`) | 4726 | 3987 | 3987 | 84.3% | 0 | 331 | 0 | 0 | 408 | 0 |
 | Tokens at a position (`astnav`) | 7 | 7 | 7 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | Projects of the server (`project`) | 2 | 2 | 2 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | Syntax trees in binary (`api`) | 2 | 2 | 2 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -573,7 +573,7 @@ cases divided by discovered ones.
 | `fourslash/_vs_references` | 5 | 5 | 5 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fourslash/codeAction` | 555 | 294 | 294 | 52.9% | 0 | 261 | 0 | 0 | 0 | 0 |
 | `fourslash/codeLens` | 15 | 15 | 15 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
-| `fourslash/completion` | 1081 | 1081 | 908 | 83.9% | 173 | 0 | 0 | 0 | 0 | 0 |
+| `fourslash/completion` | 1081 | 1080 | 1080 | 99.9% | 0 | 1 | 0 | 0 | 0 | 0 |
 | `fourslash/definition` | 230 | 230 | 230 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fourslash/diagnostic` | 154 | 154 | 154 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fourslash/documentHighlight` | 139 | 139 | 139 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -627,7 +627,7 @@ No case has been attempted. "What stops the cases without an answer" says why.
 
 | Cases | Reason | Example |
 |--:|---|---|
-| 250 | todo getImportCodeActions | `fourslash/codeAction/addAllMissingImportsNoCrash` |
+| 251 | todo getImportCodeActions | `fourslash/codeAction/addAllMissingImportsNoCrash` |
 | 64 | the baseline lists the reference server's own projects, which no request asks for | `fourslash/hover/callHierarchyAcrossProject` |
 | 53 | content mappers, which the binary's API doesn't take | `compiler/contentMapperAliasDiagnostic.ts` |
 | 10 | todo ImportAdder.Edits | `fourslash/codeAction/autoImportFileExcludePatterns12` |
