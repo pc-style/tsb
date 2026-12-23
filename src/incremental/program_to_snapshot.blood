@@ -2,7 +2,9 @@
 namespace ts.incremental
 
 /// What is known about the files of `p` before any of them is checked. `old` is the last build's snapshot.
-pub fn program_to_snapshot(p: ts.Program, old: Option<view Snapshot>, hash_with_text: bool, mut c: ts.Checker) -> Snapshot {
+pub fn program_to_snapshot(p: ts.Program, old: Option<view Snapshot>, hash_with_text: bool, mut c: ts.Checker) -> Snapshot
+    needs { std.tasks.Tasks }
+{
     let s = Snapshot { options: p.options.clone(), hash_with_text, check_pending: p.options.no_check.is_true() }
     for f in p.files {
         s.by_path.insert(f.path.clone(), s.paths.len().to_u32())
@@ -10,7 +12,18 @@ pub fn program_to_snapshot(p: ts.Program, old: Option<view Snapshot>, hash_with_
         s.files.push(FileState {})
     }
     if !s.can_use_incremental_state() { return s }
-    c.start()
+    scope {
+        let infos = fork { compute_file_infos(p, hash_with_text) }
+        // Only one thread can use the checker.
+        c.start()
+        s.find_references(p, mut c)
+        let at: u64 = 0
+        let found = std.tasks.Task.join_ok(move infos)
+        for info in move found {
+            s.files[at].info = info
+            at += 1
+        }
+    }
     if old is .Some(o) {
         s.reuse_from_old_program(o)
         s.compute_program_file_changes(p, o, mut c)
@@ -25,9 +38,7 @@ pub fn program_to_snapshot(p: ts.Program, old: Option<view Snapshot>, hash_with_
         s.build_info_emit_pending = s.options.is_incremental()
         let all = get_file_emit_kind(s.options)
         for i in 0..s.files.len().to_u32() {
-            s.files[i].info = s.compute_file_info(p, i)
             s.files[i].info.signature = s.files[i].info.version.clone()
-            s.files[i].references = s.get_referenced_files(p, i, mut c)
             s.add_file_to_affected_files_pending_emit(i, all)
         }
     }
@@ -53,11 +64,16 @@ fn Snapshot.reuse_from_old_program(mut s: Snapshot, old: Snapshot) {
     }
 }
 
-/// The file's hash and kind, without a signature.
-fn Snapshot.compute_file_info(s: Snapshot, p: ts.Program, file: u32) -> FileInfo {
-    let version = if p.files[file].content_mapper.is_empty() { compute_hash(p.files[file].text, s.hash_with_text) } else {
+/// The hash and kind of each file, without a signature.
+fn compute_file_infos(p: ts.Program, hash_with_text: bool) -> Vec<FileInfo> needs { std.tasks.Tasks } {
+    let files: Vec<u32> = [i.to_u32() for i in 0..p.files.len()]
+    std.tasks.par_map_dynamic(files, 16) { file => compute_file_info(p, file, hash_with_text) }
+}
+
+fn compute_file_info(p: ts.Program, file: u32, hash_with_text: bool) -> FileInfo {
+    let version = if p.files[file].content_mapper.is_empty() { compute_hash(p.files[file].text, hash_with_text) } else {
         let mapped: view ts.ContentMapperInfo = p.files[file].content_mapper[0]
-        compute_hash("${mapped.original_text}\0${mapped.transform_identity}", s.hash_with_text)
+        compute_hash("${mapped.original_text}\0${mapped.transform_identity}", hash_with_text)
     }
     FileInfo {
         version,
@@ -74,23 +90,20 @@ fn Snapshot.compute_program_file_changes(mut s: Snapshot, p: ts.Program, old: Sn
     let copy_of_libs = copy_of_declarations
         && s.options.skip_default_lib_check.is_true() == old.options.skip_default_lib_check.is_true()
 
+    let old_places: Vec<u32> = [old.by_path.lookup(f.path) ?? NO_PLACE for f in p.files]
     for i in 0..s.files.len().to_u32() {
-        let info = s.compute_file_info(p, i)
-        let references = s.get_referenced_files(p, i, mut c)
-        let .Some(before) = old.find_file(p.files[i].path) else {
-            s.files[i].info = info
-            s.files[i].references = references
+        let before = old_places[i]
+        if before.to_u64() >= old.files.len() {
             s.add_file_to_change_set(i)
             continue
         }
         let was: view FileState = old.files[before]
+        let info: view FileInfo = s.files[i].info
         if info.version != was.info.version || info.affects_global_scope != was.info.affects_global_scope
-            || info.implied_node_format != was.info.implied_node_format || s.references_changed(p, references, old, was.references) {
+            || info.implied_node_format != was.info.implied_node_format || s.references_changed(p, i, old, was.references, old_places) {
             s.add_file_to_change_set(i)
         }
-        info.signature = was.info.signature.clone()
-        s.files[i].info = info
-        s.files[i].references = references
+        s.files[i].info.signature = was.info.signature.clone()
         if !s.files[i].is_changed {
             if was.emit_diagnostics is .Some(d) { s.files[i].emit_diagnostics = .Some(d.carry_over(old, mut s, mut c)) }
             let is_lib = p.is_source_file_default_library(ts.FileId { i })
@@ -104,13 +117,19 @@ fn Snapshot.compute_program_file_changes(mut s: Snapshot, p: ts.Program, old: Sn
     }
 }
 
-/// Whether a file refers to other files than before, or to one that is gone.
-fn Snapshot.references_changed(s: Snapshot, p: ts.Program, references: Vec<u32>, old: Snapshot, old_references: Vec<u32>) -> bool {
+/// Whether a file refers to other files than before, or to one that is gone. `old_places` has the place in `old.paths` of each
+/// file of the program.
+fn Snapshot.references_changed(
+    s: Snapshot, p: ts.Program, file: u32, old: Snapshot, old_references: Vec<u32>, old_places: Vec<u32>,
+) -> bool {
+    let references: view Vec<u32> = s.files[file].references
     if references.len() != old_references.len() { return true }
-    for r in references {
-        let .Some(before) = old.by_path.lookup(s.paths[r]) else { return true }
-        if !old_references.contains(before) { return true }
-        if before.to_u64() < old.files.len() && p.get_source_file_by_path(s.paths[r]).is_none() { return true }
+    for k in 0..references.len() {
+        let r = references[k].to_u64()
+        let before = if r < old_places.len() { old_places[r] } else { old.by_path.lookup(s.paths[r]) ?? NO_PLACE }
+        // Both lists ascend, so they agree place by place unless files moved.
+        if before != old_references[k] && (before == NO_PLACE || !old_references.contains(before)) { return true }
+        if r >= old_places.len() && before.to_u64() < old.files.len() && p.get_source_file_by_path(s.paths[r]).is_none() { return true }
     }
     false
 }
@@ -186,6 +205,9 @@ fn Snapshot.handle_pending_emit(mut s: Snapshot, old: Snapshot) {
 
 // ---- One file
 
+/// No path of the other snapshot, and no file.
+priv const NO_PLACE: u32 = 0xffff_ffff
+
 fn file_affects_global_scope(p: ts.Program, f: ts.SourceFile) -> bool {
     // A module that adds to the global scope counts as a global file too.
     for name in f.module_augmentations { if p.ast.is_global_scope_augmentation(p.ast.parent(name)) { return true } }
@@ -198,22 +220,102 @@ fn file_affects_global_scope(p: ts.Program, f: ts.SourceFile) -> bool {
     false
 }
 
-/// The files that the file's imports, references and augmentations lead to.
-fn Snapshot.get_referenced_files(mut s: Snapshot, p: ts.Program, file: u32, mut c: ts.Checker) -> Vec<u32> {
+/// Notes for every file which files it refers to. Only one thread can ask the checker, and most of its time it would wait for
+/// memory. So all threads together do the files that need no checker first.
+fn Snapshot.find_references(mut s: Snapshot, p: ts.Program, mut c: ts.Checker) needs { std.tasks.Tasks } {
+    let ambient = get_files_of_ambient_modules(mut c)
+    let ambient_names: Set<str> = Set.new()
+    for symbol in c.get_ambient_modules() {
+        if c.a.try_get_ambient_module_name_from_symbol_name(c.a.sym_name(symbol)) is .Some(name) { ambient_names.insert(name) }
+    }
+    let files: Vec<u32> = [i.to_u32() for i in 0..p.files.len()]
+    let found: Vec<Option<Vec<u32>>> = []
+    if !files.is_empty() {
+        let merged_symbols: view ts.PagedMap = c.merged_symbols
+        found = std.tasks.par_map_dynamic(files, 16) { file => get_plain_references(p, file, ambient, ambient_names, merged_symbols) }
+    }
+    let i: u32 = 0
+    for references in move found {
+        s.files[i].references = if move references is .Some(known) { known } else { s.get_referenced_files(p, i, ambient, mut c) }
+        i += 1
+    }
+}
+
+/// What `get_referenced_files` answers, for a file that refers to others only with plain imports. Nothing for other files.
+fn get_plain_references(
+    p: ts.Program, file: u32, ambient: Vec<u32>, ambient_names: Set<str>, merged_symbols: ts.PagedMap,
+) -> Option<Vec<u32>> {
+    let f: view ts.SourceFile = p.files[file]
+    if !f.referenced_files.is_empty() || !f.module_augmentations.is_empty() || !p.facts[file].type_references.is_empty() { return .None }
+    let out: Vec<u32> = []
+    for name in f.imports {
+        let at = get_file_of_plain_import(p, file, name, ambient_names, merged_symbols)?
+        if at != file { out.push(at) }
+    }
+    out.sort()
+    out.dedup()
+    .Some(merge_ambient(file, out, ambient))
+}
+
+/// The file that an import or export declaration leads to. Nothing when the checker has to say what the module is: when it's an
+/// ambient module or none at all, when another file adds to it, or when the import has attributes.
+fn get_file_of_plain_import(
+    p: ts.Program, file: u32, name: ts.Node, ambient_names: Set<str>, merged_symbols: ts.PagedMap,
+) -> Option<u32> {
+    let declaration = p.ast.parent(name)
+    if !(p.ast.kind(declaration) is .ImportDeclaration | .ExportDeclaration) || p.ast.module_specifier(declaration) != name { return .None }
+    if p.ast.attributes(declaration).some() || p.ast.node_flags(name) & ts.NodeFlagsInWithStatement != 0 { return .None }
+    if ambient_names.contains(p.ast.str(p.ast.text(name))) { return .None }
+    let resolved = p.resolved_module(p.get_resolved_module_from_module_specifier(ts.FileId { i: file }, name)?)
+    if !resolved.is_resolved() { return .None }
+    let found = p.get_source_file_for_resolved_module(resolved)?
+    let symbol = p.ast.symbol(p.files[found.i].node)
+    if symbol.nil() || merged_symbols.get(symbol.i) != 0 { return .None }
+    .Some(found.i)
+}
+
+/// The files that declare ambient modules, ascending. Every file counts as referring to them.
+fn get_files_of_ambient_modules(mut c: ts.Checker) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for symbol in c.get_ambient_modules() { add_referenced_files_from_symbol(NO_PLACE, symbol, c, mut out) }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// The files that the file's imports, references and augmentations lead to, and those in `ambient`.
+fn Snapshot.get_referenced_files(mut s: Snapshot, p: ts.Program, file: u32, ambient: Vec<u32>, mut c: ts.Checker) -> Vec<u32> {
     let out: Vec<u32> = []
     let f: view ts.SourceFile = p.files[file]
     for name in f.imports { add_referenced_files_from_symbol(file, c.get_api_symbol_at_location(name), c, mut out) }
-    let directory = ts.get_directory_path(f.file_name)
-    for r in f.referenced_files { out.push(s.add_path_of_file(p, ts.to_rooted_path(r.file_name, directory))) }
+    for r in f.referenced_files {
+        out.push(s.add_path_of_file(p, ts.to_rooted_path(r.file_name, ts.get_directory_path(f.file_name))))
+    }
     for r in p.facts[file].type_references {
         if r.resolved.is_resolved() { out.push(s.add_path_of_file(p, r.resolved.resolved_file_name)) }
     }
     for name in f.module_augmentations {
         if p.ast.is_string_literal(name) { add_referenced_files_from_symbol(file, c.get_api_symbol_at_location(name), c, mut out) }
     }
-    for symbol in c.get_ambient_modules() { add_referenced_files_from_symbol(file, symbol, c, mut out) }
     out.sort()
     out.dedup()
+    merge_ambient(file, out, ambient)
+}
+
+/// Both lists without duplicates, ascending like them. `ambient` can have the file itself, which doesn't count.
+fn merge_ambient(file: u32, own: Vec<u32>, ambient: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(own.len() + ambient.len())
+    let k: u64 = 0
+    for at in ambient {
+        if at == file { continue }
+        while k < own.len() && own[k] < at {
+            out.push(own[k])
+            k += 1
+        }
+        if k < own.len() && own[k] == at { k += 1 }
+        out.push(at)
+    }
+    for i in k..own.len() { out.push(own[i]) }
     out
 }
 
@@ -221,13 +323,14 @@ fn Snapshot.add_path_of_file(mut s: Snapshot, p: ts.Program, file_name: str) -> 
     s.add_path(p.references.redirect(ts.path_key(file_name, p.case_sensitive), p.case_sensitive))
 }
 
+/// Adds the files with declarations of `symbol`, except `file`.
 fn add_referenced_files_from_symbol(file: u32, symbol: ts.Symbol, c: ts.Checker, mut out: Vec<u32>) {
     if symbol.nil() { return }
     let declarations = c.a.sym_declarations(symbol)
     for i in 0..c.a.len(declarations) {
         let node = c.program_node(c.a.at(declarations, i))
         if node.nil() { continue }
-        let at = c.p.file_of(node)
-        if at.i != file { out.push(at.i) }
+        let at = c.p.file_of(node).i
+        if at != file { out.push(at) }
     }
 }
