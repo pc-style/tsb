@@ -52,7 +52,7 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 07: what loading keeps in memory, and loading speed.
 - 08: the speed of parsing and scanning.
 - 10: a comparison of main with tsc on repositories, packages and random edits, after the speed work. Binding is done (1a9f9b4).
-- 15b: the speed of symbols, names and sorting. Control flow is done (79ba6a9). Config, command line and `--watch` are done on Linux.
+- 15b: nothing at the moment. The speed of control flow (79ba6a9) and of symbols and names is done, and so are config, command line and `--watch` on Linux.
 - 17: the speed of `--incremental`.
 - 23: the speed of expressions, statements, contextual types and calls.
 - 24: a run of the whole suite after landings, then the speed of writing files.

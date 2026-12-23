@@ -297,7 +297,8 @@ pub fn Checker.on_successfully_resolved_symbol(mut c: Checker, error_location: N
             let _ = c.error(error_location, .Parameter_0_cannot_reference_identifier_1_declared_after_it, [c.name_text(c.a.name(associated_declaration_for_containing_initializer_or_binding_name)), c.name_text(error_location)])
         }
     }
-    if error_location.some() && meaning & SymbolFlagsValue != 0 && c.a.sym_flags(result) & SymbolFlagsAlias != 0 && c.a.sym_flags(result) & SymbolFlagsValue == 0 && !c.a.is_valid_type_only_alias_use_site(error_location) {
+    if error_location.some() && meaning & SymbolFlagsValue != 0 && c.a.sym_flags(result) & (SymbolFlagsAlias | SymbolFlagsValue) == SymbolFlagsAlias
+        && !c.is_alias_known_to_have_value(result) && !c.a.is_valid_type_only_alias_use_site(error_location) {
         let type_only_declaration = c.get_type_only_alias_declaration_ex(result, SymbolFlagsValue)
         if type_only_declaration.some() {
             let message: Msg = (if c.a.kind(type_only_declaration) is .ExportSpecifier | .ExportDeclaration | .NamespaceExport { .X_0_cannot_be_used_as_a_value_because_it_was_exported_using_export_type } else { .X_0_cannot_be_used_as_a_value_because_it_was_imported_using_import_type })
@@ -330,7 +331,10 @@ pub fn Checker.check_resolved_block_scoped_variable(mut c: Checker, result: Symb
         return
     }
     // Block-scoped variables cannot be used before their definition
-    let declaration = c.find_declaration(result, { d => c.a.is_block_or_catch_scoped(d) || c.a.is_class_like(d) || c.a.is_enum_declaration(d) })
+    let declaration = c.a.sym_value_declaration(result)
+    if !(c.a.kind(declaration) is .VariableDeclaration) || c.a.sym_flags(result) & SymbolFlagsBlockScopedVariable == 0 {
+        declaration = c.find_declaration(result, { d => c.a.is_block_or_catch_scoped(d) || c.a.is_class_like(d) || c.a.is_enum_declaration(d) })
+    }
     if declaration.nil() {
         unreachable<()>("checkResolvedBlockScopedVariable could not find block-scoped declaration")
     }
@@ -356,6 +360,23 @@ pub fn Checker.check_resolved_block_scoped_variable(mut c: Checker, result: Symb
 }
 
 pub fn Checker.is_block_scoped_name_declared_before_use(mut c: Checker, declaration: Node, usage: Node) -> bool {
+    // Most uses come after the whole declaration, or are in another file, where the order says nothing. Either is fine.
+    if c.a.pos(declaration) <= c.a.pos(usage) && c.a.end(declaration) < c.a.end(usage) && c.a.end(usage) != NO_POS {
+        match c.a.kind(declaration) {
+            .VariableDeclaration => {
+                let statement = c.a.parent(c.a.parent(declaration))
+                if !c.a.is_for_in_or_of_statement(statement) || c.a.end(c.a.expression(statement)) < c.a.end(usage) { return true }
+            }
+            .ClassDeclaration | .ClassExpression | .EnumDeclaration => return true,
+            .PropertyDeclaration => if c.a.initializer(declaration).some() { return true },
+            _ => {}
+        }
+    }
+    c.is_block_scoped_name_declared_before_use_at(declaration, usage)
+}
+
+@inline(never)
+priv fn Checker.is_block_scoped_name_declared_before_use_at(mut c: Checker, declaration: Node, usage: Node) -> bool {
     let declaration_file = c.a.get_source_file_of_node(declaration)
     let use_file = c.a.get_source_file_of_node(usage)
     let decl_container = c.a.get_enclosing_block_scope_container(declaration)
@@ -572,6 +593,14 @@ pub fn Checker.get_type_only_alias_declaration_ex(mut c: Checker, symbol: Symbol
     NIL
 }
 
+/// Whether the alias is resolved already, and to something that no `import type` or `export type` was on the way to. Then
+/// `get_type_only_alias_declaration_ex` finds nothing.
+priv fn Checker.is_alias_known_to_have_value(c: Checker, symbol: Symbol) -> bool {
+    let links = c.alias_symbol_links.peek(symbol.i)
+    let target = c.alias_symbol_links.rows[links].alias_target
+    target.some() && c.alias_symbol_links.rows[links].type_only_declaration.nil() && c.a.sym_flags(target) & SymbolFlagsAlias == 0
+}
+
 pub fn Checker.get_immediate_aliased_symbol(mut c: Checker, symbol: Symbol) -> Symbol {
     assert c.a.sym_flags(symbol) & SymbolFlagsAlias != 0
     let links = c.alias_symbol_links.at(symbol.i)
@@ -596,21 +625,18 @@ pub fn Checker.add_type_only_declaration_related_info(mut c: Checker, diagnostic
 }
 
 pub fn Checker.get_symbol(mut c: Checker, symbols: SymbolTable, name: Atom, meaning: u32) -> Symbol {
-    if meaning & SymbolFlagsAll != 0 {
-        let symbol = c.get_merged_symbol(c.a.get(symbols, name))
-        if symbol.some() {
-            if c.a.sym_flags(symbol) & meaning != 0 {
-                return symbol
-            }
-            if c.a.sym_flags(symbol) & SymbolFlagsAlias != 0 {
-                let target_flags = c.get_symbol_flags(symbol)
-                // `targetFlags` will be `SymbolFlags.All` if an error occurred in alias resolution; this avoids cascading errors
-                if target_flags & meaning != 0 {
-                    return symbol
-                }
-            }
-        }
-    }
+    let symbol = c.a.get(symbols, name)
+    if symbol.nil() { symbol } else { c.symbol_with_meaning(symbol, meaning) }
+}
+
+/// The second half of `getSymbol`: the merged symbol of an entry that was found, or nil if it has none of the meanings.
+pub fn Checker.symbol_with_meaning(mut c: Checker, found: Symbol, meaning: u32) -> Symbol {
+    if meaning & SymbolFlagsAll == 0 { return NIL_SYMBOL }
+    let symbol = c.get_merged_symbol(found)
+    let flags = c.a.sym_flags(symbol)
+    if flags & meaning != 0 { return symbol }
+    // The flags of the target are `SymbolFlagsAll` if an error occurred in alias resolution; this avoids cascading errors
+    if flags & SymbolFlagsAlias != 0 && c.get_symbol_flags(symbol) & meaning != 0 { return symbol }
     // return nil if we can't find a symbol
     NIL_SYMBOL
 }

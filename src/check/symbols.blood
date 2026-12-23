@@ -325,8 +325,14 @@ pub fn Checker.get_symbol_of_node(mut c: Checker, node: Node) -> Symbol {
 
 /// Get the merged symbol for a node. If you know the node is a `Declaration`, it is faster and more type safe to
 /// use use `getSymbolOfDeclaration` instead.
+@inline
 pub fn Checker.get_late_bound_symbol(mut c: Checker, symbol: Symbol) -> Symbol {
     if c.a.sym_flags(symbol) & SymbolFlagsClassMember == 0 || c.a.sym_name(symbol) != Atom.INTERNAL_COMPUTED { return symbol }
+    c.find_late_bound_symbol(symbol)
+}
+
+@inline(never)
+priv fn Checker.find_late_bound_symbol(mut c: Checker, symbol: Symbol) -> Symbol {
     if c.late_bound_links.get(symbol.i) == 0 && c.some_late_bindable_name(c.a.sym_declarations(symbol)) {
         // force late binding of members/exports. This will set the late-bound symbol
         let parent = c.get_merged_symbol(c.a.sym_parent(symbol))
@@ -390,9 +396,9 @@ pub fn Checker.get_resolved_members_or_exports_of_symbol(mut c: Checker, symbol:
     c.set_resolved_members_or_exports(links, is_static, early_symbols)
     // fill in any as-yet-unresolved late-bound members.
     let late_symbols: SymbolTable = NIL_TABLE
-    let declarations = c.a.nodes(c.a.sym_declarations(symbol))
-    for decl in declarations {
-        let members = c.get_members_of_declaration(decl)
+    let declarations = c.a.sym_declarations(symbol)
+    for d in 0..c.a.len(declarations) {
+        let members = c.get_members_of_declaration(c.a.at(declarations, d))
         for i in 0..c.a.len(members) {
             let member = c.a.at(members, i)
             if is_static != c.a.has_static_modifier(member) { continue }
@@ -706,8 +712,11 @@ priv fn Checker.find_type_of_symbol(mut c: Checker, symbol: Symbol) -> Type {
     c.error_type
 }
 
+@inline
 pub fn Checker.get_non_missing_type_of_symbol(mut c: Checker, symbol: Symbol) -> Type {
-    c.remove_missing_type(c.get_type_of_symbol(symbol), c.a.sym_flags(symbol) & SymbolFlagsOptional != 0)
+    let t = c.get_type_of_symbol(symbol)
+    if !c.exact_optional_property_types { return t }
+    c.remove_missing_type(t, c.a.sym_flags(symbol) & SymbolFlagsOptional != 0)
 }
 
 pub fn Checker.get_type_of_instantiated_symbol(mut c: Checker, symbol: Symbol) -> Type {
@@ -988,8 +997,8 @@ pub fn Checker.get_exports_of_module(mut c: Checker, module_symbol: Symbol) -> S
     c.module_symbol_links.rows[links].resolved_exports
 }
 
-/// What `extendExportSymbols` collects about one name: the reference's `lookupTable[name]`.
-struct ExportCollision { name: Atom, specifier: Node, exports_with_duplicate: Vec<Node> }
+/// Two `export *` of a module that export different symbols under one name: an entry of the reference's `lookupTable`.
+struct ExportCollision { name: Atom, first: Node, second: Node }
 struct ExportsVisit {
     visited_symbols: Vec<Symbol> = []
     /// The symbols whose exports are the reference's `nonTypeOnlyNames`.
@@ -1062,25 +1071,26 @@ priv fn Checker.visit_exports(mut c: Checker, mut v: ExportsVisit, symbol: Symbo
     let export_stars = c.a.get(c.a.sym_exports(symbol), Atom.INTERNAL_EXPORT_STAR)
     if export_stars.some() {
         let nested_symbols = c.a.new_table()
-        let lookup: Vec<ExportCollision> = []
-        let lookup_index = PagedMap {}
+        let found: Vec<ExportCollision> = []
+        // The declarations that added names, and how many names there were after each.
+        let sources: Vec<(u32, Node)> = []
         let declarations = c.a.nodes(c.a.sym_declarations(export_stars))
         for node in declarations {
             let attributes_type = c.get_type_from_import_attributes(c.a.get_import_attributes(node))
             let resolved_module = c.resolve_external_module_name(node, c.a.module_specifier(node), false, attributes_type)
             let exported_symbols = c.visit_exports(mut v, resolved_module, node, is_type_only || c.a.is_type_only(node))
-            c.extend_export_symbols(mut v, nested_symbols, exported_symbols, mut lookup, mut lookup_index, node)
+            c.extend_export_symbols(mut v, nested_symbols, exported_symbols, mut found, sources, node)
+            sources.push((c.a.table_len(nested_symbols), node))
         }
-        for s in lookup {
+        for s in found {
             // It's not an error if the file with multiple `export *`s with duplicate names exports a member with that name itself.
-            if s.name == Atom.EXPORT_EQUALS || s.exports_with_duplicate.len() == 0 || c.a.get(symbols, s.name).some() { continue }
-            let specifier_text = c.a.get_text_of_node(c.file(s.specifier), s.specifier)
-            for node in s.exports_with_duplicate {
-                let d = c.create_diagnostic_for_node(node, .Module_0_has_already_exported_a_member_named_1_Consider_explicitly_re_exporting_to_resolve_the_ambiguity, [specifier_text.clone(), c.str(s.name)])
-                c.add_diagnostic(d)
-            }
+            if s.name == Atom.EXPORT_EQUALS || c.a.get(symbols, s.name).some() { continue }
+            let specifier = c.a.module_specifier(s.first)
+            let specifier_text = c.a.get_text_of_node(c.file(specifier), specifier).clone()
+            let d = c.create_diagnostic_for_node(s.second, .Module_0_has_already_exported_a_member_named_1_Consider_explicitly_re_exporting_to_resolve_the_ambiguity, [specifier_text, c.str(s.name)])
+            c.add_diagnostic(d)
         }
-        c.extend_export_symbols(mut v, symbols, nested_symbols, mut lookup, mut lookup_index, NIL)
+        c.extend_export_symbols(mut v, symbols, nested_symbols, mut found, sources, NIL)
     }
     if export_star.some() && c.a.is_type_only(export_star) {
         for i in 0..c.a.table_len(symbols) {
@@ -1115,27 +1125,24 @@ priv fn Checker.exports_walked_before(c: Checker, mut v: ExportsVisit, symbol: S
     c.module_symbol_links.rows[links].walked_exports
 }
 
-/// Extends one symbol table with another while collecting information on name collisions for error message generation into `lookup`.
-/// A nil `export_node` disables this collection, and just extends the tables.
+/// Extends one symbol table with another while collecting the names that collide in `found`. A nil `export_node` disables this
+/// collection, and just extends the tables.
 priv fn Checker.extend_export_symbols(
-    mut c: Checker, mut v: ExportsVisit, target: SymbolTable, source: SymbolTable, mut lookup: Vec<ExportCollision>, mut lookup_index: PagedMap,
+    mut c: Checker, mut v: ExportsVisit, target: SymbolTable, source: SymbolTable, mut found: Vec<ExportCollision>, sources: Vec<(u32, Node)>,
     export_node: Node,
 ) {
+    c.a.table_reserve(target, c.a.table_len(source))
     for i in 0..c.a.table_len(source) {
-        let id = c.a.table_name_at(source, i)
-        if id == Atom.KW_DEFAULT { continue }
-        let source_symbol = c.a.table_symbol_at(source, i)
-        let target_symbol = c.a.get(target, id)
-        if target_symbol.nil() {
-            c.a.set(target, id, source_symbol)
-            if export_node.some() {
-                lookup.push(ExportCollision { name: id, specifier: c.a.module_specifier(export_node), exports_with_duplicate: [] })
-                lookup_index.set(id.i, lookup.len().to_u32())
-            }
+        let TableEntry { name, symbol } = c.a.table_entry_at(source, i)
+        if name == Atom.KW_DEFAULT { continue }
+        let at = c.a.find(target, name)
+        if at == std.u32.MAX {
+            c.a.table_append(target, name, symbol)
         } else if export_node.some() {
             v.collisions += 1
-            if c.resolve_symbol(target_symbol) != c.resolve_symbol(source_symbol) {
-                lookup[lookup_index.get(id.i).to_u64() - 1].exports_with_duplicate.push(export_node)
+            if c.resolve_symbol(c.a.table_symbol_at(target, at)) != c.resolve_symbol(symbol) {
+                let first = sources[..].partition_point({ s => s.0 <= at })
+                found.push(ExportCollision { name, first: sources[first].1, second: export_node })
             }
         }
     }

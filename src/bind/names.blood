@@ -75,21 +75,17 @@ pub trait NameHost {
         // `const` in an `as const` has no symbol, but issues no error because there is no *actual* lookup of the type
         // (it refers to the constant type of the expression instead)
         let name_is_const = name == Atom.KW_CONST
-        while location.some() {
-            let k = h.name_store().kind(location)
+        loop {
+            if !name_is_const {
+                let looks_at_functions = w.associated_declaration.some() || name == Atom.ARGUMENTS
+                location = h.name_store().climb_to_scope(location, name, suggest, looks_at_functions, mut w.last_location)
+            }
+            if location.nil() { return NIL_SYMBOL }
             if name_is_const && h.name_store().is_const_assertion(location) {
                 w.refused = true
                 return NIL_SYMBOL
             }
-            if !is_scope_kind(k) {
-                if name_is_const {
-                    w.last_location = location
-                    location = h.name_store().parent(location)
-                } else {
-                    location = h.name_store().climb_to_scope(location, mut w.last_location)
-                }
-                continue
-            }
+            let k = h.name_store().kind(location)
             if k is .ModuleDeclaration | .EnumDeclaration && w.last_location.some()
                 && h.name_store().name(location) == w.last_location {
                 // If the last location is the name of a namespace or enum, skip the parent since it will have is own locals that
@@ -102,17 +98,20 @@ pub trait NameHost {
                 && h.name_store().attributes(location) == w.last_location
             let locals = h.name_store().locals(location)
             // Locals of a source file are not in scope (because they get merged into the global symbol table)
-            if locals.some() && !h.name_store().is_global_source_file(location) {
+            let is_global_file = k is .SourceFile && !h.name_store().is_external_or_commonjs_module(location)
+            if locals.some() && !is_global_file {
                 let result = h.lookup_name_in(locals, name, meaning, suggest)
                 if result.some() && !is_module_attributes && h.is_local_in_scope(result, location, w.last_location, meaning) {
                     return result
                 }
             }
-            w.within_deferred_context = w.within_deferred_context
-                || h.name_store().get_is_deferred_context(location, w.last_location)
+            // Only a name in an associated declaration asks for this. What is below that was looked at when it was found.
+            if w.associated_declaration.some() && !w.within_deferred_context {
+                w.within_deferred_context = h.name_store().get_is_deferred_context(location, w.last_location)
+            }
             match k {
                 .SourceFile | .ModuleDeclaration => {
-                    if !is_module_attributes && (k is .ModuleDeclaration || h.name_store().is_external_or_commonjs_module(location)) {
+                    if !is_module_attributes && !is_global_file {
                         let result = h.find_in_module(location, name, meaning, suggest)
                         if result.some() { return result }
                     }
@@ -189,32 +188,7 @@ pub trait NameHost {
                         return h.name_store().symbol(location)
                     }
                 }
-                .Decorator => {
-                    // Decorators are resolved at the class declaration. Resolving at the parameter
-                    // or member would result in looking up locals in the method.
-                    //
-                    //   function y() {}
-                    //   class C {
-                    //       method(@y x, y) {} // <-- decorator y should be resolved at the class declaration, not the parameter.
-                    //   }
-                    //
-                    if h.name_store().is_parameter_declaration(h.name_store().parent(location)) {
-                        location = h.name_store().parent(location)
-                    }
-                    //   function y() {}
-                    //   class C {
-                    //       @y method(x, y) {} // <-- decorator y should be resolved at the class declaration, not the method.
-                    //   }
-                    //
-                    // class Decorators are resolved outside of the class to avoid referencing type parameters of that class.
-                    //
-                    //   type T = number;
-                    //   declare function y(x: T): any;
-                    //   @param(1 as T) // <-- T should resolve to the type alias outside of class C
-                    //   class C<T> {}
-                    let parent = h.name_store().parent(location)
-                    if h.name_store().is_class_element(parent) || h.name_store().is_class_declaration(parent) { location = parent }
-                }
+                .Decorator => location = h.name_store().scope_of_decorator(location),
                 .Parameter | .BindingElement => {
                     // The declaration whose initializer or nested pattern the name is in.
                     if w.last_location.some() && w.associated_declaration.nil()
@@ -222,6 +196,7 @@ pub trait NameHost {
                             || w.last_location == h.name_store().name(location) && h.name_store().is_binding_pattern(w.last_location))
                         && (k is .Parameter || h.name_store().is_part_of_parameter_declaration(location)) {
                         w.associated_declaration = location
+                        w.within_deferred_context = h.name_store().is_deferred_below(start, location)
                     }
                 }
                 .InferType => {
@@ -243,7 +218,6 @@ pub trait NameHost {
             w.last_location = location
             location = h.name_store().parent(location)
         }
-        NIL_SYMBOL
     }
 
     /// The type parameter, or any type member, that a class or interface declares under the name.
@@ -257,6 +231,7 @@ pub trait NameHost {
         let module = h.name_symbol_of(location)
         if module.nil() { return NIL_SYMBOL }
         let exports = h.name_store().sym_exports(module)
+        let module_export = h.name_store().get(exports, name)
         let is_file = h.name_store().is_source_file(location)
         if is_file || h.name_store().node_flags(location) & NodeFlagsAmbient != 0
             && !h.name_store().is_global_scope_augmentation(location) {
@@ -278,14 +253,13 @@ pub trait NameHost {
             //     2. We check == SymbolFlagsAlias in order to check that the symbol is *purely*
             //        an alias. If we used &, we'd be throwing out symbols that have non alias aspects,
             //        which is not the desired behavior.
-            let module_export = h.name_store().get(exports, name)
             if h.name_store().sym_flags(module_export) == SymbolFlagsAlias
                 && (h.name_store().get_declaration_of_kind(module_export, .ExportSpecifier).some()
                     || h.name_store().get_declaration_of_kind(module_export, .NamespaceExport).some()) {
                 return NIL_SYMBOL
             }
         }
-        if name == Atom.KW_DEFAULT { return NIL_SYMBOL }
+        if name == Atom.KW_DEFAULT || module_export.nil() && !suggest { return NIL_SYMBOL }
         let result = h.lookup_name_in(exports, name, meaning & SymbolFlagsModuleMember, suggest)
         if is_file && h.name_store().commonjs_module_indicator(location).some()
             && h.name_store().sym_flags(result) & SymbolFlagsType == 0 {
@@ -384,34 +358,75 @@ struct NameWalk {
     last_self_reference_location: Node = NIL
     property_with_invalid_initializer: Node = NIL
     associated_declaration: Node = NIL
+    /// False as long as there is no associated declaration.
     within_deferred_context: bool = false
     /// The name can't be used here: resolve to nothing without looking further or reporting it as missing.
     refused: bool = false
 }
 
-/// Whether the walk has anything to do at a node of this kind: it has locals, hides or adds names, or defers what is in
-/// it. The others, most of a path to the root, only pass by.
-@inline
-fn is_scope_kind(k: Kind) -> bool {
-    k is .SourceFile | .ModuleDeclaration | .EnumDeclaration | .ClassDeclaration | .ClassExpression | .InterfaceDeclaration
-        | .TypeAliasDeclaration | .JSTypeAliasDeclaration | .MappedType | .ConditionalType | .InferType | .TypeQuery
-        | .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration | .MethodSignature | .Constructor
-        | .GetAccessor | .SetAccessor | .CallSignature | .ConstructSignature | .IndexSignature | .FunctionType
-        | .ConstructorType | .ClassStaticBlockDeclaration | .PropertyDeclaration | .Parameter | .BindingElement | .Block
-        | .CaseBlock | .CatchClause | .ForStatement | .ForInStatement | .ForOfStatement | .ExpressionWithTypeArguments
-        | .ComputedPropertyName | .Decorator | .ExportSpecifier | .JSDocSignature
+/// What the walk does at a node by its kind: it passes by, or it looks closer, because the node hides or adds names. Any other number is
+/// where a node of the kind has its locals, and only those are of interest. With `RUNS_LATER` added, the node is a function, which also
+/// matters for `arguments` and for whether the name is in a deferred context.
+priv const SCOPE_STEPS: [u8; 351] = scope_steps()
+priv const PASS_BY: u8 = 255
+priv const LOOK_CLOSER: u8 = 254
+priv const RUNS_LATER: u8 = 64
+
+priv fn scope_steps() -> [u8; 351] {
+    let steps: [u8; 351] = [PASS_BY; 351]
+    for k in [Kind.MappedType, .ConditionalType, .MethodSignature, .CallSignature, .ConstructSignature, .IndexSignature, .FunctionType,
+        .ConstructorType, .ClassStaticBlockDeclaration, .Block, .CaseBlock, .CatchClause, .ForStatement, .ForInStatement, .ForOfStatement,
+        .JSDocSignature] {
+        steps[k.ix()] = SLOT_locals[k.ix()]
+    }
+    for k in [Kind.ArrowFunction, .MethodDeclaration, .Constructor, .GetAccessor, .SetAccessor] {
+        steps[k.ix()] = SLOT_locals[k.ix()] + RUNS_LATER
+    }
+    for k in [Kind.SourceFile, .ModuleDeclaration, .EnumDeclaration, .ClassDeclaration, .ClassExpression, .InterfaceDeclaration,
+        .TypeAliasDeclaration, .JSTypeAliasDeclaration, .InferType, .TypeQuery, .FunctionDeclaration, .FunctionExpression,
+        .PropertyDeclaration, .Parameter, .BindingElement, .ExpressionWithTypeArguments, .ComputedPropertyName, .Decorator,
+        .ExportSpecifier] {
+        steps[k.ix()] = LOOK_CLOSER
+    }
+    steps
 }
 
-/// The first node above `n` that can have names in scope, or nil. `below` becomes the last node before it.
-fn Ast.climb_to_scope(a: Ast, n: Node, mut below: Node) -> Node {
-    let last = n
-    let at = a.parent(n)
-    while at.some() && !is_scope_kind(a.kind(at)) {
-        last = at
-        at = a.parent(at)
+/// Whether the walk stops at a node of this store, with this step and with its fields at `data`.
+@inline
+fn Ast.is_scope_of_interest(a: Ast, step: u8, data: u32, name: Atom, suggest: bool, looks_at_functions: bool) -> bool {
+    if step == PASS_BY { return false }
+    if step == LOOK_CLOSER || step & RUNS_LATER != 0 && looks_at_functions { return true }
+    let locals = SymbolTable { i: a.extra[data + (step & (RUNS_LATER - 1)).to_u32()] }
+    // Names like the one that is looked for can be in any scope.
+    locals.some() && (suggest || a.find(locals, name) != std.u32.MAX)
+}
+
+/// The first node that can have the name in scope, starting with `n` itself, or nil. `below` becomes the last node before it, if there
+/// is one.
+fn Ast.climb_to_scope(a: Ast, n: Node, name: Atom, suggest: bool, looks_at_functions: bool, mut below: Node) -> Node {
+    let n = n
+    let last = below
+    while n.some() && n.i >= a.lo {
+        let at = n.i - a.lo
+        let NodeHead { data, kind } = a.heads[at]
+        if a.is_scope_of_interest(SCOPE_STEPS[kind.ix()], data, name, suggest, looks_at_functions) {
+            below = last
+            return n
+        }
+        last = n
+        n = a.links[at].parent
+    }
+    // A program's nodes have all their ancestors in the program's store.
+    if a.up is .Some(u) {
+        while n.some() {
+            let NodeHead { data, kind } = u.heads[n.i]
+            if u.is_scope_of_interest(SCOPE_STEPS[kind.ix()], data, name, suggest, looks_at_functions) { break }
+            last = n
+            n = u.links[n.i].parent
+        }
     }
     below = last
-    at
+    n
 }
 
 // ---- Facts about the tree
@@ -468,6 +483,33 @@ pub fn Ast.get_local_symbol_for_export_default(a: Ast, symbol: Symbol) -> Symbol
     NIL_SYMBOL
 }
 
+/// The node around which the walk through the scopes goes on after a decorator.
+fn Ast.scope_of_decorator(a: Ast, decorator: Node) -> Node {
+    let location = decorator
+    // Decorators are resolved at the class declaration. Resolving at the parameter
+    // or member would result in looking up locals in the method.
+    //
+    //   function y() {}
+    //   class C {
+    //       method(@y x, y) {} // <-- decorator y should be resolved at the class declaration, not the parameter.
+    //   }
+    //
+    if a.is_parameter_declaration(a.parent(location)) { location = a.parent(location) }
+    //   function y() {}
+    //   class C {
+    //       @y method(x, y) {} // <-- decorator y should be resolved at the class declaration, not the method.
+    //   }
+    //
+    // class Decorators are resolved outside of the class to avoid referencing type parameters of that class.
+    //
+    //   type T = number;
+    //   declare function y(x: T): any;
+    //   @param(1 as T) // <-- T should resolve to the type alias outside of class C
+    //   class C<T> {}
+    let parent = a.parent(location)
+    if a.is_class_element(parent) || a.is_class_declaration(parent) { parent } else { location }
+}
+
 /// Whether what is under `last_location` runs later than what is around `location`.
 fn Ast.get_is_deferred_context(a: Ast, location: Node, last_location: Node) -> bool {
     let k = a.kind(location)
@@ -481,6 +523,19 @@ fn Ast.get_is_deferred_context(a: Ast, location: Node, last_location: Node) -> b
     // generator functions and async functions are not inlined in control flow when immediately invoked
     a.asterisk_token(location).some() || a.has_syntactic_modifier(location, ModifierFlagsAsync)
         || a.get_immediately_invoked_function_expression(location).nil()
+}
+
+/// Whether the walk from `start` to `end`, a node above it, passes something that runs later.
+fn Ast.is_deferred_below(a: Ast, start: Node, end: Node) -> bool {
+    let last = NIL
+    let location = start
+    while location.some() && location != end {
+        if a.get_is_deferred_context(location, last) { return true }
+        if a.is_decorator(location) { location = a.scope_of_decorator(location) }
+        last = location
+        location = a.parent(location)
+    }
+    false
 }
 
 fn Ast.is_type_parameter_symbol_declared_in_container(a: Ast, symbol: Symbol, container: Node) -> bool {

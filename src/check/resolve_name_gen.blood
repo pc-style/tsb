@@ -46,21 +46,17 @@ pub fn Checker.find_in_scopes(
     // `const` in an `as const` has no symbol, but issues no error because there is no *actual* lookup of the type
     // (it refers to the constant type of the expression instead)
     let name_is_const = name == Atom.KW_CONST
-    while location.some() {
-        let k = c.a.kind(location)
+    loop {
+        if !name_is_const {
+            let looks_at_functions = w.associated_declaration.some() || name == Atom.ARGUMENTS
+            location = c.a.climb_to_scope(location, name, suggest, looks_at_functions, mut w.last_location)
+        }
+        if location.nil() { return NIL_SYMBOL }
         if name_is_const && c.a.is_const_assertion(location) {
             w.refused = true
             return NIL_SYMBOL
         }
-        if !is_scope_kind(k) {
-            if name_is_const {
-                w.last_location = location
-                location = c.a.parent(location)
-            } else {
-                location = c.a.climb_to_scope(location, mut w.last_location)
-            }
-            continue
-        }
+        let k = c.a.kind(location)
         if k is .ModuleDeclaration | .EnumDeclaration && w.last_location.some()
             && c.a.name(location) == w.last_location {
             // If the last location is the name of a namespace or enum, skip the parent since it will have is own locals that
@@ -73,17 +69,20 @@ pub fn Checker.find_in_scopes(
             && c.a.attributes(location) == w.last_location
         let locals = c.a.locals(location)
         // Locals of a source file are not in scope (because they get merged into the global symbol table)
-        if locals.some() && !c.a.is_global_source_file(location) {
+        let is_global_file = k is .SourceFile && !c.a.is_external_or_commonjs_module(location)
+        if locals.some() && !is_global_file {
             let result = c.lookup_name_in(locals, name, meaning, suggest)
             if result.some() && !is_module_attributes && c.is_local_in_scope(result, location, w.last_location, meaning) {
                 return result
             }
         }
-        w.within_deferred_context = w.within_deferred_context
-            || c.a.get_is_deferred_context(location, w.last_location)
+        // Only a name in an associated declaration asks for this. What is below that was looked at when it was found.
+        if w.associated_declaration.some() && !w.within_deferred_context {
+            w.within_deferred_context = c.a.get_is_deferred_context(location, w.last_location)
+        }
         match k {
             .SourceFile | .ModuleDeclaration => {
-                if !is_module_attributes && (k is .ModuleDeclaration || c.a.is_external_or_commonjs_module(location)) {
+                if !is_module_attributes && !is_global_file {
                     let result = c.find_in_module(location, name, meaning, suggest)
                     if result.some() { return result }
                 }
@@ -160,32 +159,7 @@ pub fn Checker.find_in_scopes(
                     return c.a.symbol(location)
                 }
             }
-            .Decorator => {
-                // Decorators are resolved at the class declaration. Resolving at the parameter
-                // or member would result in looking up locals in the method.
-                //
-                //   function y() {}
-                //   class C {
-                //       method(@y x, y) {} // <-- decorator y should be resolved at the class declaration, not the parameter.
-                //   }
-                //
-                if c.a.is_parameter_declaration(c.a.parent(location)) {
-                    location = c.a.parent(location)
-                }
-                //   function y() {}
-                //   class C {
-                //       @y method(x, y) {} // <-- decorator y should be resolved at the class declaration, not the method.
-                //   }
-                //
-                // class Decorators are resolved outside of the class to avoid referencing type parameters of that class.
-                //
-                //   type T = number;
-                //   declare function y(x: T): any;
-                //   @param(1 as T) // <-- T should resolve to the type alias outside of class C
-                //   class C<T> {}
-                let parent = c.a.parent(location)
-                if c.a.is_class_element(parent) || c.a.is_class_declaration(parent) { location = parent }
-            }
+            .Decorator => location = c.a.scope_of_decorator(location),
             .Parameter | .BindingElement => {
                 // The declaration whose initializer or nested pattern the name is in.
                 if w.last_location.some() && w.associated_declaration.nil()
@@ -193,6 +167,7 @@ pub fn Checker.find_in_scopes(
                         || w.last_location == c.a.name(location) && c.a.is_binding_pattern(w.last_location))
                     && (k is .Parameter || c.a.is_part_of_parameter_declaration(location)) {
                     w.associated_declaration = location
+                    w.within_deferred_context = c.a.is_deferred_below(start, location)
                 }
             }
             .InferType => {
@@ -214,7 +189,6 @@ pub fn Checker.find_in_scopes(
         w.last_location = location
         location = c.a.parent(location)
     }
-    NIL_SYMBOL
 }
 
 /// The type parameter, or any type member, that a class or interface declares under the name.
@@ -228,6 +202,7 @@ pub fn Checker.find_in_module(mut c: Checker, location: Node, name: Atom, meanin
     let module = c.get_symbol_of_declaration(location)
     if module.nil() { return NIL_SYMBOL }
     let exports = c.a.sym_exports(module)
+    let module_export = c.a.get(exports, name)
     let is_file = c.a.is_source_file(location)
     if is_file || c.a.node_flags(location) & NodeFlagsAmbient != 0
         && !c.a.is_global_scope_augmentation(location) {
@@ -249,14 +224,13 @@ pub fn Checker.find_in_module(mut c: Checker, location: Node, name: Atom, meanin
         //     2. We check == SymbolFlagsAlias in order to check that the symbol is *purely*
         //        an alias. If we used &, we'd be throwing out symbols that have non alias aspects,
         //        which is not the desired behavior.
-        let module_export = c.a.get(exports, name)
         if c.a.sym_flags(module_export) == SymbolFlagsAlias
             && (c.a.get_declaration_of_kind(module_export, .ExportSpecifier).some()
                 || c.a.get_declaration_of_kind(module_export, .NamespaceExport).some()) {
             return NIL_SYMBOL
         }
     }
-    if name == Atom.KW_DEFAULT { return NIL_SYMBOL }
+    if name == Atom.KW_DEFAULT || module_export.nil() && !suggest { return NIL_SYMBOL }
     let result = c.lookup_name_in(exports, name, meaning & SymbolFlagsModuleMember, suggest)
     if is_file && c.a.commonjs_module_indicator(location).some()
         && c.a.sym_flags(result) & SymbolFlagsType == 0 {
