@@ -1,20 +1,24 @@
 // The scanner oracle: drives the reference scanner and writes a trace that tests/scan/replay.blood replays.
 //
-//	scantrace -mode parse|raw|fuzz|regex -o OUT [-seed N] [-count N] [-files LIST] [FILES...]
+//	scantrace -mode parse|raw|fuzz|regex|nodes -o OUT [-seed N] [-count N] [-files LIST] [FILES...]
 //
 // parse runs the reference parser over each file (as its own kind, as TSX and as JS), so every re-scan happens where a
 // real parse does it; each regular expression literal is then checked with error reporting at several targets, the way
 // the checker does. raw scans each file start to end with trivia kept and skipped, and queries the comment helpers.
-// fuzz mutates windows of the files and drives the scanner with random operations; regex generates literals.
+// fuzz mutates windows of the files and drives the scanner with random operations; regex generates literals. nodes parses
+// each file (as its own kind and as JS) and records what the package says about every node: where its first token starts,
+// where an error about it goes, its text and its JSDoc comment.
 package main
 
 import (
 	"bufio"
+	"encoding/binary"
 	"flag"
 	"fmt"
 	"math/rand"
 	"os"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/internal/ast"
 	"github.com/microsoft/TypeScript/tsc/internal/core"
@@ -315,8 +319,77 @@ func regex(r *rand.Rand, i int) {
 	}
 }
 
+func put32(v int) { t.Out = binary.LittleEndian.AppendUint32(t.Out, uint32(v)) }
+
+func putText(s string) {
+	h := uint64(14695981039346656037)
+	for i := range len(s) {
+		h = (h ^ uint64(s[i])) * 1099511628211
+	}
+	put32(len(s))
+	t.Out = binary.LittleEndian.AppendUint64(t.Out, h)
+}
+
+func putNode(n *ast.Node, op byte) {
+	t.Out = append(t.Out, op)
+	put32(int(n.Kind))
+	put32(n.Pos())
+	put32(n.End())
+}
+
+// CommentList panics for the kinds that have none.
+func commentOf(n *ast.Node) (text string) {
+	defer func() { _ = recover() }()
+	return scanner.GetTextOfJSDocComment(n.CommentList())
+}
+
+// describe writes one node's record: operation 1 and the answers, or 2 when the reference panics.
+func describe(f *ast.SourceFile, n *ast.Node, js bool) {
+	from := len(t.Out)
+	defer func() {
+		if recover() != nil {
+			t.Out = t.Out[:from]
+			putNode(n, 2)
+		}
+	}()
+	putNode(n, 1)
+	put32(scanner.GetTokenPosOfNode(n, f, false))
+	put32(scanner.GetTokenPosOfNode(n, f, js))
+	r := scanner.GetErrorRangeForNode(f, n)
+	put32(r.Pos())
+	put32(r.End())
+	putText(scanner.GetTextOfNode(n))
+	putText(commentOf(n))
+}
+
+func nodes(name, text string, kind core.ScriptKind) {
+	f := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: tspath.RootedFilePath(name)}, text, kind)
+	js := kind == core.ScriptKindJS || kind == core.ScriptKindJSX
+	t.Out = append(t.Out, 'N')
+	for _, s := range []string{name, text} {
+		put32(len(s))
+		t.Out = append(t.Out, s...)
+	}
+	put32(int(kind))
+	var visit func(n *ast.Node) bool
+	visit = func(n *ast.Node) bool {
+		describe(f, n, js)
+		// The JSDoc of TypeScript files is parsed on first use, which tsb's parser doesn't do.
+		if js && n.Flags&ast.NodeFlagsHasJSDoc != 0 {
+			for _, d := range n.JSDoc(f) {
+				visit(d)
+			}
+		}
+		n.ForEachChild(visit)
+		return false
+	}
+	visit(f.AsNode())
+	t.Out = append(t.Out, 0)
+	flush()
+}
+
 func main() {
-	mode := flag.String("mode", "parse", "parse, raw, fuzz or regex")
+	mode := flag.String("mode", "parse", "parse, raw, fuzz, regex or nodes")
 	outPath := flag.String("o", "", "trace file")
 	seed := flag.Int64("seed", 1, "random seed (fuzz, regex)")
 	count := flag.Int("count", 1, "cases per file (fuzz) or in total (regex)")
@@ -342,6 +415,7 @@ func main() {
 			regex(r, i)
 		}
 	}
+	skipped := 0
 	for _, name := range names {
 		data, err := os.ReadFile(name)
 		if err != nil {
@@ -358,11 +432,25 @@ func main() {
 			}
 		case "raw":
 			raw(name, text, f)
+		case "nodes":
+			text = strings.TrimPrefix(text, "\xef\xbb\xbf")
+			if !utf8.ValidString(text) {
+				skipped++
+				continue
+			}
+			own := core.EnsureScriptKindFromFileName(tspath.RootedFilePath(name))
+			nodes(name, text, own)
+			if own != core.ScriptKindJS && own != core.ScriptKindJSON && !strings.HasSuffix(name, ".d.ts") {
+				nodes(name, text, core.ScriptKindJS)
+			}
 		case "fuzz":
 			for range *count {
 				fuzz(r, name, text, f)
 			}
 		}
+	}
+	if skipped != 0 {
+		fmt.Fprintf(os.Stderr, "%d files left out: not UTF-8, which tsb decodes before parsing\n", skipped)
 	}
 	flush()
 	if err := out.Flush(); err != nil {

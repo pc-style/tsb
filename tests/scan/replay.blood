@@ -27,19 +27,23 @@ fn describe(kind: str, full_start: u32, start: u32, end: u32, flags: u32, value_
     "$kind full=$full_start start=$start end=$end flags=$flags value=$value_len#$value_hash"
 }
 
-pub struct Totals { files: u64 = 0, calls: u64 = 0, failures: u64 = 0 }
+pub struct Totals { files: u64 = 0, calls: u64 = 0, failures: u64 = 0, other_trees: u64 = 0 }
 
 fn replay(data: [u8], mut totals: Totals) needs { std.sys.Stdio } {
     let t = Trace { data }
     while t.at < data.len() {
         let magic = t.u8()
-        assert magic == 'F'
+        assert magic == 'F' || magic == 'N'
         let name_len = t.u32().to_u64()
         let name = t.skip(name_len)
         let text_len = t.u32().to_u64()
         let text = t.skip(text_len)
         totals.files += 1
-        let mismatch = replay_file(mut t, data[text.0..text.1], mut totals)
+        let mismatch = if magic == 'N' {
+            compare_nodes(mut t, std.text.from_utf8_lossy(data[name.0..name.1]), std.text.from_utf8_lossy(data[text.0..text.1]), mut totals)
+        } else {
+            replay_file(mut t, data[text.0..text.1], mut totals)
+        }
         if mismatch != "" {
             totals.failures += 1
             if totals.failures <= 25 {
@@ -177,6 +181,64 @@ fn replay_file(mut t: Trace, text: [u8], mut totals: Totals) -> str {
     bad
 }
 
+/// A walk over a parsed file beside the reference's records of the same nodes.
+struct NodeWalk { t: Trace, js: bool, nodes: u64 = 0, other_tree: bool = false, bad: str = "" }
+
+/// Parses the file and compares what `src/scan/node_text.blood` says about each node. Returns the first difference. A
+/// file that tsb's parser reads differently is counted apart and compared only up to there.
+fn compare_nodes(mut t: Trace, move name: str, move text: str, mut totals: Totals) -> str {
+    let kind = t.u32()
+    let parsed = ts.parse_source_file(name.clone(), move name, move text, kind, ts.ExternalModuleIndicatorOptions {})
+    let w = NodeWalk { t: Trace { data: t.data, at: t.at }, js: kind == ts.ScriptKindJS || kind == ts.ScriptKindJSX }
+    w.visit(parsed, parsed.file.node)
+    totals.calls += w.nodes
+    if w.other_tree { totals.other_trees += 1 }
+    // The records after a difference are read, not compared.
+    loop {
+        let op = w.t.u8()
+        if op == 0 { break }
+        let _ = w.t.skip(if op == 1 { 52 } else { 12 })
+    }
+    t.at = w.t.at
+    w.bad.clone()
+}
+
+fn NodeWalk.visit(mut w: NodeWalk, f: ts.ParsedFile, n: ts.Node) {
+    if w.bad != "" || w.other_tree { return }
+    let (kind, pos, end) = (f.ast.kind(n), f.ast.pos(n), f.ast.end(n))
+    let op = w.t.u8()
+    if op == 0 {
+        w.t.at -= 1
+        w.other_tree = true
+        return
+    }
+    let want_node = (w.t.u32(), w.t.u32(), w.t.u32())
+    if want_node != (kind.ix(), pos, end) { w.other_tree = true }
+    w.nodes += 1
+    if op == 1 {
+        let want = "token ${w.t.u32()}, with JSDoc ${w.t.u32()}, error ${w.t.u32()}-${w.t.u32()}, text ${w.t.u32()}#${w.t.u64()}, comment ${w.t.u32()}#${w.t.u64()}"
+        if w.other_tree { return }
+        let error = f.ast.get_error_range_for_node(f.file, n)
+        let text = f.ast.get_text_of_node(f.file, n)
+        let comment = f.ast.get_text_of_jsdoc_comment(f.file, f.ast.comment(n))
+        let got = "token ${f.ast.get_token_pos_of_node(f.file, n, false)}, with JSDoc ${f.ast.get_token_pos_of_node(f.file, n, w.js)}, error ${error.0}-${error.1}, text ${text.len()}#${fnv(text)}, comment ${comment.len()}#${fnv(comment)}"
+        if got != want {
+            w.bad = "  ${kind.name()} $pos-$end, flags ${f.ast.node_flags(n)}\n    want $want\n    got  $got\n    text ${std.text.from_utf8_lossy(std.bytes.of_str(text)[..std.num.min(text.len(), 200)])}"
+            return
+        }
+    }
+    if w.js && f.ast.node_flags(n) & ts.NodeFlagsHasJSDoc != 0 {
+        let comments = f.ast.jsdoc(n)
+        for i in 0..f.ast.len(comments) { w.visit(f, f.ast.at(comments, i)) }
+    }
+    let it = f.ast.child_cursor(n)
+    loop {
+        let child = f.ast.next_child(mut it)
+        if child.nil() { break }
+        w.visit(f, child)
+    }
+}
+
 /// usage: replay TRACE...; `bench N FILE...` measures throughput instead
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let args = std.os.args()
@@ -187,6 +249,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
     let totals = Totals {}
     for path in args { replay(std.sys.Fs.read(path)?, mut totals) }
     std.sys.Stdio.eprintln("${totals.files} records, ${totals.calls} calls, ${totals.failures} records differ")
+    if totals.other_trees != 0 { std.sys.Stdio.eprintln("  ${totals.other_trees} files compared in part: tsb's parser makes another tree") }
     if totals.failures == 0 { 0 } else { 1 }
 }
 

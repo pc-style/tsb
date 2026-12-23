@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Compares the scanner with the reference's, call by call: kinds, positions, flags, values, errors, comment directives.
-# usage: tests/scan/run.sh [parse|raw|fuzz|regex...]     (all four by default; needs Go 1.26 or later, 2 GB in $OUT)
+# usage: tests/scan/run.sh [parse|raw|fuzz|regex|nodes...]     (all by default; needs Go 1.26 or later, 2 GB in $OUT)
 #
 # The oracle (tests/scan/oracle) is the reference scanner with its public entry points traced. `parse` records what the
 # reference parser asks of it on every file of the reference's test corpus, its copy of TypeScript's own compiler and the
 # library files, `raw` plain scans of the same files, `fuzz` random operations on mutated pieces of them, `regex` generated
-# regular expressions. SEED and COUNT vary the last two.
+# regular expressions. SEED and COUNT vary those two. `nodes` compares src/scan/node_text.blood on every node of the files.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 REF="$HOME/ref/ts/tsc"; OUT="${OUT:-/tmp/scantrace}"; GO="$(command -v go || echo "$HOME/go-sdk/go/bin/go")"
@@ -20,7 +20,7 @@ blood build tsb_scan.main -o "$OUT/replay" >/dev/null
   find "$REF/testdata/fixtures" "$REF/internal/bundled" -type f \( -name '*.ts' -o -name '*.tsx' -o -name '*.js' \)
 } | sort > "$OUT/files.txt"
 status=0
-[ $# -gt 0 ] || set -- parse raw fuzz regex
+[ $# -gt 0 ] || set -- parse raw fuzz regex nodes
 for m in "$@"; do
   case $m in
     fuzz) args=(-files "$OUT/files.txt" -seed "$SEED" -count "${COUNT:-8}") ;;
