@@ -40,12 +40,15 @@ error and needs a message to go on.
 
 ## Who owns what
 
-A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-23T14:20Z; the others are done:
+A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-23T15:00Z; the others are done:
 
-- Lead: the speed of checking, now symbols and names; also huge pages for malloc.
-- 22: the speed of instantiation, once the import adder is on `main`.
-- 28: the speed of member resolution.
-- 01: memory and CPU time of `-b`: sharing parsed files between projects. The settings for malloc are done.
+**The goal since 15:00Z is to be faster than tsrs.** The table under "Speed" in ROADMAP.md says which thread has which part of the work.
+
+- Lead: symbols and names; also huge pages for malloc.
+- 22: the speed of instantiation. The import adder is done, and 29 lands it.
+- 28: the speed of member resolution. Reusing mapped members is done (5b2b602); next is what each call costs. research/tsrs-gap.md has the comparison.
+- 27: the speed of unions, then of relations.
+- 01: the pages of `PagedMap`, then the CPU time of `-b`. Parsed declaration files are shared (d310d8e), which saves 7% CPU time.
 - 07: what loading keeps in memory, and loading speed.
 - 18: editor bugs that TypeScript's tests don't cover, found with random edits and requests; and the pass list of the editor tests.
 - 20: edits that change imports. Left: a file created after its import, and closing one.
@@ -93,6 +96,9 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 | [32](https://ampcode.com/threads/T-01a2a0e5-9808-76a9-908c-fed42b386db0) | review: reading and writing files, stale answers |
 
 ## Decisions
+
+- Speed against tsrs is counted in instructions with valgrind (`tools/profile/count.sh`), which other programs on the machine don't disturb, and
+  confirmed with times on the lead's 16 CPUs. `Types` and `Instantiations` must stay equal to `tsc`'s; `Symbols` may be lower.
 
 - The target is TypeScript 7.1.2. The Go source of that release is the specification, and its binary and baselines are the oracle.
 - Everything is a `u32` handle into flat columns, and 0 is nil. Each file is parsed into its own `Ast`, then absorbed into one

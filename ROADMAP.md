@@ -16,11 +16,33 @@ BENCHMARKS.md have the measured results.
 - [x] The language server, except for what PROGRESS.md lists under "Missing". Check: `tests/lsp/compare.mjs` and `tests/lsp/edits.mjs`.
 - [x] `ts.api`, a library for linters, codemods and editor tools, with two examples.
 
-## 1. Speed
+## 1. Speed: faster than tsrs
 
-- [ ] Less work for each comparison of types. tsrs, the Rust port, checks 1.5 to 2.5 times faster than `tsb`. On zod, 36% of the
-      time goes to comparing types and 16% to conditional types, and no single function takes more than 3%, so faster helpers
-      won't be enough.
+This comes before everything below. tsrs is the Rust port of the same compiler, and `tsb` has to beat it in every table of BENCHMARKS.md: checking
+with one thread and with several, building, `--incremental` and `-b`. On December 23 tsrs is ahead in nearly every row, by 1.1 to 3.1 times.
+
+On zod, tsb runs 12.2 billion instructions where tsrs runs 6.0. No function takes more than 4%, so the work is split by the rows of
+[research/tsrs-gap.md](research/tsrs-gap.md), and every row needs about half its instructions:
+
+| Part | Thread | tsb and tsrs on zod at bcf4a34, million instructions |
+|---|---|---|
+| Member resolution | 28 | 2999, 1030 |
+| Instantiation | 22 | 2024, 1018 |
+| Symbols, names, sorting | lead | 1714, 400 |
+| Relations; unions and intersections | 27 | 2030, 1077 |
+| Expressions, statements, contextual types, calls | 23 | 1257, 666 |
+| Control flow; binding | 10 | 735, 434 |
+| Parsing and scanning | 08 | 705, 405 |
+| Inference, conditional types | 25, after content mappers | 782, 320 |
+| Indexed and property access | 26, after the language server's open list | 543, 190 |
+| Start, loading files, output | 07 | 277, 51 |
+| Four checkers: waiting, repeated work, memory | 31 | |
+| `-b` | 01 | |
+
+- [ ] A check on one thread needs fewer instructions than tsrs, both without a profile. Check: `tools/profile/count.sh` on zod, trpc and effect.
+- [ ] A check with four checkers takes less time than tsrs, on 4 CPUs and on 16. Check: `benchmarks/`.
+- [ ] Building and `--incremental`, which are 1.2 to 3.1 times slower than tsrs.
+
 - [x] Build projects that don't depend on each other at the same time with `-b`. 16 small projects take 1.57 s instead of 2.67 on
       4 CPUs. The TypeScript 5.9 solution is nearly a chain and gains nothing, on 4 CPUs or on 16.
 - [ ] Less memory and CPU time for `-b`. Check: the TypeScript 5.9 solution on 16 CPUs, 490 MiB and 7.8 s of CPU time at c4c4a78,
