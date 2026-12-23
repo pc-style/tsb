@@ -1,0 +1,550 @@
+// The transform that turns a source file into its declaration file (transformers/declarations/transform.go).
+//
+// It works on the checker rather than on an `EmitContext`: its nodes go to the checker's store `c.a` and its notes for the
+// printer to `c.e`, where the node builder also puts the types it writes. So types need no copying, and the checker can look
+// names up in a namespace made here. What the transform shares with the node builder's symbol tracker is `c.dts`.
+//
+//   declarations.blood              the visitor, source files, and nodes inside declarations
+//   declarations_members.blood      types, members, parameters and bindings
+//   declarations_statements.blood   statements, classes, namespaces, enums and imports
+//   declarations_commonjs.blood     export assignments, JavaScript's exports, and properties assigned to functions
+namespace ts
+
+/// Identifies a member that JavaScript declares by assigning to `this`: by its name, or by its node when that isn't constant.
+@derive(Copy, Eq, Hash)
+pub struct ThisPropertyAssignmentKey { name: Atom, node: Node, is_static: bool, is_private: bool }
+
+pub struct DeclarationTransformer {
+    needs_declare: bool = false
+    needs_scope_fix_marker: bool = false
+    result_has_scope_marker: bool = false
+    enclosing_declaration: Node = NIL
+    result_has_external_module_indicator: bool = false
+    suppress_new_diagnostic_contexts: bool = false
+    witnessed_cjs_exports: Set<Atom> = Set.new()
+    // The maps below are keyed by the original node of a statement.
+    /// What to put in place of a statement whose visibility is known only at the end; nil removes it.
+    late_statement_replacement_map: Map<Node, Node> = Map.new()
+    /// Functions that have properties assigned to them, transformed; they're put in place when the function is visited.
+    expando_hosts: Map<Node, Node> = Map.new()
+    /// Those properties, as statements of a namespace.
+    expando_members: Map<Node, Vec<Node>> = Map.new()
+    /// Assignments whose function wasn't visible when they were found: processed if it becomes so.
+    deferred_expando_assignments: Map<Node, Vec<Node>> = Map.new()
+    seen_properties: Set<ThisPropertyAssignmentKey> = Set.new()
+    this_property_assignments_collected: Vec<Node> = []
+    cjs_export_assignment: Node = NIL
+    cjs_export_members: Vec<Node> = []
+    /// The name used for `export =` when a file assigns to `module.exports`.
+    cjs_export_assignment_name: Node = NIL
+    /// Whether the members being written are those of a class expression that becomes a class declaration.
+    in_class_expression_declaration: bool = false
+}
+
+/// The transform's visitors that make nodes.
+@derive(Copy, Eq)
+enum DeclarationVisitor { Main, BindingName }
+
+/// Its visitors that only look for something.
+@derive(Copy, Eq)
+enum DeclarationWalk { CjsExportAssignments, NestedExpressions, ThisProperties }
+
+const DECLARATION_EMIT_NODE_BUILDER_FLAGS: u32 = NodeBuilderFlagsMultilineObjectLiterals | NodeBuilderFlagsWriteClassExpressionAsTypeLiteral
+    | NodeBuilderFlagsUseTypeOfFunction | NodeBuilderFlagsUseStructuralFallback | NodeBuilderFlagsAllowEmptyTuple
+    | NodeBuilderFlagsGenerateNamesForShadowedTypeParams | NodeBuilderFlagsNoTruncation
+const DECLARATION_EMIT_INTERNAL_NODE_BUILDER_FLAGS: u32 =
+    NodeBuilderInternalFlagsAllowUnresolvedNames | NodeBuilderInternalFlagsRewriteModuleSpecifiers
+
+/// Transforms a file. The answer is the `.SourceFile` node of its declaration file; the errors are in `c.dts.diagnostics`.
+pub fn Checker.transform_declarations(mut c: Checker, file: Node) -> Node {
+    c.dts = DeclarationState {
+        isolated_declarations: c.options.isolated_declarations.is_true(), strip_internal: c.options.strip_internal.is_true(),
+    }
+    let tx = DeclarationTransformer {}
+    tx.visit(mut c, file)
+}
+
+// ---- Nodes in the checker's store
+
+fn Checker.update(mut c: Checker, n: Node, candidate: Node) -> Node { update_node(mut c.a, mut c.e, n, candidate) }
+
+fn Checker.new_syntax_list(mut c: Checker, nodes: [Node]) -> Node { c.a.new_syntax_list(c.new_nodes(nodes)) }
+
+fn Checker.new_modifiers(mut c: Checker, flags: u32) -> NodeList { c.a.create_modifiers_from_modifier_flags(flags) }
+
+/// A name with this text that nothing else in the file has, or the text itself when it's free.
+fn Checker.new_optimistic_name(mut c: Checker, text: str) -> Node {
+    let options = AutoGenerateOptions { flags: GeneratedIdentifierFlagsOptimistic }
+    new_generated_identifier(mut c.a, mut c.e, GeneratedIdentifierFlagsUnique, text, NIL, options, false)
+}
+
+/// Gives `updated` the comments of `original`: `preserveJsDoc`.
+fn Checker.preserve_js_doc(mut c: Checker, updated: Node, original: Node) {
+    let range = PrintContext { a: c.a, e: c.e, p: c.p }.comment_range(original)
+    c.e.set_comment_range(updated, range)
+}
+fn Checker.assign_source_map_range(mut c: Checker, to: Node, from_node: Node) {
+    let range = PrintContext { a: c.a, e: c.e, p: c.p }.source_map_range(from_node)
+    c.e.set_source_map_range(to, range)
+}
+fn Checker.remove_all_comments(mut c: Checker, n: Node) { c.e.add_emit_flags(n, EFNoComments) }
+
+// ---- Visiting
+
+fn DeclarationTransformer.visit_as(mut tx: DeclarationTransformer, mut c: Checker, how: DeclarationVisitor, n: Node) -> Node {
+    if how == .Main { tx.visit(mut c, n) } else { tx.visit_binding_name(mut c, n) }
+}
+
+fn DeclarationTransformer.visit_list(mut tx: DeclarationTransformer, mut c: Checker, how: DeclarationVisitor, l: NodeList) -> NodeList {
+    let len = c.a.len(l)
+    for i in 0..len {
+        let n = c.a.at(l, i)
+        let visited = tx.visit_as(mut c, how, n)
+        if visited == n { continue }
+        let out: Vec<Node> = []
+        for j in 0..i { out.push(c.a.at(l, j)) }
+        c.a.append_visited(mut out, visited)
+        for j in i + 1..len {
+            let next = tx.visit_as(mut c, how, c.a.at(l, j))
+            c.a.append_visited(mut out, next)
+        }
+        let (pos, end) = (c.a.list_pos(l), c.a.list_end(l))
+        return c.a.new_list(out, pos, end)
+    }
+    l
+}
+fn DeclarationTransformer.visit_nodes(mut tx: DeclarationTransformer, mut c: Checker, l: NodeList) -> NodeList { tx.visit_list(mut c, .Main, l) }
+
+fn DeclarationTransformer.visit_slice(mut tx: DeclarationTransformer, mut c: Checker, nodes: [Node]) -> Vec<Node> {
+    let out: Vec<Node> = []
+    for n in nodes {
+        let visited = tx.visit(mut c, n)
+        c.a.append_visited(mut out, visited)
+    }
+    out
+}
+
+/// Visits a node that stands where only one may.
+fn DeclarationTransformer.visit_single(mut tx: DeclarationTransformer, mut c: Checker, how: DeclarationVisitor, n: Node) -> Node {
+    if n.nil() { return n }
+    let visited = tx.visit_as(mut c, how, n)
+    if visited.nil() || !c.a.is_syntax_list(visited) { return visited }
+    let only = c.a.children(visited)
+    assert c.a.len(only) == 1
+    c.a.at(only, 0)
+}
+
+/// Visits each child of a node; when one changes, the answer is a copy of the node with the new children.
+fn DeclarationTransformer.visit_each_child(mut tx: DeclarationTransformer, mut c: Checker, how: DeclarationVisitor, n: Node) -> Node {
+    if n.nil() { return n }
+    let k = c.a.kind(n)
+    let count = child_slot_count(k)
+    let values: Vec<u32> = []
+    let changed = false
+    for i in 0..count {
+        let s = c.a.visit_slot(n, k, i)
+        let old = c.a.slot(n, s.to_u8())
+        let new = if old == 0 { 0 }
+            else if slot_class(k, s) == 'N' { tx.visit_single(mut c, how, Node { i: old }).i }
+            else { tx.visit_list(mut c, how, NodeList { i: old }).i }
+        if new != old { changed = true }
+        values.push(new)
+    }
+    if !changed { return n }
+    let updated = c.clone_node(n)
+    for i in 0..count {
+        let s = c.a.visit_slot(n, k, i)
+        c.a.set_slot(updated, s.to_u8(), values[i])
+    }
+    updated_node(mut c.a, mut c.e, updated, n)
+}
+
+fn DeclarationTransformer.walk(mut tx: DeclarationTransformer, mut c: Checker, how: DeclarationWalk, n: Node) {
+    match how {
+        .CjsExportAssignments => tx.visit_cjs_export_assignments(mut c, n),
+        .NestedExpressions => tx.visit_nested_expression(mut c, n),
+        .ThisProperties => tx.visit_this_property_assignments(mut c, n),
+    }
+}
+
+/// Walks the children of a node in the order in which `visit_each_child` visits them.
+fn DeclarationTransformer.walk_children(mut tx: DeclarationTransformer, mut c: Checker, how: DeclarationWalk, n: Node) {
+    let k = c.a.kind(n)
+    for i in 0..child_slot_count(k) {
+        let s = c.a.visit_slot(n, k, i)
+        let v = c.a.slot(n, s.to_u8())
+        if v == 0 { continue }
+        if slot_class(k, s) == 'N' {
+            tx.walk(mut c, how, Node { i: v })
+        } else {
+            let l = NodeList { i: v }
+            for j in 0..c.a.len(l) { tx.walk(mut c, how, c.a.at(l, j)) }
+        }
+    }
+}
+
+/// The main visitor, for statements and what's in them. A `.SyntaxList` stands for several nodes.
+fn DeclarationTransformer.visit(mut tx: DeclarationTransformer, mut c: Checker, node: Node) -> Node {
+    if node.nil() { return NIL }
+    match c.a.kind(node) {
+        .SourceFile => tx.visit_source_file(mut c, node),
+        .FunctionDeclaration | .ModuleDeclaration | .ImportEqualsDeclaration | .InterfaceDeclaration | .ClassDeclaration
+            | .JSTypeAliasDeclaration | .TypeAliasDeclaration | .EnumDeclaration | .VariableStatement | .ImportDeclaration
+            | .JSImportDeclaration | .ExportDeclaration | .ExportAssignment => tx.visit_declaration_statements(mut c, node),
+        // Statements that declare nothing
+        .BreakStatement | .ContinueStatement | .DebuggerStatement | .DoStatement | .EmptyStatement | .ForInStatement | .ForOfStatement
+            | .ForStatement | .IfStatement | .LabeledStatement | .ReturnStatement | .SwitchStatement | .ThrowStatement | .TryStatement
+            | .WhileStatement | .WithStatement | .NotEmittedStatement | .Block | .MissingDeclaration | .ExpressionStatement => NIL,
+        _ => tx.visit_declaration_subtree(mut c, node),
+    }
+}
+
+// ---- Source files
+
+fn DeclarationTransformer.visit_source_file(mut tx: DeclarationTransformer, mut c: Checker, node: Node) -> Node {
+    if c.file(node).is_declaration_file { return node }
+    tx.needs_declare = true
+    tx.enclosing_declaration = node
+    c.dts.current_source_file = node
+    c.precalculate_declaration_emit_visibility(node)
+    // `module.exports = ...` has to be found before what's added to it.
+    if c.a.commonjs_module_indicator(node).some() { tx.walk(mut c, .CjsExportAssignments, node) }
+    tx.walk(mut c, .NestedExpressions, node)
+    let old_statements = c.a.statements(node)
+    let statements = tx.visit_nodes(mut c, old_statements)
+    let combined = tx.transform_and_replace_late_painted_statements(mut c, statements)
+    let nodes = tx.append_cjs_exports(c, combined)
+    if c.a.is_external_or_commonjs_module(node) {
+        if c.a.is_in_js_file(node) { c.report_multiple_export_equals(node) }
+        if !tx.result_has_external_module_indicator || tx.needs_scope_fix_marker && !tx.result_has_scope_marker {
+            nodes.push(c.create_empty_exports())
+        }
+    }
+    for n in std.mem.take(mut c.dts.inference_fallbacks) { c.report_inference_fallback(n) }
+    let (pos, end) = (c.a.list_pos(statements), c.a.list_end(statements))
+    let list = c.a.new_list(nodes, pos, end)
+    let result = c.clone_node(node)
+    c.a.set_statements(result, list)
+    updated_node(mut c.a, mut c.e, result, node)
+}
+
+/// Serializing several assignments to `module.exports` isn't possible.
+priv fn Checker.report_multiple_export_equals(mut c: Checker, file: Node) {
+    let export_equals = c.a.get(c.a.sym_exports(c.a.symbol(file)), Atom.EXPORT_EQUALS)
+    if export_equals.nil() { return }
+    let declarations = c.a.nodes(c.a.sym_declarations(export_equals))
+    if declarations.len() <= 1 { return }
+    for d in declarations {
+        c.add_declaration_diagnostic(d, .Multiple_module_exports_assignments_cannot_be_serialized_for_declaration_emit, [])
+    }
+}
+
+/// The statements with the exports that JavaScript assigns put first, and with syntax lists taken apart.
+priv fn DeclarationTransformer.append_cjs_exports(tx: DeclarationTransformer, c: Checker, combined: [Node]) -> Vec<Node> {
+    let out: Vec<Node> = []
+    c.a.append_visited(mut out, tx.cjs_export_assignment)
+    for n in tx.cjs_export_members { c.a.append_visited(mut out, n) }
+    for n in combined { c.a.append_visited(mut out, n) }
+    out
+}
+
+/// `export {}`
+fn Checker.create_empty_exports(mut c: Checker) -> Node {
+    let none = c.new_nodes([])
+    let clause = c.a.new_named_exports(none)
+    c.a.new_export_declaration(NIL_LIST, false, clause, NIL, NIL)
+}
+
+/// Transforms the statements that something visible turned out to need, and puts the final form of each late statement in
+/// its place.
+fn DeclarationTransformer.transform_and_replace_late_painted_statements(
+    mut tx: DeclarationTransformer, mut c: Checker, statements: NodeList,
+) -> Vec<Node> {
+    // Handling one of these can make more import aliases visible, which must then be in the output and checked in turn:
+    //
+    //   module A {
+    //     export module Q {}
+    //     import B = Q;
+    //     import C = B;
+    //     export import D = C;
+    //   }
+    //
+    // Only Q and D are visible at first. Checking D marks C as visible, and checking C marks B.
+    while !c.dts.late_marked_statements.is_empty() {
+        let next = c.dts.late_marked_statements[0]
+        c.dts.late_marked_statements.retain({ n => n != next }) // it's there once
+        let save_needs_declare = tx.needs_declare
+        let parent = c.a.parent(next)
+        tx.needs_declare = parent.some() && c.a.is_source_file(parent)
+        let result = tx.transform_top_level_declaration(mut c, next)
+        tx.needs_declare = save_needs_declare
+        tx.late_statement_replacement_map.insert(c.e.most_original(next), result)
+    }
+    let results: Vec<Node> = []
+    for statement in c.a.nodes(statements) {
+        let id = c.e.most_original(statement)
+        let late = c.a.is_late_visibility_painted_statement(statement)
+        let replacement = if late { tx.late_statement_replacement_map.get_cloned(id) } else { Option<Node>.None }
+        if replacement is .Some(node) {
+            if node.nil() { continue }
+            let at_top = c.a.is_source_file(c.a.parent(statement))
+            let elements: Vec<Node> = []
+            c.a.append_visited(mut elements, node)
+            for e in elements {
+                if c.a.needs_scope_marker(e) { tx.needs_scope_fix_marker = true }
+                if at_top && c.a.is_external_module_indicator(e) { tx.result_has_external_module_indicator = true }
+                results.push(e)
+            }
+        } else {
+            results.push(statement)
+        }
+    }
+    results
+}
+
+// ---- `@internal`
+
+/// Whether `--stripInternal` leaves the node out.
+fn DeclarationTransformer.should_strip_internal(tx: DeclarationTransformer, c: Checker, node: Node) -> bool {
+    c.dts.strip_internal && node.some() && c.is_internal_declaration(node)
+}
+
+priv fn Checker.is_internal_declaration(c: Checker, node: Node) -> bool {
+    let original = c.e.most_original(node)
+    if c.a.owns(original) { return false }
+    let file: view SourceFile = c.file(original)
+    let text: [u8] = file.text
+    if !c.a.is_parameter_declaration(original) {
+        for r in get_leading_comment_ranges(text, c.a.pos(original)) { if has_internal_annotation(text, r) { return true } }
+        return false
+    }
+    let previous = NIL
+    for p in c.a.nodes(c.a.parameters(c.a.parent(original))) {
+        if p == original { break }
+        previous = p
+    }
+    let options = SkipTriviaOptions { stop_at_comments: true }
+    let pos = c.a.pos(original)
+    let ranges: Vec<CommentRange> = []
+    if previous.some() {
+        // ... parameters, /** @internal */
+        // public param: string
+        ranges = get_trailing_comment_ranges(text, skip_trivia_ex(text, c.a.end(previous) + 1, options))
+        for r in get_leading_comment_ranges(text, pos) { ranges.push(r) }
+    } else {
+        ranges = get_trailing_comment_ranges(text, skip_trivia_ex(text, pos, options))
+    }
+    !ranges.is_empty() && has_internal_annotation(text, ranges[ranges.len() - 1])
+}
+
+priv fn has_internal_annotation(text: [u8], r: CommentRange) -> bool {
+    let wanted: [u8] = "@internal"
+    let end = r.end.to_u64()
+    let at = r.pos.to_u64()
+    while at + wanted.len() <= end {
+        if text[at..at + wanted.len()] == wanted { return true }
+        at += 1
+    }
+    false
+}
+
+// ---- What to say about a name that isn't accessible
+
+@derive(Copy)
+struct SavedDiagnosticContext {
+    diagnostic_context: DiagnosticContext
+    error_name_node: Node
+    suppress_new_diagnostic_contexts: bool
+}
+
+fn DeclarationTransformer.setup_diagnostic_context(mut tx: DeclarationTransformer, mut c: Checker, input: Node) -> SavedDiagnosticContext {
+    let saved = SavedDiagnosticContext {
+        diagnostic_context: c.dts.diagnostic_context,
+        error_name_node: c.dts.error_name_node,
+        suppress_new_diagnostic_contexts: tx.suppress_new_diagnostic_contexts,
+    }
+    if !tx.suppress_new_diagnostic_contexts && c.a.can_produce_diagnostics(input) { c.dts.diagnostic_context = .Node(input) }
+    if c.a.kind(input) is .TypeLiteral | .MappedType && !(c.a.kind(c.a.parent(input)) is .TypeAliasDeclaration | .JSTypeAliasDeclaration) {
+        tx.suppress_new_diagnostic_contexts = true
+    }
+    saved
+}
+
+fn DeclarationTransformer.restore_diagnostic_context(mut tx: DeclarationTransformer, mut c: Checker, saved: SavedDiagnosticContext) {
+    c.dts.diagnostic_context = saved.diagnostic_context
+    c.dts.error_name_node = saved.error_name_node
+    tx.suppress_new_diagnostic_contexts = saved.suppress_new_diagnostic_contexts
+}
+
+fn DeclarationTransformer.check_name(mut tx: DeclarationTransformer, mut c: Checker, node: Node) {
+    let old_diag = c.dts.diagnostic_context
+    if !tx.suppress_new_diagnostic_contexts { c.dts.diagnostic_context = .NodeName(node) }
+    let name = c.a.name(node)
+    c.dts.error_name_node = name
+    assert c.a.has_dynamic_name(node)
+    tx.check_entity_name_visibility(mut c, c.a.expression(name))
+    if !tx.suppress_new_diagnostic_contexts { c.dts.diagnostic_context = old_diag }
+    c.dts.error_name_node = NIL
+}
+
+/// Reports a name that the enclosing declaration can't see from outside, or marks its import as needed.
+fn DeclarationTransformer.check_entity_name_visibility(tx: DeclarationTransformer, mut c: Checker, entity_name: Node) {
+    let visibility = c.is_entity_name_visible(entity_name, tx.enclosing_declaration, true)
+    let _ = c.handle_symbol_accessibility_error(visibility)
+}
+
+// ---- Nodes inside declarations
+
+fn DeclarationTransformer.visit_declaration_subtree(mut tx: DeclarationTransformer, mut c: Checker, input: Node) -> Node {
+    if tx.should_strip_internal(c, input) { return NIL }
+    if c.a.is_declaration(input) {
+        if c.is_declaration_and_not_visible(input) { return NIL }
+        if c.a.has_dynamic_name(input) && !tx.can_keep_dynamic_name(mut c, input) { return NIL }
+    }
+    // Only the overloads of a function are declared, not its implementation.
+    if c.a.is_function_like(input) && c.is_implementation_of_overload(input) { return NIL }
+    let kind = c.a.kind(input)
+    if kind == .SemicolonClassElement { return NIL }
+    if kind == .HeritageClause {
+        let types = c.a.types(input)
+        let len = c.a.len(types)
+        if len == 0 || len == 1 && c.a.node_is_missing(c.a.at(types, 0)) { return NIL }
+    }
+    let previous_enclosing_declaration = tx.enclosing_declaration
+    if c.a.is_enclosing_declaration(input) { tx.enclosing_declaration = input }
+    let saved = tx.setup_diagnostic_context(mut c, input)
+    let result = tx.transform_subtree_node(mut c, input, kind)
+    if result.some() && c.a.can_produce_diagnostics(input) && c.a.has_dynamic_name(input) { tx.check_name(mut c, input) }
+    tx.enclosing_declaration = previous_enclosing_declaration
+    tx.restore_diagnostic_context(mut c, saved)
+    result
+}
+
+/// Whether a declaration whose computed name isn't a literal can be written.
+priv fn DeclarationTransformer.can_keep_dynamic_name(tx: DeclarationTransformer, mut c: Checker, input: Node) -> bool {
+    let expression = c.a.expression(c.a.name(input))
+    if !c.dts.isolated_declarations {
+        return c.is_late_bound(c.e.parse_node(input)) && c.a.is_entity_name_expression(expression)
+    }
+    // Usually such members of classes and object literals are left out. Here that needs an error, because a tool without a
+    // type checker can't know the name's type.
+    if c.is_definitely_reference_to_global_symbol_object(expression) { return true }
+    match c.a.kind(c.a.parent(input)) {
+        .ClassDeclaration | .ObjectLiteralExpression => {
+            c.add_declaration_diagnostic(
+                input, .Computed_property_names_on_class_or_object_literals_cannot_be_inferred_with_isolatedDeclarations, [],
+            )
+            false
+        }
+        .InterfaceDeclaration | .TypeLiteral => {
+            if c.a.is_entity_name_expression(expression) { return true }
+            c.add_declaration_diagnostic(
+                input,
+                .Computed_properties_must_be_number_or_string_literals_variables_or_dotted_expressions_with_isolatedDeclarations,
+                [],
+            )
+            false
+        }
+        _ => true,
+    }
+}
+
+priv fn DeclarationTransformer.transform_subtree_node(mut tx: DeclarationTransformer, mut c: Checker, input: Node, kind: Kind) -> Node {
+    match kind {
+        .MappedType => tx.transform_mapped_type_node(mut c, input),
+        .HeritageClause => tx.transform_heritage_clause(mut c, input),
+        .MethodSignature => tx.transform_method_signature_declaration(mut c, input),
+        .MethodDeclaration => tx.transform_method_declaration(mut c, input),
+        .ConstructSignature => tx.transform_construct_signature_declaration(mut c, input),
+        .Constructor => tx.transform_constructor_declaration(mut c, input),
+        .GetAccessor => tx.transform_get_accessor_declaration(mut c, input),
+        .SetAccessor => tx.transform_set_accessor_declaration(mut c, input),
+        .PropertyDeclaration => tx.transform_property_declaration(mut c, input),
+        .PropertySignature => tx.transform_property_signature_declaration(mut c, input),
+        .CallSignature => tx.transform_call_signature_declaration(mut c, input),
+        .IndexSignature => tx.transform_index_signature_declaration(mut c, input),
+        .VariableDeclaration => tx.transform_variable_declaration(mut c, input),
+        .TypeParameter => tx.transform_type_parameter_declaration(mut c, input),
+        .ExpressionWithTypeArguments => {
+            let expression = c.a.expression(input)
+            if c.a.is_entity_name(expression) || c.a.is_entity_name_expression(expression) { tx.check_entity_name_visibility(mut c, expression) }
+            tx.visit_each_child(mut c, .Main, input)
+        }
+        .TypeReference => {
+            tx.check_entity_name_visibility(mut c, c.a.type_name(input))
+            tx.visit_each_child(mut c, .Main, input)
+        }
+        .ConditionalType => tx.transform_conditional_type_node(mut c, input),
+        .FunctionType => tx.transform_function_type_node(mut c, input),
+        .ConstructorType => tx.transform_constructor_type_node(mut c, input),
+        .ImportType => tx.transform_import_type_node(mut c, input),
+        .TypeQuery => {
+            tx.check_entity_name_visibility(mut c, c.a.expr_name(input))
+            tx.visit_each_child(mut c, .Main, input)
+        }
+        .QualifiedName => {
+            let right = c.a.right(input)
+            if c.a.is_private_identifier(right) {
+                c.add_declaration_diagnostic(
+                    input,
+                    .Declaration_emit_elides_private_members_but_0_refers_to_a_private_member_Write_an_explicit_type_here,
+                    [c.str(c.a.text(right))],
+                )
+            }
+            tx.visit_each_child(mut c, .Main, input)
+        }
+        .TupleType => {
+            let result = tx.visit_each_child(mut c, .Main, input)
+            if result.some() && c.is_original_node_single_line(input) { c.e.add_emit_flags(result, EFSingleLine) }
+            result
+        }
+        .JSDocTypeExpression | .JSDocNonNullableType => tx.visit(mut c, c.a.ty(input)),
+        .JSDocTypeLiteral => {
+            let tags = c.a.nodes(c.a.jsdoc_property_tags(input))
+            let members = tx.visit_slice(mut c, tags)
+            let list = c.new_nodes(members)
+            let replacement = c.a.new_type_literal_node(list)
+            c.replace_jsdoc(replacement, input)
+        }
+        .JSDocPropertyTag => {
+            let name = tx.visit(mut c, c.a.tag_name(input))
+            let ty = tx.visit(mut c, c.a.type_expression(input))
+            let replacement = c.a.new_property_signature_declaration(NIL_LIST, name, NIL, ty, NIL)
+            c.replace_jsdoc(replacement, input)
+        }
+        .JSDocAllType => {
+            let replacement = c.a.new_keyword_type_node(.AnyKeyword)
+            c.replace_jsdoc(replacement, input)
+        }
+        .JSDocNullableType | .JSDocOptionalType => {
+            let ty = tx.visit(mut c, c.a.ty(input))
+            let other = if kind == .JSDocOptionalType {
+                c.a.new_keyword_type_node(.UndefinedKeyword)
+            } else {
+                let null = c.a.new_keyword_expression(.NullKeyword)
+                c.a.new_literal_type_node(null)
+            }
+            let types = c.new_nodes([ty, other])
+            let replacement = c.a.new_union_type_node(types)
+            c.replace_jsdoc(replacement, input)
+        }
+        .JSDocVariadicType => {
+            let element = tx.visit(mut c, c.a.ty(input))
+            let replacement = c.a.new_array_type_node(element)
+            c.replace_jsdoc(replacement, input)
+        }
+        _ => tx.visit_each_child(mut c, .Main, input),
+    }
+}
+
+priv fn Checker.replace_jsdoc(mut c: Checker, replacement: Node, input: Node) -> Node {
+    c.e.set_original(replacement, input)
+    replacement
+}
+
+priv fn Checker.is_original_node_single_line(c: Checker, n: Node) -> bool {
+    let original = c.e.most_original(n)
+    if c.a.owns(original) { return false }
+    let f: view SourceFile = c.file(original)
+    compute_line_of_position(f.line_starts, c.a.pos(original)) == compute_line_of_position(f.line_starts, c.a.end(original))
+}

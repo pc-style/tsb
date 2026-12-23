@@ -1,0 +1,627 @@
+// Declaration emit of export assignments, of what JavaScript exports by assigning to `exports`, `module.exports` and `this`,
+// and of properties assigned to functions (transformers/declarations/transform.go).
+namespace ts
+
+// ---- `export =`, `export default` and `module.exports =`
+
+/// A name for the value of an unnamed export that nothing else in scope has, or nil when the value has no name to start from.
+priv fn DeclarationTransformer.try_get_name_of_assigned_expression(tx: DeclarationTransformer, mut c: Checker, unwrapped: Node) -> Node {
+    let name = if c.a.is_property_access_expression(unwrapped) { NIL } else { c.a.name(unwrapped) }
+    let text = if name.some() { c.str(c.a.text(name)) } else if c.a.is_identifier(unwrapped) { c.str(c.a.text(unwrapped)) } else { "" }
+    if text == "" || text == "default" { return NIL }
+    if c.is_name_resolvable(tx.enclosing_declaration, text) { return c.new_optimistic_name(text) }
+    let atom = c.a.intern(text)
+    c.a.new_identifier(atom)
+}
+
+priv fn DeclarationTransformer.get_name_of_exported_assigned_expression(
+    mut tx: DeclarationTransformer, mut c: Checker, unwrapped: Node, is_export_equals: bool,
+) -> Node {
+    let name = tx.try_get_name_of_assigned_expression(mut c, unwrapped)
+    if name.nil() {
+        // TypeScript files have always had `_default`, also for `export =`.
+        let in_js = is_export_equals && c.a.is_source_file_js(c.dts.current_source_file)
+        name = c.new_optimistic_name(if in_js { "_exports" } else { "_default" })
+    }
+    tx.cjs_export_assignment_name = name
+    name
+}
+
+/// `assignment` is `input`, or the `module.exports = ..` in it.
+fn DeclarationTransformer.transform_export_assignment(
+    mut tx: DeclarationTransformer, mut c: Checker, input: Node, assignment: Node, expression: Node, is_export_equals: bool,
+) -> Node {
+    let parent = c.a.parent(input)
+    if c.a.is_source_file(parent) { tx.result_has_external_module_indicator = true }
+    tx.result_has_scope_marker = true
+    if c.a.is_identifier(expression) && (c.a.is_source_file(parent) || c.a.is_module_block(parent)) {
+        let export_assignment = c.a.new_export_assignment(NIL_LIST, is_export_equals, NIL, expression)
+        c.assign_source_map_range(export_assignment, input)
+        c.preserve_js_doc(export_assignment, input)
+        return export_assignment
+    }
+    c.dts.diagnostic_context = .Custom(default_export_diagnostic(input))
+    c.dts.fallback_stack.push(assignment)
+    let unwrapped = c.a.skip_outer_expressions(expression, OEKExpressionTypePassthrough)
+    let new_id = tx.get_name_of_exported_assigned_expression(mut c, unwrapped, is_export_equals)
+    let is_class = c.a.is_class_expression(unwrapped)
+    if is_class || c.a.is_function_like(unwrapped) {
+        // The class or function becomes a declaration, which the export refers to by the same name node.
+        let modifiers = c.new_statement_modifiers(if tx.needs_declare { ModifierFlagsAmbient } else { ModifierFlagsNone })
+        let declaration = if is_class {
+            tx.transform_class_expression_to_declaration(mut c, unwrapped, new_id, modifiers)
+        } else {
+            tx.transform_function_like_to_declaration(mut c, unwrapped, new_id, modifiers, c.a.ty(assignment))
+        }
+        c.pop_error_fallback_node()
+        c.preserve_js_doc(declaration, input)
+        let export_assignment = c.a.new_export_assignment(NIL_LIST, is_export_equals, NIL, new_id)
+        c.assign_source_map_range(export_assignment, input)
+        c.remove_all_comments(export_assignment)
+        return c.new_syntax_list([export_assignment, declaration])
+    }
+    // Any other expression becomes a constant.
+    tx.cjs_export_assignment_name = new_id
+    let initializer = NIL
+    if c.a.is_primitive_literal_value(c.a.unwrap_parenthesized_expression(expression), true) {
+        initializer = c.create_literal_const_value(c.e.parse_node(assignment), .Declarations)
+    }
+    let ty = if initializer.nil() { tx.ensure_type(mut c, assignment, false) } else { NIL }
+    c.pop_error_fallback_node()
+    let modifiers = c.new_statement_modifiers(if tx.needs_declare { ModifierFlagsAmbient } else { ModifierFlagsNone })
+    let statement = c.new_variable_statement_of(modifiers, new_id, ty, initializer, NodeFlagsConst)
+    let export_assignment = c.a.new_export_assignment(NIL_LIST, is_export_equals, NIL, new_id)
+    c.assign_source_map_range(export_assignment, input)
+    c.preserve_js_doc(statement, input)
+    c.new_syntax_list([statement, export_assignment])
+}
+
+priv fn default_export_diagnostic(input: Node) -> SymbolAccessibilityDiagnostic {
+    SymbolAccessibilityDiagnostic {
+        error_node: input, message: .Default_export_of_the_module_has_or_is_using_private_name_0, type_name: NIL,
+    }
+}
+
+priv fn Checker.pop_error_fallback_node(mut c: Checker) { c.dts.fallback_stack.truncate(c.dts.fallback_stack.len() - 1) }
+
+/// Modifiers for a new statement: an empty list rather than none.
+priv fn Checker.new_statement_modifiers(mut c: Checker, flags: u32) -> NodeList {
+    if flags == 0 { c.new_nodes([]) } else { c.new_modifiers(flags) }
+}
+
+/// `full_signature_type` is the type written for the whole function, if any.
+priv fn DeclarationTransformer.transform_function_like_to_declaration(
+    mut tx: DeclarationTransformer, mut c: Checker, unwrapped: Node, name: Node, modifiers: NodeList, full_signature_type: Node,
+) -> Node {
+    let signature = c.a.full_signature(unwrapped)
+    if signature.nil() { signature = full_signature_type }
+    if signature.some() {
+        // A variable can have that type as it stands.
+        let ty = tx.visit_single(mut c, .Main, signature)
+        return c.new_variable_statement_of(modifiers, name, ty, NIL, NodeFlagsConst)
+    }
+    let type_parameters = tx.ensure_type_params(mut c, unwrapped, c.a.type_parameters(unwrapped))
+    let parameters = tx.update_param_list(mut c, unwrapped, c.a.parameters(unwrapped))
+    let ty = tx.ensure_type(mut c, unwrapped, false)
+    c.a.new_function_declaration(modifiers, NIL, name, type_parameters, parameters, ty, NIL, NIL)
+}
+
+/// Turns a class expression that is exported into a declaration.
+priv fn DeclarationTransformer.transform_class_expression_to_declaration(
+    mut tx: DeclarationTransformer, mut c: Checker, class: Node, name: Node, modifiers: NodeList,
+) -> Node {
+    let previous_enclosing_declaration = tx.enclosing_declaration
+    let previous_in_class_expression_declaration = tx.in_class_expression_declaration
+    tx.enclosing_declaration = class
+    tx.in_class_expression_declaration = true
+    let extra_members: Vec<Node> = if c.a.is_in_js_file(class) { tx.collect_this_property_assignments(mut c, class) } else { [] }
+    let members = tx.build_class_members(mut c, class, extra_members)
+    let type_parameters = tx.ensure_type_params(mut c, class, c.a.type_parameters(class))
+    let heritage_clauses = tx.visit_nodes(mut c, c.a.heritage_clauses(class))
+    tx.enclosing_declaration = previous_enclosing_declaration
+    tx.in_class_expression_declaration = previous_in_class_expression_declaration
+    c.a.new_class_declaration(modifiers, name, type_parameters, heritage_clauses, members)
+}
+
+/// Looks for `module.exports = ..` in the whole file.
+fn DeclarationTransformer.visit_cjs_export_assignments(mut tx: DeclarationTransformer, mut c: Checker, expression: Node) {
+    let saved = tx.setup_diagnostic_context(mut c, expression)
+    if c.a.get_assignment_declaration_kind(expression) == JSDeclarationKindModuleExports {
+        let result = tx.transform_export_assignment(mut c, c.a.parent(expression), expression, c.a.right(expression), true)
+        if result.some() {
+            tx.cjs_export_assignment = result
+            tx.result_has_scope_marker = true
+            tx.result_has_external_module_indicator = true
+        }
+    }
+    tx.walk_children(mut c, .CjsExportAssignments, expression)
+    tx.restore_diagnostic_context(mut c, saved)
+}
+
+// ---- `exports.name = ..` and `Object.defineProperty(exports, "name", ..)`
+
+/// Looks for these, and for properties assigned to functions, in the whole file.
+fn DeclarationTransformer.visit_nested_expression(mut tx: DeclarationTransformer, mut c: Checker, expression: Node) {
+    let saved = tx.setup_diagnostic_context(mut c, expression)
+    let kind = c.a.get_assignment_declaration_kind(expression)
+    if kind == JSDeclarationKindProperty {
+        tx.transform_expando_assignment(mut c, expression)
+    } else if (kind == JSDeclarationKindExportsProperty || kind == JSDeclarationKindObjectDefinePropertyExports)
+        && c.a.commonjs_module_indicator(c.dts.current_source_file).some() {
+        let name_expression = if kind == JSDeclarationKindExportsProperty {
+            c.a.get_element_or_property_access_name(c.a.left(expression))
+        } else {
+            c.a.at(c.a.arguments(expression), 1)
+        }
+        let name = c.get_name_expression_preferring_identifier(name_expression)
+        let result = tx.transform_commonjs_export_worker(mut c, expression, name)
+        if result.some() { tx.cjs_export_members.push(tx.wrap_in_cjs_export_namespace(mut c, result)) }
+    }
+    tx.walk_children(mut c, .NestedExpressions, expression)
+    tx.restore_diagnostic_context(mut c, saved)
+}
+
+priv fn Checker.get_name_expression_preferring_identifier(mut c: Checker, name_expression: Node) -> Node {
+    if !(c.a.is_numeric_literal(name_expression) || c.a.is_string_literal_like(name_expression)) { return name_expression }
+    let atom = c.a.text(name_expression)
+    if is_identifier_text(c.a.atoms.bytes(atom), false) {
+        // Keywords stay strings, except `default`, which has an export of its own form.
+        let keyword = string_to_token(c.a.atoms.bytes(atom))
+        if keyword is .Unknown | .Identifier | .DefaultKeyword {
+            // The parent makes the checker look the name up where it stands.
+            let result = c.a.new_identifier(atom)
+            c.a.set_parent(result, c.a.parent(name_expression))
+            return result
+        }
+    }
+    // The name of an export can't be a number or a template.
+    if c.a.is_string_literal(name_expression) { return name_expression }
+    c.a.new_string_literal(atom, TokenFlagsNone)
+}
+
+priv fn Ast.is_commonjs_alias_export(a: Ast, n: Node) -> bool {
+    if !a.is_binary_expression(n) || !a.is_identifier(a.right(n)) { return false }
+    let symbol = a.symbol(n)
+    symbol.some() && a.len(a.sym_declarations(symbol)) == 1
+}
+
+/// `export { name }`, or `export { source as name }`
+priv fn DeclarationTransformer.transform_binary_expression_to_export_declaration(
+    tx: DeclarationTransformer, mut c: Checker, input: Node, name: Node,
+) -> Node {
+    let property_name = c.a.right(input)
+    // What the name stands for must be in the output.
+    tx.check_entity_name_visibility(mut c, property_name)
+    if c.a.is_identifier(name) && c.a.text(property_name) == c.a.text(name) { property_name = NIL }
+    c.new_export_of(property_name, name)
+}
+
+/// `export { property_name as name }`
+priv fn Checker.new_export_of(mut c: Checker, property_name: Node, name: Node) -> Node {
+    let specifier = c.a.new_export_specifier(false, property_name, name)
+    let list = c.new_nodes([specifier])
+    let named_exports = c.a.new_named_exports(list)
+    c.a.new_export_declaration(NIL_LIST, false, named_exports, NIL, NIL)
+}
+
+priv fn DeclarationTransformer.transform_commonjs_export_worker(mut tx: DeclarationTransformer, mut c: Checker, input: Node, name: Node) -> Node {
+    let is_identifier = c.a.is_identifier(name)
+    let text = if is_identifier || c.a.is_string_literal(name) { c.str(c.a.text(name)) } else { "" }
+    let atom = c.a.intern(text)
+    if text != "" && tx.witnessed_cjs_exports.contains(atom) { return NIL }
+    tx.witnessed_cjs_exports.insert(atom)
+    tx.result_has_external_module_indicator = true
+    tx.result_has_scope_marker = true
+    // The short form is for the top of a file; other exports get a type.
+    let parent = c.a.parent(input)
+    if c.a.is_commonjs_alias_export(input) && c.a.is_expression_statement(parent) && c.a.is_source_file(c.a.parent(parent)) {
+        return tx.transform_binary_expression_to_export_declaration(mut c, input, name)
+    }
+    if c.a.is_binary_expression(input) {
+        let class = c.a.unwrap_parenthesized_expression(c.a.right(input))
+        if c.a.is_class_expression(class) { return tx.transform_exported_class_expression(mut c, input, class, name) }
+    }
+    let declare = if tx.needs_declare { ModifierFlagsAmbient } else { ModifierFlagsNone }
+    if is_identifier && text != "default" {
+        // The name itself can be the variable's, unless it already means something else here.
+        let declaration = c.get_referenced_value_declaration(name)
+        if declaration == input || declaration.nil() {
+            c.dts.fallback_stack.push(input)
+            let ty = tx.ensure_type(mut c, input, false)
+            c.pop_error_fallback_node()
+            let modifiers = c.new_modifiers(ModifierFlagsExport | declare)
+            return c.new_variable_statement_of(modifiers, name, ty, NIL, NodeFlagsNone)
+        }
+    }
+    // const _default: Type; export default _default;
+    // const _exported: Type; export { _exported as "name" };
+    let is_default = is_identifier && text == "default"
+    let new_id = c.new_optimistic_name(if is_default { "_default" } else { "_exported" })
+    c.dts.diagnostic_context = .Custom(default_export_diagnostic(input))
+    c.dts.fallback_stack.push(input)
+    let ty = tx.ensure_type(mut c, input, false)
+    c.pop_error_fallback_node()
+    let modifiers = c.new_statement_modifiers(declare)
+    let statement = c.new_variable_statement_of(modifiers, new_id, ty, NIL, NodeFlagsConst)
+    let export = if is_default { c.a.new_export_assignment(NIL_LIST, false, NIL, new_id) } else { c.new_export_of(new_id, name) }
+    c.preserve_js_doc(statement, input)
+    c.remove_all_comments(export)
+    c.new_syntax_list([statement, export])
+}
+
+/// `exports.name = class { .. }`: a class declaration rather than a variable with a type.
+priv fn DeclarationTransformer.transform_exported_class_expression(
+    mut tx: DeclarationTransformer, mut c: Checker, input: Node, class: Node, name: Node,
+) -> Node {
+    let declare = if tx.needs_declare { ModifierFlagsAmbient } else { ModifierFlagsNone }
+    let own_name = c.a.name(class)
+    if own_name.some() && c.str(c.a.text(own_name)) != "" {
+        // The class may refer to itself by its own name, which must then be visible in the declaration file.
+        c.dts.watched_class_symbol = c.a.symbol(class)
+        c.dts.class_symbol_tracked = false
+        let own_text = c.a.text(own_name)
+        let class_name = c.a.new_identifier(own_text)
+        let export_modifiers = c.new_modifiers(ModifierFlagsExport)
+        let declaration = tx.transform_class_expression_to_declaration(mut c, class, class_name, export_modifiers)
+        c.preserve_js_doc(declaration, input)
+        let names_differ = !c.a.is_identifier(name) || own_text != c.a.text(name)
+        let needs_isolation = names_differ || c.dts.class_symbol_tracked
+        c.dts.watched_class_symbol = NIL_SYMBOL
+        c.dts.class_symbol_tracked = false
+        if needs_isolation { return tx.isolate_exported_class(mut c, declaration, class_name, name, declare) }
+        let modifiers = c.new_modifiers(ModifierFlagsExport | declare)
+        let (type_parameters, heritage) = (c.a.type_parameters(declaration), c.a.heritage_clauses(declaration))
+        let candidate = c.a.new_class_declaration(modifiers, class_name, type_parameters, heritage, c.a.members(declaration))
+        return c.update(declaration, candidate)
+    }
+    let modifiers = c.new_modifiers(ModifierFlagsExport | declare)
+    let is_identifier = c.a.is_identifier(name)
+    let class_name = if is_identifier { name } else { c.new_optimistic_name("_class") }
+    let declaration = tx.transform_class_expression_to_declaration(mut c, class, class_name, modifiers)
+    c.preserve_js_doc(declaration, input)
+    if is_identifier { return declaration }
+    let export = c.new_export_of(class_name, name)
+    c.remove_all_comments(export)
+    c.new_syntax_list([declaration, export])
+}
+
+/// Puts the class in a namespace, where its own name can't clash with that of the export:
+/// `namespace _ns { export class C {} } import _name = _ns.C; export { _name as name };`
+priv fn DeclarationTransformer.isolate_exported_class(
+    tx: DeclarationTransformer, mut c: Checker, class: Node, class_name: Node, name: Node, declare: u32,
+) -> Node {
+    let namespace_name = c.new_optimistic_name("_ns")
+    let modifiers = c.new_statement_modifiers(declare)
+    let statements = c.new_nodes([class])
+    let block = c.a.new_module_block(statements)
+    let namespace_declaration = c.a.new_module_declaration(modifiers, .NamespaceKeyword, namespace_name, NIL, block)
+    let alias = "_exported"
+    if c.a.is_identifier(name) {
+        let text = "_${c.str(c.a.text(name))}"
+        if is_identifier_text(text, false) { alias = text }
+    }
+    let import_alias = c.new_optimistic_name(alias)
+    let qualified_name = c.a.new_qualified_name(namespace_name, class_name)
+    let import = c.a.new_import_equals_declaration(NIL_LIST, false, import_alias, qualified_name)
+    let export = c.new_export_of(import_alias, name)
+    c.remove_all_comments(export)
+    c.new_syntax_list([namespace_declaration, import, export])
+}
+
+/// Exports beside `module.exports = ..` go to a namespace that merges with it.
+priv fn DeclarationTransformer.wrap_in_cjs_export_namespace(tx: DeclarationTransformer, mut c: Checker, content: Node) -> Node {
+    if tx.cjs_export_assignment_name.nil() { return content }
+    let members: Vec<Node> = []
+    c.a.append_visited(mut members, content)
+    for m in members {
+        // Only what's at the top of the namespace can have `declare`.
+        let modifiers = c.a.modifiers(m)
+        if modifiers.nil() || c.a.modifier_flags(m) & ModifierFlagsAmbient == 0 { continue }
+        let kept: Vec<Node> = []
+        for x in c.a.nodes(modifiers) { if c.a.kind(x) != .DeclareKeyword { kept.push(x) } }
+        let list = c.new_nodes(kept)
+        c.a.set_modifiers(m, list)
+    }
+    let statements = c.new_nodes(members)
+    let block = c.a.new_module_block(statements)
+    let modifiers = c.new_statement_modifiers(if tx.needs_declare { ModifierFlagsAmbient } else { ModifierFlagsNone })
+    c.a.new_module_declaration(modifiers, .NamespaceKeyword, tx.cjs_export_assignment_name, NIL, block)
+}
+
+/// `const x = require("m")` becomes `import x = require("m")`, and `const {x, y: z} = require("m")` becomes
+/// `import {x, y as z} from "m"`.
+fn DeclarationTransformer.transform_cjs_require_variable_declaration(mut tx: DeclarationTransformer, mut c: Checker, input: Node) -> Node {
+    let argument = c.a.at(c.a.arguments(c.a.initializer(input)), 0)
+    let specifier = tx.rewrite_module_specifier(mut c, input, argument)
+    let name = c.a.name(input)
+    if c.a.is_identifier(name) {
+        let reference = c.a.new_external_module_reference(specifier)
+        return c.a.new_import_equals_declaration(NIL_LIST, false, name, reference)
+    }
+    if c.a.is_array_binding_pattern(name) { return NIL }
+    let imports_all_bindings = c.a.can_transform_cjs_require_to_import(input)
+    let specifiers: Vec<Node> = []
+    for e in c.a.nodes(c.a.elements(name)) {
+        if !c.a.is_identifier(c.a.name(e)) || !imports_all_bindings && !c.a.is_cjs_require_importable_binding(e) { continue }
+        let property_name = c.normalize_import_name(c.a.property_name(e))
+        specifiers.push(c.a.new_import_specifier(false, property_name, c.a.name(e)))
+    }
+    if !imports_all_bindings && specifiers.is_empty() { return NIL }
+    let list = c.new_nodes(specifiers)
+    let named_imports = c.a.new_named_imports(list)
+    let clause = c.a.new_import_clause(.Unknown, NIL, named_imports)
+    c.a.new_import_declaration(.ImportDeclaration, NIL_LIST, clause, specifier, NIL)
+}
+
+/// A property name as an import can have it: an identifier or a string.
+priv fn Checker.normalize_import_name(mut c: Checker, property_name: Node) -> Node {
+    if property_name.nil() || c.a.is_identifier(property_name) || c.a.is_string_literal(property_name) { return property_name }
+    let atom = c.a.get_property_name_for_property_name_node(property_name)
+    if c.a.is_computed_property_name(property_name) && c.a.is_signed_numeric_literal(c.a.expression(property_name)) {
+        // The key is the number as a string, so `[-0]` names the property `0`.
+        let text = number_to_string(number_from_string(c.a.atoms.bytes(atom)))
+        atom = c.a.intern(text)
+    }
+    if is_identifier_text(c.a.atoms.bytes(atom), false) { c.a.new_identifier(atom) } else { c.a.new_string_literal(atom, TokenFlagsNone) }
+}
+
+// ---- `this.name = ..` in JavaScript classes
+
+priv fn Ast.get_this_property_assignment_key(mut a: Ast, name: Node, node: Node, is_static: bool) -> ThisPropertyAssignmentKey {
+    let is_private = name.some() && a.is_private_identifier(name)
+    if name.some() && !a.is_dynamic_name(name) {
+        if a.try_get_text_of_property_name(name) is .Some(text) { return ThisPropertyAssignmentKey { name: text, node: NIL, is_static, is_private } }
+    }
+    ThisPropertyAssignmentKey { name: Atom { i: 0 }, node, is_static, is_private }
+}
+
+/// A property declaration for each name that the constructors, methods and static blocks of a class assign on `this`.
+fn DeclarationTransformer.collect_this_property_assignments(mut tx: DeclarationTransformer, mut c: Checker, class: Node) -> Vec<Node> {
+    let members = c.a.nodes(c.a.members(class))
+    tx.seen_properties.clear()
+    for m in members {
+        let name = c.a.name(m)
+        if name.nil() { continue }
+        let is_static = c.a.is_static(m)
+        tx.seen_properties.insert(c.a.get_this_property_assignment_key(name, m, is_static))
+    }
+    tx.this_property_assignments_collected = []
+    for m in members { tx.walk_children(mut c, .ThisProperties, m) }
+    tx.seen_properties.clear()
+    let collected = tx.this_property_assignments_collected.clone()
+    tx.this_property_assignments_collected = []
+    collected
+}
+
+fn DeclarationTransformer.visit_this_property_assignments(mut tx: DeclarationTransformer, mut c: Checker, node: Node) {
+    let container = c.get_this_container(node, false, false)
+    let class = c.a.parent(container)
+    // Another `this` starts here.
+    if class.nil() || class != tx.enclosing_declaration { return }
+    if c.a.get_assignment_declaration_kind(node) == JSDeclarationKindThisProperty {
+        let is_static = c.a.has_static_modifier(container) || c.a.is_class_static_block_declaration(container)
+        let property = tx.transform_this_property_assignment(mut c, node, class, is_static)
+        if property.some() { tx.this_property_assignments_collected.push(property) }
+    }
+    tx.walk_children(mut c, .ThisProperties, node)
+}
+
+/// The property that `node` declares, or nil when something else declares it.
+priv fn DeclarationTransformer.transform_this_property_assignment(
+    mut tx: DeclarationTransformer, mut c: Checker, node: Node, class: Node, is_static: bool,
+) -> Node {
+    let name = c.a.get_name_of_declaration(node)
+    let base = c.get_referenced_member_value_declaration(node)
+    let key = c.a.get_this_property_assignment_key(name, node, is_static)
+    if base.nil() || tx.seen_properties.contains(key) { return NIL }
+    tx.seen_properties.insert(key)
+    // The property may override one of a base type. The checker doesn't compare such assignments with it as it does the
+    // property declarations made here, so one that the base type already provides is left out.
+    if c.a.len(c.a.heritage_clauses(class)) > 0 && !c.a.is_class_extending_null(class) {
+        c.report_inference_fallback(class)
+        if c.is_this_property_assignment_declaration_redundant(node) { return NIL }
+    }
+    let flags = tx.ensure_modifier_flags(c, node)
+    if is_static { flags |= ModifierFlagsStatic }
+    let modifiers = c.new_modifiers(flags)
+    if c.a.has_dynamic_name(node) {
+        // Otherwise the member is part of an index signature or assigned elsewhere.
+        if !c.a.is_simple_inlineable_expression(name) { return NIL }
+        tx.check_name(mut c, node)
+        name = c.a.new_computed_property_name(name) // `this[foo] = expr` becomes `[foo]: Type`
+    }
+    let text = c.a.get_text_of_property_name(name)
+    if c.str(text) == "constructor" { return NIL } // a class can't redeclare it
+    if c.a.is_identifier(name) && !is_identifier_text(c.a.atoms.bytes(c.a.text(name)), false) {
+        let literal = c.a.new_string_literal(c.a.text(name), TokenFlagsNone)
+        c.e.set_text_source(literal, name)
+        name = literal
+    }
+    let ty = tx.ensure_type(mut c, node, false)
+    let property = c.a.new_property_declaration(modifiers, name, NIL, ty, NIL)
+    let parent = c.a.parent(node)
+    if c.a.is_expression_statement(parent) { c.preserve_js_doc(property, parent) }
+    property
+}
+
+priv fn Ast.is_class_extending_null(a: Ast, class: Node) -> bool {
+    let clause = a.get_heritage_clause(class, .ExtendsKeyword)
+    if clause.nil() { return false }
+    let types = a.types(clause)
+    if a.len(types) != 1 { return false }
+    let expression = a.expression(a.at(types, 0))
+    expression.some() && a.kind(expression) == .NullKeyword
+}
+
+// ---- Properties assigned to functions, which go to a namespace that merges with the function
+
+/// `f.name = ..`
+priv fn DeclarationTransformer.transform_expando_assignment(mut tx: DeclarationTransformer, mut c: Checker, node: Node) {
+    let left = c.a.left(node)
+    let symbol = c.a.symbol(node)
+    if symbol.nil() || c.a.sym_flags(symbol) & SymbolFlagsAssignment == 0 { return }
+    let root = c.a.get_leftmost_access_expression(left)
+    if root.nil() || !c.a.is_identifier(root) { return }
+    let declaration = c.get_referenced_value_declaration(root)
+    if declaration.nil() || tx.should_strip_internal(c, declaration) { return }
+    // A variable with a type, or one that gets a type here, has its properties in that type.
+    if c.a.is_variable_declaration(declaration)
+        && (c.a.ty(declaration).some() || c.a.initializer(declaration).nil() || !c.a.is_function_like(c.a.initializer(declaration))) {
+        return
+    }
+    let is_function = c.a.is_function_declaration(declaration)
+    if is_function && c.a.full_signature(declaration).some() { return }
+    let host = c.a.symbol(declaration)
+    if host.nil() { return }
+    let name = c.a.new_identifier(c.a.text(root))
+    let property = c.try_get_property_name(left)
+    if property == "" || !is_identifier_text(property, false) { return }
+    let host_id = c.get_expando_host_id(declaration)
+    if c.a.is_declaration(declaration) && c.is_declaration_and_not_visible(declaration) {
+        // Writing the type of a visible declaration may still make the function visible, for example as `typeof f`. The
+        // assignment is processed if that happens.
+        push_to(mut tx.deferred_expando_assignments, host_id, [node])
+        return
+    }
+    if is_function && !c.a.should_emit_function_properties(declaration) { return }
+    tx.transform_expando_host(mut c, name, declaration)
+
+    let property_atom = c.a.intern(property)
+    let export_name = c.a.new_identifier(property_atom)
+    let local_name = tx.try_get_name_of_assigned_expression(mut c, node)
+    if local_name.nil() && !c.is_name_resolvable(tx.enclosing_declaration, property)
+        && !is_non_contextual_keyword(string_to_token(property)) {
+        local_name = export_name
+    }
+    if local_name.nil() || is_non_contextual_keyword(string_to_token(c.a.atoms.bytes(c.a.text(local_name)))) {
+        local_name = new_generated_identifier(mut c.a, mut c.e, GeneratedIdentifierFlagsNode, "", node, AutoGenerateOptions {}, false)
+    }
+    let saved = tx.setup_diagnostic_context(mut c, node)
+    let has_export = false
+    for m in tx.expando_members.get_cloned(host_id) ?? [] { if c.a.is_export_declaration(m) { has_export = true } }
+    if c.a.is_identifier(c.a.right(node)) {
+        if !has_export { tx.add_export_modifier_to_expando_members(mut c, host_id) }
+        let export = tx.transform_binary_expression_to_export_declaration(mut c, node, export_name)
+        push_to(mut tx.expando_members, host_id, [export])
+        tx.restore_diagnostic_context(mut c, saved)
+        return
+    }
+    let modifiers = if has_export { c.new_modifiers(ModifierFlagsExport) } else { NIL_LIST }
+
+    // The type is written as if in the namespace, where the name of the property hides what the file calls so.
+    let no_statements = c.new_nodes([])
+    let block = c.a.new_module_block(no_statements)
+    let synthesized_namespace = c.a.new_module_declaration(NIL_LIST, .NamespaceKeyword, name, NIL, block)
+    c.a.set_parent(synthesized_namespace, tx.enclosing_declaration)
+    c.a.set_symbol(synthesized_namespace, host)
+    let locals = c.a.new_table()
+    c.a.table_append(locals, c.a.text(local_name), symbol)
+    c.a.set_locals(synthesized_namespace, locals)
+    let old_enclosing_declaration = tx.enclosing_declaration
+    tx.enclosing_declaration = synthesized_namespace
+    let ty = tx.ensure_type(mut c, node, false)
+    tx.enclosing_declaration = old_enclosing_declaration
+
+    let statements: Vec<Node> = [c.new_variable_statement_of(modifiers, local_name, ty, NIL, NodeFlagsNone)]
+    if c.a.text(local_name) != c.a.text(export_name) {
+        statements.push(c.new_export_of(local_name, export_name))
+        // The new variable isn't among the members yet, so it stays private.
+        if !has_export { tx.add_export_modifier_to_expando_members(mut c, host_id) }
+    }
+    push_to(mut tx.expando_members, host_id, statements)
+    tx.restore_diagnostic_context(mut c, saved)
+}
+
+priv fn push_to(mut map: Map<Node, Vec<Node>>, key: Node, nodes: [Node]) {
+    let all = map.get_cloned(key) ?? []
+    push_nodes(mut all, nodes)
+    map.insert(key, all)
+}
+
+/// Exports the members so far, which are exported implicitly until the namespace has an `export { .. }`.
+priv fn DeclarationTransformer.add_export_modifier_to_expando_members(tx: DeclarationTransformer, mut c: Checker, host_id: Node) {
+    for m in tx.expando_members.get_cloned(host_id) ?? [] {
+        let modifiers = c.new_modifiers(ModifierFlagsExport | c.a.get_combined_modifier_flags(m))
+        c.a.set_modifiers(m, modifiers)
+    }
+}
+
+/// The statement that declares the function.
+priv fn Ast.expando_root(a: Ast, declaration: Node) -> Node {
+    if a.is_variable_declaration(declaration) { a.parent(a.parent(declaration)) } else { declaration }
+}
+priv fn Checker.get_expando_host_id(c: Checker, declaration: Node) -> Node { c.e.most_original(c.a.expando_root(declaration)) }
+
+/// Transforms the function that the properties belong to, once.
+priv fn DeclarationTransformer.transform_expando_host(mut tx: DeclarationTransformer, mut c: Checker, name: Node, declaration: Node) {
+    let root = c.a.expando_root(declaration)
+    let id = c.get_expando_host_id(declaration)
+    if tx.expando_hosts.contains(id) { return }
+    let save_needs_declare = tx.needs_declare
+    tx.needs_declare = true
+    let flags = tx.ensure_modifier_flags(c, root)
+    tx.needs_declare = save_needs_declare
+    let default_export = flags & ModifierFlagsExport != 0 && flags & ModifierFlagsDefault != 0
+    if default_export { flags = (flags | ModifierFlagsAmbient) ^ ModifierFlagsDefault ^ ModifierFlagsExport }
+    let saved = tx.setup_diagnostic_context(mut c, declaration)
+    let modifiers = c.new_statement_modifiers(flags)
+    let is_function = c.a.is_function_declaration(declaration)
+    let function = if is_function { declaration } else { c.a.initializer(declaration) }
+    if !is_function && !c.a.is_function_expression_or_arrow_function(function) {
+        let result = tx.transform_top_level_declaration(mut c, declaration)
+        tx.expando_hosts.insert(id, result)
+        tx.restore_diagnostic_context(mut c, saved)
+        return
+    }
+    let function_name = if is_function { c.a.name(declaration) } else { c.a.new_identifier(c.a.text(name)) }
+    let type_parameters = tx.ensure_type_params(mut c, function, c.a.type_parameters(function))
+    let parameters = tx.update_param_list(mut c, function, c.a.parameters(function))
+    let ty = tx.ensure_type(mut c, function, false)
+    let asterisk = c.a.asterisk_token(function)
+    let host = c.a.new_function_declaration(modifiers, asterisk, function_name, type_parameters, parameters, ty, NIL, NIL)
+    if is_function { host = c.update(declaration, host) }
+    let replacement: Vec<Node> = [host]
+    c.report_expando_function_errors(declaration)
+    if default_export {
+        if c.a.is_source_file(c.a.parent(declaration)) { tx.result_has_external_module_indicator = true }
+        tx.result_has_scope_marker = true
+        replacement.push(c.a.new_export_assignment(NIL_LIST, false, NIL, name))
+    }
+    let list = c.new_syntax_list(replacement)
+    tx.expando_hosts.insert(id, list)
+    if tx.late_statement_replacement_map.contains(id) {
+        let block = tx.create_full_expando_block(mut c, id)
+        tx.late_statement_replacement_map.insert(id, block)
+    }
+    tx.restore_diagnostic_context(mut c, saved)
+}
+
+/// The function followed by the namespace with its properties.
+fn DeclarationTransformer.create_full_expando_block(mut tx: DeclarationTransformer, mut c: Checker, id: Node) -> Node {
+    // Assignments found while the function wasn't visible. If it still isn't, they're deferred again.
+    if tx.deferred_expando_assignments.get_cloned(id) is .Some(deferred) {
+        let _ = tx.deferred_expando_assignments.remove(id)
+        for assignment in deferred { tx.transform_expando_assignment(mut c, assignment) }
+    }
+    let n = tx.expando_hosts.get_cloned(id) ?? NIL
+    let members = tx.expando_members.get_cloned(id) ?? []
+    if members.is_empty() || n.nil() { return n }
+    let host: Vec<Node> = []
+    c.a.append_visited(mut host, n)
+    for h in host {
+        if c.a.name(h).nil() { continue }
+        let name = c.clone_node(c.a.name(h))
+        let modifiers = c.a.modifiers(h)
+        if modifiers.some() { modifiers = c.new_nodes(c.a.nodes(modifiers)) }
+        let statements = c.new_nodes(members)
+        let block = c.a.new_module_block(statements)
+        host.push(c.a.new_module_declaration(modifiers, .NamespaceKeyword, name, NIL, block))
+        return c.new_syntax_list(host)
+    }
+    n
+}
+
+priv fn Checker.try_get_property_name(mut c: Checker, node: Node) -> str {
+    if c.a.is_element_access_expression(node) { return c.get_element_access_expression_name(node) }
+    if c.a.is_property_access_expression(node) { c.str(c.a.text(c.a.name(node))) } else { "" }
+}

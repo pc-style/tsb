@@ -1,0 +1,299 @@
+// The symbol tracker of declaration emit (transformers/declarations/tracker.go): the node builder tells it about the symbols
+// that a type names and about what it can't write, and it reports errors and asks for the imports that must stay.
+namespace ts
+
+/// `SymbolTrackerSharedState` and the fields of `SymbolTrackerImpl`. The checker holds it as `c.dts`, because the node
+/// builder reaches the tracker through the checker.
+pub struct DeclarationState {
+    pub late_marked_statements: Vec<Node> = []
+    pub diagnostics: Vec<Diag> = []
+    pub diagnostic_context: DiagnosticContext = .None
+    pub error_name_node: Node = NIL
+    pub isolated_declarations: bool = false
+    pub strip_internal: bool = false
+    /// The `.SourceFile` node being transformed.
+    pub current_source_file: Node = NIL
+    pub fallback_stack: Vec<Node> = []
+    /// What the node builder couldn't write from syntax alone. The transform reports these when it has done the file: were
+    /// they reported from here, the errors' functions would join the checker's recursion, and `blood check` take 3 times as long.
+    pub inference_fallbacks: Vec<Node> = []
+    /// While set, uses of this class expression's symbol are recorded and not reported: the caller makes it visible by
+    /// wrapping the class in a namespace.
+    pub watched_class_symbol: Symbol = NIL_SYMBOL
+    pub class_symbol_tracked: bool = false
+}
+
+/// `SymbolTrackerImpl.TrackSymbol`: whether an error was reported.
+fn Checker.declarations_track_symbol(mut c: Checker, x: TrackedSymbolArgs) -> bool {
+    if c.a.sym_flags(x.symbol) & SymbolFlagsTypeParameter != 0 { return false }
+    if c.dts.watched_class_symbol.some() && x.symbol == c.dts.watched_class_symbol {
+        c.dts.class_symbol_tracked = true
+        return false
+    }
+    let access = c.is_symbol_accessible(x.symbol, x.enclosing_declaration, x.meaning, true)
+    c.handle_symbol_accessibility_error(access)
+}
+
+fn Checker.handle_symbol_accessibility_error(mut c: Checker, r: SymbolAccessibilityResult) -> bool {
+    if r.accessibility == SymbolAccessibilityAccessible {
+        // Aliases go back onto the list of possible imports, to be tried again now that they're visible.
+        for i in 0..c.len(r.aliases_to_make_visible) {
+            let alias = c.at(r.aliases_to_make_visible, i)
+            if !c.dts.late_marked_statements.contains(alias) { c.dts.late_marked_statements.push(alias) }
+        }
+        return false
+    }
+    // The checker reports names that don't resolve.
+    if r.accessibility == SymbolAccessibilityNotResolved { return false }
+    let info = c.dts.diagnostic_context.get_diagnostic(c.a, r)
+    if info.message == .None { return false }
+    let node = if r.error_node.some() { r.error_node } else { info.error_node }
+    let args: Vec<str> = []
+    if info.type_name.some() { args.push(c.get_text_of_node(info.type_name)) }
+    args.push(r.error_symbol_name.clone())
+    args.push(r.error_module_name.clone())
+    c.add_declaration_diagnostic(node, info.message, args)
+    true
+}
+
+fn Checker.add_declaration_diagnostic(mut c: Checker, node: Node, message: Msg, args: [str]) {
+    let d = c.create_diagnostic_for_node(node, message, args)
+    c.dts.diagnostics.push(d)
+}
+
+/// The `Report*` methods of `SymbolTrackerImpl`.
+fn Checker.declarations_report(mut c: Checker, r: TrackerReport) {
+    match r {
+        .InferenceFallback(node) => {
+            if c.dts.isolated_declarations { c.dts.inference_fallbacks.push(node) }
+            return
+        }
+        .NonlocalAugmentation { containing_file, parent_symbol, augmenting_symbol } =>
+            return c.report_nonlocal_augmentation(containing_file, parent_symbol, augmenting_symbol),
+        _ => {}
+    }
+    let location = c.dts.error_name_node
+    if location.nil() { location = c.error_fallback_node() }
+    if location.nil() { return }
+    let name = c.error_declaration_name_with_fallback()
+    match r {
+        .CyclicStructure => c.add_declaration_diagnostic(
+            location,
+            .The_inferred_type_of_0_references_a_type_with_a_cyclic_structure_which_cannot_be_trivially_5088,
+            [name],
+        ),
+        .InaccessibleThis => c.add_declaration_diagnostic(
+            location, .The_inferred_type_of_0_references_an_inaccessible_1_type_A_type_annotation_is_necessary, [name, "this"],
+        ),
+        .InaccessibleUniqueSymbol => c.add_declaration_diagnostic(
+            location, .The_inferred_type_of_0_references_an_inaccessible_1_type_A_type_annotation_is_necessary, [name, "unique symbol"],
+        ),
+        .Truncation => c.add_declaration_diagnostic(
+            location,
+            .The_inferred_type_of_this_node_exceeds_the_maximum_length_the_compiler_will_serialize_An_explicit_type_annotation_is_needed,
+            [],
+        ),
+        .NonSerializableProperty(property_name) => c.add_declaration_diagnostic(
+            location, .The_type_of_this_node_cannot_be_serialized_because_its_property_0_cannot_be_serialized, [c.str(property_name)],
+        ),
+        .LikelyUnsafeImportRequired { specifier, symbol_name } => {
+            let from = c.str(specifier)
+            let symbol = c.str(symbol_name)
+            if symbol == "" {
+                c.add_declaration_diagnostic(
+                    location,
+                    .The_inferred_type_of_0_cannot_be_named_without_a_reference_to_1_This_is_likely_not_portable_A_type_annotation_is_necessary,
+                    [name, from],
+                )
+            } else {
+                c.add_declaration_diagnostic(
+                    location,
+                    .The_inferred_type_of_0_cannot_be_named_without_a_reference_to_2_from_1_This_is_likely_not_portable_A_2883,
+                    [name, from, symbol],
+                )
+            }
+        }
+        .PrivateInBaseOfClassExpression(property_name) => {
+            let d = c.create_diagnostic_for_node(
+                location, .Property_0_of_exported_anonymous_class_type_may_not_be_private_or_protected, [c.str(property_name)],
+            )
+            if c.a.is_variable_declaration(c.a.parent(location)) {
+                let related = c.create_diagnostic_for_node(location, .Add_a_type_annotation_to_the_variable_0, [name])
+                c.diag_add_related_info(d, related)
+            }
+            c.dts.diagnostics.push(d)
+        }
+        .InferenceFallback(_) | .NonlocalAugmentation { .. } => {}
+    }
+}
+
+priv fn Checker.report_nonlocal_augmentation(mut c: Checker, containing_file: Node, parent_symbol: Symbol, augmenting_symbol: Symbol) {
+    let primary = NIL
+    for d in c.a.nodes(c.a.sym_declarations(parent_symbol)) {
+        if c.a.get_source_file_of_node(d) == containing_file {
+            primary = d
+            break
+        }
+    }
+    if primary.nil() { return }
+    for augmentation in c.a.nodes(c.a.sym_declarations(augmenting_symbol)) {
+        if c.a.get_source_file_of_node(augmentation) == containing_file { continue }
+        let d = c.create_diagnostic_for_node(augmentation, .Declaration_augments_declaration_in_another_file_This_cannot_be_serialized, [])
+        let related = c.create_diagnostic_for_node(
+            primary, .This_is_the_declaration_being_augmented_Consider_moving_the_augmenting_declaration_into_the_same_file, [],
+        )
+        c.diag_add_related_info(d, related)
+        c.dts.diagnostics.push(d)
+    }
+}
+
+/// `ReportInferenceFallback`, for the transform itself.
+fn Checker.report_inference_fallback(mut c: Checker, node: Node) {
+    if !c.dts.isolated_declarations { return }
+    // An error in a declaration of another file is reported when that file is emitted.
+    if c.a.get_source_file_of_node(node) != c.dts.current_source_file { return }
+    if c.is_expando_function_declaration(node) { c.report_expando_function_errors(node) }
+    // Expando properties get an error when their host is visited, so an expression in one needs no other.
+    if c.is_child_of_bound_expando(node) { return }
+    let d = c.get_isolated_declaration_error(node)
+    c.dts.diagnostics.push(d)
+}
+
+fn Checker.report_expando_function_errors(mut c: Checker, node: Node) {
+    if !c.dts.isolated_declarations { return }
+    let properties = c.get_properties_of_container_function(node)
+    for i in 0..c.len(properties) {
+        let target = c.a.sym_value_declaration(c.at(properties, i))
+        if !c.a.is_expando_property_declaration(target) { continue }
+        if c.a.is_binary_expression(target) { target = c.a.left(target) }
+        c.add_declaration_diagnostic(
+            target,
+            .Assigning_properties_to_functions_without_declaring_them_is_not_supported_with_isolatedDeclarations_9023,
+            [],
+        )
+    }
+}
+
+/// Whether `node` is an assignment such as `f.x = 1`, where `f` is a function that gets properties this way.
+priv fn Checker.is_bound_expando(mut c: Checker, node: Node) -> bool {
+    if !c.a.is_expando_property_declaration(node) || !c.a.is_binary_expression(node) || !c.a.is_property_access_expression(c.a.left(node)) { return false }
+    // As in `transform_expando_assignment`, `this.x = ..`, `f().x = ..` and the like have no declaration to refer to.
+    let root = c.a.get_leftmost_access_expression(c.a.left(node))
+    if !c.a.is_identifier(root) { return false }
+    let declaration = c.get_referenced_value_declaration(root)
+    declaration.some() && c.is_expando_function_declaration(declaration)
+}
+
+priv fn Checker.is_child_of_bound_expando(mut c: Checker, node: Node) -> bool {
+    let at = node
+    while at.some() {
+        if c.a.is_source_file(at) || c.a.is_block(at) { return false }
+        if c.is_bound_expando(at) { return true }
+        at = c.a.parent(at)
+    }
+    false
+}
+
+priv fn Checker.error_fallback_node(c: Checker) -> Node {
+    let stack: view Vec<Node> = c.dts.fallback_stack
+    if stack.is_empty() { NIL } else { stack[stack.len() - 1] }
+}
+
+priv fn Checker.error_declaration_name_with_fallback(c: Checker) -> str {
+    if c.dts.error_name_node.some() { return c.declaration_name_to_string(c.dts.error_name_node) }
+    let fallback = c.error_fallback_node()
+    if fallback.some() {
+        let name = c.a.get_name_of_declaration(fallback)
+        if name.some() { return c.declaration_name_to_string(name) }
+        if c.a.is_export_assignment(fallback) { return if c.a.is_export_equals(fallback) { "export=" } else { "default" } }
+    }
+    "(Missing)" // what `declaration_name_to_string` says of a node with no width
+}
+
+// ---- Helpers of the transform (transformers/declarations/util.go)
+
+fn Ast.needs_scope_marker(a: Ast, n: Node) -> bool {
+    !a.is_any_import_or_re_export(n) && !a.is_export_assignment(n) && !a.has_syntactic_modifier(n, ModifierFlagsExport) && !a.is_ambient_module(n)
+}
+
+fn Checker.can_have_literal_initializer(mut c: Checker, node: Node) -> bool {
+    match c.a.kind(node) {
+        .PropertyDeclaration | .PropertySignature => c.get_effective_declaration_flags(node, ModifierFlagsPrivate) == 0,
+        .Parameter | .VariableDeclaration => true,
+        _ => false,
+    }
+}
+
+/// Whether `DiagnosticContext.Node` knows what to say about the node.
+fn Ast.can_produce_diagnostics(a: Ast, n: Node) -> bool {
+    match a.kind(n) {
+        .VariableDeclaration | .PropertyDeclaration | .PropertySignature | .BindingElement | .SetAccessor | .GetAccessor | .ConstructSignature
+            | .CallSignature | .MethodDeclaration | .MethodSignature | .FunctionDeclaration | .Parameter | .TypeParameter
+            | .ExpressionWithTypeArguments | .ImportEqualsDeclaration | .TypeAliasDeclaration | .JSTypeAliasDeclaration | .Constructor
+            | .IndexSignature | .PropertyAccessExpression | .ElementAccessExpression | .BinaryExpression | .CallExpression => true,
+        .TypeReference => a.is_heritage_clause(a.parent(n)) && !a.is_class_expression(a.parent(a.parent(n))),
+        _ => false,
+    }
+}
+
+fn Ast.can_reuse_modifier_nodes(a: Ast, modifiers: NodeList) -> bool {
+    for n in a.nodes(modifiers) { if a.is_modifier(n) && a.node_flags(n) & NodeFlagsReparsed != 0 { return false } }
+    true
+}
+
+fn Checker.is_declaration_and_not_visible(mut c: Checker, n: Node) -> bool {
+    let node = c.e.parse_node(n)
+    match c.a.kind(node) {
+        .FunctionDeclaration | .ModuleDeclaration | .InterfaceDeclaration | .ClassDeclaration | .TypeAliasDeclaration
+            | .JSTypeAliasDeclaration | .EnumDeclaration => !c.is_declaration_visible(node),
+        .VariableDeclaration => !c.get_binding_name_visible(node),
+        .ClassStaticBlockDeclaration => true,
+        // Imports and exports check their members one by one.
+        _ => false,
+    }
+}
+
+fn Checker.get_binding_name_visible(mut c: Checker, element: Node) -> bool {
+    if c.a.is_omitted_expression(element) { return false }
+    let name = c.a.name(element)
+    if name.nil() { return false }
+    if !c.a.is_binding_pattern(name) { return c.is_declaration_visible(element) }
+    // A pattern is visible when any name in it is, usually because an export refers to it.
+    for e in c.a.nodes(c.a.elements(name)) { if c.get_binding_name_visible(e) { return true } }
+    false
+}
+
+fn Ast.is_enclosing_declaration(a: Ast, n: Node) -> bool {
+    match a.kind(n) {
+        .SourceFile | .TypeAliasDeclaration | .JSTypeAliasDeclaration | .ModuleDeclaration | .ClassDeclaration | .InterfaceDeclaration
+            | .IndexSignature | .MappedType | .VariableDeclaration => true,
+        _ => a.is_function_like(n),
+    }
+}
+
+fn Ast.mask_modifier_flags(a: Ast, n: Node, mask: u32, additions: u32) -> u32 {
+    let flags = a.get_combined_modifier_flags(n) & mask | additions
+    // Statements of ambient declarations lose `export`, except that `default` makes no sense without it.
+    if flags & ModifierFlagsDefault != 0 && flags & ModifierFlagsExport == 0 { flags ^= ModifierFlagsExport }
+    // `declare` beside `default` would be an error.
+    if flags & ModifierFlagsDefault != 0 && flags & ModifierFlagsAmbient != 0 { flags ^= ModifierFlagsAmbient }
+    flags
+}
+
+fn Ast.unwrap_parenthesized_expression(a: Ast, n: Node) -> Node {
+    let at = n
+    while a.is_parenthesized_expression(at) { at = a.expression(at) }
+    at
+}
+
+/// Whether the properties assigned to a function are written out: only when one of its declarations has a body.
+fn Ast.should_emit_function_properties(a: Ast, input: Node) -> bool {
+    if a.body(input).some() { return true }
+    for d in a.nodes(a.sym_declarations(a.symbol(input))) { if a.is_function_declaration(d) && a.body(d).some() { return true } }
+    false
+}
+
+fn Ast.has_scope_marker(a: Ast, statements: NodeList) -> bool {
+    for n in a.nodes(statements) { if a.is_export_assignment(n) || a.is_export_declaration(n) { return true } }
+    false
+}
