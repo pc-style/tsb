@@ -4,13 +4,15 @@
 usage: tools/gen/gen_options.py [--ref ~/ref/ts/tsc/internal]
 
 Emits the option enums, `CompilerOptions`, `BuildOptions`, `TypeAcquisition` and `PluginImport` with the
-reference's field order, plus each enum's numeric value and reference spelling.
+reference's field order, plus each enum's numeric value and, where something prints it, reference spelling.
 """
 import argparse
 import pathlib
 import re
 
 ENUM_TYPES = ["ModuleDetectionKind", "ModuleKind", "ModuleResolutionKind", "NewLineKind", "ScriptTarget", "JsxEmit"]
+# The enums whose names something prints.
+NAMED = {"ModuleKind", "ModuleResolutionKind", "ScriptTarget", "JsxEmit"}
 PATH_TYPES = {
     "tspath.RootedDirectoryPath", "tspath.RootedFilePath", "tspath.RootedPath", "tspath.SourceMapLocation",
 }
@@ -92,6 +94,8 @@ def emit_enum(out: list[str], src: str, name: str):
     out += ["    }", "}", "", f"pub fn {name}.from_value(value: i64) -> Option<{name}> {{", "    match value {"]
     out += [f"        {v} => .Some(.{m})," for m, v, _ in members]
     out += ["        _ => .None,", "    }", "}"]
+    if name not in NAMED:
+        return
     out += ["", f"/// The reference's `String()` spelling.", f"pub fn {name}.name(x: {name}) -> str {{", "    match x {"]
     strings = dict(re.findall(rf'case {name}(\w+):\n\t\treturn "([^"]+)"', src))
     out += [f'        .{m} => "{strings.get(m, m)}",' for m, _, _ in members]

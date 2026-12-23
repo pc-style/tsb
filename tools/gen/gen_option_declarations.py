@@ -190,10 +190,11 @@ def declarations(t: Tables) -> str:
     out += ["/// Every option declaration. `OptionSet` names the sections.",
             f"pub const OPTION_TABLE: [CommandLineOption; {at}] = [", *lines, "]", ""]
     for name, (start, end) in sections.items():
+        if name in ("ROOT_OPTION", "ELEMENT_OPTIONS"):  # reached through an `OptionId`
+            continue
         out.append(f"pub const {name}: IndexRange = IndexRange {{ start: {start}, end: {end} }}")
-    ids = {"BUILD_OPTION": sections["BUILD_ONLY_OPTIONS"][0], "ROOT_OPTION_ID": sections["ROOT_OPTION"][0]}
-    ids |= {snake(n).upper() + "_OPTION": i for n, i in root_ids.items()}
-    ids |= {"LIB_ELEMENT": elements["lib"]}
+    ids = {"ROOT_OPTION_ID": sections["ROOT_OPTION"][0], "COMPILE_ON_SAVE_OPTION": root_ids["compileOnSave"],
+           "LIB_ELEMENT": elements["lib"]}
     out.append("")
     out += [f"pub const {n}: OptionId = OptionId {{ ix: {i} }}" for n, i in ids.items()]
 
