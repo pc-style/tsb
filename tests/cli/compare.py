@@ -6,6 +6,7 @@ usage: python3 tests/cli/compare.py [-v] [GROUP ...]
   help        --help, --all, --version and no arguments, in terminals of several widths and kinds, beside tsc itself
   init        --init with random options, beside tsc itself
   config      --showConfig and errors in random config files, on disk, beside tsc itself
+  locale      --locale with many language tags, and what each of the 13 translations changes, beside tsc itself
 Build tsb first: blood build --dev -o /tmp/tsb-cli (or set TSB)."""
 import collections
 import concurrent.futures
@@ -144,7 +145,39 @@ def config():
     return beside_tsc(cases)
 
 
-GROUPS = {"help": help, "init": init, "config": config}
+def locale():
+    source = (ROOT / "src/config/locale.blood").read_text()
+    tables = (ROOT / "src/config/locale_generated.blood").read_text()
+    subtags = {name: words.split() for name, words in re.findall(r'priv const (\w+): str = "([^"]*)"', tables)}
+    matched = [word for words in re.findall(r'languages: "([^"]*)"', source) for word in words.split()]
+    special = [word for words in re.findall(r'^    \("[^"]*", "([^"]*)"', source, re.M) for word in words.split()]
+    pick = random.Random(7).choice
+    # Mathematical notation counts as a language's own script when no region follows, and `und-DE` as German: not ported.
+    scripts = [s for s in subtags["LOCALE_SCRIPTS"] if s != "zmth"]
+    tags = [*(t for t in subtags["LANGUAGES_2"] if t != "und"), *re.search(r'GRANDFATHERED_LOCALES: str = "([^"]*)"', source)[1].split()]
+    for language in dict.fromkeys(matched):
+        tags += [language, language.upper(), f"{language}-x-de", f"{language}-1901", f"{language}-u-co-pinyin", f"zh-{language}"]
+        for pool in (special, subtags["LOCALE_REGIONS"], ["CN", "TW", "HK", "IR"]):
+            tags += [f"{language}-{pick(pool)}" for _ in range(6)]
+        for script in ["latn", "cyrl", "hans", "Hant", "arab", *(pick(scripts) for _ in range(4))]:
+            tags += [f"{language}-{script}", f"{language}_{script}_{pick(subtags['LOCALE_REGIONS'])}"]
+    cases = [(["--locale", tag, "--unknown"], {}, {}, None) for tag in dict.fromkeys(tags)]
+
+    files = {
+        "a.ts": 'import { b } from "./b";\nconst x: string = 1;\nlet y: { p: { q: number } } = { p: { q: "é" } };\nmissing(b);\n',
+        "b.ts": 'export const b = "字";\nb();\n', "tsconfig.json": '{ "compilerOptions": { "strict": true, "noEmit": true } }',
+    }
+    commands = [
+        ["--version"], ["--help"], ["--all"], ["-b", "--help"], ["--explainFiles", "--noLib"], ["--traceResolution"], ["--pretty"],
+        ["--pretty", "a.ts", "--ignoreConfig"], ["a.ts"], ["-p", "missing"], ["--watch", "--listFilesOnly"], ["--showConfig"],
+    ]
+    for tag in ["cs", "de", "es", "fr", "it", "ja", "ko", "pl", "pt-br", "ru", "tr", "zh-cn", "zh-tw", "nl", "en"]:
+        cases += [([*command, "--locale", tag], files, {}, width) for command in commands for width in (None, 60, 140)]
+        cases += [(["--init", "--locale", tag], {}, {}, None)]
+    return beside_tsc(cases)
+
+
+GROUPS = {"help": help, "init": init, "config": config, "locale": locale}
 
 
 def main():
