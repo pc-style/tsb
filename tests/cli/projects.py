@@ -518,6 +518,11 @@ FIXED = [
     ({"tsconfig.json": '{"compilerOptions": {"composite": true, "noEmitOnError": true, "target": "es2022", "module": "nodenext"}}', "c.ts": "export let c = 1;",
       "b.ts": 'import source a from "./a.wasm";\nconst b: AbstractModuleSource = a;\n'}, [],
      [("both", ["-p", "."]), ("change", [("write", "c.ts", "export let c = 2;")]), ("both", ["-p", "."])]),
+    # b.ts keeps a.js from being written. When that error is gone, so is c.js, but .tsbuildinfo doesn't say that a.js needs it.
+    ({"tsconfig.json": '{"compilerOptions": {"composite": true, "noEmitOnError": true, "allowJs": true, "checkJs": true, "outDir": "out"}, "exclude": ["out"]}',
+      "a.js": 'exports.c = require("./c");\n', "b.ts": "export const b: number = '';\n", "c.js": "exports.x = 1;\n"}, [],
+     [("both", ["-p", "."]), ("change", [("remove", "c.js")]), ("both", ["-p", "."]), ("change", [("write", "b.ts", "export const b = 1;\n")]), ("both", ["-p", "."]),
+      ("change", [("write", "c.js", "exports.x = 1;\n")]), ("both", ["-p", "."])]),
     # Tools that don't keep to the protocol. A build that couldn't start its tool isn't up to date.
     *(mapped(*wrong) for wrong in (("none", ""), ("initialize", "error"), ("transform", "array"), ("transform", "no result"), ("transform", "null first"))),
 ]
