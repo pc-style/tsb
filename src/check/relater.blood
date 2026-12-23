@@ -33,31 +33,39 @@ pub fn Checker.are_types_comparable(mut c: Checker, type1: Type, type2: Type) ->
 }
 
 pub fn Checker.is_type_related_to(mut c: Checker, source: Type, target: Type, relation: Relation) -> bool {
-    let source = source
-    let target = target
-    if c.is_fresh_literal_type(source) {
-        source = c.literal_regular_type(source)
-    }
-    if c.is_fresh_literal_type(target) {
-        target = c.literal_regular_type(target)
-    }
     if source == target {
         return true
     }
+    let source = source
+    let target = target
+    let source_flags = c.type_flags(source)
+    let target_flags = c.type_flags(target)
+    // A fresh literal type and its regular type have the same flags.
+    if (source_flags | target_flags) & TypeFlagsFreshable != 0 {
+        if c.is_fresh_literal_type(source) { source = c.literal_regular_type(source) }
+        if c.is_fresh_literal_type(target) { target = c.literal_regular_type(target) }
+        if source == target { return true }
+    }
+    // Two literals of one kind are related only when they are the same. Reducing a large union asks for each constituent.
+    if source_flags == target_flags && (source_flags == TypeFlagsStringLiteral || source_flags == TypeFlagsNumberLiteral || source_flags == TypeFlagsBigIntLiteral) {
+        return false
+    }
     if relation != .Identity {
-        if relation == .Comparable && c.type_flags(target) & TypeFlagsNever == 0 && c.is_simple_type_related_to(target, source, relation, NO_OUT) || c.is_simple_type_related_to(source, target, relation, NO_OUT) {
+        // Between two structured types only unions can be simply related.
+        if (source_flags | target_flags) & ~(TypeFlagsStructuredOrInstantiable & ~TypeFlagsUnion) != 0
+            && (relation == .Comparable && target_flags & TypeFlagsNever == 0 && c.is_simple_type_related_to(target, source, relation, NO_OUT) || c.is_simple_type_related_to(source, target, relation, NO_OUT)) {
             return true
         }
-    } else if !((c.type_flags(source) | c.type_flags(target)) & (TypeFlagsUnionOrIntersection | TypeFlagsIndexedAccess | TypeFlagsConditional | TypeFlagsSubstitution) != 0) {
+    } else if (source_flags | target_flags) & MAY_SIMPLIFY == 0 {
         // We have excluded types that may simplify to other forms, so types must have identical flags
-        if c.type_flags(source) != c.type_flags(target) {
+        if source_flags != target_flags {
             return false
         }
-        if c.type_flags(source) & TypeFlagsSingleton != 0 {
+        if source_flags & TypeFlagsSingleton != 0 {
             return true
         }
     }
-    if c.type_flags(source) & TypeFlagsObject != 0 && c.type_flags(target) & TypeFlagsObject != 0 {
+    if source_flags & target_flags & TypeFlagsObject != 0 {
         let (id, _) = c.get_relation_key(source, target, IntersectionStateNone, relation == .Identity, false)
         let related = c.relations[relation.ix()].get(id)
         if related != RelationComparisonResultNone {
@@ -67,11 +75,28 @@ pub fn Checker.is_type_related_to(mut c: Checker, source: Type, target: Type, re
             return related & RelationComparisonResultSucceeded != 0
         }
     }
-    if c.type_flags(source) & TypeFlagsStructuredOrInstantiable != 0 || c.type_flags(target) & TypeFlagsStructuredOrInstantiable != 0 {
+    if (source_flags | target_flags) & TypeFlagsStructuredOrInstantiable != 0 {
+        if relation == .Identity && !(source_flags & TypeFlagsObject != 0 && target_flags & (TypeFlagsObject | TypeFlagsPrimitive) != 0) && !c.trace.is_on() {
+            // What a relater does first. Inference asks whether an argument is one of the constituents of a union, and most of
+            // the answers are found here: the types are of different kinds, or they have been compared before.
+            let normal_source = c.get_normalized_type(source, false)
+            let normal_target = c.get_normalized_type(target, true)
+            if normal_source == normal_target { return true }
+            if c.type_flags(normal_source) != c.type_flags(normal_target) { return false }
+            if c.type_flags(normal_source) & TypeFlagsSingleton != 0 { return true }
+            let (id, _) = c.get_relation_key(normal_source, normal_target, IntersectionStateNone, true, false)
+            let related = c.relations[relation.ix()].get(id)
+            if related != RelationComparisonResultNone {
+                c.reliability_flags |= related & (RelationComparisonResultReportsUnmeasurable | RelationComparisonResultReportsUnreliable)
+                return related & RelationComparisonResultSucceeded != 0
+            }
+        }
         return c.check_type_related_to(source, target, relation, NIL)
     }
     false
 }
+/// The kinds of types that may simplify to another kind.
+priv const MAY_SIMPLIFY: u32 = TypeFlagsUnionOrIntersection | TypeFlagsIndexedAccess | TypeFlagsConditional | TypeFlagsSubstitution
 
 pub fn Checker.is_simple_type_related_to(mut c: Checker, source: Type, target: Type, relation: Relation, out: DiagOut) -> bool {
     let sources = c.type_flags(source) & ~TypeFlagsStructuredOrInstantiable
@@ -287,26 +312,34 @@ pub fn Checker.check_type_related_to_ex(mut c: Checker, source: Type, target: Ty
 /// It is possible, though highly unlikely, for the deeply nested check to be true in a situation where a chain of
 /// instantiations is not infinitely expanding. Effectively, we will generate a false positive when two types are
 /// structurally equal to at least maxDepth levels, but unequal at some level beyond that.
-pub fn Checker.is_deeply_nested_type(mut c: Checker, t: Type, stack: [Type], max_depth: u32) -> bool {
+///
+/// The entries of `stack` keep their identities, since every push searches the stack again.
+pub fn Checker.is_deeply_nested_type(mut c: Checker, t: Type, mut stack: Vec<Stacked>, max_depth: u32) -> bool {
     if stack.len() < max_depth.to_u64() { return false }
-    let target = c.get_recursion_identity_target(t)
-    if c.type_flags(target) & TypeFlagsIntersection != 0 {
-        let types = c.type_types(target)
+    let key = c.recursion_key(t)
+    let top = stack.len() - 1
+    if stack[top].t == t { stack[top].key = key }
+    c.is_key_deeply_nested(key, mut stack, max_depth)
+}
+priv fn Checker.is_key_deeply_nested(mut c: Checker, key: u32, mut stack: Vec<Stacked>, max_depth: u32) -> bool {
+    if key >= RECURSION_KEY_INTERSECTION {
+        let types = c.type_types(Type { i: key - RECURSION_KEY_INTERSECTION })
         for i in 0..c.len(types) {
-            if c.is_deeply_nested_type(c.at(types, i), stack, max_depth) { return true }
+            let part = c.recursion_key(c.at(types, i))
+            if c.is_key_deeply_nested(part, mut stack, max_depth) { return true }
         }
         return false
     }
-    let identity = c.get_recursion_identity_from_target(target)
-    let symbol = if identity is .Symbol(s) { s } else { NIL_SYMBOL }
     let count: u32 = 0
     let last_type_id: u32 = 0
     for i in 0..stack.len() {
-        let u = stack[i]
-        // Most types are their own target, and only one with the same symbol is identified by it.
-        if symbol.some() && c.types[u.i].symbol != symbol && c.types[u.i].flags & (TypeFlagsIndexedAccess | TypeFlagsIntersection) == 0
-            && c.types[u.i].object_flags & ObjectFlagsInstantiatedMapped != ObjectFlagsInstantiatedMapped { continue }
-        if c.has_matching_recursion_identity(u, identity) {
+        let u = stack[i].t
+        let other = stack[i].key
+        if other == 0 {
+            other = c.recursion_key(u)
+            stack[i].key = other
+        }
+        if other == key || other >= RECURSION_KEY_INTERSECTION && c.has_matching_recursion_key(other, key) {
             // We only count occurrences with a higher type id than the previous occurrence, since higher
             // type ids are an indicator of newer instantiations caused by recursion.
             if u.i >= last_type_id {
@@ -319,16 +352,54 @@ pub fn Checker.is_deeply_nested_type(mut c: Checker, t: Type, stack: [Type], max
     false
 }
 
-priv fn Checker.has_matching_recursion_identity(mut c: Checker, t: Type, identity: RecursionId) -> bool {
-    let target = c.get_recursion_identity_target(t)
-    if c.type_flags(target) & TypeFlagsIntersection != 0 {
-        let types = c.type_types(target)
-        for i in 0..c.len(types) {
-            if c.has_matching_recursion_identity(c.at(types, i), identity) { return true }
-        }
-        return false
+/// `hasMatchingRecursionIdentity`
+priv fn Checker.has_matching_recursion_key(mut c: Checker, of_type: u32, key: u32) -> bool {
+    if of_type < RECURSION_KEY_INTERSECTION { return of_type == key }
+    let types = c.type_types(Type { i: of_type - RECURSION_KEY_INTERSECTION })
+    for i in 0..c.len(types) {
+        let part = c.recursion_key(c.at(types, i))
+        if c.has_matching_recursion_key(part, key) { return true }
     }
-    c.get_recursion_identity_from_target(target) == identity
+    false
+}
+
+/// The recursion identity of a type as a word that is never 0: a handle, and above it which kind. An intersection has the
+/// identities of its constituents, so its word says which intersection it is. What an identity depends on is set when the type
+/// is made, or computed once, so the checker keeps the word.
+priv fn Checker.recursion_key(mut c: Checker, t: Type) -> u32 {
+    let known = c.recursion_keys.get(t.i)
+    if known != 0 { return known }
+    let target = c.get_recursion_identity_target(t)
+    let kind = 0u32
+    let handle = target.i
+    if c.type_flags(target) & TypeFlagsIntersection != 0 {
+        kind = RECURSION_KEY_INTERSECTION
+    } else {
+        match c.get_recursion_identity_from_target(target) {
+            .Node(n) => {
+                handle = n.i
+            }
+            .Symbol(s) => {
+                kind = 0x4000_0000
+                handle = s.i
+            }
+            .Type(x) => {
+                kind = 0x8000_0000
+                handle = x.i
+            }
+        }
+    }
+    assert handle < 0x4000_0000
+    c.recursion_keys.set(t.i, kind | handle)
+    kind | handle
+}
+priv const RECURSION_KEY_INTERSECTION: u32 = 0xc000_0000
+
+/// A type being compared or inferred from, and its `recursion_key` once a search has asked for it.
+@derive(Copy)
+pub struct Stacked {
+    pub t: Type
+    pub key: u32 = 0
 }
 
 pub fn Checker.get_recursion_identity(mut c: Checker, t: Type) -> RecursionId {
@@ -401,20 +472,27 @@ pub fn Checker.get_recursion_identity_from_target(c: Checker, t: Type) -> Recurs
 }
 
 /// An empty relater, at 0, reused so that a comparison doesn't start by growing its stacks.
+@inline
 pub fn Checker.get_relater(mut c: Checker) -> Vec<Relater> { c.free_relaters.pop() ?? [Relater {}] }
 
 pub fn Checker.put_relater(mut c: Checker, move r: Vec<Relater>) {
-    r[0].maybe_keys_map.clear()
-    r[0].maybe_keys.clear()
-    r[0].source_stack.clear()
-    r[0].target_stack.clear()
-    r[0].errors.clear()
-    r[0].related_info.clear()
-    r[0].error_chain = 0
-    r[0].expanding_flags = 0
-    r[0].overflow = false
-    r[0].compare_state = IntersectionStateNone
+    r[0].reset()
     c.free_relaters.push(move r)
+}
+@inline
+priv fn Relater.reset(mut r: Relater) {
+    if r.maybe_keys.len() != 0 {
+        r.maybe_keys_map.clear()
+        r.maybe_keys.clear()
+    }
+    r.source_stack.clear()
+    r.target_stack.clear()
+    if r.errors.len() != 0 { r.errors.clear() }
+    if r.related_info.len() != 0 { r.related_info.clear() }
+    r.error_chain = 0
+    r.expanding_flags = 0
+    r.overflow = false
+    r.compare_state = IntersectionStateNone
 }
 
 pub fn Checker.is_related_to(mut c: Checker, mut r: Relater, source: Type, target: Type, recursion_flags: u32, report_errors: bool) -> i32 {
@@ -452,11 +530,13 @@ pub fn Checker.is_related_to_ex(mut c: Checker, mut r: Relater, original_source:
     if source == target {
         return TernaryTrue
     }
+    let s = c.type_flags(source)
+    let t = c.type_flags(target)
     if r.relation == .Identity {
-        if c.type_flags(source) != c.type_flags(target) {
+        if s != t {
             return TernaryFalse
         }
-        if c.type_flags(source) & TypeFlagsSingleton != 0 {
+        if s & TypeFlagsSingleton != 0 {
             return TernaryTrue
         }
         if c.trace.is_on() { c.trace_large_types(source, target) }
@@ -467,12 +547,12 @@ pub fn Checker.is_related_to_ex(mut c: Checker, mut r: Relater, original_source:
     // as we break down the _target_ union first, _then_ get the source constraint - so for every
     // member of the target, we attempt to find a match in the source. This avoids that in cases where
     // the target is exactly the constraint.
-    if c.type_flags(source) & TypeFlagsTypeParameter != 0 && c.get_constraint_of_type(source) == target {
+    if s & TypeFlagsTypeParameter != 0 && c.get_constraint_of_type(source) == target {
         return TernaryTrue
     }
     // See if we're relating a definitely non-nullable type to a union that includes null and/or undefined
     // plus a single non-nullable type. If so, remove null and/or undefined from the target type.
-    if c.type_flags(source) & TypeFlagsDefinitelyNonNullable != 0 && c.type_flags(target) & TypeFlagsUnion != 0 {
+    if s & TypeFlagsDefinitelyNonNullable != 0 && t & TypeFlagsUnion != 0 {
         let types = c.type_types(target)
         let candidate: Type = NIL_TYPE
         if c.len(types) == 2 && c.type_flags(c.at(types, 0)) & TypeFlagsNullable != 0 {
@@ -485,12 +565,14 @@ pub fn Checker.is_related_to_ex(mut c: Checker, mut r: Relater, original_source:
             if source == target {
                 return TernaryTrue
             }
+            t = c.type_flags(target)
         }
     }
-    if c.is_simply_related(mut r, source, target, report_errors) {
+    // Between two structured types only unions can be simply related.
+    if (s | t) & ~(TypeFlagsStructuredOrInstantiable & ~TypeFlagsUnion) != 0 && c.is_simply_related(mut r, source, target, report_errors) {
         return TernaryTrue
     }
-    if c.type_flags(source) & TypeFlagsStructuredOrInstantiable != 0 || c.type_flags(target) & TypeFlagsStructuredOrInstantiable != 0 {
+    if (s | t) & TypeFlagsStructuredOrInstantiable != 0 {
         let is_performing_excess_property_checks = intersection_state & IntersectionStateTarget == 0 && c.is_object_literal_type(source) && c.type_object_flags(source) & ObjectFlagsFreshLiteral != 0
         if is_performing_excess_property_checks {
             if c.has_excess_properties(mut r, source, target, report_errors) {
@@ -500,7 +582,7 @@ pub fn Checker.is_related_to_ex(mut c: Checker, mut r: Relater, original_source:
                 return TernaryFalse
             }
         }
-        let is_performing_common_property_checks = (r.relation != .Comparable || c.is_unit_type(source)) && intersection_state & IntersectionStateTarget == 0 && c.type_flags(source) & (TypeFlagsPrimitive | TypeFlagsObject | TypeFlagsIntersection) != 0 && source != c.global_object_type && c.type_flags(target) & (TypeFlagsObject | TypeFlagsIntersection) != 0 && c.is_weak_type(target) && ({ let x = c.get_properties_of_type(source); c.len(x) } > 0 || c.type_has_call_or_construct_signatures(source))
+        let is_performing_common_property_checks = (r.relation != .Comparable || c.is_unit_type(source)) && intersection_state & IntersectionStateTarget == 0 && s & (TypeFlagsPrimitive | TypeFlagsObject | TypeFlagsIntersection) != 0 && source != c.global_object_type && t & (TypeFlagsObject | TypeFlagsIntersection) != 0 && c.is_weak_type(target) && ({ let x = c.get_properties_of_type(source); c.len(x) } > 0 || c.type_has_call_or_construct_signatures(source))
         let is_comparing_jsx_attributes = c.type_object_flags(source) & ObjectFlagsJsxAttributes != 0
         if is_performing_common_property_checks && !c.has_common_properties(source, target, is_comparing_jsx_attributes) {
             if report_errors {
@@ -517,7 +599,7 @@ pub fn Checker.is_related_to_ex(mut c: Checker, mut r: Relater, original_source:
             return TernaryFalse
         }
         if c.trace.is_on() { c.trace_large_types(source, target) }
-        let skip_caching = c.type_flags(source) & TypeFlagsUnion != 0 && c.len(c.type_types(source)) < 4 && c.type_flags(target) & TypeFlagsUnion == 0 || c.type_flags(target) & TypeFlagsUnion != 0 && c.len(c.type_types(target)) < 4 && c.type_flags(source) & TypeFlagsStructuredOrInstantiable == 0
+        let skip_caching = s & TypeFlagsUnion != 0 && c.len(c.type_types(source)) < 4 && t & TypeFlagsUnion == 0 || t & TypeFlagsUnion != 0 && c.len(c.type_types(target)) < 4 && s & TypeFlagsStructuredOrInstantiable == 0
         let result: i32 = 0
         if skip_caching {
             result = c.union_or_intersection_related_to(mut r, source, target, report_errors, intersection_state)
@@ -797,14 +879,14 @@ pub fn Checker.recursive_type_related_to(mut c: Checker, mut r: Relater, source:
     r.maybe_keys.push(id)
     let save_expanding_flags = r.expanding_flags
     if recursion_flags & RecursionFlagsSource != 0 {
-        r.source_stack.push(source)
-        if r.expanding_flags & ExpandingFlagsSource == 0 && c.is_deeply_nested_type(source, r.source_stack, 3) {
+        r.source_stack.push(Stacked { t: source })
+        if r.expanding_flags & ExpandingFlagsSource == 0 && c.is_deeply_nested_type(source, mut r.source_stack, 3) {
             r.expanding_flags |= ExpandingFlagsSource
         }
     }
     if recursion_flags & RecursionFlagsTarget != 0 {
-        r.target_stack.push(target)
-        if r.expanding_flags & ExpandingFlagsTarget == 0 && c.is_deeply_nested_type(target, r.target_stack, 3) {
+        r.target_stack.push(Stacked { t: target })
+        if r.expanding_flags & ExpandingFlagsTarget == 0 && c.is_deeply_nested_type(target, mut r.target_stack, 3) {
             r.expanding_flags |= ExpandingFlagsTarget
         }
     }
@@ -1117,8 +1199,8 @@ pub struct Relater {
     pub maybe_keys: Vec<u64> = []
     /// The keys in `maybe_keys` from `MAYBE_KEYS_LISTED` up.
     pub maybe_keys_map: U64Map = U64Map {}
-    pub source_stack: Vec<Type> = []
-    pub target_stack: Vec<Type> = []
+    pub source_stack: Vec<Stacked> = []
+    pub target_stack: Vec<Stacked> = []
     pub expanding_flags: u32 = 0
     pub overflow: bool = false
     pub relation_count: i64 = 0
@@ -1241,7 +1323,8 @@ pub fn Checker.get_relation_key(mut c: Checker, source: Type, target: Type, inte
     let swap = is_identity && source.i > target.i
     let first = if swap { target } else { source }
     let second = if swap { source } else { target }
-    if c.is_type_reference_with_generic_arguments(first) && c.is_type_reference_with_generic_arguments(second) {
+    if c.type_object_flags(first) & c.type_object_flags(second) & ObjectFlagsReference != 0
+        && c.is_type_reference_with_generic_arguments(first) && c.is_type_reference_with_generic_arguments(second) {
         let words = std.mem.take(mut c.relation_key_words)
         let parameters: Vec<Type> = []
         words.clear()
@@ -1336,16 +1419,21 @@ pub fn Checker.structured_type_related_to_worker(mut c: Checker, mut r: Relater,
             return TernaryFalse
         }
     }
-    let by_alias = c.type_alias_related_to(mut r, mut attempt, source, target, report_errors, intersection_state)
-    if by_alias != UNDECIDED { return by_alias }
+    // We limit alias variance probing to only object and conditional types since their alias behavior
+    // is more predictable than other, interned types, which may or may not have an alias depending on
+    // the order in which things were checked.
+    if s & (TypeFlagsObject | TypeFlagsConditional) != 0 && c.type_alias(source).some() && c.type_alias(target).some() {
+        let by_alias = c.type_alias_related_to(mut r, mut attempt, source, target, report_errors, intersection_state)
+        if by_alias != UNDECIDED { return by_alias }
+    }
     // For a generic type T and a type U that is assignable to T, [...U] is assignable to T, U is assignable to readonly [...T],
     // and U is assignable to [...T] when U is constrained to a mutable array or tuple type.
-    if c.is_single_element_generic_tuple_type(source) && !c.tuple_readonly(c.type_target(source)) {
+    if c.type_object_flags(source) & ObjectFlagsReference != 0 && c.is_single_element_generic_tuple_type(source) && !c.tuple_readonly(c.type_target(source)) {
         let element = { let x = c.get_type_arguments(source); c.at(x, 0) }
         let result = c.is_related_to(mut r, element, target, RecursionFlagsSource, false)
         if result != TernaryFalse { return result }
     }
-    if c.is_single_element_generic_tuple_type(target) && (c.tuple_readonly(c.type_target(target)) || { let x = c.get_base_constraint_or_type(source); c.is_mutable_array_or_tuple(x) }) {
+    if c.type_object_flags(target) & ObjectFlagsReference != 0 && c.is_single_element_generic_tuple_type(target) && (c.tuple_readonly(c.type_target(target)) || { let x = c.get_base_constraint_or_type(source); c.is_mutable_array_or_tuple(x) }) {
         let element = { let x = c.get_type_arguments(target); c.at(x, 0) }
         let result = c.is_related_to(mut r, source, element, RecursionFlagsTarget, false)
         if result != TernaryFalse { return result }
@@ -1362,7 +1450,7 @@ pub fn Checker.structured_type_related_to_worker(mut c: Checker, mut r: Relater,
         c.related_to_template_literal(mut r, source, target)
     } else if t & TypeFlagsStringMapping != 0 {
         if s & TypeFlagsStringMapping == 0 && c.is_member_of_string_mapping(source, target) { TernaryTrue } else { UNDECIDED }
-    } else if c.is_generic_mapped_type(target) && r.relation != .Identity {
+    } else if c.type_object_flags(target) & ObjectFlagsMapped != 0 && c.is_generic_mapped_type(target) && r.relation != .Identity {
         c.related_to_generic_mapped_type(mut r, mut attempt, source, target, report_errors)
     } else {
         UNDECIDED
@@ -1449,12 +1537,8 @@ priv fn Checker.non_object_type_identical_to(mut c: Checker, mut r: Relater, sou
 
 /// Relates two instantiations of one type alias by the alias's variances.
 priv fn Checker.type_alias_related_to(mut c: Checker, mut r: Relater, mut attempt: Attempt, source: Type, target: Type, report_errors: bool, intersection_state: u32) -> i32 {
-    // We limit alias variance probing to only object and conditional types since their alias behavior
-    // is more predictable than other, interned types, which may or may not have an alias depending on
-    // the order in which things were checked.
     let source_alias = c.type_alias(source)
     let target_alias = c.type_alias(target)
-    if c.type_flags(source) & (TypeFlagsObject | TypeFlagsConditional) == 0 || source_alias.nil() || target_alias.nil() { return UNDECIDED }
     let symbol = c.alias_symbol(source_alias)
     if c.len(c.alias_type_arguments(source_alias)) == 0 || symbol != c.alias_symbol(target_alias) { return UNDECIDED }
     if c.is_marker_type(source) || c.is_marker_type(target) { return UNDECIDED }
@@ -1576,7 +1660,7 @@ priv fn Checker.related_to_index_type(mut c: Checker, mut r: Relater, source: Ty
 priv fn Checker.related_to_conditional_type(mut c: Checker, mut r: Relater, source: Type, target: Type, intersection_state: u32) -> i32 {
     // If we reach 10 levels of nesting for the same conditional type, assume it is an infinitely expanding recursive
     // conditional type and bail out with a Ternary.Maybe result.
-    if c.is_deeply_nested_type(target, r.target_stack, 10) { return TernaryMaybe }
+    if c.is_deeply_nested_type(target, mut r.target_stack, 10) { return TernaryMaybe }
     let root = c.conditional_root(target)
     // We check for a relationship to a conditional type target only when the conditional type has no
     // 'infer' positions, is not distributive or is distributive but doesn't reference the check type
@@ -1724,7 +1808,7 @@ priv fn Checker.index_type_related_to(mut c: Checker, mut r: Relater, source: Ty
 priv fn Checker.conditional_type_related_to(mut c: Checker, mut r: Relater, mut attempt: Attempt, source: Type, target: Type, report_errors: bool) -> i32 {
     // If we reach 10 levels of nesting for the same conditional type, assume it is an infinitely expanding recursive
     // conditional type and bail out with a Ternary.Maybe result.
-    if c.is_deeply_nested_type(source, r.source_stack, 10) { return TernaryMaybe }
+    if c.is_deeply_nested_type(source, mut r.source_stack, 10) { return TernaryMaybe }
     if c.type_flags(target) & TypeFlagsConditional != 0 {
         let result = c.conditional_types_related(mut r, source, target, report_errors)
         if result != TernaryFalse { return result }
@@ -1793,14 +1877,14 @@ priv fn Checker.structure_related_to(mut c: Checker, mut r: Relater, mut attempt
     if relation != .Subtype && relation != .StrictSubtype && c.is_partial_mapped_type(target) && c.is_empty_object_type(source) {
         return TernaryTrue
     }
-    if c.is_generic_mapped_type(target) {
+    if c.type_object_flags(target) & ObjectFlagsMapped != 0 && c.is_generic_mapped_type(target) {
         if c.is_generic_mapped_type(source) { return c.mapped_type_related_to(mut r, source, target, report_errors) }
         return TernaryFalse
     }
     let source_is_primitive = c.type_flags(source) & TypeFlagsPrimitive != 0
     if relation != .Identity {
         source = c.get_apparent_type(source)
-    } else if c.is_generic_mapped_type(source) {
+    } else if c.type_object_flags(source) & ObjectFlagsMapped != 0 && c.is_generic_mapped_type(source) {
         return TernaryFalse
     }
     if c.type_object_flags(source) & c.type_object_flags(target) & ObjectFlagsReference != 0 && c.type_target(source) == c.type_target(target) && !c.is_tuple_type(source) && !c.is_marker_type(source) && !c.is_marker_type(target) {
