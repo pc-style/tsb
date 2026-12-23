@@ -304,6 +304,9 @@ func (g *gen) expr(e ast.Expr) string {
 	case *ast.FuncLit:
 		return g.funcLit(e)
 	case *ast.TypeAssertExpr:
+		if k := cls(info.TypeOf(e.Type)); checkMode && (k == cHandle || k == cNode) && cls(info.TypeOf(e.X)) == k {
+			return g.expr(e.X)
+		}
 		return g.expr(e.X) + "/* TODO as " + tyName(info.TypeOf(e.Type), false) + " */"
 	case *ast.ArrayType, *ast.MapType:
 		return tyName(info.TypeOf(e), false)
@@ -423,6 +426,9 @@ func (g *gen) selector(e *ast.SelectorExpr) string {
 		}
 		return fmt.Sprintf("%s.%s(%s)", g.at(), f, x)
 	case cSym:
+		if checkMode && e.Sel.Name == "Declarations" {
+			return g.at() + ".nodes(" + g.at() + ".sym_declarations(" + x + "))"
+		}
 		return g.at() + ".sym_" + f + "(" + x + ")"
 	case cList:
 		if e.Sel.Name == "NodeList" {
@@ -865,6 +871,17 @@ func (g *gen) call(c *ast.CallExpr) string {
 		}
 	}
 	as := g.args(c)
+	if _, n := pkgOf(elem(xt)); checkMode && n == "SymbolMap" {
+		t := g.expr(s.X)
+		switch name {
+		case "Get":
+			return g.at() + ".get(" + t + ", " + g.atom(c.Args[0]) + ")"
+		case "Set":
+			return g.at() + ".set(" + t + ", " + g.atom(c.Args[0]) + ", " + as[1] + ")"
+		case "Len":
+			return g.at() + ".table_len(" + t + ").to_i32()"
+		}
+	}
 	if isVisitorType(xt) {
 		v := g.expr(s.X)
 		rn := "tx"
@@ -1029,6 +1046,14 @@ var textFactory = map[string]bool{"NewIdentifier": true, "NewPrivateIdentifier":
 func (g *gen) pkgCall(path, name string, o types.Object, c *ast.CallExpr) string {
 	pkg := strings.TrimPrefix(path, modPath)
 	as := g.args(c)
+	if checkMode {
+		if s := g.sequence(pkg, name, c, as); s != "" {
+			return s
+		}
+		if n := snake(name); (pkg == "ast" || pkg == "scanner") && srcFns["Ast."+n] && !srcFns[n] {
+			return g.at() + "." + n + "(" + strings.Join(as, ", ") + ")"
+		}
+	}
 	switch pkg {
 	case "ast":
 		if len(c.Args) > 0 {

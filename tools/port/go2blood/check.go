@@ -58,7 +58,109 @@ var knownAtoms = map[string]string{}
 // unsignedConstants has the reference's integer types whose constants src/check/flags_gen.blood declares as u32.
 var unsignedConstants = map[string]bool{}
 
+// srcFns has the functions that src defines, as `name` or `Type.name`.
+var srcFns = map[string]bool{}
+
+// sequence writes the calls to `core` and `slices` that take a slice of nodes or handles.
+// The helpers are in src/check/seq.blood: `_nodes` ones take a `NodeList`, the plain ones a `List`.
+func (g *gen) sequence(pkg, name string, c *ast.CallExpr, as []string) string {
+	if pkg != "core" && pkg != "slices" || len(c.Args) == 0 {
+		return ""
+	}
+	rep := ""
+	x := g.expr(c.Args[0])
+	if l, ok := g.unNodes(x); ok {
+		rep, x = "nodes", l
+	} else if pooled(info.TypeOf(c.Args[0])) {
+		rep = g.rep(c.Args[0], x)
+	}
+	if rep == "" || rep == "vec" {
+		return ""
+	}
+	suffix := ""
+	if rep == "nodes" {
+		suffix = "_nodes"
+	}
+	if len(c.Args) == 2 && len(as) == 2 {
+		f := as[1]
+		if f == "Checker."+strings.TrimPrefix(f, "Checker.") {
+			f = "{ mut c, x => c." + strings.TrimPrefix(f, "Checker.") + "(x) }"
+		} else {
+			f = regexp.MustCompile(`^\{ (\w+) =>`).ReplaceAllString(f, "{ mut c, $1 =>")
+		}
+		h := map[string]string{"Some": "some", "Every": "every", "Find": "find", "Filter": "filter", "Map": "map", "SameMap": "map", "FindIndex": "find_index", "IndexFunc": "find_index", "ContainsFunc": "some", "MapNonNil": "map_some"}[name]
+		if h != "" {
+			if rep == "list" {
+				f = regexp.MustCompile(`^\{ mut c, (\w+) =>`).ReplaceAllString(f, "{ mut c, move $1 =>")
+			}
+			return "c." + h + "_in" + suffix + "(" + x + ", " + f + ")"
+		}
+		switch name {
+		case "Index":
+			if rep == "nodes" {
+				return "c.index_in_nodes(" + x + ", " + as[1] + ")"
+			}
+			return "c.index_of(" + x + ", " + as[1] + ")"
+		case "Contains":
+			if rep == "nodes" {
+				return "(c.index_in_nodes(" + x + ", " + as[1] + ") >= 0)"
+			}
+			return "c.contains(" + x + ", " + as[1] + ")"
+		case "Concatenate":
+			if rep == "list" {
+				return "c.concat(" + x + ", " + g.asList(c.Args[1]) + ")"
+			}
+		case "AppendIfUnique":
+			if rep == "list" {
+				return "(if c.contains(" + x + ", " + as[1] + ") { " + x + " } else { c.append(" + x + ", " + as[1] + ") })"
+			}
+		}
+	}
+	if len(c.Args) == 1 && (name == "FirstOrNil" || name == "LastOrNil") {
+		f := strings.ToLower(strings.TrimSuffix(name, "OrNil"))
+		if rep == "nodes" {
+			return g.at() + "." + f + "(" + x + ")"
+		}
+		return "c." + f + "(" + x + ")"
+	}
+	return ""
+}
+
+// eachChild writes the statement `node.ForEachChild(c.f)` as a cursor loop, because `f` needs the checker.
+func (g *gen) eachChild(e ast.Expr) string {
+	c, ok := ast.Unparen(e).(*ast.CallExpr)
+	if !ok || !checkMode || len(c.Args) != 1 {
+		return ""
+	}
+	s, ok := c.Fun.(*ast.SelectorExpr)
+	if !ok || s.Sel.Name != "ForEachChild" || cls(info.TypeOf(s.X)) != cNode {
+		return ""
+	}
+	f := g.expr(c.Args[0])
+	if !strings.HasPrefix(f, "Checker.") {
+		return ""
+	}
+	g.tmp++
+	it, n := fmt.Sprintf("it%d", g.tmp), fmt.Sprintf("child%d", g.tmp)
+	stop := ""
+	if t, ok := info.TypeOf(c.Args[0]).Underlying().(*types.Signature); ok && t.Results().Len() == 1 {
+		stop = "    if c." + strings.TrimPrefix(f, "Checker.") + "(" + n + ") { break }"
+	} else {
+		stop = "    c." + strings.TrimPrefix(f, "Checker.") + "(" + n + ")"
+	}
+	return "let " + it + " = c.a.child_cursor(" + g.expr(s.X) + ")\nloop {\n    let " + n + " = c.a.next_child(mut " + it + ")\n    if " + n + ".nil() { break }\n" + stop + "\n}"
+}
+
 func setupCheck(root string) {
+	filepath.Walk(filepath.Join(root, "src"), func(p string, _ os.FileInfo, err error) error {
+		if err == nil && strings.HasSuffix(p, ".blood") && filepath.Base(p) != "stubs_gen.blood" {
+			b, _ := os.ReadFile(p)
+			for _, m := range regexp.MustCompile(`(?m)^(?:pub )?(?:inline )?fn ([\w.]+)`).FindAllStringSubmatch(string(b), -1) {
+				srcFns[m[1]] = true
+			}
+		}
+		return nil
+	})
 	flags, _ := os.ReadFile(filepath.Join(root, "src/check/flags_gen.blood"))
 	for _, m := range regexp.MustCompile(`(?m)^// \w+: (\w+)\npub const \w+: u32`).FindAllStringSubmatch(string(flags), -1) {
 		unsignedConstants[m[1]] = true

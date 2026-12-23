@@ -31,6 +31,9 @@ func (g *gen) at() string {
 	if g.recv != nil && astOwners[recvTypeName(g.recv.Type())] {
 		return snake(g.recv.Name()) + ".a"
 	}
+	if checkMode {
+		return "c.a" // every function of the checker package gets the checker
+	}
 	return "a"
 }
 
@@ -512,8 +515,21 @@ func (g *gen) stmt(s ast.Stmt, tail bool) {
 		g.w("%s", strings.TrimSpace("return "+x))
 	case *ast.ExprStmt:
 		x := g.expr(s.X)
+		if s := g.eachChild(s.X); s != "" {
+			for _, l := range strings.Split(s, "\n") {
+				g.w("%s", l)
+			}
+			return
+		}
+		if checkMode && strings.HasPrefix(x, "unreachable(") {
+			x = strings.Replace(x, "unreachable(", "unreachable<()>(", 1)
+		} else if checkMode && tail && info.TypeOf(s.X) != nil {
+			if t, ok := info.TypeOf(s.X).(*types.Tuple); !ok || t.Len() > 0 {
+				x = "let _ = " + x
+			}
+		}
 		g.w("%s", x)
-		if tail && strings.HasPrefix(x, "unreachable(") && g.sig != nil && g.sig.Results().Len() > 0 {
+		if tail && strings.HasPrefix(x, "unreachable") && g.sig != nil && g.sig.Results().Len() > 0 {
 			g.w("%s", zeroTuple(g.sig.Results()))
 		}
 	case *ast.IncDecStmt:
