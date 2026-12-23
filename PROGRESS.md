@@ -49,7 +49,7 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 07: what loading keeps in memory, and loading speed.
 - 18: editor bugs that TypeScript's tests don't cover, found with random edits and requests; and the pass list of the editor tests.
 - 20: edits that change imports. Left: a file created after its import, and closing one.
-- 21: the `--api` server. Then code that nothing calls in `src/ls`, once the editor threads are done.
+- 21: the `--api` server: symbols, types and signatures next. Then code that nothing calls in `src/ls`, once the editor threads are done.
 - 25: content mappers in the language server, and their other gaps.
 - 32: a model of what an edit makes stale, and a review of `--watch` and content mappers.
 - The groups of failing editor tests:
@@ -143,7 +143,9 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 - Completions in the editor don't import names. A class member that needs an import gets `import("./a").T`, and such `case` clauses stay out.
 - The language server doesn't download type packages for JavaScript files (`js/ts.tsserver.automaticTypeAcquisition.enabled`, on by
   default). `tsc` runs `npm` for them, so names of an untyped package get types there and stay `any` in `tsb`.
-- `--api`, the server that the npm package `typescript` talks to. `ts.api` is a library for Blood programs and doesn't replace it.
+- Most requests of `--api`, the server that the npm package `typescript` talks to. It opens projects and sends their command lines,
+  file names and syntax trees, over both protocols. It refuses all other requests, by name, and the options `--pipe`,
+  `--callbacks` and `--runExternalCode`. `ts.api` is a library for Blood programs and doesn't replace it.
 - `--watch` works on Linux only. Nothing has run on macOS or Windows.
 - `TS_WATCH_DEBUG` and `TS_CONTENT_MAPPER_DEBUG`.
 - `ts.api` never starts a content mapper.

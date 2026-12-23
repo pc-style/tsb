@@ -68,4 +68,5 @@ packages refer to each other constantly. Subsystems with a narrow interface have
 | `src/incremental/` | `.tsbuildinfo` files and what a later build can reuse |
 | `src/ls/` | What an editor asks about a program, in the compiler's own terms |
 | `src/api/` | The library for linters, codemods and other tools; `examples/lint` and `examples/rename` use it |
+| `src/apiserver/` | `tsb --api`, which the npm package `typescript` talks to: a process for each project, behind one that the client starts |
 | `src/cli/`, `src/lsp/`, `src/testrunner/` | The command line, the language server, the conformance runner |

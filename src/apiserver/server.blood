@@ -1,0 +1,190 @@
+// The server behind the npm package `typescript`: cmd/tsc/api.go, internal/api/server.go and internal/ipc.
+//
+// The process that the client starts keeps the snapshots and the files outside of projects, and answers one request after another.
+// Each project of a snapshot has a process of its own, because a checker lives only as long as the call that borrows its program.
+// Handles of files, nodes and symbols are still the same in all of them: a file's number comes from its name, text and parse
+// options, and its nodes and symbols are counted from its start.
+namespace ts.apiserver
+
+/// The options of `tsc --api`.
+pub struct Options {
+    pub current_directory: str
+    pub case_sensitive: bool
+    /// JSON-RPC instead of MessagePack.
+    pub json_rpc: bool = false
+    pub timing: bool = false
+    /// The file system questions that the client answers.
+    pub callbacks: Vec<str> = []
+    pub pipe_path: str = ""
+    pub run_external_code: bool = false
+}
+
+/// Why the options can't be used, as Go's flag package says it.
+pub struct OptionError { pub message: str }
+
+/// The options after `--api`. A wrong one fails with the text to print, and `--help` with the usage alone.
+pub fn parse_options(args: [str], working_directory: str, case_sensitive: bool) -> Options fails { OptionError } {
+    let o = Options { current_directory: working_directory.clone(), case_sensitive }
+    let i: u64 = 0
+    while i < args.len() && args[i].len() > 1 && args[i].starts_with("-") {
+        let arg: view str = args[i]
+        i += 1
+        if arg == "--" { break }
+        let dashes: u64 = if arg.starts_with("--") { 2 } else { 1 }
+        let named: str = arg[dashes..].clone()
+        let equals = (try named.find("=")).ok()
+        let name: str = named[..equals ?? named.len()].clone()
+        let value: Option<str> = if equals is .Some(at) { .Some(named[at + 1..].clone()) } else { .None }
+        if name.is_empty() || name.starts_with("-") { fail option_error("bad flag syntax: $arg", working_directory, case_sensitive) }
+        match name {
+            "async" | "timing" | "runExternalCode" | "useCaseSensitiveFileNames" => {
+                let on = if value is .Some(v) {
+                    match v {
+                        "1" | "t" | "T" | "true" | "TRUE" | "True" => true
+                        "0" | "f" | "F" | "false" | "FALSE" | "False" => false
+                        _ => fail option_error("invalid boolean value \"$v\" for -$name: parse error", working_directory, case_sensitive)
+                    }
+                } else { true }
+                match name {
+                    "async" => { o.json_rpc = on }
+                    "timing" => { o.timing = on }
+                    "runExternalCode" => { o.run_external_code = on }
+                    _ => { o.case_sensitive = on }
+                }
+            }
+            "cwd" | "pipe" | "callbacks" => {
+                let given = if value is .Some(v) { v.clone() } else if i < args.len() {
+                    i += 1
+                    args[i - 1].clone()
+                } else {
+                    fail option_error("flag needs an argument: -$name", working_directory, case_sensitive)
+                }
+                match name {
+                    "cwd" => { o.current_directory = ts.to_rooted_path(given, working_directory) }
+                    "pipe" => { o.pipe_path = given }
+                    _ => { o.callbacks = if given.is_empty() { [] } else { given.split(",") } }
+                }
+            }
+            "h" | "help" => fail OptionError { message: usage(working_directory, case_sensitive) }
+            _ => fail option_error("flag provided but not defined: -$name", working_directory, case_sensitive)
+        }
+    }
+    o
+}
+
+fn option_error(what: str, working_directory: str, case_sensitive: bool) -> OptionError {
+    OptionError { message: "$what\n${usage(working_directory, case_sensitive)}" }
+}
+
+fn usage(working_directory: str, case_sensitive: bool) -> str {
+    let case_default = if case_sensitive { " (default true)" } else { "" }
+    let lines = [
+        ("async", "use JSON-RPC protocol instead of MessagePack (for async API)"),
+        ("callbacks string", "comma-separated list of FS callbacks and defaults to enable"),
+        ("cwd string", "current working directory (default \"$working_directory\")"),
+        ("pipe string", "use a named pipe (Windows) or create a private Unix socket at <path>/socket, where <path> must not exist"),
+        ("runExternalCode", "allow projects to execute configured external plugins"),
+        ("timing", "collect per-request server processing time, folded into the client's timing snapshot"),
+        ("useCaseSensitiveFileNames", "treat filesystem paths as case-sensitive$case_default"),
+    ]
+    let out = "Usage of api:\n"
+    for (flag, text) in lines { out.push("  -$flag\n    \t$text\n") }
+    out
+}
+
+/// Serves a client on standard input and output until it goes. Returns the exit code.
+///
+/// Nothing here may start a task: a forked project has only the thread that forked it.
+pub fn serve(move options: Options) -> u8
+    needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    if !options.pipe_path.is_empty() || !options.callbacks.is_empty() || options.run_external_code {
+        std.sys.Stdio.eprintln("tsb: --pipe, --callbacks and --runExternalCode of --api aren't supported yet")
+        return 1
+    }
+    let c = Connection.new(options.json_rpc, 0, 1)
+    let times = Timing { enabled: options.timing }
+    let s = Session { current_directory: options.current_directory.clone(), case_sensitive: options.case_sensitive, json_only: options.json_rpc }
+    loop {
+        let read = c.read() catch { e => {
+            std.sys.Stdio.eprintln(e.message)
+            return 1
+        } }
+        let .Some(m) = read else { return 0 }
+        match m.kind {
+            .Request => { if !answer(c, mut s, mut times, m) { return 1 } }
+            .Notification => {}
+            .Response | .ErrorResponse => {
+                // JSON-RPC lets a late answer pass.
+                if c.json_rpc { continue }
+                std.sys.Stdio.eprintln("ipc: unexpected response message in sync connection")
+                return 1
+            }
+        }
+    }
+}
+
+/// Returns false when the client is gone.
+fn answer(c: Connection, mut s: Session, mut times: Timing, m: Message) -> bool
+    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    match m.method {
+        "getServerTiming" => return c.answer(m.id, times.json())
+        "resetServerTiming" => {
+            times = Timing { enabled: times.enabled }
+            return c.answer(m.id, "null")
+        }
+        _ => {}
+    }
+    let start = std.sys.Clock.now()
+    let result = try s.answer(m.method, m.payload)
+    if times.enabled { times.record(m.method, std.sys.Clock.now() - start, std.sys.Clock.wall()) }
+    match result {
+        .Ok(bytes) => c.answer(m.id, bytes)
+        .Err(e) => c.answer_error(m.id, e.message)
+    }
+}
+
+/// How long the requests took: internal/ipc/timing.go.
+struct Timing {
+    enabled: bool
+    count: u64 = 0
+    total_ns: u64 = 0
+    /// The last few requests, oldest first.
+    recent: Vec<TimedRequest> = []
+}
+
+struct TimedRequest { method: str, ns: u64, at_ms: i64 }
+
+fn Timing.record(mut t: Timing, method: str, ns: u64, at: std.time.Timestamp) {
+    t.count += 1
+    t.total_ns += ns
+    if t.recent.len() == 5 { t.recent = t.recent.slice(1, 5) }
+    t.recent.push(TimedRequest { method: method.clone(), ns, at_ms: at.ns / 1_000_000 })
+}
+
+fn Timing.json(t: Timing) -> std.bytes.Bytes {
+    let w = ts.lsp.JsonWriter.new()
+    w.open('{')
+    w.key("enabled")
+    w.bool(t.enabled)
+    w.key("totals")
+    w.open('{')
+    w.number_field("requestCount", t.count.to_i64())
+    w.raw_field("totalProcessingTimeMs", milliseconds(t.total_ns))
+    w.close('}')
+    w.key("recentRequests")
+    w.open('[')
+    for r in t.recent {
+        w.open('{')
+        w.string_field("method", r.method)
+        w.raw_field("processingTimeMs", milliseconds(r.ns))
+        w.number_field("timestamp", r.at_ms)
+        w.close('}')
+    }
+    w.close(']')
+    w.close('}')
+    move w.out
+}
+
+fn milliseconds(ns: u64) -> str { ts.number_to_string(ns.to_f64() / 1_000_000.0) }

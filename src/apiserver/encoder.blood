@@ -1,0 +1,465 @@
+// The tree of a file as bytes that a client reads in place: internal/api/encoder, whose encoder.go describes the format.
+//
+// After the header come the strings, the data that doesn't fit into a node's row, and a row of seven words for each node: kind,
+// start, end, next sibling, parent, data and flags. Lists have rows too. Children follow their parent in the schema's order, and
+// a node's JSDoc comments follow its children.
+namespace ts.apiserver
+
+/// Clients refuse trees with another version.
+const PROTOCOL_VERSION: u32 = 10
+const HEADER_SIZE: u32 = 64
+const HEADER_FILE_ID: u64 = 44
+const HEADER_LEASE_ID: u64 = 52
+const ROW_SIZE: u64 = 28
+const ROW_NEXT: u64 = 12
+/// The kind of rows that stand for lists.
+const LIST_KIND: u32 = 0xffff_ffff
+/// In place of an offset or a string: there is none.
+const NONE: u32 = 0xffff_ffff
+
+/// What the rest of a row's data word means.
+const DATA_CHILDREN: u32 = 0
+const DATA_STRING: u32 = 0x4000_0000
+const DATA_EXTENDED: u32 = 0x8000_0000
+
+/// The nodes of a file by their places in its encoded tree. Handles name nodes by place.
+@derive(std.Default)
+pub struct NodeIndex {
+    /// Place 0 is no node, and a list's place is none either.
+    pub nodes: Vec<ts.Node> = [ts.NIL]
+    /// The place of each node of the file, counted from its first, or 0.
+    places: Vec<u32> = []
+    first: u32 = 0
+}
+
+pub fn NodeIndex.place_of(x: NodeIndex, n: ts.Node) -> u32 {
+    if n.i < x.first { return 0 }
+    let at = (n.i - x.first).to_u64()
+    if at < x.places.len() { x.places[at] } else { 0 }
+}
+
+fn NodeIndex.add(mut x: NodeIndex, n: ts.Node) {
+    if n.i >= x.first && (n.i - x.first).to_u64() < x.places.len() { x.places[n.i - x.first] = x.nodes.len().to_u32() }
+    x.nodes.push(n)
+}
+
+/// The places of a file's nodes, as its encoded tree would have them.
+pub fn index_nodes(a: ts.Ast, file: ts.SourceFile) -> NodeIndex {
+    let x = NodeIndex { first: file.node_lo, places: Vec.filled((file.node_hi - file.node_lo).to_u64(), 0) }
+    x.visit(a, file.node)
+    x
+}
+
+fn NodeIndex.visit(mut x: NodeIndex, a: ts.Ast, n: ts.Node) {
+    x.add(n)
+    let k = a.kind(n)
+    let lists = ts.list_slots(k)
+    for s in 0..ts.child_slot_count(k) {
+        let v = a.slot(n, s.to_u8())
+        if v == 0 { continue }
+        if lists >> s & 1 == 0 {
+            x.visit(a, ts.Node { i: v })
+            continue
+        }
+        let l = ts.NodeList { i: v }
+        if has_row(a, l, k, s) { x.nodes.push(ts.NIL) }
+        for i in 0..a.len(l) { x.visit(a, a.at(l, i)) }
+    }
+    let comments = a.jsdoc(n)
+    for i in 0..a.len(comments) { x.visit(a, a.at(comments, i)) }
+}
+
+/// Whether list `l`, in slot `s` of a node of kind `k`, has a row of its own. Two kinds have their children without one, and
+/// modifiers that aren't there leave nothing.
+fn has_row(a: ts.Ast, l: ts.NodeList, k: ts.Kind, s: u32) -> bool {
+    if k is .JSDocTypeLiteral | .SyntaxList { return false }
+    a.len(l) != 0 || ts.slot_class(k, s) != 'M'
+}
+
+pub struct EncodedTree {
+    pub bytes: std.bytes.Bytes
+    pub index: NodeIndex
+}
+
+/// Encodes a whole file. `module_options` are those that the file was parsed with.
+pub fn encode_source_file(a: ts.Ast, file: ts.SourceFile, module_options: ts.ExternalModuleIndicatorOptions) -> EncodedTree {
+    let e = Encoder.new(PositionMap.of(file.text))
+    e.index = NodeIndex { first: file.node_lo, places: Vec.filled((file.node_hi - file.node_lo).to_u64(), 0) }
+    e.text_len = file.text.len().to_u32()
+    e.rows.reserve(file.node_count.to_u64() * ROW_SIZE)
+    e.visit(a, .Some(file), file.node)
+    // The file's own data comes first, and some of it names nodes that only now have places.
+    let imports = e.structured_nodes(file.imports)
+    let augmentations = e.structured_nodes(file.module_augmentations)
+    let ambient_names = e.structured_strings(file.ambient_module_names)
+    e.extended.put_u32_le(32, imports)
+    e.extended.put_u32_le(36, augmentations)
+    e.extended.put_u32_le(40, ambient_names)
+    e.extended.put_u32_le(44, e.index.place_of(file.external_module_indicator))
+    e.extended.put_u32_le(48, e.index.place_of(file.common_js_module_indicator))
+    let options = ts.bool_u32(module_options.jsx) | ts.bool_u32(module_options.force) << 1
+    let bytes = e.finish(ts.xxh3_128(file.text), options, file.text)
+    EncodedTree { bytes: move bytes, index: std.mem.take(mut e.index) }
+}
+
+/// Encodes `n` and what is under it. `file` is the one it stands in, for its positions and JSDoc; a node that was made has none.
+pub fn encode_node(a: ts.Ast, n: ts.Node, file: Option<view ts.SourceFile>) -> std.bytes.Bytes {
+    let e = Encoder.new(if file is .Some(f) { PositionMap.of(f.text) } else { PositionMap {} })
+    e.visit(a, file, n)
+    e.finish(std.u64.Wide { hi: 0, lo: 0 }, 0, "")
+}
+
+/// Says which file a tree is of, for the client's references to its nodes.
+pub fn set_file_id(mut tree: std.bytes.Bytes, id: u64) { tree.put_u64_le(HEADER_FILE_ID, id) }
+
+/// Names the hold that the client has on the file until it lets go.
+pub fn set_lease_id(mut tree: std.bytes.Bytes, id: u64) { tree.put_u64_le(HEADER_LEASE_ID, id) }
+
+struct Encoder {
+    positions: PositionMap
+    index: NodeIndex = NodeIndex {}
+    /// Pairs of start and end in the string data, which is the file's text with `more_text` after it.
+    string_offsets: Vec<u32> = []
+    text_len: u32 = 0
+    more_text: std.bytes.Bytes
+    extended: std.bytes.Bytes
+    structured: std.bytes.Bytes
+    rows: std.bytes.Bytes
+    count: u32 = 0
+    parent: u32 = 0
+    /// The sibling before the row that comes next, or 0.
+    previous: u32 = 0
+}
+
+fn Encoder.new(move positions: PositionMap) -> Encoder {
+    let e = Encoder {
+        positions: move positions, more_text: std.bytes.Bytes.new(), extended: std.bytes.Bytes.new(),
+        structured: std.bytes.Bytes.new(), rows: std.bytes.Bytes.new(),
+    }
+    // Row 0 stands for no node.
+    e.rows.resize(ROW_SIZE, 0)
+    e
+}
+
+/// Adds a row and returns its place.
+fn Encoder.push_row(mut e: Encoder, kind: u32, pos: u32, end: u32, data: u32, flags: u32) -> u32 {
+    e.count += 1
+    if e.previous != 0 { e.rows.put_u32_le(e.previous.to_u64() * ROW_SIZE + ROW_NEXT, e.count) }
+    let start = e.positions.to_utf16(pos)
+    let stop = e.positions.to_utf16(end)
+    for word in [kind, start, stop, 0, e.parent, data, flags] { e.rows.push_u32_le(word) }
+    e.count
+}
+
+/// Adds the rows of `n` and what is under it. `file` is lent through the walk for its text and its facts.
+fn Encoder.visit(mut e: Encoder, a: ts.Ast, file: Option<view ts.SourceFile>, n: ts.Node) {
+    let k = a.kind(n)
+    e.index.add(n)
+    let data = e.data_of(a, file, n, k) | common_data(a, n, k) << 24
+    let place = e.push_row(k.ix(), a.pos(n), a.end(n), data, a.node_flags(n))
+    let outer = e.parent
+    e.parent = place
+    e.previous = 0
+    let lists = ts.list_slots(k)
+    for s in 0..ts.child_slot_count(k) {
+        let v = a.slot(n, s.to_u8())
+        if v == 0 { continue }
+        if lists >> s & 1 == 0 {
+            e.visit(a, file, ts.Node { i: v })
+            continue
+        }
+        let l = ts.NodeList { i: v }
+        if !has_row(a, l, k, s) {
+            for i in 0..a.len(l) { e.visit(a, file, a.at(l, i)) }
+            continue
+        }
+        let len = a.len(l)
+        let trailing_comma = len != 0 && a.end(a.at(l, len - 1)) < a.list_end(l)
+        e.index.nodes.push(ts.NIL)
+        e.parent = e.push_row(LIST_KIND, a.list_pos(l), a.list_end(l), len, ts.bool_u32(trailing_comma))
+        let list = e.parent
+        e.previous = 0
+        for i in 0..len { e.visit(a, file, a.at(l, i)) }
+        e.previous = list
+        e.parent = place
+    }
+    if file is .Some(_) {
+        let comments = a.jsdoc(n)
+        for i in 0..a.len(comments) { e.visit(a, file, a.at(comments, i)) }
+    }
+    e.previous = place
+    e.parent = outer
+}
+
+/// The word that says which children a node has, or where its text and other values are.
+fn Encoder.data_of(mut e: Encoder, a: ts.Ast, file: Option<view ts.SourceFile>, n: ts.Node, k: ts.Kind) -> u32 {
+    match k {
+        .Identifier | .PrivateIdentifier | .JsxText | .JSDocText | .JSDocLink | .JSDocLinkPlain | .JSDocLinkCode => {
+            DATA_STRING | e.add_string(a, file, n, k, a.text(n))
+        }
+        .StringLiteral | .NumericLiteral | .BigIntLiteral | .RegularExpressionLiteral | .NoSubstitutionTemplateLiteral => {
+            let at = e.extended.len().to_u32()
+            let text = e.add_string(a, file, n, k, a.text(n))
+            e.extended.push_u32_le(text)
+            e.extended.push_u32_le(if k is .NoSubstitutionTemplateLiteral { a.template_flags(n) } else { a.token_flags(n) })
+            DATA_EXTENDED | at
+        }
+        .TemplateHead | .TemplateMiddle | .TemplateTail => {
+            let at = e.extended.len().to_u32()
+            let text = e.add_string(a, file, n, k, a.text(n))
+            let raw_text = e.add_string(a, file, n, k, a.raw_text(n))
+            for word in [text, raw_text, a.template_flags(n)] { e.extended.push_u32_le(word) }
+            DATA_EXTENDED | at
+        }
+        .SourceFile => {
+            let at = e.extended.len().to_u32()
+            if file is .Some(f) { e.file_data(f) }
+            DATA_EXTENDED | at
+        }
+        _ => DATA_CHILDREN | child_mask(a, n, k)
+    }
+}
+
+/// A bit for each child that is there, in the order of the schema's members.
+fn child_mask(a: ts.Ast, n: ts.Node, k: ts.Kind) -> u32 {
+    if k is .JSDocTypeLiteral | .SyntaxList { return ts.bool_u32(a.len(ts.NodeList { i: a.slot(n, 0) }) != 0) }
+    let hidden = ts.full_signature_slot(k).to_u32()
+    let mask: u32 = 0
+    let bit: u32 = 0
+    for s in 0..ts.child_slot_count(k) {
+        if s == hidden { continue }
+        let v = a.slot(n, s.to_u8())
+        if v != 0 && (ts.slot_class(k, s) != 'M' || a.len(ts.NodeList { i: v }) != 0) { mask |= 1 << bit }
+        bit += 1
+    }
+    mask
+}
+
+/// The small values of a node that have room beside its mask: flags, and which of a few tokens it has.
+fn common_data(a: ts.Ast, n: ts.Node, k: ts.Kind) -> u32 {
+    match k {
+        .Block | .ArrayLiteralExpression | .ObjectLiteralExpression => ts.bool_u32(a.multi_line(n))
+        .HeritageClause => ts.bool_u32(a.token(n) is .ImplementsKeyword)
+        .ExportAssignment => ts.bool_u32(a.is_export_equals(n))
+        .ExportSpecifier | .ImportEqualsDeclaration | .ExportDeclaration | .ImportSpecifier => ts.bool_u32(a.is_type_only(n))
+        .PrefixUnaryExpression => match a.operator(n) {
+            .MinusToken => 1
+            .TildeToken => 2
+            .ExclamationToken => 3
+            .PlusPlusToken => 4
+            .MinusMinusToken => 5
+            _ => 0
+        }
+        .PostfixUnaryExpression => ts.bool_u32(a.operator(n) is .MinusMinusToken)
+        .MetaProperty => ts.bool_u32(a.keyword_token(n) is .NewKeyword)
+        .TypeOperator => match a.operator(n) {
+            .ReadonlyKeyword => 1
+            .UniqueKeyword => 2
+            _ => 0
+        }
+        .ImportAttributes => ts.bool_u32(a.multi_line(n)) | ts.bool_u32(a.token(n) is .AssertKeyword) << 1
+        .JsxText => ts.bool_u32(a.contains_only_trivia_white_spaces(n))
+        .ModuleDeclaration => ts.bool_u32(a.keyword(n) is .NamespaceKeyword)
+        .ImportType => ts.bool_u32(a.is_type_of(n))
+        .ImportClause => match a.phase_modifier(n) {
+            .TypeKeyword => 1
+            .DeferKeyword => 2
+            .SourceKeyword => 3
+            _ => 0
+        }
+        .JSDocTypeLiteral => ts.bool_u32(a.is_array_type(n))
+        .JSDocParameterTag | .JSDocPropertyTag => ts.bool_u32(a.is_bracketed(n)) | ts.bool_u32(a.is_name_first(n)) << 1
+        _ => 0
+    }
+}
+
+/// Adds the text of a node, by its place in the file's text when it is written there as it is.
+fn Encoder.add_string(mut e: Encoder, a: ts.Ast, file: Option<view ts.SourceFile>, n: ts.Node, k: ts.Kind, text: ts.Atom) -> u32 {
+    let bytes = a.atoms.bytes(text)
+    let len = bytes.len().to_u32()
+    let end = a.end(n)
+    if e.text_len != 0 && end > a.pos(n) && end <= e.text_len && file is .Some(f) {
+        // Before the text there can be a quote or white space, and after it only a quote.
+        let stop = end - ts.bool_u32(k is .StringLiteral | .TemplateTail | .NoSubstitutionTemplateLiteral)
+        if len <= stop {
+            let written: [u8] = f.text
+            if std.bytes.eq(written[(stop - len).to_u64()..stop.to_u64()], bytes) { return e.add_offsets(stop - len, stop) }
+        }
+    }
+    e.add_other_string(bytes)
+}
+
+fn Encoder.add_other_string(mut e: Encoder, text: [u8]) -> u32 {
+    let at = e.text_len + e.more_text.len().to_u32()
+    e.more_text.push_bytes(text)
+    e.add_offsets(at, at + text.len().to_u32())
+}
+
+fn Encoder.add_offsets(mut e: Encoder, start: u32, end: u32) -> u32 {
+    let at = e.string_offsets.len().to_u32()
+    e.string_offsets.push(start)
+    e.string_offsets.push(end)
+    at
+}
+
+/// The twenty words about the file itself. Five of them name nodes or come after the tree, so they are filled in later.
+fn Encoder.file_data(mut e: Encoder, f: ts.SourceFile) {
+    let text = e.add_offsets(0, e.text_len)
+    let mapped = f.is_content_mapped()
+    let original = text
+    if mapped && f.content_mapper[0].original_text != f.text { original = e.add_other_string(f.content_mapper[0].original_text) }
+    let name = e.add_other_string(f.file_name)
+    let path = e.add_other_string(f.path)
+    let files = e.structured_references(f.referenced_files)
+    let types = e.structured_references(f.type_reference_directives)
+    let libs = e.structured_references(f.lib_reference_directives)
+    let (span_map, supplemental, canonical, mapper, virtual_name, directives) = (NONE, NONE, NONE, NONE, NONE, NONE)
+    if mapped {
+        let info: view ts.ContentMapperInfo = f.content_mapper[0]
+        let originals = PositionMap.of(info.original_text)
+        if info.span_map is .Some(m) { span_map = e.structured_span_map(m, originals) }
+        supplemental = e.structured_strings(info.supplemental_files)
+        if !info.canonical_file_name.is_empty() { canonical = e.add_other_string(info.canonical_file_name) }
+        if !info.mapper.is_empty() { mapper = e.add_other_string(info.mapper) }
+        if !info.virtual_file_name.is_empty() { virtual_name = e.add_other_string(info.virtual_file_name) }
+        directives = e.structured_directives(info.directives, originals)
+    }
+    for word in [
+        text, name, path, f.language_variant, f.script_kind, files, types, libs, NONE, NONE, NONE, 0, 0, original, span_map,
+        supplemental, canonical, mapper, virtual_name, directives,
+    ] { e.extended.push_u32_le(word) }
+}
+
+// ---- Structured data: values in MessagePack. Each function returns where its value starts, or NONE when it's empty.
+
+fn Encoder.structured_references(mut e: Encoder, references: [ts.FileReference]) -> u32 {
+    if references.len() == 0 { return NONE }
+    let at = e.structured.len().to_u32()
+    push_array_header(mut e.structured, references.len())
+    for r in references {
+        push_array_header(mut e.structured, 5)
+        push_uint(mut e.structured, e.positions.to_utf16(r.pos))
+        push_uint(mut e.structured, e.positions.to_utf16(r.end))
+        push_string(mut e.structured, r.file_name)
+        push_uint(mut e.structured, r.resolution_mode)
+        e.structured.push_byte(if r.preserve { 0xc3 } else { 0xc2 })
+    }
+    at
+}
+
+fn Encoder.structured_nodes(mut e: Encoder, nodes: [ts.Node]) -> u32 {
+    if nodes.len() == 0 { return NONE }
+    let at = e.structured.len().to_u32()
+    push_array_header(mut e.structured, nodes.len())
+    for n in nodes { push_uint(mut e.structured, e.index.place_of(n)) }
+    at
+}
+
+fn Encoder.structured_strings(mut e: Encoder, texts: [str]) -> u32 {
+    if texts.len() == 0 { return NONE }
+    let at = e.structured.len().to_u32()
+    push_array_header(mut e.structured, texts.len())
+    for t in texts { push_string(mut e.structured, t) }
+    at
+}
+
+fn Encoder.structured_span_map(mut e: Encoder, m: ts.contentmapper.SpanMap, originals: PositionMap) -> u32 {
+    let at = e.structured.len().to_u32()
+    push_array_header(mut e.structured, m.segments.len())
+    for s in m.segments {
+        let every_feature = s.features == ts.contentmapper.ALL_FEATURES
+        push_array_header(mut e.structured, if every_feature { 5 } else { 6 })
+        let (start, end) = (e.positions.to_utf16(s.virtual_start.to_u32()), e.positions.to_utf16(s.virtual_end.to_u32()))
+        let (original_start, original_end) = (originals.to_utf16(s.original_start.to_u32()), originals.to_utf16(s.original_end.to_u32()))
+        for word in [start, end - start, original_start, original_end - original_start] { push_uint(mut e.structured, word) }
+        push_uint(mut e.structured, match s.kind {
+            .Some(.Atom) => 1
+            .Some(.Alias) => 2
+            _ => 0
+        })
+        if !every_feature { push_uint(mut e.structured, s.features.to_u32()) }
+    }
+    at
+}
+
+fn Encoder.structured_directives(mut e: Encoder, directives: [ts.contentmapper.MappedDirective], originals: PositionMap) -> u32 {
+    if directives.len() == 0 { return NONE }
+    let at = e.structured.len().to_u32()
+    push_array_header(mut e.structured, directives.len())
+    for d in directives {
+        push_array_header(mut e.structured, 6)
+        let (original_start, original_end) = (originals.to_utf16(d.original_pos), originals.to_utf16(d.original_end))
+        let (start, end) = (e.positions.to_utf16(d.virtual_pos), e.positions.to_utf16(d.virtual_end))
+        for word in [original_start, original_end - original_start, start, end - start] { push_uint(mut e.structured, word) }
+        let policy = if d.unused is .Some(_) { ts.MappedDiagnosticDirectivePolicyExpect } else { ts.MappedDiagnosticDirectivePolicyIgnore }
+        push_uint(mut e.structured, policy)
+        push_uint(mut e.structured, if d.unused is .Some(u) { u.code().cast_unsigned() } else { 0 })
+    }
+    at
+}
+
+fn push_array_header(mut out: std.bytes.Bytes, len: u64) {
+    if len <= 0x0f {
+        out.push_byte(0x90 | len.to_u8())
+    } else if len <= 0xffff {
+        out.push_byte(0xdc)
+        out.push_u16_be(len.to_u16())
+    } else {
+        out.push_byte(0xdd)
+        out.push_u32_be(len.to_u32())
+    }
+}
+
+fn push_uint(mut out: std.bytes.Bytes, v: u32) {
+    if v <= 0x7f {
+        out.push_byte(v.to_u8())
+    } else if v <= 0xff {
+        out.push_byte(0xcc)
+        out.push_byte(v.to_u8())
+    } else if v <= 0xffff {
+        out.push_byte(0xcd)
+        out.push_u16_be(v.to_u16())
+    } else {
+        out.push_byte(0xce)
+        out.push_u32_be(v)
+    }
+}
+
+fn push_string(mut out: std.bytes.Bytes, s: [u8]) {
+    let len = s.len()
+    if len <= 0x1f {
+        out.push_byte(0xa0 | len.to_u8())
+    } else if len <= 0xff {
+        out.push_byte(0xd9)
+        out.push_byte(len.to_u8())
+    } else if len <= 0xffff {
+        out.push_byte(0xda)
+        out.push_u16_be(len.to_u16())
+    } else {
+        out.push_byte(0xdb)
+        out.push_u32_be(len.to_u32())
+    }
+    out.push_bytes(s)
+}
+
+/// Puts the sections together. `text` is the file's, or empty.
+fn Encoder.finish(e: Encoder, hash: std.u64.Wide, options: u32, text: [u8]) -> std.bytes.Bytes {
+    let strings = HEADER_SIZE + e.string_offsets.len().to_u32() * 4
+    let extended = strings + text.len().to_u32() + e.more_text.len().to_u32()
+    let structured = extended + e.extended.len().to_u32()
+    let rows = structured + e.structured.len().to_u32()
+    let out = std.bytes.Bytes.with_capacity(rows.to_u64() + e.rows.len())
+    out.push_u32_le(PROTOCOL_VERSION << 24)
+    out.push_u64_le(hash.lo)
+    out.push_u64_le(hash.hi)
+    for word in [options, HEADER_SIZE, strings, extended, structured, rows] { out.push_u32_le(word) }
+    // The ids of the file and of the client's hold on it, and the binder's data, which no version sends yet.
+    for _ in 0..5 { out.push_u32_le(0) }
+    for word in e.string_offsets { out.push_u32_le(word) }
+    out.push_bytes(text)
+    out.push_bytes(e.more_text)
+    out.push_bytes(e.extended)
+    out.push_bytes(e.structured)
+    out.push_bytes(e.rows)
+    out
+}

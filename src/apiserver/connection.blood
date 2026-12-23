@@ -1,0 +1,209 @@
+// Messages from and to the client, in either protocol: internal/ipc and internal/api/protocol_msgpack.go.
+//
+// Clients that wait for each answer send MessagePack: arrays of a message type, a method and a payload. The payload is JSON, or a
+// tree as it is. Clients that go on meanwhile send JSON-RPC, framed as for language servers.
+namespace ts.apiserver
+
+/// The descriptors to read and write, and which protocol goes over them.
+pub struct Connection {
+    pub json_rpc: bool
+    input: i32
+    output: i32
+    /// What has arrived and isn't read yet. JSON-RPC has a buffer of its own in `frames`.
+    buffer: std.bytes.Bytes
+    frames: ts.lsp.FrameReader
+}
+
+@derive(Copy, Eq)
+pub enum MessageKind { Request, Notification, Response, ErrorResponse }
+
+pub struct Message {
+    pub kind: MessageKind
+    /// What the answer repeats: the method, or in JSON-RPC the JSON of the request's id.
+    pub id: str
+    pub method: str = ""
+    /// The JSON of the parameters or the result, or the text of an error.
+    pub payload: std.bytes.Bytes
+}
+
+/// Why nothing more can be read.
+pub struct ConnectionError { pub message: str }
+
+const REQUEST: u8 = 1
+const CALL_RESPONSE: u8 = 2
+const CALL_ERROR: u8 = 3
+const RESPONSE: u8 = 4
+const ERROR: u8 = 5
+const CALL: u8 = 6
+
+pub fn Connection.new(json_rpc: bool, input: i32, output: i32) -> Connection {
+    Connection { json_rpc, input, output, buffer: std.bytes.Bytes.new(), frames: ts.lsp.FrameReader.new(input) }
+}
+
+/// The next message, or nothing when the client has gone.
+pub fn Connection.read(mut c: Connection) -> Option<Message> needs { std.os.Libc } fails { ConnectionError } {
+    if c.json_rpc { c.read_json_rpc()? } else { c.read_message_pack()? }
+}
+
+fn Connection.read_message_pack(mut c: Connection) -> Option<Message> needs { std.os.Libc } fails { ConnectionError } {
+    let .Some((kind, name, payload)) = c.read_tuple()? else { return .None }
+    match kind {
+        REQUEST => .Some(Message { kind: .Request, id: name.clone(), method: name, payload })
+        CALL_RESPONSE => .Some(Message { kind: .Response, id: name, payload })
+        CALL_ERROR => .Some(Message { kind: .ErrorResponse, id: name, payload })
+        _ => fail ConnectionError { message: "unexpected message type: $kind" }
+    }
+}
+
+/// The next message of a project's process.
+pub fn Connection.read_from_worker(mut c: Connection) -> Option<Message> needs { std.os.Libc } fails { ConnectionError } {
+    let .Some((kind, name, payload)) = c.read_tuple()? else { return .None }
+    .Some(Message { kind: if kind == ERROR { .ErrorResponse } else { .Response }, id: name, payload })
+}
+
+/// The type, method and payload of a message.
+fn Connection.read_tuple(mut c: Connection) -> Option<(u8, str, std.bytes.Bytes)> needs { std.os.Libc } fails { ConnectionError } {
+    if !c.has(2) { return .None }
+    let first = c.buffer.byte(0)
+    if first != 0x93 { fail invalid("expected fixed 3-element array (0x93), received: ${hex_byte(first)}") }
+    let at: u64 = 2
+    let kind = c.buffer.byte(1)
+    if kind == 0xcc {
+        if !c.has(3) { return .None }
+        kind = c.buffer.byte(2)
+        at = 3
+    } else if kind > 0x7f {
+        fail invalid("expected positive fixint or uint8 marker, received: ${hex_byte(kind)}")
+    }
+    if kind < REQUEST || kind > CALL { fail invalid("unknown message type: $kind") }
+    let .Some(method) = c.read_binary(mut at)? else { return .None }
+    let .Some(payload) = c.read_binary(mut at)? else { return .None }
+    c.buffer.consume(at)
+    .Some((kind, method.into_str_lossy(), payload))
+}
+
+/// The bytes of a binary value that starts at `at` in the buffer, and moves `at` behind it.
+fn Connection.read_binary(mut c: Connection, mut at: u64) -> Option<std.bytes.Bytes> needs { std.os.Libc } fails { ConnectionError } {
+    if !c.has(at + 1) { return .None }
+    let marker = c.buffer.byte(at)
+    if marker < 0xc4 || marker > 0xc6 { fail invalid("expected binary data (0xc4-0xc6), received: ${hex_byte(marker)}") }
+    let width: u64 = 1 << (marker - 0xc4).to_u64()
+    if !c.has(at + 1 + width) { return .None }
+    let len: u64 = 0
+    for i in 0..width { len = len << 8 | c.buffer.byte(at + 1 + i).to_u64() }
+    at += 1 + width
+    if !c.has(at + len) {
+        if c.buffer.len() == at { return .None }
+        fail ConnectionError { message: "unexpected EOF" }
+    }
+    let out = std.bytes.Bytes.with_capacity(len)
+    out.push_bytes(c.buffer.view_range(at, at + len))
+    at += len
+    .Some(out)
+}
+
+/// Waits until `n` bytes are in the buffer. Returns false when the input ends before.
+fn Connection.has(mut c: Connection, n: u64) -> bool needs { std.os.Libc } {
+    if c.buffer.len() >= n { return true }
+    let chunk: Vec<u8> = Vec.filled(std.num.min(std.num.max(n - c.buffer.len(), 65536), 1 << 24), 0)
+    while c.buffer.len() < n {
+        let got = ts.lsp.read_some(c.input, mut chunk)
+        if got == 0 { return false }
+        c.buffer.push_bytes(chunk[..got])
+    }
+    true
+}
+
+fn Connection.read_json_rpc(mut c: Connection) -> Option<Message> needs { std.os.Libc } fails { ConnectionError } {
+    let body = loop {
+        match c.frames.next() {
+            .Message(b) => break b
+            .Partial => { if !c.frames.fill() { return .None } }
+            .Broken => fail ConnectionError { message: "jsonrpc: invalid header" }
+        }
+    }
+    if !ts.lsp.is_json(body) { fail ConnectionError { message: "jsonrpc: invalid JSON" } }
+    let id = if ts.lsp.field(body, "id") is .Some(v) { std.text.from_utf8_lossy(v) } else { "" }
+    if ts.lsp.string_at(body, "method") is .Some(method) {
+        let kind = if id.is_empty() { MessageKind.Notification } else { MessageKind.Request }
+        return .Some(Message { kind, id, method, payload: copy_field(body, "params") })
+    }
+    if ts.lsp.string_at(body, "error.message") is .Some(text) {
+        let payload = std.bytes.Bytes.new()
+        payload.push_str(text)
+        return .Some(Message { kind: .ErrorResponse, id, payload })
+    }
+    .Some(Message { kind: .Response, id, payload: copy_field(body, "result") })
+}
+
+fn copy_field(json: [u8], name: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if ts.lsp.field(json, name) is .Some(v) { out.push_bytes(v) }
+    out
+}
+
+/// Answers a request with JSON, or with bytes as they are, which only MessagePack has. Returns false when the client is gone.
+pub fn Connection.answer(c: Connection, id: str, result: [u8]) -> bool needs { std.os.Libc } {
+    if !c.json_rpc { return c.write_message_pack(RESPONSE, id, result) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id)
+    out.push_str(",\"result\":")
+    out.push_bytes(result)
+    out.push_str("}")
+    ts.lsp.write_frame(c.output, out)
+}
+
+/// Asks a project's process. Returns false when it's gone.
+pub fn Connection.write_request(c: Connection, method: str, params: [u8]) -> bool needs { std.os.Libc } {
+    c.write_message_pack(REQUEST, method, params)
+}
+
+pub fn Connection.answer_error(c: Connection, id: str, message: str) -> bool needs { std.os.Libc } {
+    if !c.json_rpc { return c.write_message_pack(ERROR, id, message) }
+    let w = ts.lsp.JsonWriter.new()
+    w.open('{')
+    w.string_field("jsonrpc", "2.0")
+    w.raw_field("id", id)
+    w.key("error")
+    w.open('{')
+    // CodeInternalError.
+    w.number_field("code", -32603)
+    w.string_field("message", message)
+    w.close('}')
+    w.close('}')
+    ts.lsp.write_frame(c.output, w.out)
+}
+
+fn Connection.write_message_pack(c: Connection, kind: u8, method: str, payload: [u8]) -> bool needs { std.os.Libc } {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + method.len() + 16)
+    out.push_byte(0x93)
+    out.push_byte(kind)
+    push_binary(mut out, method)
+    push_binary(mut out, payload)
+    ts.lsp.write_fully(c.output, out)
+}
+
+fn push_binary(mut out: std.bytes.Bytes, b: [u8]) {
+    let len = b.len()
+    if len <= 0xff {
+        out.push_byte(0xc4)
+        out.push_byte(len.to_u8())
+    } else if len <= 0xffff {
+        out.push_byte(0xc5)
+        out.push_u16_be(len.to_u16())
+    } else {
+        out.push_byte(0xc6)
+        out.push_u32_be(len.to_u32())
+    }
+    out.push_bytes(b)
+}
+
+fn invalid(what: str) -> ConnectionError { ConnectionError { message: "api: invalid request: $what" } }
+
+fn hex_byte(b: u8) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("0x")
+    out.push_hex(b.to_u64(), 2, .Lower)
+    out.into_str_lossy()
+}
