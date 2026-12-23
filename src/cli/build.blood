@@ -1,0 +1,332 @@
+// `tsc -b`: internal/execute/build. The projects that the command names and everything they refer to are built in dependency
+// order, and only those that build_status.blood finds out of date.
+//
+// The reference builds several projects at once and prints what they say in the order of the graph. Here they are built one
+// after the other in that order, which prints the same.
+namespace ts.cli
+
+@derive(Copy)
+struct UpstreamTask {
+    task: u32
+    /// Which of the project's references it is.
+    reference: u64
+}
+
+/// What is known of a project's `.tsbuildinfo` file.
+struct BuildInfoEntry {
+    /// `.None` when there is no such file.
+    build_info: Option<ts.incremental.BuildInfo>
+    file_name: str
+    path: str
+    time: std.time.Timestamp = NO_TIME
+    /// When this build last changed a declaration file.
+    dts_time: Option<std.time.Timestamp> = .None
+}
+
+/// One project. Its config is the same row of `Builder.projects`.
+struct BuildTask {
+    config: str
+    up_stream: Vec<UpstreamTask> = []
+    status: Option<UpToDateStatus> = .None
+    build_info: Option<BuildInfoEntry> = .None
+    errors: Vec<ts.Diagnostic> = []
+}
+
+/// The state of the command: `Orchestrator`.
+struct Builder {
+    command: ts.ParsedBuildCommandLine
+    sys: System
+    reporter: Reporter
+    case_sensitive: bool
+    projects: ts.ProjectConfigs
+    tasks: Vec<BuildTask> = []
+    /// Each project after those it refers to.
+    order: Vec<u32> = []
+    /// Cycles in the graph.
+    errors: Vec<ts.Diagnostic> = []
+    /// The texts that errors point into.
+    files: ts.DiagFileList = ts.DiagFileList {}
+    times: FileTimes = FileTimes {}
+    files_to_delete: Vec<str> = []
+}
+
+/// Builds or cleans, and reports on it: `Orchestrator.Start`.
+fn build_projects(
+    move command: ts.ParsedBuildCommandLine, sys: System, move reporter: Reporter, mut out: std.bytes.Bytes,
+) -> ExitStatus needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs } {
+    if command.compiler_options.watch.is_true() { ts.todo<()>("Orchestrator.Watch") }
+    let b = Builder {
+        command, sys: sys.clone(), reporter, case_sensitive: ts.vfs.Fs.use_case_sensitive_file_names(),
+        projects: ts.ProjectConfigs.new(),
+    }
+    b.generate_graph()
+    b.build_or_clean(mut out)
+}
+
+// ---- The graph
+
+fn Builder.generate_graph(mut b: Builder) needs { ts.vfs.Fs } {
+    let roots: Vec<u32> = []
+    for name in b.command.resolved_project_paths() { roots.push(b.add_task(name)) }
+    // This list grows while it is walked.
+    let next: u64 = 0
+    while next < b.tasks.len() {
+        for reference in b.projects.configs[next].config.project_references.clone() ?? [] {
+            let _ = b.add_task(ts.resolve_project_reference_path(reference))
+        }
+        next += 1
+    }
+    let completed: Set<u32> = Set.new()
+    let analyzing: Set<u32> = Set.new()
+    let stack: Vec<str> = []
+    for t in roots { let _ = b.set_up_task(t, false, mut completed, mut analyzing, mut stack) }
+}
+
+/// The row of a project. Its config is read when it's new, with the command line's options over its own.
+fn Builder.add_task(mut b: Builder, file_name: str) -> u32 needs { ts.vfs.Fs } {
+    if b.projects.find(file_name, b.case_sensitive) is .Some(known) { return known }
+    let raw = ts.ConfigObject.new()
+    raw.set("compilerOptions", .Object(b.command.raw.clone()))
+    b.tasks.push(BuildTask { config: file_name.clone() })
+    b.projects.read(file_name, b.case_sensitive, b.command.compiler_options, raw, mut b.files)
+}
+
+/// Puts the project into `order`, after those it refers to. Returns `.None` when it is being visited already, which makes a
+/// cycle: an error, unless one of the references on the way says `circular`.
+fn Builder.set_up_task(
+    mut b: Builder, t: u32, in_circular_context: bool, mut completed: Set<u32>, mut analyzing: Set<u32>, mut stack: Vec<str>,
+) -> Option<u32> {
+    if completed.contains(t) { return .Some(t) }
+    if analyzing.contains(t) {
+        if !in_circular_context {
+            b.errors.push(ts.new_compiler_diagnostic(
+                .Project_references_may_not_form_a_circular_graph_Cycle_detected_Colon_0, [std.text.join(stack, "\n")]))
+        }
+        return .None
+    }
+    analyzing.insert(t)
+    stack.push(b.tasks[t.to_u64()].config.clone())
+    let references = b.projects.configs[t.to_u64()].config.project_references.clone() ?? []
+    for i in 0..references.len() {
+        let .Some(other) = b.projects.find(ts.resolve_project_reference_path(references[i]), b.case_sensitive) else { continue }
+        let is_circular = in_circular_context || references[i].circular
+        if b.set_up_task(other, is_circular, mut completed, mut analyzing, mut stack) is .Some(task) {
+            b.tasks[t.to_u64()].up_stream.push(UpstreamTask { task, reference: i })
+        }
+    }
+    stack.truncate(stack.len() - 1)
+    completed.insert(t)
+    b.order.push(t)
+    .Some(t)
+}
+
+fn Builder.config(b: Builder, t: u32) -> view ts.ParsedCommandLine { b.projects.configs[t.to_u64()].config }
+
+fn Builder.status_kind(b: Builder, t: u32) -> StatusKind {
+    if b.tasks[t.to_u64()].status is .Some(s) { s.kind } else { .UpToDate }
+}
+
+/// The path of one of the project's references, as an absolute one.
+fn Builder.reference_path(b: Builder, t: u32, reference: u64) -> str from {} {
+    let references = b.config(t).project_references.clone() ?? []
+    references[reference].path.clone()
+}
+
+/// The path from the current directory.
+fn Builder.relative(b: Builder, path: str) -> str from {} {
+    if path.is_empty() { return "" }
+    ts.relative_path_from_directory(b.sys.current_directory, path, b.case_sensitive) ?? path.clone()
+}
+
+// ---- All projects
+
+fn Builder.build_or_clean(mut b: Builder, mut out: std.bytes.Bytes) -> ExitStatus
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs }
+{
+    let cleans = b.command.build_options.clean.is_true()
+    if !cleans && b.command.build_options.verbose.is_true() {
+        let names = ""
+        for t in b.order { names.push("\r\n    * ${b.relative(b.tasks[t.to_u64()].config)}") }
+        b.reporter.report_status(.Projects_in_this_build_Colon_0, [names], mut out)
+    }
+    let status: ExitStatus = .Success
+    let errors: Vec<ts.Diagnostic> = []
+    if b.errors.is_empty() {
+        for t in b.order.clone() {
+            let own = if cleans { b.clean_project(t, mut out) } else { b.build_project(t, mut out) }
+            if own.code() > status.code() { status = own }
+            errors.append_cloned(b.tasks[t.to_u64()].errors)
+            b.sys.flush(mut out)
+        }
+    } else {
+        // Circularity errors prevent any project from being built
+        status = .ProjectReferenceCycle_OutputsSkipped
+        errors = b.errors.clone()
+        b.reporter.report(b.files, errors, mut out)
+    }
+    b.reporter.report_error_summary(b.files, errors, mut out)
+    if !b.files_to_delete.is_empty() {
+        let names = ""
+        for name in b.files_to_delete { names.push("\r\n * $name") }
+        b.reporter.report_status(.A_non_dry_build_would_delete_the_following_files_Colon_0, [names], mut out)
+    }
+    let options: view ts.CompilerOptions = b.command.compiler_options
+    if options.diagnostics.is_true() || options.extended_diagnostics.is_true() { ts.todo<()>("Statistics.Aggregate") }
+    status
+}
+
+// ---- One project
+
+fn Builder.report_diagnostic(mut b: Builder, t: u32, move d: ts.Diagnostic, mut out: std.bytes.Bytes) {
+    b.reporter.report(b.files, [d.clone()], mut out)
+    b.tasks[t.to_u64()].errors.push(move d)
+}
+
+fn Builder.build_project(mut b: Builder, t: u32, mut out: std.bytes.Bytes) -> ExitStatus
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs }
+{
+    b.load_build_info(t)
+    let times = std.mem.take(mut b.times)
+    let status = b.check_up_to_date(t, mut times)
+    b.times = move times
+    b.tasks[t.to_u64()].status = .Some(status)
+    b.report_up_to_date_status(t, mut out)
+    if !b.handle_status_that_doesnt_require_build(t, mut out) { return b.compile_and_emit(t, mut out) }
+    if !b.projects.configs[t.to_u64()].is_missing {
+        for d in b.config(t).get_config_file_parsing_diagnostics() { b.report_diagnostic(t, d.clone(), mut out) }
+    }
+    if b.tasks[t.to_u64()].errors.is_empty() { .Success } else { .DiagnosticsPresent_OutputsSkipped }
+}
+
+/// Reads the project's `.tsbuildinfo`, unless the build doesn't look at it.
+fn Builder.load_build_info(mut b: Builder, t: u32) needs { ts.vfs.Fs } {
+    if b.command.build_options.force.is_true() || b.projects.configs[t.to_u64()].is_missing { return }
+    let file_name = ts.get_build_info_file_name(b.config(t).options, b.case_sensitive)
+    let build_info = ts.incremental.read_build_info(file_name)
+    let time = if build_info.is_some() { b.times.get(file_name, b.case_sensitive) } else { NO_TIME }
+    let path = ts.path_key(file_name, b.case_sensitive)
+    b.tasks[t.to_u64()].build_info = .Some(BuildInfoEntry { build_info, file_name, path, time })
+}
+
+/// Returns whether the status leaves nothing to build: `handleStatusThatDoesntRequireBuild`.
+fn Builder.handle_status_that_doesnt_require_build(mut b: Builder, t: u32, mut out: std.bytes.Bytes) -> bool
+    needs { std.sys.Clock, ts.vfs.Fs }
+{
+    let kind = b.status_kind(t)
+    let config = b.tasks[t.to_u64()].config.clone()
+    let is_dry = b.command.build_options.dry.is_true()
+    match kind {
+        .UpToDate => {
+            if is_dry { b.reporter.report_status(.Project_0_is_up_to_date, [config], mut out) }
+            return true
+        }
+        .UpstreamErrors => {
+            if b.command.build_options.verbose.is_true() && b.tasks[t.to_u64()].status is .Some(s) {
+                let msg: ts.Msg = if s.reference_has_upstream_errors {
+                    .Skipping_build_of_project_0_because_its_dependency_1_was_not_built
+                } else { .Skipping_build_of_project_0_because_its_dependency_1_has_errors }
+                b.reporter.report_status(msg, [b.relative(config), b.relative(s.subject)], mut out)
+            }
+            return true
+        }
+        .Solution => return true,
+        .ConfigFileNotFound => {
+            b.report_diagnostic(t, ts.new_compiler_diagnostic(.File_0_not_found, [config]), mut out)
+            return true
+        }
+        _ => {}
+    }
+    if kind.is_pseudo_build() {
+        if is_dry {
+            b.reporter.report_status(.A_non_dry_build_would_update_timestamps_for_output_of_project_0, [config], mut out)
+        } else {
+            b.update_time_stamps(t, [], .Updating_output_timestamps_of_project_0, mut out)
+        }
+        if b.tasks[t.to_u64()].status is .Some(s) {
+            // What was compared stays, for the projects that refer to this one.
+            let next = UpToDateStatus.new(.UpToDate)
+            if !is_dry {
+                next.newest_input = s.newest_input.clone()
+                next.oldest_output = s.oldest_output.clone()
+            }
+            b.tasks[t.to_u64()].status = .Some(next)
+        }
+        return true
+    }
+    if is_dry {
+        b.reporter.report_status(.A_non_dry_build_would_build_project_0, [config], mut out)
+        b.tasks[t.to_u64()].status = .Some(UpToDateStatus.new(.UpToDate))
+        return true
+    }
+    false
+}
+
+/// Makes the project's outputs look as new as this build, but for `emitted`, which are.
+fn Builder.update_time_stamps(mut b: Builder, t: u32, emitted: Vec<str>, msg: ts.Msg, mut out: std.bytes.Bytes)
+    needs { std.sys.Clock, ts.vfs.Fs }
+{
+    let config = b.config(t)
+    let build_info_name = ts.get_build_info_file_name(config.options, b.case_sensitive)
+    let names: Vec<str> = []
+    if !config.options.no_emit.is_true() && !config.options.is_incremental() { names = config.get_output_file_names() }
+    names.push(build_info_name.clone())
+    let now = std.sys.Clock.wall()
+    let is_reported = !b.command.build_options.verbose.is_true()
+    for name in names {
+        if emitted.contains(name) { continue }
+        if !is_reported {
+            b.reporter.report_status(msg, [b.relative(b.tasks[t.to_u64()].config)], mut out)
+            is_reported = true
+        }
+        let is_done = try {
+            ts.vfs.Fs.chtimes(name, now)?
+            true
+        } catch { _ => false }
+        if is_done && name == build_info_name && b.tasks[t.to_u64()].build_info is .Some(_) { b.set_build_info_time(t, now) }
+    }
+}
+
+fn Builder.set_build_info_time(mut b: Builder, t: u32, time: std.time.Timestamp) {
+    let entry = std.mem.take(mut b.tasks[t.to_u64()].build_info)
+    if move entry is .Some(e) {
+        e.time = time
+        b.tasks[t.to_u64()].build_info = .Some(move e)
+    }
+}
+
+fn Builder.compile_and_emit(mut b: Builder, t: u32, mut out: std.bytes.Bytes) -> ExitStatus
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs }
+{
+    if b.command.build_options.verbose.is_true() {
+        b.reporter.report_status(.Building_project_0, [b.relative(b.tasks[t.to_u64()].config)], mut out)
+    }
+    ts.todo("BuildTask.compileAndEmit")
+}
+
+// ---- --clean
+
+fn Builder.clean_project(mut b: Builder, t: u32, mut out: std.bytes.Bytes) -> ExitStatus needs { ts.vfs.Fs } {
+    if b.projects.configs[t.to_u64()].is_missing {
+        b.report_diagnostic(t, ts.new_compiler_diagnostic(.File_0_not_found, [b.tasks[t.to_u64()].config.clone()]), mut out)
+        return .DiagnosticsPresent_OutputsSkipped
+    }
+    let inputs: Set<str> = Set.new()
+    let input_names = b.config(t).file_names.clone()
+    for name in input_names { inputs.insert(ts.path_key(name, b.case_sensitive)) }
+    let outputs = b.config(t).get_output_file_names()
+    outputs.push(ts.get_build_info_file_name(b.config(t).options, b.case_sensitive))
+    for name in move outputs {
+        // An output with the name of an input stays.
+        if name.is_empty() || inputs.contains(ts.path_key(name, b.case_sensitive)) || !ts.vfs.Fs.file_exists(name) { continue }
+        if b.command.build_options.dry.is_true() {
+            b.files_to_delete.push(name)
+            continue
+        }
+        let is_deleted = try {
+            ts.vfs.Fs.remove(name)?
+            true
+        } catch { _ => false }
+        if !is_deleted { b.report_diagnostic(t, ts.new_compiler_diagnostic(.Failed_to_delete_file_0, [name]), mut out) }
+    }
+    .Success
+}

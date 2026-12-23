@@ -7,6 +7,51 @@ namespace ts
 /// No row of `ProjectReferences.files`: the file belongs to the program's own project.
 pub const NO_PROJECT_FILE: u32 = 0xffff_ffff
 
+/// A config file that was read.
+pub struct ProjectConfig {
+    pub file_name: str
+    /// The file can't be read, and `config` is empty.
+    pub is_missing: bool
+    pub config: ParsedCommandLine
+}
+
+/// The configs of a build, which each of its programs would read again otherwise.
+@derive(Default)
+pub struct ProjectConfigs {
+    pub configs: Vec<ProjectConfig> = []
+    by_path: Map<str, u32> = Map.new()
+}
+
+pub fn ProjectConfigs.new() -> ProjectConfigs { ProjectConfigs {} }
+
+pub fn ProjectConfigs.find(c: ProjectConfigs, file_name: str, case_sensitive: bool) -> Option<u32> {
+    c.by_path.lookup(path_key(file_name, case_sensitive))
+}
+
+/// Reads a config that isn't there yet, and returns its row. `options` win over its own, and `raw` is how they were written.
+pub fn ProjectConfigs.read(
+    mut c: ProjectConfigs, file_name: str, case_sensitive: bool, options: CompilerOptions, raw: ConfigObject,
+    mut config_files: DiagFileList,
+) -> u32 needs { ts.vfs.Fs } {
+    let row = c.configs.len().to_u32()
+    c.by_path.insert(path_key(file_name, case_sensitive), row)
+    c.configs.push(read_project_config(file_name, options, raw, mut config_files))
+    row
+}
+
+fn read_project_config(file_name: str, options: CompilerOptions, raw: ConfigObject, mut config_files: DiagFileList) -> ProjectConfig
+    needs { ts.vfs.Fs }
+{
+    let is_missing = false
+    let config = get_parsed_command_line_of_config_file(file_name, options, raw, mut config_files) catch {
+        _ => {
+            is_missing = true
+            ParsedCommandLine.new(CompilerOptions {}, [], get_directory_path(file_name))
+        }
+    }
+    ProjectConfig { file_name: file_name.clone(), is_missing, config: move config }
+}
+
 /// A config file that the program's own refers to, directly or through others.
 pub struct ReferencedProject {
     pub file_name: str
@@ -40,28 +85,34 @@ pub struct ProjectReferences {
     pub included_outputs: Map<str, str> = Map.new()
 }
 
-/// Reads every config that `config` leads to. Their texts go to `config_files`, for errors in them.
-pub fn parse_project_references(config: ParsedCommandLine, mut config_files: DiagFileList) -> ProjectReferences needs { ts.vfs.Fs } {
+/// Finds every config that `config` leads to: in `configs`, or else by reading it. The texts of those that are read go to
+/// `config_files`, for errors in them.
+pub fn parse_project_references(
+    config: ParsedCommandLine, configs: Option<view ProjectConfigs>, mut config_files: DiagFileList,
+) -> ProjectReferences needs { ts.vfs.Fs } {
     let r = ProjectReferences {}
     let known: Map<str, u32> = Map.new()
-    r.references = r.add_references(config.project_references.clone() ?? [], config.case_sensitive, mut known, mut config_files)
+    r.references = r.add_references(config.project_references.clone() ?? [], config.case_sensitive, configs, mut known, mut config_files)
     // This list grows while it is walked.
     let next: u64 = 0
     while next < r.projects.len() {
         let own = r.projects[next].config.project_references.clone() ?? []
-        r.projects[next].references = r.add_references(own, config.case_sensitive, mut known, mut config_files)
+        r.projects[next].references = r.add_references(own, config.case_sensitive, configs, mut known, mut config_files)
         next += 1
     }
+    // In a cycle, a build knows its own config again. Otherwise it was read a second time, and counts as another project.
+    let own: Option<u32> = .None
+    if configs.is_some() && config.config_file is .Some(f) { own = known.lookup(path_key(f.file_name, config.case_sensitive)) }
     let seen: Set<u32> = Set.new()
     let roots = r.references.clone()
-    r.map_files(roots, mut seen)
+    r.map_files(roots, own, mut seen)
     r
 }
 
-/// The rows of the projects that `references` lead to. New ones are parsed.
+/// The rows of the projects that `references` lead to.
 fn ProjectReferences.add_references(
-    mut r: ProjectReferences, references: Vec<ProjectReference>, case_sensitive: bool, mut known: Map<str, u32>,
-    mut config_files: DiagFileList,
+    mut r: ProjectReferences, references: Vec<ProjectReference>, case_sensitive: bool, configs: Option<view ProjectConfigs>,
+    mut known: Map<str, u32>, mut config_files: DiagFileList,
 ) -> Vec<u32> needs { ts.vfs.Fs } {
     let out: Vec<u32> = []
     for reference in references {
@@ -74,13 +125,10 @@ fn ProjectReferences.add_references(
         let row = r.projects.len().to_u32()
         known.insert(path, row)
         out.push(row)
-        let is_missing = false
-        let config = get_parsed_command_line_of_config_file(file_name, CompilerOptions {}, ConfigObject.new(), mut config_files) catch {
-            _ => {
-                is_missing = true
-                ParsedCommandLine.new(CompilerOptions {}, [], directory_of(file_name).to_owned())
-            }
-        }
+        let found: Option<ProjectConfig> = .None
+        if configs is .Some(all) && all.find(file_name, case_sensitive) is .Some(i) { found = .Some(all.configs[i.to_u64()].clone()) }
+        let ProjectConfig { file_name, is_missing, config } = move found
+            ?? read_project_config(file_name, CompilerOptions {}, ConfigObject.new(), mut config_files)
         let resolver = ts.module.ResolverProject.new(config.options.clone(), file_name.clone())
         r.projects.push(ReferencedProject { file_name, is_missing, config: move config, resolver })
     }
@@ -88,14 +136,14 @@ fn ProjectReferences.add_references(
 }
 
 /// Assigns the files of `projects`. A project's own come before those of the projects it refers to, so a file that belongs to
-/// both is the latter's.
-fn ProjectReferences.map_files(mut r: ProjectReferences, projects: Vec<u32>, mut seen: Set<u32>) {
+/// both is the latter's. `own` is the program's project, whose files aren't replaced.
+fn ProjectReferences.map_files(mut r: ProjectReferences, projects: Vec<u32>, own: Option<u32>, mut seen: Set<u32>) {
     for project in projects {
         if seen.contains(project) { continue }
         seen.insert(project)
-        r.add_files(project)
+        if own != .Some(project) { r.add_files(project) }
         let references = r.projects[project.to_u64()].references.clone()
-        r.map_files(references, mut seen)
+        r.map_files(references, own, mut seen)
     }
 }
 

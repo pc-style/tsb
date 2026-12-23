@@ -1,0 +1,287 @@
+// Whether a project of `tsc -b` has to be built, and what `--verbose` says about it: `getUpToDateStatus` and
+// `reportUpToDateStatus` in internal/execute/build/buildtask.go, and uptodatestatus.go.
+namespace ts.cli
+
+@derive(Copy, Eq, Show)
+enum StatusKind {
+    // Errors
+    ConfigFileNotFound
+    /// Found errors while building.
+    BuildErrors
+    /// Not built, because a project it refers to has errors and `--stopBuildOnErrors` is on.
+    UpstreamErrors
+
+    UpToDate
+
+    // Only the times of the outputs are updated.
+    /// Its inputs are newer than its outputs, but the declarations that it refers to haven't changed since.
+    UpToDateWithUpstreamTypes
+    /// An input file is newer, with the same text.
+    UpToDateWithInputFileText
+
+    // Needs a build
+    InputFileMissing
+    OutputMissing
+    InputFileNewer
+    OutOfDateBuildInfoWithPendingEmit
+    OutOfDateBuildInfoWithErrors
+    OutOfDateOptions
+    /// A file that was a root isn't any more.
+    OutOfDateRoots
+    TsVersionOutputOfDate
+    ForceBuild
+
+    /// It has no files of its own, only references.
+    Solution
+}
+
+/// The time of a file that isn't there. Every other time is later.
+const NO_TIME: std.time.Timestamp = std.time.Timestamp { ns: -0x7fff_ffff_ffff_ffff }
+
+@derive(Default)
+struct FileAndTime { file: str = "", time: std.time.Timestamp = NO_TIME }
+
+struct UpToDateStatus {
+    kind: StatusKind
+    /// The file, version or project that the status is about.
+    subject: str = ""
+    /// For the kinds that compare two files.
+    input: str = ""
+    output: str = ""
+    /// Only of a project that was found up to date, not of one that was built.
+    newest_input: Option<FileAndTime> = .None
+    oldest_output: Option<FileAndTime> = .None
+    /// For `UpstreamErrors`: that project wasn't built either.
+    reference_has_upstream_errors: bool = false
+}
+
+fn UpToDateStatus.new(kind: StatusKind, move subject: str = "") -> UpToDateStatus { UpToDateStatus { kind, subject } }
+
+fn UpToDateStatus.newer(move input: str, move output: str) -> UpToDateStatus {
+    UpToDateStatus { kind: .InputFileNewer, input, output }
+}
+
+fn StatusKind.is_error(k: StatusKind) -> bool { k is .ConfigFileNotFound | .BuildErrors | .UpstreamErrors }
+
+fn StatusKind.is_pseudo_build(k: StatusKind) -> bool { k is .UpToDateWithUpstreamTypes | .UpToDateWithInputFileText }
+
+/// The times of files as this build has seen them: `mTimes` of the host. A file is looked up once.
+@derive(Default)
+struct FileTimes { known: Map<str, std.time.Timestamp> = Map.new() }
+
+fn FileTimes.get(mut t: FileTimes, file: str, case_sensitive: bool) -> std.time.Timestamp needs { ts.vfs.Fs } {
+    let path = ts.path_key(file, case_sensitive)
+    if t.known.lookup(path) is .Some(time) { return time }
+    let time = if ts.vfs.Fs.stat(file) is .Some(info) { info.modified } else { NO_TIME }
+    t.known.insert(path, time)
+    time
+}
+
+/// `getUpToDateStatus`, for a project whose `build_info` has been read. The projects it refers to have their status already.
+fn Builder.check_up_to_date(b: Builder, t: u32, mut times: FileTimes) -> UpToDateStatus needs { ts.vfs.Fs } {
+    let task: view BuildTask = b.tasks[t.to_u64()]
+    let project: view ts.ProjectConfig = b.projects.configs[t.to_u64()]
+    if project.is_missing { return UpToDateStatus.new(.ConfigFileNotFound) }
+    let config: view ts.ParsedCommandLine = project.config
+    let options: view ts.CompilerOptions = config.options
+    let case_sensitive = b.case_sensitive
+    if config.file_names.is_empty() && config.project_references.is_some() { return UpToDateStatus.new(.Solution) }
+    if b.command.build_options.stop_build_on_errors.is_true() {
+        for upstream in task.up_stream {
+            let kind = b.status_kind(upstream.task)
+            if !kind.is_error() { continue }
+            return UpToDateStatus {
+                kind: .UpstreamErrors, subject: b.reference_path(t, upstream.reference),
+                reference_has_upstream_errors: kind == .UpstreamErrors,
+            }
+        }
+    }
+    if b.command.build_options.force.is_true() { return UpToDateStatus.new(.ForceBuild) }
+
+    let .Some(entry) = task.build_info else { return UpToDateStatus.new(.OutputMissing) }
+    let name = entry.file_name.clone()
+    let .Some(info) = entry.build_info else { return UpToDateStatus.new(.OutputMissing, name) }
+    if !info.is_valid_version() { return UpToDateStatus.new(.TsVersionOutputOfDate, info.version.clone()) }
+
+    let checks = !options.no_check.is_true()
+    if info.errors || checks && (info.semantic_errors || info.check_pending) {
+        return UpToDateStatus.new(.OutOfDateBuildInfoWithErrors, name)
+    }
+    let directory = ts.get_directory_path(name)
+    if options.is_incremental() {
+        if !info.is_incremental() { return UpToDateStatus.new(.OutOfDateOptions, name) }
+        // Errors need to be reported if build info has errors
+        if options.get_emit_declarations() && info.emit_diagnostics_per_file.is_some()
+            || checks && (info.change_file_set.is_some() || info.semantic_diagnostics_per_file.is_some()) {
+            return UpToDateStatus.new(.OutOfDateBuildInfoWithErrors, name)
+        }
+        if !options.no_emit.is_true() && (info.change_file_set.is_some() || info.affected_files_pending_emit.is_some()) {
+            return UpToDateStatus.new(.OutOfDateBuildInfoWithPendingEmit, name)
+        }
+        // Some of the emit files like source map or dts etc are not yet done
+        if info.is_emit_pending(options, directory) { return UpToDateStatus.new(.OutOfDateOptions, name) }
+    }
+
+    let text_unchanged = false
+    let oldest_output = FileAndTime { file: name.clone(), time: entry.time }
+    let newest_input = FileAndTime {}
+    let seen_roots: Set<str> = Set.new()
+    let roots = info.get_build_info_root_info_reader(directory, case_sensitive)
+    for input in config.file_names {
+        let time = times.get(input, case_sensitive)
+        if time == NO_TIME { return UpToDateStatus.new(.InputFileMissing, input.clone()) }
+        let path = ts.path_key(input, case_sensitive)
+        if time.ns > oldest_output.time.ns {
+            let is_same = false
+            if info.is_incremental() {
+                let (record, resolved) = roots.get_build_info_file_info(info, path)
+                if record is .Some(r) { is_same = has_version(resolved, r.version, b.sys.testing) }
+            }
+            if !is_same { return UpToDateStatus.newer(input.clone(), name) }
+            text_unchanged = true
+        }
+        if time.ns > newest_input.time.ns { newest_input = FileAndTime { file: input.clone(), time } }
+        seen_roots.insert(path)
+    }
+    for root in roots.roots() {
+        if seen_roots.contains(root) { continue }
+        // File was root file when project was built but its not any more
+        return UpToDateStatus { kind: .OutOfDateRoots, input: roots.root_file_name(root), output: name }
+    }
+
+    if info.is_incremental() {
+        for root in roots.roots() {
+            let (_, resolved) = roots.get_build_info_file_info(info, root)
+            if !resolved.is_empty() { seen_roots.insert(ts.path_key(resolved, case_sensitive)) }
+        }
+        let infos = info.file_infos.clone() ?? []
+        for i in 0..infos.len() {
+            // Lib files of the compiler only change with its version, which was checked above.
+            if ts.incremental.is_build_info_file_name_default_library(info.file_names[i]) { continue }
+            let input = ts.incremental.resolve_build_info_file_name(info.file_names[i], directory, b.sys.default_library_path)
+            if seen_roots.contains(ts.path_key(input, case_sensitive)) { continue }
+            let time = times.get(input, case_sensitive)
+            if time == NO_TIME { return UpToDateStatus.new(.InputFileMissing, input) }
+            if time.ns <= oldest_output.time.ns { continue }
+            if !has_version(input, infos[i].version, b.sys.testing) { return UpToDateStatus.newer(input, name) }
+            text_unchanged = true
+        }
+    }
+    if !options.is_incremental() {
+        for output in config.get_output_file_names() {
+            let time = times.get(output, case_sensitive)
+            if time == NO_TIME { return UpToDateStatus.new(.OutputMissing, output.clone()) }
+            if time.ns < newest_input.time.ns { return UpToDateStatus.newer(newest_input.file.clone(), output.clone()) }
+            if time.ns < oldest_output.time.ns { oldest_output = FileAndTime { file: output.clone(), time } }
+        }
+    }
+
+    let types_unchanged = false
+    for upstream in task.up_stream {
+        let other: view BuildTask = b.tasks[upstream.task.to_u64()]
+        if b.status_kind(upstream.task) == .Solution { continue }
+        // If the upstream project's newest file is older than our oldest output, we can't be out of date because of it. A
+        // project that was just built has no such file.
+        if other.status is .Some(s) && s.newest_input is .Some(input) && input.time != NO_TIME && input.time.ns < oldest_output.time.ns {
+            continue
+        }
+        // If the upstream project has only changed .d.ts files, and we've built *after* those files, then we're "pseudo up to
+        // date" and eligible for a fast rebuild. Projects that share a tsbuildinfo always need one.
+        if !shares_build_info(task, other) {
+            let changed = other.latest_changed_dts_time(b, mut times)
+            if changed != NO_TIME && changed.ns < oldest_output.time.ns {
+                types_unchanged = true
+                continue
+            }
+        }
+        return UpToDateStatus.newer(b.reference_path(t, upstream.reference), oldest_output.file.clone())
+    }
+
+    let others: Vec<str> = [task.config.clone()]
+    others.append_move(config.extended_source_files())
+    for file in others {
+        if times.get(file, case_sensitive).ns > oldest_output.time.ns {
+            return UpToDateStatus.newer(file.clone(), oldest_output.file.clone())
+        }
+    }
+    for file in info.get_package_jsons(directory) {
+        let time = times.get(file, case_sensitive)
+        if time == NO_TIME { return UpToDateStatus.new(.InputFileMissing, file.clone()) }
+        if time.ns > oldest_output.time.ns { return UpToDateStatus.newer(file.clone(), oldest_output.file.clone()) }
+    }
+    for file in info.get_missing_package_jsons(directory) {
+        if times.get(file, case_sensitive) != NO_TIME { return UpToDateStatus.newer(file.clone(), oldest_output.file.clone()) }
+    }
+
+    let kind: StatusKind = if types_unchanged { .UpToDateWithUpstreamTypes }
+        else if text_unchanged { .UpToDateWithInputFileText } else { .UpToDate }
+    UpToDateStatus { kind, newest_input: .Some(newest_input), oldest_output: .Some(oldest_output) }
+}
+
+/// Whether the file still has the text that `version` is the hash of.
+fn has_version(file: str, version: str, testing: bool) -> bool needs { ts.vfs.Fs } {
+    if version.is_empty() { return false }
+    let .Some(text) = ts.vfs.Fs.read_file(file) else { return false }
+    ts.incremental.compute_hash(text, testing) == version
+}
+
+/// `hasConflictingBuildInfo`
+fn shares_build_info(a: BuildTask, b: BuildTask) -> bool {
+    if a.build_info is .Some(x) && b.build_info is .Some(y) { return x.path == y.path }
+    false
+}
+
+/// When the project's declarations last changed: `getLatestChangedDtsMTime`.
+fn BuildTask.latest_changed_dts_time(t: BuildTask, b: Builder, mut times: FileTimes) -> std.time.Timestamp needs { ts.vfs.Fs } {
+    let .Some(entry) = t.build_info else { return NO_TIME }
+    if entry.dts_time is .Some(time) { return time }
+    let latest = if entry.build_info is .Some(info) { info.latest_changed_dts_file.clone() } else { "" }
+    let file = ts.incremental.resolve_build_info_file_name(latest, ts.get_directory_path(entry.file_name), b.sys.default_library_path)
+    times.get(file, b.case_sensitive)
+}
+
+/// What `--verbose` says about the status.
+fn Builder.report_up_to_date_status(b: Builder, t: u32, mut out: std.bytes.Bytes) needs { std.sys.Clock } {
+    if !b.command.build_options.verbose.is_true() { return }
+    let .Some(s) = b.tasks[t.to_u64()].status else { return }
+    let project = b.relative(b.tasks[t.to_u64()].config)
+    let subject = b.relative(s.subject)
+    let (msg, args): (ts.Msg, Vec<str>) = match s.kind {
+        .ConfigFileNotFound => (.Project_0_is_out_of_date_because_config_file_does_not_exist, [project]),
+        .UpstreamErrors => (
+            if s.reference_has_upstream_errors { .Project_0_can_t_be_built_because_its_dependency_1_was_not_built }
+            else { .Project_0_can_t_be_built_because_its_dependency_1_has_errors },
+            [project, subject]),
+        .BuildErrors => (.Project_0_is_out_of_date_because_it_has_errors, [project]),
+        .UpToDate => {
+            // This is to ensure skipping verbose log for projects that were built,
+            // and then some other package changed but this package doesnt need update
+            let .Some(input) = s.newest_input else { return }
+            let .Some(output) = s.oldest_output else { return }
+            (.Project_0_is_up_to_date_because_newest_input_1_is_older_than_output_2,
+                [project, b.relative(input.file), b.relative(output.file)])
+        }
+        .UpToDateWithUpstreamTypes => (.Project_0_is_up_to_date_with_d_ts_files_from_its_dependencies, [project]),
+        .UpToDateWithInputFileText => (
+            .Project_0_is_up_to_date_but_needs_to_update_timestamps_of_output_files_that_are_older_than_input_files, [project]),
+        .InputFileMissing => (.Project_0_is_out_of_date_because_input_1_does_not_exist, [project, subject]),
+        .OutputMissing => (.Project_0_is_out_of_date_because_output_file_1_does_not_exist, [project, subject]),
+        .InputFileNewer => (
+            .Project_0_is_out_of_date_because_output_1_is_older_than_input_2, [project, b.relative(s.output), b.relative(s.input)]),
+        .OutOfDateBuildInfoWithPendingEmit => (
+            .Project_0_is_out_of_date_because_buildinfo_file_1_indicates_that_some_of_the_changes_were_not_emitted, [project, subject]),
+        .OutOfDateBuildInfoWithErrors => (
+            .Project_0_is_out_of_date_because_buildinfo_file_1_indicates_that_program_needs_to_report_errors, [project, subject]),
+        .OutOfDateOptions => (
+            .Project_0_is_out_of_date_because_buildinfo_file_1_indicates_there_is_change_in_compilerOptions, [project, subject]),
+        .OutOfDateRoots => (
+            .Project_0_is_out_of_date_because_buildinfo_file_1_indicates_that_file_2_was_root_file_of_compilation_but_not_any_more,
+            [project, b.relative(s.output), b.relative(s.input)]),
+        .TsVersionOutputOfDate => (
+            .Project_0_is_out_of_date_because_output_for_it_was_generated_with_version_1_that_differs_with_current_version_2,
+            [project, s.subject.clone(), ts.VERSION.clone()]),
+        .ForceBuild => (.Project_0_is_being_forcibly_rebuilt, [project]),
+        .Solution => return,
+    }
+    b.reporter.report_status(msg, move args, mut out)
+}
