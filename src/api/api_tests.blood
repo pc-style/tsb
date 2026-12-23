@@ -1,0 +1,136 @@
+namespace ts.api
+
+const CONFIG: str = "{ \"compilerOptions\": { \"strict\": true, \"target\": \"es2022\", \"module\": \"esnext\", \"moduleResolution\": \"bundler\" } }"
+
+/// Each reference as `file:line:column form`, for the name that starts at `at` in `file`.
+fn places(p: Project, file: str, at: Position) -> Vec<str> {
+    let types = p.types()
+    let source = p.source(p.find_file(file) ?? ts.FileId { i: 0 })
+    let symbol = types.symbol_at(source.node_at(source.offset(at) ?? 0))
+    let out: Vec<str> = []
+    for r in types.references(symbol) {
+        let s = p.source_of(r.node)
+        let place = s.position(s.start(r.node))
+        let form = match r.form { .Plain => "", .Quoted => " quoted", .ShorthandProperty => " property", .ShorthandVariable => " variable" }
+        out.push("${p.short_name(p.loaded.program.file_of(r.node))}:${place.line}:${place.column}$form")
+    }
+    out
+}
+
+test "a project in memory has tsc's diagnostics as plain values" {
+    provide { std.tasks.PoolTasks } {
+        let p = open_in_memory([
+            ("tsconfig.json", CONFIG),
+            ("a.ts", "export interface A { x: { y: number } }\n"),
+            ("b.ts", "import { A } from \"./a\";\nconst é = 1; const a: A = { x: { y: \"\" } };\n"),
+        ], "tsconfig.json")?
+        let all = p.diagnostics()
+        assert all.len() == 1
+        assert all[0].file == "/b.ts" && all[0].code == 2322 && all[0].category == ts.Category.Error
+        assert all[0].start == Position { line: 2, column: 34 } && all[0].end == Position { line: 2, column: 35 }
+        assert all[0].message == "Type 'string' is not assignable to type 'number'."
+        assert all[0].related.len() == 1 && all[0].related[0].file == "/a.ts"
+
+        let disk = ts.vfs.MemoryFiles.new(true)
+        disk.add("/w/a.ts", std.bytes.of_str("export const n = 1;\n"))?
+        disk.add("/w/b.ts", std.bytes.of_str("import { n } from \"./a\";\nconst s: string = n;\n"))?
+        provide { ts.vfs.Fs.Memory(move disk), ts.module.Cache.Live } {
+            let q = open_files(["/w/b.ts"], ts.CompilerOptions { strict: .True })
+            assert q.files().len() == 2 && q.diagnostics().len() == 1
+            let fixed = q.with_changes([ChangedFile { name: "/w/a.ts", text: "export const n = \"\";\n" }])?
+            assert fixed.diagnostics().is_empty() && q.diagnostics().len() == 1
+            assert (try open_project("/w")).is_err()
+            // Projects that aren't from the disk are opened again without it.
+            assert p.with_changes([ChangedFile { name: "/b.ts", text: "" }])?.diagnostics().is_empty()
+        }
+    }
+}
+
+test "types and symbols at positions" {
+    provide { std.tasks.PoolTasks } {
+        let p = open_in_memory([
+            ("tsconfig.json", CONFIG),
+            ("a.ts", "export async function load(id: number) { return { id, tags: [\"x\"] }; }\nexport let name: string | null = null;\nlet n: number = 1;\n"),
+        ], "tsconfig.json")?
+        let types = p.types()
+        let s = p.source(p.files()[0])
+        let load = s.node_at(s.offset(Position { line: 1, column: 23 }) ?? 0)
+        assert s.text_of(load) == "load"
+        let t = types.type_at(load)
+        assert types.text(t) == "(id: number) => Promise<{ id: number; tags: string[]; }>"
+        assert !types.is_promise(t)
+        let symbol = types.symbol_at(load)
+        assert types.symbol_name(symbol) == "load"
+        assert types.declarations(symbol) == [s.parent(load)]
+        let name = types.type_at(s.node_at(s.offset(Position { line: 2, column: 12 }) ?? 0))
+        let n = types.type_at(s.node_at(s.offset(Position { line: 3, column: 5 }) ?? 0))
+        assert types.text(name) == "string | null" && types.text(n) == "number"
+        assert !types.overlap(name, n) && types.overlap(name, name)
+        assert s.offset(Position { line: 9, column: 1 }).is_none() && s.offset(Position { line: 3, column: 99 }).is_none()
+        assert types.javascript(p.files()[0]).starts_with("export async function load(id) { return { id, tags: [\"x\"] }; }\n")
+    }
+}
+
+test "references follow imports, shorthand, strings, unions and inheritance" {
+    provide { std.tasks.PoolTasks } {
+        let p = open_in_memory([
+            ("tsconfig.json", CONFIG),
+            ("a.ts", "export const total = 1;\nexport interface Bill { total: number }\nexport class Paid implements Bill { constructor(public total: number) { total; } }\n"),
+            ("b.ts", "import { total as sum, Bill, Paid } from \"./a\";\nexport { total } from \"./a\";\nsum;\nconst b: Bill = { total: sum };\nconst { total } = b;\nconst c: Bill = { total };\nb[\"total\"];\nnew Paid(1).total;\nfunction f(x: Bill | { total: string }) { x.total; }\n({ total: 1 });\n"),
+        ], "tsconfig.json")?
+        // The exported constant.
+        assert places(p, "a.ts", Position { line: 1, column: 14 }) == ["a.ts:1:14", "b.ts:1:10", "b.ts:1:19", "b.ts:2:10", "b.ts:3:1", "b.ts:4:26"]
+        // The member of `Bill`, and with it that of `Paid` and of the other half of the union.
+        assert places(p, "a.ts", Position { line: 2, column: 25 }) == [
+            "a.ts:2:25", "a.ts:3:56", "a.ts:3:73", "b.ts:4:19", "b.ts:5:9 property", "b.ts:6:19 property", "b.ts:7:3 quoted", "b.ts:8:13",
+            "b.ts:9:24", "b.ts:9:45",
+        ]
+        // The variable that the pattern declares.
+        assert places(p, "b.ts", Position { line: 5, column: 9 }) == ["b.ts:5:9 variable", "b.ts:6:19 variable"]
+    }
+}
+
+struct Swap {}
+impl Rewriter for Swap {
+    fn rewrite(mut r: Self, mut a: ts.Ast, n: ts.Node) -> ts.Node {
+        if a.is_debugger_statement(n) { return ts.NIL }
+        if a.is_identifier(n) && a.str(a.text(n)) == "a" { return a.new_identifier(a.intern("b")) }
+        n
+    }
+}
+
+struct Count { entered: u32 = 0, left: u32 = 0 }
+impl Visitor for Count {
+    fn enter(mut v: Self, s: Source, n: ts.Node) -> bool {
+        v.entered += 1
+        !s.a.is_block(n)
+    }
+    fn leave(mut v: Self, s: Source, n: ts.Node) { v.left += 1 }
+}
+
+test "one text: walking, rewriting and editing it" {
+    let p = parse("a.ts", "// first\nfunction f(a: number): void { debugger; a; }\n")
+    let file = p.files()[0]
+    let s = p.source(file)
+    assert p.syntax_errors().is_empty()
+    let count = Count {}
+    s.walk(s.root(), mut count)
+    // The file, the function, its name, parameter with name and type, return type, body and the end of the file.
+    assert count.entered == 9 && count.left == 8
+    assert p.print_rewritten(file, Swap {}) == "// first\nfunction f(b: number): void { b; }\n"
+
+    let f = s.children(s.root())[0]
+    assert s.start(f) == 9 && s.position(s.start(f)) == Position { line: 2, column: 1 } && s.name_of(f) == "f"
+    let edits = Edits {}
+    edits.insert(file, s.start(f), "export ")
+    edits.insert(file, s.start(f), "async ")
+    edits.replace(p, s.a.name(f), "g")
+    let changed = edits.apply(p)?
+    assert changed.len() == 1 && changed[0].name == "/a.ts"
+    assert changed[0].text == "// first\nexport async function g(a: number): void { debugger; a; }\n"
+    edits.replace(p, f, "")
+    assert (try edits.apply(p)).is_err()
+
+    let broken = parse("a.tsx", "let = <a>;")
+    assert !broken.syntax_errors().is_empty() && broken.syntax_errors()[0].file == "/a.tsx"
+}

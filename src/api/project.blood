@@ -1,0 +1,225 @@
+/// tsb as a library: programs, trees, types and edits for linters, codemods, bundlers and editor tools.
+///
+/// ```blood
+/// provide { ts.api.Disk } {
+///     let project = ts.api.open_project("tsconfig.json")?
+///     let types = project.types()
+///     for file in project.files() {
+///         let source = project.source(file)
+///         ...
+///     }
+/// }
+/// ```
+///
+/// A `ts.Node`, `ts.Symbol` or `ts.Type` is a small handle that the project it came from gives a meaning. Nil handles are
+/// fine to pass on, and `x.nil()` tells. Offsets count bytes of UTF-8 from the start of a text, which has no byte order mark.
+namespace ts.api
+
+/// The machine's files and threads. `provide { Disk }` goes around code that opens projects.
+pub bundle Disk = { std.tasks.PoolTasks, ts.vfs.Fs.Live, ts.module.Cache.Live }
+
+/// Why something couldn't be done, in one line.
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+/// Files that were loaded together, with the options and libraries they are checked with. It never changes.
+pub struct Project {
+    loaded: ts.LoadedProgram
+    config_files: ts.DiagFileList
+    origin: Origin
+}
+
+/// What the project was opened from, to open it again.
+enum Origin {
+    Config(str)
+    Files(Vec<str>, ts.CompilerOptions)
+    /// All files in memory, and the config file among them.
+    Memory(Vec<(str, str)>, str)
+    /// One parsed text.
+    Text
+}
+
+// ---- Opening
+
+/// Opens the project of a `tsconfig.json`, or of the directory with one. Mistakes in the config file are among the project's
+/// diagnostics; it fails only when the file can't be read.
+pub fn open_project(config: str) -> Project
+    needs { ts.vfs.Fs, ts.module.Cache, std.tasks.Tasks } fails { Error }
+{
+    let path = absolute_path(config)
+    if ts.vfs.Fs.directory_exists(path) { path = ts.resolve_in_directory(path, "tsconfig.json") }
+    open_origin(.Config(path))?
+}
+
+/// Opens a project of these files and what they import, with `options`, such as `ts.CompilerOptions { strict: .True }`.
+pub fn open_files(names: [str], options: ts.CompilerOptions) -> Project needs { ts.vfs.Fs, ts.module.Cache, std.tasks.Tasks } {
+    let paths = [absolute_path(name) for name in names]
+    load(files_config(move paths, options.clone()), ts.DiagFileList {}, .Files([absolute_path(name) for name in names], options.clone()))
+}
+
+/// Opens a project whose files, names with texts, are all in memory: nothing is read from the disk. `config` names the
+/// `tsconfig.json` among them. Relative names start at `/`.
+pub fn open_in_memory(files: [(str, str)], config: str) -> Project needs { std.tasks.Tasks } fails { Error } {
+    let memory = ts.vfs.MemoryFiles.new(true)
+    for (name, text) in files {
+        memory.add(ts.resolve_in_directory("/", name), std.bytes.of_str(text)) catch { e => fail Error { message: e.message.clone() } }
+    }
+    let p = provide { ts.vfs.Fs.Memory(move memory), ts.module.Cache.Live } {
+        open_project(ts.resolve_in_directory("/", config))?
+    }
+    p.origin = .Memory(files.to_vec(), config.clone())
+    p
+}
+
+/// Parses one text, for work on its syntax alone. The project has this file and nothing else: no libraries and no imports, so
+/// questions about types get poor answers.
+pub fn parse(name: str, text: str) -> Project {
+    let path = ts.resolve_in_directory("/", name)
+    let parsed = ts.bind_source_file(ts.parse_source_file(
+        path.clone(), path.clone(), text.clone(), ts.ensure_script_kind_from_file_name(name), ts.ExternalModuleIndicatorOptions {}))
+    let ts.ParsedFile { ast, file } = move parsed
+    let options = ts.CompilerOptions { no_lib: .True, no_resolve: .True, target: .ESNext }
+    let program = ts.Program { ast: ts.Ast.new(), files: [], options: options.clone(), base_directory: "/" }
+    let (by, _) = program.ast.absorb(ast)
+    file.node_hi = ast.kinds.len().to_u32()
+    file.shift(by)
+    let id = ts.FileId { i: 0 }
+    ts.set_diagnostics_file(mut file.diagnostics, id)
+    ts.set_diagnostics_file(mut file.js_diagnostics, id)
+    ts.set_diagnostics_file(mut file.bind_diagnostics, id)
+    program.files_by_path.insert(path.clone(), id)
+    program.facts.push(ts.FileFacts {})
+    program.files.push(move file)
+    let loaded = ts.LoadedProgram {
+        program: move program, config: files_config([path], options), includes: ts.FileIncludeData {}, traces: [],
+        missing_files: [], redirect_files: [],
+    }
+    Project { loaded: move loaded, config_files: ts.DiagFileList {}, origin: .Text }
+}
+
+/// Opens the project again with other texts for some of its files, and leaves the disk alone: to check edits before writing
+/// them, or for the unsaved files of an editor.
+pub fn Project.with_changes(p: Project, changes: [ChangedFile]) -> Project
+    needs { ts.vfs.Fs, ts.module.Cache, std.tasks.Tasks } fails { Error }
+{
+    let texts: Map<str, str> = Map.new()
+    for c in changes { texts.insert(c.name.clone(), c.text.clone()) }
+    match p.origin {
+        .Memory(files, config) => {
+            let all = files.clone()
+            for i in 0..all.len() { if texts.get_cloned(ts.resolve_in_directory("/", all[i].0)) is .Some(text) { all[i].1 = text } }
+            open_in_memory(all, config)?
+        }
+        .Text => {
+            let old: view ts.SourceFile = p.loaded.program.files[0]
+            parse(old.file_name, texts.get_cloned(old.file_name) ?? old.text.clone())
+        }
+        .Config(_) | .Files(_, _) => {
+            provide { ts.vfs.Fs.Overlay(move texts), ts.module.Cache.Live } { open_origin(p.origin.clone())? }
+        }
+    }
+}
+
+fn open_origin(move origin: Origin) -> Project needs { ts.vfs.Fs, ts.module.Cache, std.tasks.Tasks } fails { Error } {
+    let config_files = ts.DiagFileList {}
+    let config = match origin {
+        .Files(paths, options) => files_config(paths.clone(), options.clone()),
+        .Config(path) => ts.get_parsed_command_line_of_config_file(
+            path, ts.CompilerOptions {}, ts.ConfigObject.new(), mut config_files) catch { e => fail Error { message: e.localize() } },
+        .Memory(_, _) | .Text => ts.unreachable("open_origin"),
+    }
+    load(move config, move config_files, move origin)
+}
+
+fn load(move config: ts.ParsedCommandLine, move config_files: ts.DiagFileList, move origin: Origin) -> Project
+    needs { ts.vfs.Fs, ts.module.Cache, std.tasks.Tasks }
+{
+    Project { loaded: ts.new_program(move config), config_files, origin }
+}
+
+fn files_config(move paths: Vec<str>, move options: ts.CompilerOptions) -> ts.ParsedCommandLine {
+    let base_directory = if paths.is_empty() { "/" } else { ts.get_directory_path(paths[0]) }
+    ts.ParsedCommandLine { options, file_names: paths, raw: ts.ConfigObject.new(), base_directory }
+}
+
+fn absolute_path(name: str) -> str needs { ts.vfs.Fs } {
+    let here = ts.vfs.Fs.realpath(".")
+    ts.resolve_in_directory(if here.starts_with("/") { here } else { "/" }, name)
+}
+
+// ---- Files
+
+/// The project's own files: all but the compiler's libraries and packages.
+pub fn Project.files(p: Project) -> Vec<ts.FileId> {
+    let program: view ts.Program = p.loaded.program
+    let own: Vec<ts.FileId> = []
+    for i in 0..program.files.len() {
+        let file = ts.FileId { i: i.to_u32() }
+        if !program.is_source_file_default_library(file) && !program.is_source_file_from_external_library(file) { own.push(file) }
+    }
+    own
+}
+
+/// The file with this name, absolute or below the project's directory.
+pub fn Project.find_file(p: Project, name: str) -> Option<ts.FileId> {
+    p.loaded.program.get_source_file(ts.resolve_in_directory(p.loaded.program.base_directory, name))
+}
+
+pub fn Project.source(p: Project, file: ts.FileId) -> Source from { p } {
+    Source { a: p.loaded.program.ast, file: p.loaded.program.files[file.i.to_u64()] }
+}
+
+/// The source of the file that `n` is in.
+pub fn Project.source_of(p: Project, n: ts.Node) -> Source from { p } { p.source(p.loaded.program.file_of(n)) }
+
+/// A name to show: relative to the project's directory if the file is below it.
+pub fn Project.short_name(p: Project, file: ts.FileId) -> str {
+    let name: view str = p.loaded.program.files[file.i.to_u64()].file_name
+    let directory = ts.ensure_trailing_directory_separator(p.loaded.program.base_directory)
+    if !name.starts_with(directory) { return name.to_owned() }
+    let below: view str = name[directory.len()..]
+    below.to_owned()
+}
+
+// ---- Diagnostics
+
+pub struct Diagnostic {
+    /// The absolute name of the file, or "" for one about the whole project.
+    pub file: str
+    pub start: Position
+    pub end: Position
+    pub category: ts.Category
+    /// The number after `TS`.
+    pub code: i32
+    /// The whole message. Lines after the first give the reasons, each level indented by two more spaces.
+    pub message: str
+    pub related: Vec<Diagnostic>
+}
+
+/// What `tsc` reports about the project, in its order. It checks every file with a checker of its own, so what was asked
+/// before makes no difference.
+pub fn Project.diagnostics(p: Project) -> Vec<Diagnostic> {
+    let files = ts.ReportedFiles { program: p.loaded.program, others: p.config_files }
+    let checker = ts.Checker.blank(p.loaded.program)
+    [plain_diagnostic(files, d) for d in p.loaded.get_diagnostics_of_any_program(files, mut checker)]
+}
+
+/// The syntax errors alone.
+pub fn Project.syntax_errors(p: Project) -> Vec<Diagnostic> {
+    [plain_diagnostic(p.loaded.program, d) for d in p.loaded.program.get_syntactic_diagnostics()]
+}
+
+fn plain_diagnostic<F: ts.DiagFiles>(files: F, d: ts.Diagnostic) -> Diagnostic {
+    let message = std.bytes.Bytes.new()
+    ts.write_flattened_diagnostic_message(mut message, d, "\n")
+    let out = Diagnostic {
+        file: "", start: Position {}, end: Position {}, category: d.category, code: d.code(), message: message.into_str_lossy(),
+        related: [plain_diagnostic(files, r) for r in d.related_information],
+    }
+    if d.has_file() {
+        out.file = files.diag_file_name(d.file).to_owned()
+        out.start = position_in(files.diag_file_text(d.file), files.diag_line_starts(d.file), d.pos)
+        out.end = position_in(files.diag_file_text(d.file), files.diag_line_starts(d.file), d.end)
+    }
+    out
+}
