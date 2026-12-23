@@ -23,8 +23,8 @@ BENCHMARKS.md have the measured results.
 This comes before everything below. tsrs is the Rust port of the same compiler, and `tsb` has to beat it in every table of BENCHMARKS.md: checking
 with one thread and with several, building, `--incremental` and `-b`. On December 23 tsrs is ahead in nearly every row, by 1.1 to 3.1 times.
 
-On main at 19:40Z tsb runs 5.9 billion instructions on zod where tsrs runs 6.0, 4.6 on trpc where tsrs runs 4.4, and 21.0 on effect where
-tsrs runs 20.4. No function takes more than 3% by itself, so the work is split by the rows of
+At 7fcfaa1 tsb runs 5.8 billion instructions on zod where tsrs runs 6.0, 4.6 on trpc where tsrs runs 4.4, and 20.0 on effect where
+tsrs runs 20.4. It still takes longer, because it fetches more code and uses more memory. No function takes more than 3% by itself, so the work is split by the rows of
 [research/tsrs-gap.md](research/tsrs-gap.md). In millions of instructions, on one thread and without a profile, at 4d115b7 except where a
 row says otherwise:
 
@@ -35,13 +35,14 @@ row says otherwise:
 | Symbols, names: done, at bf0e2bf | 15b | 421, 455 | 290, 260 | 1579, 1769 |
 | Sorting, comparing | 26 | 92, 63 | 68, 45 | 490, 314 |
 | Relations | 27 | 912, 803 | 396, 326 | 3133, 2127 |
-| Unions and intersections | 28 | 382, 170 | 259, 109 | 1899, 721 |
+| Unions and intersections: done, at 7fcfaa1 | 28 | 204, 170 | 141, 108 | 936, 721 |
 | Expressions, statements, contextual types, calls | 23 | 584, 585 | 329, 297 | 2200, 1950 |
 | Control flow; binding | 15b; 10 | 395, 431 | 506, 590 | 1642, 1859 |
 | Parsing and scanning: done, counted before the last merge of a1dd6e2 | 08 | 381, 405 | 845, 912 | 1320, 1433 |
 | Inference, conditional types | 25 | 315, 314 | 168, 162 | 1750, 1448 |
 | Indexed and property access | 26 | 161, 178 | 97, 96 | 614, 619 |
 | Start, loading files, output | 15b; merging stores 07 | 131, 51 | 508, 257 | 362, 145 |
+| Instruction fetch: the build; the code | 23; 28 | | | |
 | Memory: `U64Map` and spare capacity; rows; columns | 31; 29; 08 | | | |
 | `-b` | 01 | | | |
 | `--incremental` | 17 | | | |

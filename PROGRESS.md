@@ -40,7 +40,7 @@ error and needs a message to go on.
 
 ## Who owns what
 
-A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-23T19:45Z; the others are done:
+A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-23T20:30Z; the others are done:
 
 **The goal since 15:00Z is to be faster than tsrs.** The table under "Speed" in ROADMAP.md says which thread has which part of the work.
 
@@ -53,18 +53,18 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 10: a comparison of main with tsc on repositories, packages and random edits. Binding is done (1a9f9b4).
 - 15b: starting, finding and reading files, module resolution and printing: their speed. The speed of control flow (79ba6a9) and of symbols and
   names (bf0e2bf) is done, and so are config, command line and `--watch` on Linux.
-- 17: the speed of `--incremental`.
+- 17: VS Code, which took twice as long as in tsrs at 69256bc. `--incremental` without an edit is done (3d75010).
+- 19: BENCHMARKS.md, all tables again.
 - 20: listing the properties of unions and intersections. Reducing intersections is done (88f799a).
 - 21: code that nothing calls in `src/ls`, once the editor threads are done.
 - 22: effect by parts, against tsrs.
 - 23: what the profile of a release build gains in tsb and in tsrs. Expressions, statements, contextual types and calls are done (672bd86).
-- 24: 303 groups of repository sources, 49 of which had too few types at 57d3222, then why checking hono costs 1.58 times tsrs's instructions.
-  Writing files is done (656c3db).
-- 25: free. Inference and conditional types are done (22c6cd2): together 289 million instructions on zod, 157 on trpc and 1,438 on
-  effect, where tsrs takes 314, 162 and 1,448. Content mappers in the language server are done (db62362).
+- 24: `key_bits` in relater.blood, which makes 4 instantiations too many on n8n, then the wall time of whole builds. Writing files is done (656c3db).
+- 25: working out every remembered answer in `src/check` again, to find memos that change what is made. Inference and conditional types are done
+  (22c6cd2).
 - 26: the speed of sorting and comparing, and the tables that compare tsb with tsrs by parts.
 - 27: the speed of relations.
-- 28: the speed of making unions and intersections. Member resolution is done (a1cfe43).
+- 28: smaller hot code, for fewer instruction cache misses. Member resolution (a1cfe43), unions and intersections (7fcfaa1) are done.
 - 29: the memory of the checkers' rows and link tables.
 - 31: the memory of `U64Map`, spare capacity, and tables that are emptied but not freed.
 - 32: letting edits through while a search runs. Since dc6e858 a completion can wait 11 s for a search that goes through many projects.
