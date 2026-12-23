@@ -3,7 +3,7 @@
 // Every file is opened in a directory of its own with a tsconfig.json, unless --root names a project that has it.
 import { cpSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Client } from "./client.mjs";
 
@@ -28,6 +28,7 @@ const atIdentifiers = {
     prepareRename: ["textDocument/prepareRename", position],
     rename: ["textDocument/rename", p => ({ position: p, newName: "renamed" })],
     signatureHelp: ["textDocument/signatureHelp", position],
+    completion: ["textDocument/completion", position],
 };
 /** What to ask once per file. */
 const atFiles = {
@@ -63,8 +64,15 @@ const canonical = value => JSON.stringify(value, (_, v) => v && typeof v === "ob
     ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a < b ? -1 : 1)) : v)
     ?.replaceAll(/(?:file|bundled):\/\/[^"]*\/(lib\.[\w.]*d\.ts)/g, "$1");
 
+/** The reference's answer without the completions that tsb leaves out: auto-imports, all cases of a switch, and JSDoc templates. */
+function supported(kind, answer) {
+    if (kind !== "completion" || !answer?.result?.items) return answer;
+    const items = answer.result.items.filter(i => !(i.data?.autoImport || i.data?.source === "SwitchCases/" || i.label === "/** */"));
+    return { result: items.length ? { ...answer.result, items } : null };
+}
+
 async function ask(server, root, file, text) {
-    const client = server === "tsb" ? new Client(options.tsb, ["--lsp", "--stdio"], root) : new Client(options.ref, ["--lsp", "--stdio"], root);
+    const client = server === "tsb" ? new Client(resolve(options.tsb), ["--lsp", "--stdio"], root) : new Client(options.ref, ["--lsp", "--stdio"], root);
     await client.initialize(root, { capabilities });
     client.open(file, text);
     const uri = pathToFileURL(file).href;
@@ -98,7 +106,7 @@ for (const file of files) {
         const total = totals.get(kind) ?? { same: 0, different: 0, crashed: 0 };
         totals.set(kind, total);
         const got = ours.get(key);
-        if (canonical(got) === canonical(expected)) { total.same++; continue; }
+        if (canonical(supported(kind, got)) === canonical(supported(kind, expected))) { total.same++; continue; }
         total.different++;
         if (/panic/.test(got?.error?.message ?? "")) total.crashed++;
         if (showDiff) console.log(`${basename(file)} ${key}\n  tsb: ${canonical(got)?.slice(0, 600)}\n  ref: ${canonical(expected).slice(0, 600)}`);
