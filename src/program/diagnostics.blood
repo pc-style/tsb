@@ -2,6 +2,9 @@
 // internal/compiler/program.go.
 namespace ts
 
+/// `SourceFile.check_js_directive` for `// @ts-nocheck`.
+const TS_NOCHECK: u32 = 2
+
 /// Errors in the text of the files.
 pub fn Program.get_syntactic_diagnostics(p: Program) -> Vec<Diagnostic> {
     let out: Vec<Diagnostic> = []
@@ -46,4 +49,155 @@ pub fn Program.get_bind_diagnostics(p: Program) -> Vec<Diagnostic> {
     let out: Vec<Diagnostic> = []
     for i in 0..p.files.len() { out.append_cloned(p.files[i].bind_diagnostics) }
     sort_and_deduplicate_diagnostics(p, move out)
+}
+
+// ---- Types
+
+/// Whether the file's own errors are left out: declaration files under `skipLibCheck`, `// @ts-nocheck`, JSON, and so on.
+/// `ignore_no_check` looks past `noCheck`.
+pub fn Program.skip_type_checking(p: Program, file: FileId, ignore_no_check: bool) -> bool {
+    let f: view SourceFile = p.files[file.i.to_u64()]
+    !ignore_no_check && p.options.no_check.is_true()
+        || p.options.skip_lib_check.is_true() && f.is_declaration_file
+        || p.options.skip_default_lib_check.is_true() && p.is_source_file_default_library(file)
+        || !can_include_bind_and_check_diagnostics(f, p.options)
+}
+
+fn can_include_bind_and_check_diagnostics(f: SourceFile, options: CompilerOptions) -> bool {
+    if f.check_js_directive == TS_NOCHECK { return false }
+    if f.script_kind is ScriptKindTS | ScriptKindTSX { return true }
+    is_plain_js_file(f, options) || is_js_script_kind(f.script_kind) && is_check_js_enabled_for_file(f, options)
+}
+
+fn is_js_script_kind(kind: u32) -> bool { kind is ScriptKindJS | ScriptKindJSX }
+
+/// JavaScript that nothing says whether to check. It gets the errors of `is_plain_js_error`.
+pub fn is_plain_js_file(f: SourceFile, options: CompilerOptions) -> bool {
+    is_js_script_kind(f.script_kind) && f.check_js_directive == 0 && options.check_js.is_unknown()
+}
+
+/// `// @ts-ignore` and `// @ts-expect-error` comments of a file, by the line they're on.
+struct DirectiveLines {
+    rows: Map<u32, u32> = Map.new()
+    used: Vec<bool> = []
+}
+
+fn DirectiveLines.new(f: SourceFile) -> DirectiveLines {
+    let d = DirectiveLines { used: Vec.filled(f.comment_directives.len(), false) }
+    for i in 0..f.comment_directives.len() {
+        // The last one on a line counts.
+        d.rows.insert(compute_line_of_position(f.line_starts, f.comment_directives[i].pos), i.to_u32())
+    }
+    d
+}
+
+/// Drops the errors that a directive above them asks for, and notes that the directive was used.
+fn DirectiveLines.filter(mut d: DirectiveLines, f: SourceFile, file: FileId, move diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    if f.comment_directives.is_empty() { return diagnostics }
+    let out: Vec<Diagnostic> = []
+    for e in move diagnostics { if e.file != file || !d.covers(f, e.pos) { out.push(move e) } }
+    out
+}
+
+/// Whether the nearest line above `pos` that has code or a directive has a directive.
+fn DirectiveLines.covers(mut d: DirectiveLines, f: SourceFile, pos: u32) -> bool {
+    let line = compute_line_of_position(f.line_starts, pos)
+    while line > 0 {
+        line -= 1
+        if d.rows.lookup(line) is .Some(row) {
+            d.used[row.to_u64()] = true
+            return true
+        }
+        if !is_comment_or_blank_line(f.text, f.line_starts[line.to_u64()].to_u64()) { return false }
+    }
+    false
+}
+
+fn is_comment_or_blank_line(text: [u8], from: u64) -> bool {
+    let pos = from
+    while pos < text.len() && (text[pos] == ' ' || text[pos] == '\t') { pos += 1 }
+    pos == text.len() || text[pos] == '\r' || text[pos] == '\n'
+        || pos + 1 < text.len() && text[pos] == '/' && text[pos + 1] == '/'
+}
+
+/// What the binder and the checker found in a file: `getBindAndCheckDiagnosticsWithChecker`.
+fn Program.get_bind_and_check_diagnostics(p: Program, mut c: Checker, file: FileId) -> Vec<Diagnostic> {
+    if p.skip_type_checking(file, false) { return [] }
+    let f: view SourceFile = p.files[file.i.to_u64()]
+    let found = f.bind_diagnostics.clone()
+    for d in c.get_diagnostics(f.node) { found.push(c.diags[d.i.to_u64()].clone()) }
+    if is_plain_js_file(f, p.options) {
+        found.retain { d => is_plain_js_error(d.msg) }
+        return found
+    }
+    if is_js_script_kind(f.script_kind) { found.append_cloned(f.jsdoc_diagnostics) }
+    let directives = DirectiveLines.new(f)
+    let out = directives.filter(f, file, move found)
+    directives.rows.for_each { _, row =>
+        let at = f.comment_directives[row.to_u64()]
+        if at.kind == CommentDirectiveKindExpectError && !directives.used[row.to_u64()] {
+            out.push(new_diagnostic(file, at.pos, at.end, .Unused_ts_expect_error_directive, []))
+        }
+    }
+    out
+}
+
+/// The errors of each file that is checked, in no particular order.
+fn LoadedProgram.get_semantic_diagnostics(p: LoadedProgram, mut c: Checker) -> Vec<Diagnostic> {
+    let program: view Program = p.program
+    let no_emit = program.options.no_emit.is_true()
+    let out: Vec<Diagnostic> = []
+    for i in 0..program.files.len() {
+        let file = FileId { i: i.to_u32() }
+        let found = program.get_bind_and_check_diagnostics(mut c, file)
+        // Some are about what the output would be.
+        if no_emit { found.retain { d => !d.skipped_on_no_emit } }
+        out.append_move(move found)
+        out.append_move(p.get_include_processor_diagnostics(file))
+    }
+    out
+}
+
+/// What went wrong with the references in a file.
+fn LoadedProgram.get_include_processor_diagnostics(p: LoadedProgram, file: FileId) -> Vec<Diagnostic> {
+    let found: Vec<Diagnostic> = []
+    if p.include_diagnostics.is_empty() || p.program.skip_type_checking(file, false) { return found }
+    for d in p.include_diagnostics { if d.file == file { found.push(d.clone()) } }
+    let f: view SourceFile = p.program.files[file.i.to_u64()]
+    let directives = DirectiveLines.new(f)
+    directives.filter(f, file, move found)
+}
+
+/// The checker's errors that belong to no file, such as a missing global type.
+fn add_global_diagnostics(mut c: Checker, mut out: Vec<Diagnostic>) {
+    for d in c.get_global_diagnostics() { out.push(c.diags[d.i.to_u64()].clone()) }
+}
+
+// ---- All of them
+
+/// The errors to report for the whole program, sorted: `GetDiagnosticsOfAnyProgram`. A kind of error is worked out only when
+/// there are none of the kinds before it, because one syntax error can cause many others. `files` has the program's files and
+/// its config files.
+pub fn LoadedProgram.get_diagnostics_of_any_program<F: DiagFiles>(p: LoadedProgram, files: F) -> Vec<Diagnostic> {
+    let program: view Program = p.program
+    let options: view CompilerOptions = program.options
+    let all = p.config.get_config_file_parsing_diagnostics()
+    let from_config = all.len()
+    all.append_move(program.get_syntactic_diagnostics())
+    if all.len() == from_config {
+        all.append_move(p.get_program_diagnostics(files))
+        if !options.list_files_only.is_true() && !program.files.is_empty() {
+            let c = Checker.new(program)
+            add_global_diagnostics(mut c, mut all)
+            if all.len() == from_config {
+                all.append_move(p.get_semantic_diagnostics(mut c))
+                // Checking the files can ask for more global types.
+                add_global_diagnostics(mut c, mut all)
+            }
+            if options.no_emit.is_true() && options.get_emit_declarations() && all.len() == from_config {
+                todo<()>("GetDeclarationDiagnostics")
+            }
+        }
+    }
+    sort_and_deduplicate_diagnostics(files, move all)
 }
