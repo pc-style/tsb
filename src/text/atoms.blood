@@ -139,14 +139,13 @@ pub fn Atoms.len(a: Atoms) -> u32 { a.lo + a.spans.len().to_u32() }
 @inline
 pub fn Atoms.bytes(a: Atoms, x: Atom) -> [u8] {
     if x.i < a.lo && a.up is .Some(u) { return u.bytes(x) }
-    let s = a.spans[(x.i - a.lo).to_u64()]
+    span_bytes(a.text, a.raw, a.spans[(x.i - a.lo).to_u64()])
+}
+
+@inline
+priv fn span_bytes(text: [u8], raw: [u8], s: AtomSpan) -> [u8] from { text, raw } {
     let at: u64 = s.at.to_u64()
-    if s.len < RAW_ATOM {
-        let all: [u8] = a.text
-        all[at..at + s.len.to_u64()]
-    } else {
-        a.raw.view_of()[at + RAW_HEADER..at + RAW_HEADER + (s.len - RAW_ATOM).to_u64()]
-    }
+    if s.len < RAW_ATOM { text[at..at + s.len.to_u64()] } else { raw[at + RAW_HEADER..at + RAW_HEADER + (s.len - RAW_ATOM).to_u64()] }
 }
 
 /// `x` as text to print. A name that is not UTF-8 shows its 0xFE markers as `__`, as the reference prints them, and
@@ -240,6 +239,186 @@ pub fn Atoms.absorb(mut into: Atoms, other: Atoms) -> Vec<u32> {
     remap
 }
 
+/// The names that one task of `Atoms.merged` compares: those whose hashes start with the same bits. Each name of each table has a
+/// place here, in the order of the tables.
+priv struct AtomShard {
+    /// The place of the first name that is the same.
+    firsts: Vec<u32>
+    /// The table that a place belongs to, and which of its own names it is.
+    names: Vec<(u32, u32)>
+    /// The first place of each table.
+    starts: Vec<u32>
+}
+
+/// Which shard a name belongs to. `bits` says how many shards there are.
+@inline
+priv fn shard_of_hash(hash: u32, bits: u64) -> u64 { hash.to_u64() >> (32 - bits) }
+
+/// What a table adds to the merged one: the names that no table before it has.
+priv struct NewAtoms {
+    /// For each of the table's own names, how many new ones come before it.
+    ranks: Vec<u32>
+    /// The spans count from the start of `text`. A name that isn't UTF-8 has `RAW_ATOM` and its number among the table's own names.
+    spans: Vec<AtomSpan>
+    hashes: Vec<u32>
+    text: str
+}
+
+/// The names of a table that aren't known ones.
+@inline
+priv fn AtomsParts.own_spans(p: AtomsParts) -> [AtomSpan] { p.spans[(KNOWN_ATOMS - p.lo).to_u64()..] }
+
+priv fn AtomsParts.own_hashes(p: AtomsParts) -> Vec<u32> {
+    let own = p.own_spans()
+    let out: Vec<u32> = Vec.with_capacity(own.len())
+    for s in own { out.push((atom_hash(span_bytes(p.text, p.raw, s)) >> 32).to_u32()) }
+    out
+}
+
+/// The table that absorbs all `tables` in turn, and what `Atoms.absorb` would answer for each. Names with different hashes can be
+/// compared at the same time, and the numbers follow from counting the new names of each table.
+pub fn Atoms.merged(tables: [AtomsParts]) -> (Atoms, Vec<Vec<u32>>) from {} needs { std.tasks.Tasks } {
+    let hashes = std.tasks.par_map(tables) { t => t.own_hashes() }
+    let numbers = numbers_below(tables.len())
+    // Every task goes through all hashes, so there are only as many shards as threads.
+    let bits: u64 = 0
+    while 1 << bits < std.tasks.Tasks.width() { bits += 1 }
+    let shards = std.tasks.par_map_dynamic(numbers_below(1 << bits), 1) { shard => find_firsts(tables, hashes, shard, bits) }
+    let new = std.tasks.par_map(numbers) { k => new_atoms(tables[k], hashes[k], shards, k, bits) }
+
+    let out = Atoms.new()
+    let bases: Vec<u32> = Vec.with_capacity(tables.len())
+    let count = out.spans.len()
+    let bytes: u64 = out.text.len()
+    for n in new {
+        count += n.spans.len()
+        bytes += n.text.len()
+    }
+    out.spans.reserve(count - out.spans.len())
+    out.text.reserve(bytes - out.text.len())
+    out.make_room(count)
+    let mask: u64 = out.slots.len() - 1
+    for k in 0..new.len() {
+        let one: view NewAtoms = new[k]
+        bases.push(out.len())
+        let from = out.text.len().to_u32()
+        out.text.push(one.text)
+        for i in 0..one.spans.len() {
+            let s = one.spans[i]
+            let slot: u64 = one.hashes[i].to_u64() & mask
+            while out.slots[slot] != 0 { slot = (slot + 1) & mask }
+            out.slots[slot] = one.hashes[i].to_u64() << 32 | out.len().to_u64()
+            out.spans.push(if s.len < RAW_ATOM { AtomSpan { at: from + s.at, len: s.len } } else {
+                out.add_raw(span_bytes(tables[k].text, tables[k].raw, tables[k].own_spans()[s.at.to_u64()]))
+            })
+        }
+    }
+    // Offsets are 32 bits wide.
+    assert out.text.len() < 0x8000_0000 && out.raw.len() < 0x8000_0000
+
+    let ids = std.tasks.par_map(shards) { s =>
+        let out: Vec<u32> = Vec.with_capacity(s.firsts.len())
+        for place in 0..s.firsts.len() {
+            let first = s.firsts[place].to_u64()
+            let (table, own) = s.names[place]
+            out.push(if first == place { bases[table] + new[table].ranks[own] } else { out[first] })
+        }
+        out
+    }
+    let remaps = std.tasks.par_map(numbers) { k =>
+        let next = places_of(shards, k)
+        let out: Vec<u32> = Vec.with_capacity(hashes[k].len())
+        for hash in hashes[k] {
+            let shard = shard_of_hash(hash, bits)
+            out.push(ids[shard][next[shard]])
+            next[shard] += 1
+        }
+        out
+    }
+    (out, remaps)
+}
+
+priv fn numbers_below(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { out.push(i) }
+    out
+}
+
+/// The first place of table `k` in each shard.
+priv fn places_of(shards: [AtomShard], k: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(shards.len())
+    for s in shards { out.push(s.starts[k]) }
+    out
+}
+
+priv fn find_firsts(tables: [AtomsParts], hashes: [Vec<u32>], shard: u64, bits: u64) -> AtomShard {
+    let expected: u64 = 0
+    for h in hashes { expected += h.len() }
+    expected = expected / (1 << bits) / 8 * 9
+    let out = AtomShard { firsts: Vec.with_capacity(expected), names: Vec.with_capacity(expected), starts: Vec.with_capacity(tables.len()) }
+    let slots: Vec<u64> = Vec.filled(1024, 0)
+    let used: u64 = 0
+    for k in 0..tables.len() {
+        out.starts.push(out.names.len().to_u32())
+        let own = tables[k].own_spans()
+        for i in 0..own.len() {
+            let hash = hashes[k][i]
+            if shard_of_hash(hash, bits) != shard { continue }
+            let bytes = span_bytes(tables[k].text, tables[k].raw, own[i])
+            let mask: u64 = slots.len() - 1
+            let slot: u64 = hash.to_u64() & mask
+            // The places in the slots count from 1.
+            let first = out.names.len().to_u32()
+            while slots[slot] != 0 {
+                let entry = slots[slot]
+                if entry >> 32 == hash.to_u64() {
+                    let (table, other) = out.names[entry.to_u32() - 1]
+                    let t: view AtomsParts = tables[table]
+                    if same_name(span_bytes(t.text, t.raw, t.own_spans()[other]), bytes) {
+                        first = entry.to_u32() - 1
+                        break
+                    }
+                }
+                slot = (slot + 1) & mask
+            }
+            if first.to_u64() == out.names.len() {
+                slots[slot] = hash.to_u64() << 32 | (first + 1).to_u64()
+                used += 1
+                if used > slots.len() / 4 * 3 { slots = with_twice_the_slots(slots) }
+            }
+            out.firsts.push(first)
+            out.names.push((k.to_u32(), i.to_u32()))
+        }
+    }
+    out
+}
+
+priv fn new_atoms(table: AtomsParts, hashes: [u32], shards: [AtomShard], k: u64, bits: u64) -> NewAtoms {
+    let own = table.own_spans()
+    let out = NewAtoms {
+        ranks: Vec.with_capacity(own.len()), spans: Vec.with_capacity(own.len()), hashes: Vec.with_capacity(own.len()), text: "",
+    }
+    if own.len() == 0 { return out }
+    out.text.reserve(table.text.len())
+    let next = places_of(shards, k)
+    for i in 0..own.len() {
+        let shard = shard_of_hash(hashes[i], bits)
+        let place = next[shard]
+        next[shard] += 1
+        out.ranks.push(out.spans.len().to_u32())
+        if shards[shard].firsts[place] != place { continue }
+        out.hashes.push(hashes[i])
+        let s = own[i]
+        if s.len >= RAW_ATOM {
+            out.spans.push(AtomSpan { at: i.to_u32(), len: RAW_ATOM })
+            continue
+        }
+        out.spans.push(AtomSpan { at: out.text.len().to_u32(), len: s.len })
+        out.text.push(table.text[s.at.to_u64()..(s.at + s.len).to_u64()])
+    }
+    out
+}
+
 /// The id that atom `i` has in the table that absorbed its own. `remap` is what `Atoms.absorb` answered.
 @inline
 pub fn absorbed(remap: [u32], i: u32) -> u32 { if i < KNOWN_ATOMS { i } else { remap[(i - KNOWN_ATOMS).to_u64()] } }
@@ -304,14 +483,19 @@ priv fn Atoms.add_raw(mut a: Atoms, bytes: [u8]) -> AtomSpan {
     AtomSpan { at: at.to_u32(), len: bytes.len().to_u32() | RAW_ATOM }
 }
 
-priv fn Atoms.grow(mut a: Atoms) {
-    let mask: u64 = a.slots.len() * 2 - 1
+priv fn Atoms.grow(mut a: Atoms) { a.slots = with_twice_the_slots(a.slots) }
+
+/// Makes the table as big as it would get by adding names one by one until there are `count`.
+priv fn Atoms.make_room(mut a: Atoms, count: u64) { while count > a.slots.len() / 4 * 3 { a.grow() } }
+
+priv fn with_twice_the_slots(old: [u64]) -> Vec<u64> {
+    let mask: u64 = old.len() * 2 - 1
     let slots: Vec<u64> = Vec.filled(mask + 1, 0)
-    for entry in a.slots {
+    for entry in old {
         if entry == 0 { continue }
         let slot: u64 = (entry >> 32) & mask
         while slots[slot] != 0 { slot = (slot + 1) & mask }
         slots[slot] = entry
     }
-    a.slots = slots
+    slots
 }
