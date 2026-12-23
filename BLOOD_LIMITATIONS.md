@@ -545,3 +545,25 @@ fn add<T: Copy>(column: view Mutex<Vec<T>>, x: T) { column.with { mut all => all
 
 `rejected block_expand: a block that changes the caller's locals is blocked from expanding by the callee's callback escape ceiling`. With
 `u32` in the place of `T` it works. Take the lock in the callers, as `SharedStore.add` does for each column.
+
+## A call that leads back to its own `provide` compiles until the build is refused or killed
+
+```blood
+service Files { fn size(name: str) -> u64 }
+layer Files.Plus(more: u64): Files needs { Files } { fn size(name: str) -> u64 { Files.size(name) + more } }
+fn step(n: u64) -> u64 needs { Files } { Files.size("a") + answer(n - 1) }
+fn answer(n: u64) -> u64 needs { Files } {
+    if n == 0 { return 0 }
+    provide { Files.Plus(n) } { step(n) }
+}
+```
+
+A function is compiled once for each stack of layers that it can run under, and here each call adds a layer. `blood check` passes.
+`blood build` says `unsupported construct: malformed` at the `provide`, but only after many rounds: with 200 functions in place of `step`
+that takes 10.7 s, and 1.3 s without the recursion. In `tsb --api`, where almost every request can lead to any other, such a call took
+the build from 4.2 GB to over 6 GB, where it was killed without a message.
+
+Finish the work that needs the layer inside the `provide`, return its result, and make the call that leads back outside of it, as
+`Session.mark_dirty` and `Session.note_changes` do in `src/apiserver/snapshot_changes.blood`. For the same reason, don't write a
+`provide` in one branch and the same call without it in the other when the call reaches much code: both are compiled. Give the layer a
+state in which it passes everything on, as `ClientFiles` has.
