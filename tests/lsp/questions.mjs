@@ -134,6 +134,8 @@ export function compareAnswers(kind, got, want) {
         const imported = new Set([got, want].flatMap(answer => answer?.result?.items ?? []).filter(i => i.data?.autoImport).map(i => i.label));
         [got, want] = [got, want].map(answer => answer?.result?.items ? { result: { ...answer.result, items: answer.result.items.filter(i => !canHide(i) || !imported.has(i.label)) } } : answer);
     }
+    // Both stopped, as tsb does on purpose where the reference panics. The reference adds the place in its own code.
+    if (got?.error?.code === -32603 && want?.error?.code === -32603) return "same";
     const [a, b] = [supported(kind, got), supported(kind, want)];
     if (canonical(a) === canonical(b)) return "same";
     // The reference has no order for what it finds in projects that it only loads for a request, for the names of a JavaScript file, or
