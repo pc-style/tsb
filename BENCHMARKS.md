@@ -113,11 +113,49 @@ From `benchmarks/results/20261222T2345Z-baseline.json`.
 
 <!-- end baseline -->
 
+### Checking takes most of the time
+
+On the six projects compared (types-node, typescript-5.9, hono-spec, zod, trpc, effect), checking is 67% to 90% of
+`tsc`'s single-threaded time and parsing 7% to 24%. tsrs parses those projects 2.2x to 3.7x faster than `tsc`.
+
+In its default mode tsrs reports exactly `tsc`'s instantiation count on all six, in both modes. tsb's count should match
+too: a difference means the checker did different work, even when the errors agree.
+
+## Stages
+
+`benchmarks/micro.py` times one stage against the reference's Go code for it, on one thread, with files already in
+memory. It gives a ratio only when both sides produce the same tokens, or the same tree (kind, start and end of every
+node). Both stages match on all 994 files.
+
+This is a quick look, not a baseline: one process, best of 3 rounds, tsb at `8f070ab`, on the machine above. The
+reference's time includes its garbage collection.
+
+| Stage | Files | tsb | reference | tsb faster by |
+| --- | --- | ---: | ---: | ---: |
+| lex | TypeScript 5.9 compiler, 9.9 MB | 388 MB/s | 300 MB/s | 1.29x |
+| lex | declaration files, 6.8 MB | 687 MB/s | 424 MB/s | 1.62x |
+| lex | TSX, 5.0 MB | 282 MB/s | 241 MB/s | 1.17x |
+| parse | TypeScript 5.9 compiler, 9.9 MB | 71 MB/s | 63 MB/s | 1.14x |
+| parse | declaration files, 6.8 MB | 111 MB/s | 89 MB/s | 1.25x |
+| parse | TSX, 5.0 MB | 44 MB/s | 31 MB/s | 1.43x |
+
+A profile of the parse stage on the compiler sources (`perf`, software clock, 6,267 samples) shows no single hot spot:
+
+- `Scanner.scan` and `scan_ascii_word` take 15%.
+- `next_child`, `adopt_children` and `slot`, which walk a node's children, take 10%.
+- `Atoms.probe`, `intern` and `bytes` take 8%.
+- `Scanner.new` takes 2.7%.
+
+The node columns in `Ast.new_node` account for 174 of the 270 MiB allocated, in vectors that grow as nodes arrive.
+Reserving them from the text's length should remove most of that. Nobody has measured the gain yet.
+
 ## Projects
 
 `benchmarks/corpora.json` pins every project to a commit and its dependencies to a lockfile or exact versions.
 `benchmarks/expected/<project>.json` records what `tsc` 7.1.2 reports: files, lines, types and every error. tsb's
 output has to match it.
+
+`type-fest` is pinned but has no expected result yet. It needs about 5 GB, so it is skipped unless named.
 
 Some configurations need a small change to run under TypeScript 7, such as dropping `baseUrl`. The change is in
 `corpora.json`, and every compiler gets the same one.
@@ -129,6 +167,8 @@ python3 -I benchmarks/corpora.py list                      # projects and where 
 python3 -I benchmarks/corpora.py fetch                     # into ~/ref/corpora, about a minute and 4 GB
 python3 -I benchmarks/run.py zod hono --label my-change    # tsc, tsrs and build/tsb, both modes
 python3 -I benchmarks/run.py zod --compilers tsc,tsb --modes single --runs 3 --no-save
+tools/parse_oracle/build.sh                               # once, installs Go for the next line
+python3 -I benchmarks/micro.py lex parse                  # single stages against the reference's code
 ```
 
 Results are saved to `benchmarks/results/` with every sample, the machine, versions, binary hashes, commands and phase
