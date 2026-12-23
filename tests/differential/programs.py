@@ -1,11 +1,12 @@
 """Compares tsb with tsc 7.1.2 on small programs that once made them differ.
 
-  python3 -I tests/differential/programs.py [NAME ...]
+  python3 -I tests/differential/programs.py [NAME ...] [--checkers 4]
 
 programs.txt has the programs. `=== name options` starts one, and `--- file` starts a file of it. Below are the ones that are
 too deep or too odd for a text file. Both compilers run in the same directory. Their output, exit codes and written files must be equal.
 """
 
+import argparse
 import os
 import re
 import shutil
@@ -13,8 +14,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from packages import TSC, threads  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
-TSC = Path.home() / "ref/tsc/node_modules/@typescript/typescript-linux-x64/lib/tsc"
 TSB = Path(os.environ.get("TSB", ROOT / "build/tsb"))
 WORK = Path("/tmp/tsb-programs")
 LIBS = re.compile(r"(?:bundled:///libs|[./\w]*/node_modules/@typescript/typescript-linux-x64/lib)/(?=lib\.)")
@@ -69,16 +73,20 @@ def run(compiler, folder, options):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("names", nargs="*", metavar="NAME")
+    parser.add_argument("--checkers", type=int, help="default: what the compilers choose, 4")
+    arguments = parser.parse_args()
     failed = 0
     for name, files, options in programs():
-        if sys.argv[1:] and name not in sys.argv[1:]:
+        if arguments.names and name not in arguments.names:
             continue
         folder = WORK / name
         shutil.rmtree(folder, ignore_errors=True)
         for path, text in files.items():
             (folder / path).parent.mkdir(parents=True, exist_ok=True)
             (folder / path).write_text(text)
-        expected, actual = (run(compiler, folder, options) for compiler in (TSC, TSB))
+        expected, actual = (run(compiler, folder, [*threads(arguments.checkers), *options]) for compiler in (TSC, TSB))
         if expected == actual:
             print(f"ok    {name}")
             continue

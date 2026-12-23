@@ -1,22 +1,27 @@
 """Compares tsb with tsc 7.1.2 on the tsconfig.json files of 17 large repositories, at pinned commits.
 
   python3 -I tests/differential/repositories.py --install      clones them into --folder and installs their dependencies
-  python3 -I tests/differential/repositories.py [NAME ...]     checks every config with --noEmit, or those of some repositories
+  python3 -I tests/differential/repositories.py [NAME ...] [--checkers 1] [--again]
+                                                               checks every config with --noEmit, or those of some repositories
 
-No package's scripts run while installing. Errors, their order and exit codes must be equal; checks that differ keep both
-outputs in --out. Both compilers use their default number of checkers.
+No package's scripts run while installing. Errors, their order and exit codes must be equal, and so must the numbers of files, types
+and instantiations. After errors, a check that differs in the numbers alone is listed but isn't counted as different. Neither is a
+config without files or with syntax errors, for which tsb makes no types at all. Checks that differ keep both outputs in --out. tsc runs once for each check; its answers stay in --out until --again.
 """
 
 import argparse
+import json
 import os
 import resource
 import subprocess
 import sys
-import time
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from packages import TIMED_OUT, TSC, differences, run, threads  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
-TSC = Path.home() / "ref/tsc/node_modules/@typescript/typescript-linux-x64/lib/tsc"
 REPOSITORIES = {
     "eslint": ("eslint/eslint", "44f76f0e43d10b77be4490a06cbd4632428d752c"),
     "excalidraw": ("excalidraw/excalidraw", "c2afe49b0c37eef1983e65fc6a4a15d873a1fd0c"),
@@ -51,15 +56,19 @@ def install(folder, name):
             subprocess.run(["git", *command], cwd=where, check=True)
     if (where / "node_modules").exists():
         return
+    # Such as pnpm@10.27.0+sha512.72d6. Other versions refuse the lock file, or the repository refuses them.
+    manager = json.loads((where / "package.json").read_text()).get("packageManager", "").split("+")[0]
     if (where / "pnpm-lock.yaml").exists():
-        command = ["pnpm", "--pm-on-fail=ignore", "install", "--frozen-lockfile", "--ignore-scripts"]
+        command = ["npx", "-y", manager or "pnpm", "install", "--frozen-lockfile", "--ignore-scripts"]
+    elif (where / ".yarnrc.yml").exists():
+        command = ["npx", "-y", manager.replace("yarn@", "@yarnpkg/cli-dist@"), "install", "--immutable", "--mode=skip-build"]
     elif (where / "yarn.lock").exists():
         command = ["npx", "-y", "yarn@1.22.22", "install", "--frozen-lockfile", "--ignore-scripts", "--ignore-engines"]
     else:
         command = ["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund", "--legacy-peer-deps"]
     # A failed install only makes both compilers report missing modules.
     done = subprocess.run(command, cwd=where, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    print(f"{name}: installed" if done.returncode == 0 else f"{name}: {command[0]} ended with {done.returncode}", flush=True)
+    print(f"{name}: installed" if done.returncode == 0 else f"{name}: {command[2]} ended with {done.returncode}", flush=True)
 
 
 def configs(folder, name):
@@ -67,16 +76,6 @@ def configs(folder, name):
         return ONLY[name]
     files = subprocess.run(["git", "ls-files", "*tsconfig*.json"], cwd=folder / name, capture_output=True, text=True, check=True)
     return [f for f in files.stdout.split() if not any(word in f for word in LEFT_OUT)]
-
-
-def run(compiler, folder, config, limit):
-    command = [compiler, "-p", config, "--noEmit", "--incremental", "false", "--composite", "false", "--pretty", "false"]
-    start = time.monotonic()
-    try:
-        done = subprocess.run(command, cwd=folder, capture_output=True, timeout=limit)
-        return done.stdout + done.stderr + f"exit {done.returncode}\n".encode(), time.monotonic() - start
-    except subprocess.TimeoutExpired:
-        return f"no answer in {limit} s\n".encode(), limit
 
 
 def main():
@@ -87,6 +86,8 @@ def main():
     parser.add_argument("--out", type=Path, default=Path("/tmp/tsb-repositories"))
     parser.add_argument("--tsb", type=Path, default=ROOT / "build/tsb")
     parser.add_argument("--limit", type=int, default=150, help="seconds for one run")
+    parser.add_argument("--checkers", type=int, help="default: what the compilers choose, 4")
+    parser.add_argument("--again", action="store_true", help="run tsc again as well")
     a = parser.parse_args()
     names = a.names or list(REPOSITORIES)
     if unknown := [n for n in names if n not in REPOSITORIES]:
@@ -98,25 +99,39 @@ def main():
     _, most = resource.getrlimit(resource.RLIMIT_STACK)
     resource.setrlimit(resource.RLIMIT_STACK, (most, most))
     a.out.mkdir(parents=True, exist_ok=True)
-    checked = differ = errors = 0
+    checked = differ = errors = other_counts = unknown = 0
     total = {"tsc": 0.0, "tsb": 0.0}
     for name in names:
         for config in configs(a.folder, name):
-            expected, tsc_time = run(TSC, a.folder / name, config, a.limit)
-            actual, tsb_time = run(a.tsb.resolve(), a.folder / name, config, a.limit)
+            case = a.out / f"{name}-{config.replace(os.sep, '_')}.{a.checkers or 'default'}"
+            arguments = ["-p", config, "--noEmit", "--incremental", "false", "--composite", "false", *threads(a.checkers)]
+            saved = Path(f"{case}.tsc.json")
+            if a.again or not saved.exists():
+                saved.write_text(json.dumps(run(TSC, a.folder / name, arguments, a.limit)))
+            expected = json.loads(saved.read_text())
+            if expected["text"] == TIMED_OUT:
+                unknown += 1
+                print(f"{name}/{config}: not compared, tsc timed out", flush=True)
+                continue
+            actual = run(a.tsb.resolve(), a.folder / name, arguments, a.limit)
             checked += 1
-            errors += expected.count(b"error TS")
-            total["tsc"] += tsc_time
-            total["tsb"] += tsb_time
-            if expected != actual:
-                differ += 1
-                case = a.out / f"{name}-{config.replace(os.sep, '_')}"
-                case.with_suffix(".tsc").write_bytes(expected)
-                case.with_suffix(".tsb").write_bytes(actual)
-                print(f"{name}/{config}: differs, see {case}.tsc and .tsb", flush=True)
+            errors += expected["text"].count("error TS")
+            total["tsc"] += expected["seconds"]
+            total["tsb"] += actual["seconds"]
+            found = differences(expected, actual)
+            if not found:
+                continue
+            for end, side in (("tsc", expected), ("tsb", actual)):
+                Path(f"{case}.{end}").write_text(side["text"] + json.dumps(side["counts"]) + "\n")
+            if expected["text"] == actual["text"] and ("error TS" in expected["text"] or actual["counts"].get("Types") == 0):
+                other_counts += 1
+                print(f"{name}/{config}: equal output, other numbers: {found[-1]}", flush=True)
+                continue
+            differ += 1
+            print(f"{name}/{config}: differs, see {case}.tsc and .tsb", *found, sep="\n    ", flush=True)
         print(f"{name}: done, {checked} configs so far", flush=True)
-    print(f"{checked - differ} of {checked} configs give equal output, with {errors} errors. "
-          f"All runs together: tsc {total['tsc']:.1f} s, tsb {total['tsb']:.1f} s")
+    print(f"{checked - differ} of {checked} configs give equal output, with {errors} errors. {other_counts} of them have other "
+          f"numbers. {unknown} more weren't compared. All runs together: tsc {total['tsc']:.1f} s, tsb {total['tsb']:.1f} s")
     return 1 if differ else 0
 
 
