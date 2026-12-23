@@ -99,10 +99,10 @@ const initializationOptions = {
     },
 };
 
-/** The reference's answer without the completions that tsb leaves out: auto-imports and JSDoc templates. */
+/** The reference's answer without the completions that tsb leaves out: auto-imports. */
 function supported(kind, answer) {
     if (kind !== "completion" || !answer?.result?.items) return answer;
-    const items = answer.result.items.filter(i => !(i.data?.autoImport || i.label === "/** */"));
+    const items = answer.result.items.filter(i => !i.data?.autoImport);
     // The reference gives paths in no fixed order: files (17), directories (19) and modules (9).
     if (items.every(i => [17, 19, 9].includes(i.kind))) items.sort((a, b) => a.label < b.label ? -1 : a.label > b.label ? 1 : 0);
     return { result: items.length ? { ...answer.result, items } : null };
