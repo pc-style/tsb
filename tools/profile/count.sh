@@ -18,7 +18,8 @@ fi
 cd "${TSB_CORPORA:-$HOME/ref/corpora}"
 ulimit -s unlimited
 # Exit codes 1 and 2 only say that the project has errors.
-BLOOD_THREADS=1 RAYON_NUM_THREADS=1 valgrind --tool=callgrind --main-stacksize=1000000000 --max-stackframe=100000000 \
+# With tunables set, tsb doesn't start itself again for huge pages, which valgrind wouldn't follow.
+GLIBC_TUNABLES=glibc.malloc.hugetlb=0 BLOOD_THREADS=1 RAYON_NUM_THREADS=1 valgrind --tool=callgrind --main-stacksize=1000000000 --max-stackframe=100000000 \
   --callgrind-out-file="$output" "$binary" "${flags[@]}" --isolatedDeclarations false --singleThreaded --pretty false \
   --extendedDiagnostics -p "$config" >"$output.log" 2>&1 || [ $? -le 2 ]
 grep -E 'Instantiations|Types|refs' "$output.log"
