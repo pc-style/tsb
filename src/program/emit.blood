@@ -1,0 +1,112 @@
+// Writing what a program compiles to: `Program.Emit` in internal/compiler/program.go, and the part of
+// internal/compiler/emitter.go around the transforms: which outputs there are, their source maps, and writing them.
+namespace ts
+
+/// What came of writing a program's output.
+@derive(Default)
+pub struct EmitResult {
+    /// Whether output was left out, because of errors or because it would replace another file.
+    pub emit_skipped: bool = false
+    pub diagnostics: Vec<Diagnostic> = []
+    /// The files written, in the program's order.
+    pub emitted_files: Vec<str> = []
+}
+
+/// Writes the output of every file. `known` has the errors that `get_diagnostics_of_any_program` found with `c.check`. The
+/// transforms ask the same checker about names, and it answers from what it worked out before.
+pub fn Program.emit(p: Program, known: [Diagnostic], mut c: EmitContext) -> EmitResult needs { ts.vfs.Fs } {
+    let options: view CompilerOptions = p.options
+    if options.no_emit.is_true() { return EmitResult {} }
+    if options.no_emit_on_error.is_true() {
+        if !known.is_empty() { return EmitResult { emit_skipped: true } }
+        if options.get_emit_declarations() { todo<()>("GetDeclarationDiagnostics") }
+    }
+    let files = p.get_source_files_to_emit(false, false)
+    let results: Vec<EmitResult> = []
+    // From the last file to the first, as the reference goes with one checker. The checker's answers can depend on the order.
+    for i in 0..files.len() { results.push(p.emit_file(files[files.len() - 1 - i], mut c)) }
+    let out = EmitResult {}
+    for i in 0..results.len() {
+        let r: view EmitResult = results[results.len() - 1 - i]
+        if r.emit_skipped { out.emit_skipped = true }
+        out.diagnostics.append_cloned(r.diagnostics)
+        out.emitted_files.append_cloned(r.emitted_files)
+    }
+    out
+}
+
+fn Program.emit_file(p: Program, file: FileId, mut c: EmitContext) -> EmitResult needs { ts.vfs.Fs } {
+    let r = EmitResult {}
+    let name: view str = p.files[file.i.to_u64()].file_name
+    let paths = get_output_paths_for(name, p.options, p.common_source_directory, p.case_sensitive, ForceEmitPaths {})
+    if !paths.js_file_path.is_empty() {
+        if p.is_emit_blocked(paths.js_file_path) { r.emit_skipped = true } else { p.write_js_file(file, paths, mut c, mut r) }
+    }
+    if !paths.declaration_file_path.is_empty() { todo<()>("emitDeclarationFile") }
+    r
+}
+
+fn Program.write_js_file(p: Program, file: FileId, paths: OutputPaths, mut c: EmitContext, mut r: EmitResult) needs { ts.vfs.Fs } {
+    let options: view CompilerOptions = p.options
+    let name: view str = p.files[file.i.to_u64()].file_name
+    let new_line = if options.new_line == .CRLF { "\r\n" } else { "\n" }
+    let has_map = (options.source_map.is_true() || options.inline_source_map.is_true()) && !has_json_file_extension(name)
+    let (text, map) = c.print_js_file(file, if has_map { .Some(SourceMapGenerator.empty()) } else { .None })
+    if !text.is_empty() && !text.ends_with("\n") { text.push(new_line) }
+    if move map is .Some(generator) {
+        let json = p.source_map_text(move generator, name, paths.js_file_path)
+        text.push("//# sourceMappingURL=")
+        text.push(p.get_source_mapping_url(json, name, paths))
+        if !paths.source_map_file_path.is_empty() { r.write(paths.source_map_file_path, paths.js_file_path, json) }
+    }
+    if options.emit_bom.is_true() && get_byte_order_mark_length(text) == 0 { text = "\u{feff}$text" }
+    r.write(paths.js_file_path, paths.js_file_path, text)
+}
+
+/// Writes one file. An error names `output`, which for a source map is the file that it belongs to.
+fn EmitResult.write(mut r: EmitResult, path: str, output: str, text: str) needs { ts.vfs.Fs } {
+    try {
+        ts.vfs.Fs.write_file(path, text)?
+        r.emitted_files.push(path.clone())
+    } catch {
+        e => r.diagnostics.push(new_compiler_diagnostic(.Could_not_write_file_0_Colon_1, [output.clone(), e.message.clone()])),
+    }
+}
+
+// ---- Source maps
+
+fn Program.source_map_text(p: Program, move generator: SourceMapGenerator, file_name: str, js_file_path: str) -> str {
+    let options: view CompilerOptions = p.options
+    let directory = if !options.source_root.is_empty() { p.common_source_directory.clone() }
+        else if !options.map_root.is_empty() { p.get_map_root_directory(file_name) }
+        else { get_directory_path(js_file_path) }
+    let sources: Vec<str> = []
+    for s in generator.sources { sources.push(get_relative_path_to_directory_or_url(directory, s, true, p.case_sensitive)) }
+    let root = if options.source_root.is_empty() { "" } else { ensure_trailing_directory_separator(options.source_root) }
+    generator.to_json(get_base_file_name(js_file_path), root, sources)
+}
+
+/// The directory for the source map of a file under `--mapRoot`, which lays them out as the sources are.
+fn Program.get_map_root_directory(p: Program, file_name: str) -> str {
+    let root = p.options.map_root.clone()
+    let directory = if get_root_length(root) == 0 { resolve_in_directory(p.common_source_directory, root) }
+        else { get_normalized_absolute_path(root, p.base_directory) }
+    get_directory_path(get_source_file_name_in_new_dir(file_name, directory, p.common_source_directory, p.case_sensitive))
+}
+
+/// What the last line of the output says about where its source map is, or the whole map with `--inlineSourceMap`.
+fn Program.get_source_mapping_url(p: Program, json: str, file_name: str, paths: OutputPaths) -> str {
+    let options: view CompilerOptions = p.options
+    if options.inline_source_map.is_true() {
+        let url = "data:application/json;base64,"
+        url.push(std.enc.base64_str(std.bytes.of_str(json), .Standard))
+        return url
+    }
+    let map_name = get_base_file_name(paths.source_map_file_path)
+    if options.map_root.is_empty() { return encoded_uri(map_name) }
+    let map_path = resolve_in_directory(p.get_map_root_directory(file_name), map_name)
+    if get_root_length(options.map_root) != 0 { return encoded_uri(map_path) }
+    encoded_uri(get_relative_path_to_directory_or_url(get_directory_path(paths.js_file_path), map_path, true, p.case_sensitive))
+}
+
+fn encoded_uri(text: str) -> str { std.text.from_utf8_lossy(encode_uri(std.bytes.of_str(text))) }
