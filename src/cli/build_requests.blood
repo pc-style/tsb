@@ -1,0 +1,115 @@
+// A build that a client of `tsc --api` controls, project by project: what only the API calls in
+// internal/execute/build/orchestrator.go.
+namespace ts.cli
+
+/// The projects of a build, and what is known of them between requests.
+pub struct Orchestrator { builder: Builder, has_graph: bool = false }
+
+/// `OrchestratorResult`
+pub struct BuildAnswer {
+    pub status: ExitStatus = .Success
+    pub errors: Vec<ts.Diagnostic> = []
+    pub projects: u64 = 0
+    pub projects_built: u64 = 0
+    pub timestamp_updates: u64 = 0
+    /// What a clean deleted, or would delete.
+    pub files_to_delete: Vec<str> = []
+}
+
+pub fn Orchestrator.new(move command: ts.ParsedBuildCommandLine, current_directory: str) -> Orchestrator
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, ts.vfs.Fs }
+{
+    let sys = System { current_directory: current_directory.clone(), default_library_path: ts.vfs.LIB_PATH, terminal_width: 0 }
+    let reporter = Reporter.new(command.compiler_options, sys, false)
+    let builder = Builder {
+        start: std.sys.Clock.now(), since: std.sys.Clock.wall(), command, sys, reporter,
+        case_sensitive: ts.vfs.Fs.use_case_sensitive_file_names(), projects: ts.ProjectConfigs.new(),
+    }
+    Orchestrator { builder }
+}
+
+/// The texts that errors point into.
+pub fn Orchestrator.files(o: Orchestrator) -> view ts.DiagFileList { o.builder.files }
+
+/// Builds a project and those it refers to, or only those. Without a name, all of them.
+pub fn Orchestrator.build(mut o: Orchestrator, project: str, only_references: bool) -> BuildAnswer
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    ts.vfs.Fs.clear_cache()
+    o.builder.since = std.sys.Clock.wall()
+    if o.has_graph {
+        // Any file may have changed since the last request.
+        for t in o.builder.order_for(project) ?? [] {
+            o.builder.tasks[t.to_u64()].reset_status()
+            o.builder.tasks[t.to_u64()].is_dirty = true
+        }
+        o.builder.times = FileTimes {}
+        o.builder.generate_graph_again()
+    } else {
+        o.builder.generate_graph([], ts.ProjectConfigs.new())
+        o.has_graph = true
+    }
+    let .Some(order) = o.builder.order_for(project) else { return BuildAnswer { status: .InvalidProject_OutputsSkipped } }
+    let has_cycle = !o.builder.errors.is_empty()
+    if only_references && !has_cycle {
+        if project.is_empty() { return BuildAnswer { status: .InvalidProject_OutputsSkipped } }
+        order.truncate(order.len() - 1)
+    }
+    let out = std.bytes.Bytes.new()
+    o.builder.statistics = Statistics {}
+    let all = std.mem.replace(mut o.builder.order, order.clone())
+    let answer = BuildAnswer { status: o.builder.build_or_clean(mut out) }
+    o.builder.order = move all
+    o.builder.files_to_delete = []
+    if has_cycle {
+        answer.errors = o.builder.errors.clone()
+        return answer
+    }
+    answer.projects = order.len()
+    answer.projects_built = o.builder.statistics.projects_built
+    answer.timestamp_updates = o.builder.statistics.timestamp_updates
+    for t in order { answer.errors.append_cloned(o.builder.tasks[t.to_u64()].errors) }
+    answer
+}
+
+/// Deletes what a build of the project and of those it refers to has written, or only what those have.
+pub fn Orchestrator.clean(mut o: Orchestrator, project: str, only_references: bool) -> BuildAnswer needs { std.sys.Clock, ts.vfs.Fs } {
+    ts.vfs.Fs.clear_cache()
+    if !o.has_graph {
+        o.builder.generate_graph([], ts.ProjectConfigs.new())
+        o.has_graph = true
+    }
+    if !o.builder.errors.is_empty() {
+        return BuildAnswer { status: .ProjectReferenceCycle_OutputsSkipped, errors: o.builder.errors.clone() }
+    }
+    let .Some(order) = o.builder.order_for(project) else { return BuildAnswer { status: .InvalidProject_OutputsSkipped } }
+    if only_references { order.truncate(order.len() - 1) }
+    let answer = BuildAnswer { projects: order.len() }
+    for t in order {
+        if o.builder.projects.configs[t.to_u64()].is_missing {
+            answer.errors.push(ts.new_compiler_diagnostic(.File_0_not_found, [o.builder.tasks[t.to_u64()].config.clone()]))
+            continue
+        }
+        let is_changed = false
+        for name in o.builder.outputs_to_clean(t) {
+            if !ts.vfs.Fs.file_exists(name) { continue }
+            answer.files_to_delete.push(name.clone())
+            if !o.builder.command.build_options.dry.is_true() && remove_file(name) { is_changed = true }
+        }
+        if !is_changed { continue }
+        o.builder.tasks[t.to_u64()].reset_status()
+        o.builder.tasks[t.to_u64()].build_info = .None
+    }
+    answer
+}
+
+/// A project and all that it refers to, in the order of the build, or nothing when it isn't part of it: `getBuildOrderFor`.
+fn Builder.order_for(b: Builder, project: str) -> Option<Vec<u32>> {
+    if project.is_empty() { return .Some(b.order.clone()) }
+    let config = ts.resolve_config_file_name_of_project_reference(ts.to_rooted_path(project, b.sys.current_directory))
+    let .Some(target) = b.projects.find(config, b.case_sensitive) else { return .None }
+    let wanted = all_up_stream(b.tasks, target)
+    let order = b.order.clone()
+    order.retain({ t => t == target || wanted.contains(t) })
+    .Some(order)
+}

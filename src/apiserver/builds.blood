@@ -1,0 +1,107 @@
+// Builds of projects that refer to others, each in a process of its own: handleCreateBuildOrchestrator to handleCleanReferences in
+// internal/api/session.go.
+namespace ts.apiserver
+
+fn is_build_method(method: str) -> bool {
+    method is "createBuildOrchestrator" | "disposeBuildOrchestrator" | "build" | "buildReferences" | "cleanBuild" | "cleanReferences"
+}
+
+struct BuildSetup { command: ts.ParsedBuildCommandLine, current_directory: str }
+
+fn Session.answer_build_method(mut s: Session, method: str, params: [u8]) -> std.bytes.Bytes
+    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
+    if method == "createBuildOrchestrator" {
+        let worker = s.start_worker(.Build(s.build_setup(params)))
+        s.last_build += 1
+        s.builds.insert(s.last_build, worker)
+        return bytes_of("{\"buildOrchestratorID\":${s.last_build}}")
+    }
+    let id = (ts.lsp.number_at(params, "buildOrchestratorID") ?? 0).to_u64()
+    let project = ts.lsp.string_at(params, "project") ?? ""
+    let .Some(worker) = s.builds.lookup(id) else {
+        fail RequestError { message: match method {
+            "disposeBuildOrchestrator" => "build orchestrator not found while disposing"
+            "build" => "build orchestrator not found while building $project"
+            "buildReferences" => "build orchestrator not found for building references for $project"
+            "cleanBuild" => "build orchestrator not found while cleaning $project"
+            _ => "build orchestrator not found while cleaning references for $project"
+        } }
+    }
+    if method == "disposeBuildOrchestrator" {
+        let _ = s.builds.remove(id)
+        s.stop_worker(worker)
+        return bytes_of("true")
+    }
+    if !s.workers[worker].alive { fail RequestError { message: STOPPED } }
+    let _ = s.workers[worker].connection.write_request(method, params)
+    s.hear(worker)?
+}
+
+/// The root names are read like the arguments of `tsc -b`, and options that the client gives replace all that are among them.
+fn Session.build_setup(s: Session, params: [u8]) -> BuildSetup needs { ts.vfs.Fs } {
+    let current_directory = ts.lsp.string_at(params, "cwd") ?? ""
+    if current_directory.is_empty() { current_directory = s.current_directory.clone() }
+    let names: Vec<str> = []
+    for name in ts.lsp.elements(ts.lsp.field(params, "rootNames") ?? b"[]") { names.push(text_of_json(name) ?? "") }
+    let command = ts.parse_build_command_line(names, current_directory)
+    if config_value_of(ts.lsp.field(params, "compilerOptions") ?? b"null") is .Object(given) {
+        command.compiler_options = ts.finalize_raw_compiler_options(given, current_directory)
+    }
+    if ts.lsp.field(params, "buildOptions") is .Some(given) && given != b"null" {
+        command.build_options = ts.BuildOptions {
+            dry: ts.Tristate.from_bool(ts.lsp.true_at(given, "dry")), force: ts.Tristate.from_bool(ts.lsp.true_at(given, "force")),
+            verbose: ts.Tristate.from_bool(ts.lsp.true_at(given, "verbose")), builders: ts.lsp.number_at(given, "builders"),
+            stop_build_on_errors: ts.Tristate.from_bool(ts.lsp.true_at(given, "stopBuildOnErrors")),
+            clean: ts.Tristate.from_bool(ts.lsp.true_at(given, "clean")),
+        }
+    }
+    BuildSetup { command, current_directory }
+}
+
+/// Answers requests about one build from `connection` until it ends.
+fn run_builds(move setup: BuildSetup, mut connection: Connection)
+    needs { std.os.Libc, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    // Standard output belongs to the client. Variables only decide how a build prints.
+    provide { std.sys.Stdio.Silent, std.sys.Env.Empty } {
+        let o = ts.cli.Orchestrator.new(move setup.command, setup.current_directory)
+        loop {
+            let m = (connection.read() ?? return) ?? return
+            let project = ts.lsp.string_at(m.payload, "project") ?? ""
+            let only_references = m.method.ends_with("References")
+            let is_clean = m.method.starts_with("clean")
+            let answer = if is_clean { o.clean(project, only_references) } else { o.build(project, only_references) }
+            if !connection.answer(m.id, build_answer(answer, o.files(), is_clean)) { return }
+        }
+    }
+}
+
+/// A `BuildResponse` or a `CleanBuildResponse`.
+fn build_answer(answer: ts.cli.BuildAnswer, files: ts.DiagFileList, is_clean: bool) -> std.bytes.Bytes {
+    let w = ts.lsp.JsonWriter.new()
+    w.open('{')
+    w.number_field("status", answer.status.code().to_i64())
+    if !answer.errors.is_empty() {
+        w.key("diagnostics")
+        push_diagnostics(mut w, answer.errors, files)
+    }
+    w.key("statistics")
+    w.open('{')
+    w.number_field("Projects", answer.projects.to_i64())
+    w.number_field("ProjectsBuilt", answer.projects_built.to_i64())
+    w.number_field("TimestampUpdates", answer.timestamp_updates.to_i64())
+    w.close('}')
+    if is_clean && !answer.files_to_delete.is_empty() { w.push_strings("filesDeleted", answer.files_to_delete) }
+    w.close('}')
+    move w.out
+}
+
+/// Drops what is printed.
+layer std.sys.Stdio.Silent: std.sys.Stdio {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(s: str) {}
+    fn is_tty(fd: i32) -> bool { false }
+}
