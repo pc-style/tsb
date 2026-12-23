@@ -1,0 +1,943 @@
+namespace ts
+
+pub fn Checker.check_identifier(mut c: Checker, node: Node, check_mode: u32) -> Type {
+    if c.a.is_this_in_type_query(node) {
+        return c.check_this_expression(node)
+    }
+    let symbol = c.get_resolved_symbol(node)
+    if symbol == c.unknown_symbol {
+        return c.error_type
+    }
+    if symbol == c.arguments_symbol {
+        if c.is_in_property_initializer_or_class_static_block(node, true) {
+            c.error(node, .X_arguments_cannot_be_referenced_in_property_initializers_or_class_static_initialization_blocks, [])
+            return c.error_type
+        }
+        return c.get_type_of_symbol(symbol)
+    }
+    if c.should_mark_identifier_alias_referenced(node) {
+        c.mark_linked_references(node, ReferenceHintIdentifier, NIL_SYMBOL, NIL_TYPE)
+    }
+    let local_or_export_symbol = c.get_export_symbol_of_value_symbol_if_exported(symbol)
+    let target_symbol = c.resolve_alias_with_deprecation_check(local_or_export_symbol, node)
+    if c.a.len(c.a.sym_declarations(target_symbol)) != 0 && c.is_deprecated_symbol(target_symbol) && c.is_uncalled_function_reference(node, target_symbol) {
+        c.add_deprecated_suggestion(node, c.a.sym_declarations(target_symbol), c.str(c.a.text(node)))
+    }
+    let declaration = c.a.sym_value_declaration(local_or_export_symbol)
+    let immediate_declaration = declaration
+    // If the identifier is declared in a binding pattern for which we're currently computing the implied type and the
+    // reference occurs with the same binding pattern, return the non-inferrable any type. This for example occurs in
+    // 'const [a, b = a + 1] = [2]' when we're computing the contextual type for the array literal '[2]'.
+    if declaration.some() && c.a.kind(declaration) is .BindingElement && c.contextual_binding_patterns.contains(c.a.parent(declaration)) && c.a.is_node_descendant_of(node, c.a.parent(declaration)) {
+        return c.non_inferrable_any_type
+    }
+    let t = c.get_narrowed_type_of_symbol(local_or_export_symbol, node)
+    let assignment_kind = c.get_assignment_target_kind(node)
+    if assignment_kind != AssignmentKindNone {
+        if c.a.sym_flags(local_or_export_symbol) & SymbolFlagsVariable == 0 && !(c.a.is_in_js_file(node) && c.a.sym_flags(local_or_export_symbol) & SymbolFlagsValueModule != 0) {
+            let assignment_error: Msg = .None
+            if c.a.sym_flags(local_or_export_symbol) & SymbolFlagsEnum != 0 {
+                assignment_error = .Cannot_assign_to_0_because_it_is_an_enum
+            } else if c.a.sym_flags(local_or_export_symbol) & SymbolFlagsClass != 0 {
+                assignment_error = .Cannot_assign_to_0_because_it_is_a_class
+            } else if c.a.sym_flags(local_or_export_symbol) & SymbolFlagsModule != 0 {
+                assignment_error = .Cannot_assign_to_0_because_it_is_a_namespace
+            } else if c.a.sym_flags(local_or_export_symbol) & SymbolFlagsFunction != 0 {
+                assignment_error = .Cannot_assign_to_0_because_it_is_a_function
+            } else if c.a.sym_flags(local_or_export_symbol) & SymbolFlagsAlias != 0 {
+                assignment_error = .Cannot_assign_to_0_because_it_is_an_import
+            } else {
+                assignment_error = .Cannot_assign_to_0_because_it_is_not_a_variable
+            }
+            c.error(node, assignment_error, [c.symbol_to_string(symbol)])
+            return c.error_type
+        }
+        if c.is_readonly_symbol(local_or_export_symbol) {
+            if c.a.sym_flags(local_or_export_symbol) & SymbolFlagsVariable != 0 {
+                c.error(node, .Cannot_assign_to_0_because_it_is_a_constant, [c.symbol_to_string(symbol)])
+            } else {
+                c.error(node, .Cannot_assign_to_0_because_it_is_a_read_only_property, [c.symbol_to_string(symbol)])
+            }
+            return c.error_type
+        }
+    }
+    let is_alias = c.a.sym_flags(local_or_export_symbol) & SymbolFlagsAlias != 0
+    // We only narrow variables and parameters occurring in a non-assignment position. For all other
+    // entities we simply return the declared type.
+    if c.a.sym_flags(local_or_export_symbol) & SymbolFlagsVariable != 0 {
+        if assignment_kind == AssignmentKindDefinite {
+            if c.is_in_compound_like_assignment(node) {
+                return c.get_base_type_of_literal_type(t)
+            }
+            return t
+        }
+    } else if is_alias {
+        declaration = c.get_declaration_of_alias_symbol(symbol)
+    } else {
+        return t
+    }
+    if declaration.nil() {
+        return t
+    }
+    t = c.get_narrowable_type_for_reference(t, node, check_mode)
+    // The declaration container is the innermost function that encloses the declaration of the variable
+    // or parameter. The flow container is the innermost function starting with which we analyze the control
+    // flow graph to determine the control flow based type.
+    let is_parameter = c.a.kind(c.a.get_root_declaration(declaration)) is .Parameter
+    let declaration_container = c.get_control_flow_container(declaration)
+    let flow_container = c.get_control_flow_container(node)
+    let is_outer_variable = flow_container != declaration_container
+    let is_spread_destructuring_assignment_target = c.a.parent(node).some() && c.a.parent(c.a.parent(node)).some() && c.a.is_spread_assignment(c.a.parent(node)) && c.is_destructuring_assignment_target(c.a.parent(c.a.parent(node)))
+    let is_module_exports = c.a.sym_flags(symbol) & SymbolFlagsModuleExports != 0
+    let type_is_automatic = t == c.auto_type || t == c.auto_array_type
+    let is_automatic_type_in_non_null = type_is_automatic && c.a.kind(c.a.parent(node)) is .NonNullExpression
+    // When the control flow originates in a function expression, arrow function, method, or accessor, and
+    // we are referencing a closed-over const variable or parameter or mutable local variable past its last
+    // assignment, we extend the origin of the control flow analysis to include the immediately enclosing
+    // control flow container.
+    while flow_container != declaration_container && (c.a.is_function_expression_or_arrow_function(flow_container) || c.a.is_object_literal_or_class_expression_method_or_accessor(flow_container)) && (c.is_constant_variable(local_or_export_symbol) && t != c.auto_array_type || c.is_parameter_or_mutable_local_variable(local_or_export_symbol) && c.is_past_last_assignment(local_or_export_symbol, node)) {
+        flow_container = c.get_control_flow_container(flow_container)
+    }
+    // We only look for uninitialized variables in strict null checking mode, and only when we can analyze
+    // the entire control flow graph from the variable's declaration (i.e. when the flow container and
+    // declaration container are the same).
+    let is_never_initialized = immediate_declaration.some() && c.a.is_variable_declaration(immediate_declaration) && !c.a.is_for_in_or_of_statement(c.a.parent(c.a.parent(immediate_declaration))) && c.a.initializer(immediate_declaration).nil() && c.a.exclamation_token(immediate_declaration).nil() && c.is_mutable_local_variable_declaration(immediate_declaration) && !c.is_symbol_assigned_definitely(symbol)
+    let assume_initialized = is_parameter || is_alias || is_outer_variable && !is_never_initialized || is_spread_destructuring_assignment_target || is_module_exports || c.is_same_scoped_binding_element(node, declaration) || t != c.auto_type && t != c.auto_array_type && (!c.strict_null_checks || c.type_flags(t) & (TypeFlagsAnyOrUnknown | TypeFlagsVoid) != 0 || c.is_in_type_query(node) || c.is_in_ambient_or_type_node(node) || c.a.kind(c.a.parent(node)) is .ExportSpecifier) || c.a.is_non_null_expression(c.a.parent(node)) || c.a.is_variable_declaration(declaration) && c.a.exclamation_token(declaration).some() || c.a.node_flags(declaration) & NodeFlagsAmbient != 0
+    let initial_type: Type = NIL_TYPE
+    if is_automatic_type_in_non_null {
+        initial_type = c.undefined_type
+    } else if assume_initialized && is_parameter {
+        initial_type = c.remove_optionality_from_declared_type(t, declaration)
+    } else if assume_initialized {
+        initial_type = t
+    } else if type_is_automatic {
+        initial_type = c.undefined_type
+    } else {
+        initial_type = c.get_optional_type(t, false)
+    }
+    let flow_type: Type = NIL_TYPE
+    if is_automatic_type_in_non_null {
+        flow_type = c.get_non_nullable_type(c.get_flow_type_of_reference_ex(node, t, initial_type, flow_container, NIL_FLOW))
+    } else {
+        flow_type = c.get_flow_type_of_reference_ex(node, t, initial_type, flow_container, NIL_FLOW)
+    }
+    // A variable is considered uninitialized when it is possible to analyze the entire control flow graph
+    // from declaration to use, and when the variable's declared type doesn't include undefined but the
+    // control flow based type does include undefined.
+    if !c.is_evolving_array_operation_target(node) && (t == c.auto_type || t == c.auto_array_type) {
+        if flow_type == c.auto_type || flow_type == c.auto_array_type {
+            if c.no_implicit_any {
+                c.error(c.a.get_name_of_declaration(declaration), .Variable_0_implicitly_has_type_1_in_some_locations_where_its_type_cannot_be_determined, [c.symbol_to_string(symbol), c.type_to_string(flow_type)])
+                c.error(node, .Variable_0_implicitly_has_an_1_type, [c.symbol_to_string(symbol), c.type_to_string(flow_type)])
+            }
+            return c.convert_auto_to_any(flow_type)
+        }
+    } else if !assume_initialized && !c.contains_undefined_type(t) && c.contains_undefined_type(flow_type) {
+        c.error(node, .Variable_0_is_used_before_being_assigned, [c.symbol_to_string(symbol)])
+        // Return the declared type to reduce follow-on errors
+        return t
+    }
+    if assignment_kind != AssignmentKindNone {
+        // Identifier is target of a compound assignment
+        return c.get_base_type_of_literal_type(flow_type)
+    }
+    flow_type
+}
+
+pub fn Checker.is_same_scoped_binding_element(mut c: Checker, node: Node, declaration: Node) -> bool {
+    if c.a.is_binding_element(declaration) {
+        let binding_element = c.a.find_ancestor(node, { n => c.a.is_binding_element(n) })
+        return binding_element.some() && c.a.get_root_declaration(binding_element) == c.a.get_root_declaration(declaration)
+    }
+    false
+}
+
+pub fn Checker.remove_optionality_from_declared_type(mut c: Checker, declared_type: Type, declaration: Node) -> Type {
+    let remove_undefined = c.strict_null_checks && c.a.is_parameter_declaration(declaration) && c.a.initializer(declaration).some() && c.has_type_facts(declared_type, TypeFactsIsUndefined) && !c.parameter_initializer_contains_undefined(declaration)
+    if remove_undefined {
+        return c.get_type_with_facts(declared_type, TypeFactsNEUndefined)
+    }
+    declared_type
+}
+
+pub fn Checker.parameter_initializer_contains_undefined(mut c: Checker, declaration: Node) -> bool {
+    let links = c.node_links.at(declaration.i)
+    if c.node_links.rows[links].flags & NodeCheckFlagsInitializerIsUndefinedComputed == 0 {
+        if !c.push_type_resolution(.Node(declaration), TypeSystemPropertyNameInitializerIsUndefined) {
+            c.report_circularity_error(c.a.symbol(declaration))
+            return true
+        }
+        let contains_undefined = c.has_type_facts(c.check_declaration_initializer(declaration, CheckModeNormal, NIL_TYPE), TypeFactsIsUndefined)
+        if !c.pop_type_resolution() {
+            c.report_circularity_error(c.a.symbol(declaration))
+            return true
+        }
+        if c.node_links.rows[links].flags & NodeCheckFlagsInitializerIsUndefinedComputed == 0 {
+            c.node_links.rows[links].flags |= NodeCheckFlagsInitializerIsUndefinedComputed | (if contains_undefined { NodeCheckFlagsInitializerIsUndefined } else { 0 })
+        }
+    }
+    c.node_links.rows[links].flags & NodeCheckFlagsInitializerIsUndefined != 0
+}
+
+pub fn Checker.is_in_ambient_or_type_node(mut c: Checker, node: Node) -> bool {
+    c.a.node_flags(node) & NodeFlagsAmbient != 0 || c.a.find_ancestor(node, { n => c.a.is_interface_declaration(n) || c.a.is_type_alias_declaration(n) || c.a.is_js_type_alias_declaration(n) || c.a.is_type_literal_node(n) }).some()
+}
+
+pub fn Checker.check_property_access_expression(mut c: Checker, node: Node, check_mode: u32, write_only: bool) -> Type {
+    if c.a.node_flags(node) & NodeFlagsOptionalChain != 0 {
+        return c.check_property_access_chain(node, check_mode)
+    }
+    let expr = c.a.expression(node)
+    c.check_property_access_expression_or_qualified_name(node, expr, c.check_non_null_expression(expr), c.a.name(node), check_mode, write_only)
+}
+
+pub fn Checker.check_property_access_chain(mut c: Checker, node: Node, check_mode: u32) -> Type {
+    let left_type = c.check_expression(c.a.expression(node))
+    let non_optional_type = c.get_optional_expression_type(left_type, c.a.expression(node))
+    c.propagate_optional_type_marker(c.check_property_access_expression_or_qualified_name(node, c.a.expression(node), c.check_non_null_type(non_optional_type, c.a.expression(node)), c.a.name(node), check_mode, false), node, non_optional_type != left_type)
+}
+
+pub fn Checker.check_property_access_expression_or_qualified_name(mut c: Checker, node: Node, left: Node, left_type: Type, right: Node, check_mode: u32, write_only: bool) -> Type {
+    let parent_symbol = c.get_resolved_symbol_or_nil(left)
+    let assignment_kind = c.get_assignment_target_kind(node)
+    let widened_type = left_type
+    if assignment_kind != AssignmentKindNone || c.is_method_access_for_call(node) {
+        widened_type = c.get_widened_type(left_type)
+    }
+    let apparent_type = c.get_apparent_type(widened_type)
+    let is_any_like = c.is_type_any(apparent_type) || apparent_type == c.silent_never_type
+    let prop: Symbol = NIL_SYMBOL
+    if c.a.is_private_identifier(right) {
+        if c.language_version < LANGUAGE_FEATURE_MINIMUM_TARGET.private_names_and_class_static_blocks || c.language_version < LANGUAGE_FEATURE_MINIMUM_TARGET.class_and_class_element_decorators || !c.options.get_use_define_for_class_fields() {
+            if assignment_kind != AssignmentKindNone {
+                c.check_external_emit_helpers(node, ExternalEmitHelpersClassPrivateFieldSet)
+            }
+            if assignment_kind != AssignmentKindDefinite {
+                c.check_external_emit_helpers(node, ExternalEmitHelpersClassPrivateFieldGet)
+            }
+        }
+        let lexically_scoped_symbol = c.lookup_symbol_for_private_identifier_declaration(c.a.text(right), right)
+        if assignment_kind != AssignmentKindNone && lexically_scoped_symbol.some() && c.a.sym_value_declaration(lexically_scoped_symbol).some() && c.a.is_method_declaration(c.a.sym_value_declaration(lexically_scoped_symbol)) {
+            c.grammar_error_on_node(right, .Cannot_assign_to_private_method_0_Private_methods_are_not_writable, [c.str(c.a.text(right))])
+        }
+        if is_any_like {
+            if lexically_scoped_symbol.some() {
+                if c.is_error_type(apparent_type) {
+                    return c.error_type
+                }
+                return apparent_type
+            }
+            if c.get_containing_class_excluding_class_decorators(right).nil() {
+                c.grammar_error_on_node(right, .Private_identifiers_are_not_allowed_outside_class_bodies, [])
+                return c.any_type
+            }
+        }
+        if lexically_scoped_symbol.some() {
+            prop = c.get_private_identifier_property_of_type(left_type, lexically_scoped_symbol)
+        }
+        if prop.nil() {
+            // Check for private-identifier-specific shadowing and lexical-scoping errors.
+            if c.check_private_identifier_property_access(left_type, right, lexically_scoped_symbol) {
+                return c.error_type
+            }
+            let containing_class = c.get_containing_class_excluding_class_decorators(right)
+            if containing_class.some() && c.is_plain_js_file(containing_class) {
+                c.grammar_error_on_node(right, .Private_field_0_must_be_declared_in_an_enclosing_class, [c.str(c.a.text(right))])
+            }
+        } else {
+            let is_setonly_accessor = c.a.sym_flags(prop) & SymbolFlagsSetAccessor != 0 && c.a.sym_flags(prop) & SymbolFlagsGetAccessor == 0
+            if is_setonly_accessor && assignment_kind != AssignmentKindDefinite {
+                c.error(node, .Private_accessor_was_defined_without_a_getter, [])
+            }
+        }
+    } else {
+        if is_any_like {
+            if c.a.is_identifier(left) && parent_symbol.some() {
+                c.mark_linked_references(node, ReferenceHintProperty, NIL_SYMBOL, left_type)
+            }
+            if c.is_error_type(apparent_type) {
+                return c.error_type
+            }
+            return apparent_type
+        }
+        prop = c.get_property_of_type_ex(apparent_type, c.a.text(right), c.is_const_enum_object_type(apparent_type), c.a.kind(node) is .QualifiedName)
+    }
+    c.mark_linked_references(node, ReferenceHintProperty, prop, left_type)
+    let prop_type: Type = NIL_TYPE
+    if prop.nil() {
+        let index_info: IndexInfo = NIL_INDEX_INFO
+        if !c.a.is_private_identifier(right) && (assignment_kind == AssignmentKindNone || !c.is_generic_object_type(left_type) || c.is_this_type_parameter(left_type)) {
+            index_info = c.get_applicable_index_info_for_name(apparent_type, c.a.text(right))
+        }
+        if index_info.nil() {
+            let is_unchecked_js = c.is_unchecked_js_suggestion(node, c.type_symbol(left_type), true)
+            if !is_unchecked_js && c.is_js_literal_type(left_type) {
+                return c.any_type
+            }
+            if c.type_symbol(left_type) == c.global_this_symbol {
+                let global_symbol = c.a.get(c.a.sym_exports(c.global_this_symbol), c.a.text(right))
+                if global_symbol.some() && c.a.sym_flags(global_symbol) & SymbolFlagsBlockScoped != 0 {
+                    c.error(right, .Property_0_does_not_exist_on_type_1, [c.str(c.a.text(right)), c.type_to_string(left_type)])
+                } else if c.no_implicit_any {
+                    c.error(right, .Element_implicitly_has_an_any_type_because_type_0_has_no_index_signature, [c.type_to_string(left_type)])
+                }
+                return c.any_type
+            }
+            if c.a.text(right) != Atom.EMPTY && !c.check_and_report_error_for_extending_interface(node) {
+                // must be deferred because reporting this error can cause us to materialize the containing type completely (to print it), leading to erroneous circularity errors
+                let containing_type = if c.is_this_type_parameter(left_type) { apparent_type } else { left_type }
+                c.add_deferred_diagnostic(.NonexistentProperty { prop_node: right, containing_type, is_unchecked_js })
+            }
+            return c.error_type
+        }
+        if c.index_info_is_readonly(index_info) && (c.a.is_assignment_target(node) || c.is_delete_target(node)) {
+            c.error(node, .Index_signature_in_type_0_only_permits_reading, [c.type_to_string(apparent_type)])
+        }
+        prop_type = c.index_info_value_type(index_info)
+        if c.options.no_unchecked_indexed_access == .True && c.get_assignment_target_kind(node) != AssignmentKindDefinite {
+            prop_type = c.get_union_type(c.list([prop_type, c.missing_type]))
+        }
+        if c.options.no_property_access_from_index_signature == .True && c.a.is_property_access_expression(node) {
+            c.error(right, .Property_0_comes_from_an_index_signature_so_it_must_be_accessed_with_0, [c.str(c.a.text(right))])
+        }
+        if c.index_info_declaration(index_info).some() && c.is_deprecated_declaration(c.index_info_declaration(index_info)) {
+            let diagnostic = c.new_diagnostic_for_node(right, .X_0_is_deprecated, [c.str(c.a.text(right))])
+            c.add_deprecated_suggestion_worker([c.index_info_declaration(index_info)], diagnostic)
+        }
+    } else {
+        let target_prop_symbol = c.resolve_alias_with_deprecation_check(prop, right)
+        if c.is_deprecated_symbol(target_prop_symbol) && c.is_uncalled_function_reference(node, target_prop_symbol) && c.a.sym_declarations(target_prop_symbol).some() {
+            c.add_deprecated_suggestion(right, c.a.sym_declarations(target_prop_symbol), c.str(c.a.text(right)))
+        }
+        c.check_property_not_used_before_declaration(prop, node, right)
+        c.mark_property_as_referenced(prop, node, c.is_self_type_access(left, parent_symbol))
+        c.symbol_node_links.set(node.i, prop.i)
+        c.check_property_accessibility(node, c.a.kind(left) is .SuperKeyword, c.a.is_write_access(node), apparent_type, prop)
+        if c.is_assignment_to_readonly_entity(node, prop, assignment_kind) {
+            c.error(right, .Cannot_assign_to_0_because_it_is_a_read_only_property, [c.str(c.a.text(right))])
+            return c.error_type
+        }
+        if c.is_this_property_access_in_constructor(node, prop) {
+            prop_type = c.auto_type
+        } else if write_only || c.a.is_write_only_access(node) {
+            prop_type = c.get_write_type_of_symbol(prop)
+        } else {
+            prop_type = c.get_type_of_symbol(prop)
+        }
+    }
+    c.get_flow_type_of_access_expression(node, prop, prop_type, right, check_mode)
+}
+
+pub fn Checker.get_flow_type_of_access_expression(mut c: Checker, node: Node, prop: Symbol, declared_type: Type, error_node: Node, check_mode: u32) -> Type {
+    let prop_type = declared_type
+        // Only compute control flow type if this is a property access expression that isn't an
+    // assignment target, and the referenced property was declared as a variable, property,
+    // accessor, or optional method.
+    let assignment_kind = c.get_assignment_target_kind(node)
+    if assignment_kind == AssignmentKindDefinite {
+        return c.remove_missing_type(prop_type, prop.some() && c.a.sym_flags(prop) & SymbolFlagsOptional != 0)
+    }
+    if prop.some() && c.a.sym_flags(prop) & (SymbolFlagsVariable | SymbolFlagsProperty | SymbolFlagsAccessor) == 0 && !(c.a.sym_flags(prop) & SymbolFlagsMethod != 0 && c.type_flags(prop_type) & TypeFlagsUnion != 0) {
+        return prop_type
+    }
+    if prop_type == c.auto_type {
+        return c.get_flow_type_of_property(node, prop)
+    }
+    prop_type = c.get_narrowable_type_for_reference(prop_type, node, check_mode)
+    // If strict null checks and strict property initialization checks are enabled, if we have
+    // a this.xxx property access, if the property is an instance property without an initializer,
+    // and if we are in a constructor of the same class as the property declaration, assume that
+    // the property is uninitialized at the top of the control flow.
+    let assume_uninitialized = false
+    if c.strict_null_checks && prop.some() {
+        let declaration = c.a.sym_value_declaration(prop)
+        if declaration.some() {
+            if c.strict_property_initialization && c.a.is_access_expression(node) && c.a.kind(c.a.expression(node)) is .ThisKeyword {
+                if c.is_property_without_initializer(declaration) && !c.a.is_static(declaration) {
+                    let flow_container = c.get_control_flow_container(node)
+                    if c.a.is_constructor_declaration(flow_container) && c.a.parent(flow_container) == c.a.parent(declaration) && c.a.node_flags(declaration) & NodeFlagsAmbient == 0 {
+                        assume_uninitialized = true
+                    }
+                }
+            } else if c.a.is_binary_expression(declaration) && c.a.is_property_access_expression(c.a.left(declaration)) && c.get_control_flow_container(node) == c.get_control_flow_container(declaration) {
+                assume_uninitialized = true
+            }
+        }
+    }
+    let flow_type = c.get_flow_type_of_reference_ex(node, prop_type, c.add_optionality_ex(prop_type, false, assume_uninitialized), NIL, NIL_FLOW)
+    if assume_uninitialized && !c.contains_undefined_type(prop_type) && c.contains_undefined_type(flow_type) {
+        c.error(error_node, .Property_0_is_used_before_being_assigned, [c.symbol_to_string(prop)])
+        // Return the declared type to reduce follow-on errors
+        return prop_type
+    }
+    if assignment_kind != AssignmentKindNone {
+        return c.get_base_type_of_literal_type(flow_type)
+    }
+    flow_type
+}
+
+pub fn Checker.get_control_flow_container(mut c: Checker, node: Node) -> Node {
+    c.a.find_ancestor(c.a.parent(node), { node => c.a.is_function_like(node) && c.a.get_immediately_invoked_function_expression(node).nil() || c.a.is_module_block(node) || c.a.is_source_file(node) || c.a.is_property_declaration(node) })
+}
+
+pub fn Checker.get_flow_type_of_property(mut c: Checker, reference: Node, prop: Symbol) -> Type {
+    let initial_type = c.undefined_type
+    if prop.some() && c.a.sym_value_declaration(prop).some() && (!c.is_auto_typed_property(prop) || c.a.modifier_flags(c.a.sym_value_declaration(prop)) & ModifierFlagsAmbient != 0) {
+        let base_type = c.get_type_of_property_in_base_class(prop)
+        if base_type.some() {
+            initial_type = base_type
+        }
+    }
+    c.get_flow_type_of_reference_ex(reference, c.auto_type, initial_type, NIL, NIL_FLOW)
+}
+
+pub fn Checker.get_type_of_property_in_base_class(mut c: Checker, property: Symbol) -> Type {
+    let class_type = c.get_declaring_class(property)
+    if class_type.some() {
+        let base_class_types = c.get_base_types(class_type)
+        if c.len(base_class_types) > 0 {
+            return c.get_type_of_property_of_type(c.at(base_class_types, 0), c.a.sym_name(property))
+        }
+    }
+    NIL_TYPE
+}
+
+pub fn Checker.is_method_access_for_call(mut c: Checker, node: Node) -> bool {
+    let n = node
+    while c.a.is_parenthesized_expression(c.a.parent(n)) { n = c.a.parent(n) }
+    c.a.is_call_or_new_expression(c.a.parent(n)) && c.a.expression(c.a.parent(n)) == n
+}
+
+pub fn Checker.lookup_symbol_for_private_identifier_declaration(mut c: Checker, prop_name: Atom, location: Node) -> Symbol {
+    let containing_class = c.get_containing_class_excluding_class_decorators(location)
+    while containing_class.some() {
+        let symbol = c.a.symbol(containing_class)
+        let name = c.a.get_symbol_name_for_private_identifier(symbol, prop_name)
+        let prop = c.a.get(c.a.sym_members(symbol), name)
+        if prop.some() {
+            return prop
+        }
+        prop = c.a.get(c.a.sym_exports(symbol), name)
+        if prop.some() {
+            return prop
+        }
+        containing_class = c.a.get_containing_class(containing_class)
+    }
+    NIL_SYMBOL
+}
+
+pub fn Checker.get_private_identifier_property_of_type(mut c: Checker, left_type: Type, lexically_scoped_identifier: Symbol) -> Symbol {
+    c.get_property_of_type(left_type, c.a.sym_name(lexically_scoped_identifier))
+}
+
+pub fn Checker.check_private_identifier_property_access(mut c: Checker, left_type: Type, right: Node, lexically_scoped_identifier: Symbol) -> bool {
+    // Either the identifier could not be looked up in the lexical scope OR the lexically scoped identifier did not exist on the type.
+    // Find a private identifier with the same description on the type.
+    let properties = c.get_properties_of_type(left_type)
+    let property_on_type: Symbol = NIL_SYMBOL
+    for i104 in 0..c.len(properties) {
+        let symbol = c.at(properties, i104)
+        let decl = c.a.sym_value_declaration(symbol)
+        if decl.some() && c.a.name(decl).some() && c.a.is_private_identifier(c.a.name(decl)) && c.a.text(c.a.name(decl)) == c.a.text(right) {
+            property_on_type = symbol
+            break
+        }
+    }
+    let diag_name = c.declaration_name_to_string(right)
+    if property_on_type.some() {
+        let type_value_decl = c.a.sym_value_declaration(property_on_type)
+        let type_class = c.a.get_containing_class(type_value_decl)
+        // We found a private identifier property with the same description.
+        // Either:
+        // - There is a lexically scoped private identifier AND it shadows the one we found on the type.
+        // - It is an attempt to access the private identifier outside of the class.
+        if lexically_scoped_identifier.some() && c.a.sym_value_declaration(lexically_scoped_identifier).some() {
+            let lexical_value_decl = c.a.sym_value_declaration(lexically_scoped_identifier)
+            let lexical_class = c.a.get_containing_class(lexical_value_decl)
+            if c.a.is_node_descendant_of(lexical_class, type_class) {
+                let diagnostic = c.error(right, .The_property_0_cannot_be_accessed_on_type_1_within_this_class_because_it_is_shadowed_by_another_18014, [diag_name.clone(), c.type_to_string(left_type)])
+                c.diag_add_related_info(diagnostic, c.create_diagnostic_for_node(lexical_value_decl, .The_shadowing_declaration_of_0_is_defined_here, [diag_name.clone()]))
+                c.diag_add_related_info(diagnostic, c.create_diagnostic_for_node(type_value_decl, .The_declaration_of_0_that_you_probably_intended_to_use_is_defined_here, [diag_name.clone()]))
+                return true
+            }
+        }
+        c.error(right, .Property_0_is_not_accessible_outside_class_1_because_it_has_a_private_identifier, [diag_name.clone(), c.symbol_to_string(c.a.symbol(type_class))])
+        return true
+    }
+    false
+}
+
+pub fn Checker.report_nonexistent_property(mut c: Checker, prop_node: Node, containing_type: Type, is_unchecked_js: bool) {
+    let key = c.key([prop_node.i, containing_type.i, bool_u32(is_unchecked_js)])
+    if c.non_existent_properties.get(key) != 0 {
+        return
+    }
+    c.non_existent_properties.set(key, 1)
+    let links = c.node_links.at(prop_node.i)
+    if c.node_links.rows[links].flags & NodeCheckFlagsTypeChecked != 0 {
+        return
+    }
+    c.node_links.rows[links].flags |= NodeCheckFlagsTypeChecked
+    if c.a.is_jsdoc_name_reference_context(prop_node) {
+        return
+    }
+    let diagnostic: Diag = NIL_DIAG
+    if !c.a.is_private_identifier(prop_node) && c.type_flags(containing_type) & TypeFlagsUnion != 0 && c.type_flags(containing_type) & TypeFlagsPrimitive == 0 {
+        let list105 = c.type_types(containing_type)
+        for i105 in 0..c.len(list105) {
+            let subtype = c.at(list105, i105)
+            if c.get_property_of_type(subtype, c.a.text(prop_node)).nil() && c.get_applicable_index_info_for_name(subtype, c.a.text(prop_node)).nil() {
+                diagnostic = c.new_diagnostic_chain_for_node(diagnostic, prop_node, .Property_0_does_not_exist_on_type_1, [c.declaration_name_to_string(prop_node), c.type_to_string(subtype)])
+                break
+            }
+        }
+    }
+    if c.type_has_static_property(c.a.text(prop_node), containing_type) {
+        let prop_name = c.declaration_name_to_string(prop_node)
+        let type_name = c.type_to_string(containing_type)
+        diagnostic = c.new_diagnostic_chain_for_node(diagnostic, prop_node, .Property_0_does_not_exist_on_type_1_Did_you_mean_to_access_the_static_member_2_instead, [prop_name.clone(), type_name.clone(), "${type_name}.${prop_name}"])
+    } else {
+        let promised_type = c.get_promised_type_of_promise(containing_type)
+        if promised_type.some() && c.get_property_of_type(promised_type, c.a.text(prop_node)).some() {
+            diagnostic = c.new_diagnostic_chain_for_node(diagnostic, prop_node, .Property_0_does_not_exist_on_type_1, [c.declaration_name_to_string(prop_node), c.type_to_string(containing_type)])
+            c.diag_add_related_info(diagnostic, c.new_diagnostic_for_node(prop_node, .Did_you_forget_to_use_await, []))
+        } else {
+            let missing_property = c.declaration_name_to_string(prop_node)
+            let container = c.type_to_string(containing_type)
+            let lib_suggestion = c.get_suggested_lib_for_non_existent_property(missing_property, containing_type)
+            if lib_suggestion != "" {
+                diagnostic = c.new_diagnostic_chain_for_node(diagnostic, prop_node, .Property_0_does_not_exist_on_type_1_Do_you_need_to_change_your_target_library_Try_changing_the_lib_compiler_option_to_2_or_later, [missing_property.clone(), container.clone(), lib_suggestion.clone()])
+            } else {
+                let suggestion = c.get_suggested_symbol_for_nonexistent_property(prop_node, containing_type)
+                if suggestion.some() {
+                    let suggested_name = c.a.symbol_name(suggestion)
+                    let message: Msg = (if is_unchecked_js { .Property_0_may_not_exist_on_type_1_Did_you_mean_2 } else { .Property_0_does_not_exist_on_type_1_Did_you_mean_2 })
+                    diagnostic = c.new_diagnostic_chain_for_node(diagnostic, prop_node, message, [missing_property.clone(), container.clone(), c.str(suggested_name)])
+                    if c.a.sym_value_declaration(suggestion).some() {
+                        c.diag_add_related_info(diagnostic, c.new_diagnostic_for_node(c.a.sym_value_declaration(suggestion), .X_0_is_declared_here, [c.str(suggested_name)]))
+                    }
+                } else {
+                    diagnostic = c.elaborate_never_intersection(diagnostic, prop_node, containing_type)
+                    let message: Msg = .None
+                    if c.container_seems_to_be_empty_dom_element(containing_type) {
+                        message = .Property_0_does_not_exist_on_type_1_Try_changing_the_lib_compiler_option_to_include_dom
+                    } else {
+                        message = .Property_0_does_not_exist_on_type_1
+                    }
+                    diagnostic = c.new_diagnostic_chain_for_node(diagnostic, prop_node, message, [missing_property.clone(), container.clone()])
+                }
+            }
+        }
+    }
+    c.add_error_or_suggestion(!is_unchecked_js || c.diag_msg(diagnostic) != Msg.Property_0_may_not_exist_on_type_1_Did_you_mean_2, diagnostic)
+}
+
+pub fn Checker.get_suggested_lib_for_non_existent_property(mut c: Checker, missing_property: str, containing_type: Type) -> str {
+    let container = c.type_symbol(c.get_apparent_type(containing_type))
+    if container.nil() { "" } else { feature_lib_of_member(c.str(c.a.sym_name(container)), missing_property) }
+}
+
+pub fn Checker.get_suggested_symbol_for_nonexistent_property(mut c: Checker, name: Node, containing_type: Type) -> Symbol {
+    let all_ = c.get_properties_of_type(containing_type)
+    let parent = c.a.parent(name)
+    let props: Vec<Symbol> = []
+    for i in 0..c.len(all_) {
+        let prop = c.at(all_, i)
+        if !c.a.is_property_access_expression(parent) || c.is_valid_property_access_for_completions(parent, containing_type, prop) { props.push(prop) }
+    }
+    c.get_spelling_suggestion_for_name(c.a.text(name), props, SymbolFlagsValue)
+}
+
+/// Given a name and a list of symbols whose names are *not* equal to the name, returns a suggestion if there is one that
+/// is close enough (see `SpellingMatcher`). Only symbols with a flag in `meaning`, or aliases of them, count.
+pub fn Checker.get_spelling_suggestion_for_name(mut c: Checker, name: Atom, symbols: [Symbol], meaning: u32) -> Symbol {
+    let text = c.str(name)
+    let matcher = SpellingMatcher.new(text)
+    let best = NIL_SYMBOL
+    for candidate in symbols {
+        let candidate_name = c.str(c.a.symbol_name(candidate))
+        let bytes: [u8] = candidate_name
+        if bytes.len() == 0 || bytes[0] == '"' || bytes[0] == 0xFE { continue }
+        if c.a.sym_flags(candidate) & meaning == 0 {
+            if c.a.sym_flags(candidate) & SymbolFlagsAlias == 0 { continue }
+            let alias = c.try_resolve_alias(candidate)
+            if alias.nil() || c.a.sym_flags(alias) & meaning == 0 { continue }
+        }
+        let rank = matcher.offer(candidate_name)
+        if rank == SpellingRank.Better || rank == SpellingRank.Tied && c.compare_symbols(candidate, best) < 0 { best = candidate }
+    }
+    best
+}
+
+pub fn Checker.is_valid_property_access_for_completions(mut c: Checker, node: Node, t: Type, property: Symbol) -> bool {
+    c.is_property_accessible(node, c.a.is_property_access_expression(node) && c.a.kind(c.a.expression(node)) is .SuperKeyword, false, t, property)
+}
+
+pub fn Checker.is_property_accessible(mut c: Checker, node: Node, is_super: bool, is_write: bool, containing_type: Type, property: Symbol) -> bool {
+    // Short-circuiting for improved performance.
+    if c.is_type_any(containing_type) {
+        return true
+    }
+    // A #private property access in an optional chain is an error dealt with by the parser.
+    // The checker does not check for it, so we need to do our own check here.
+    if c.a.sym_value_declaration(property).some() && c.a.is_private_identifier_class_element_declaration(c.a.sym_value_declaration(property)) {
+        let decl_class = c.a.get_containing_class(c.a.sym_value_declaration(property))
+        return !c.a.is_optional_chain(node) && c.a.is_node_descendant_of(node, decl_class)
+    }
+    c.check_property_accessibility_at_location(node, is_super, is_write, containing_type, property, NIL)
+}
+
+pub fn Checker.container_seems_to_be_empty_dom_element(mut c: Checker, containing_type: Type) -> bool {
+    !(c.options.lib is .Some(libs) && libs.contains("lib.dom.d.ts"))
+        && c.every_contained_type(containing_type, { mut c, t => c.has_common_dom_type_name(t) }) && c.is_empty_object_type(containing_type)
+}
+
+pub fn Checker.has_common_dom_type_name(c: Checker, t: Type) -> bool {
+    if c.type_symbol(t).nil() {
+        return false
+    }
+    let name = c.a.str(c.a.sym_name(c.type_symbol(t)))
+    name is "EventTarget" | "Node" | "Element" || name.starts_with("HTML") && name.ends_with("Element")
+}
+
+pub fn Checker.check_and_report_error_for_extending_interface(mut c: Checker, error_location: Node) -> bool {
+    let expression = c.get_entity_name_for_extending_interface(error_location)
+    if expression.some() && c.resolve_entity_name(expression, SymbolFlagsInterface, true, false, NIL).some() {
+        c.error(error_location, .Cannot_extend_an_interface_0_Did_you_mean_implements, [c.get_text_of_node(expression)])
+        return true
+    }
+    false
+}
+
+pub fn Checker.get_entity_name_for_extending_interface(mut c: Checker, node: Node) -> Node {
+    match c.a.kind(node) {
+        .Identifier | .QualifiedName | .PropertyAccessExpression => {
+            if c.a.parent(node).some() {
+                return c.get_entity_name_for_extending_interface(c.a.parent(node))
+            }
+        }
+        .TypeReference => {
+            return c.a.type_name(node)
+        }
+        .ExpressionWithTypeArguments => {
+            if c.a.is_entity_name_expression(c.a.expression(node)) {
+                return c.a.expression(node)
+            }
+        }
+        _ => {}
+    }
+    NIL
+}
+
+pub fn Checker.is_uncalled_function_reference(mut c: Checker, node: Node, symbol: Symbol) -> bool {
+    if c.a.sym_flags(symbol) & (SymbolFlagsFunction | SymbolFlagsMethod) != 0 {
+        let parent = c.a.find_ancestor(c.a.parent(node), { n => !c.a.is_access_expression(n) })
+        if parent.nil() {
+            parent = c.a.parent(node)
+        }
+        if c.a.is_call_like_expression(parent) {
+            return c.a.is_call_or_new_expression(parent) && c.a.is_identifier(node) && c.has_matching_argument(parent, node)
+        }
+        let declarations = c.a.sym_declarations(symbol)
+        for i in 0..c.a.len(declarations) {
+            let d = c.a.at(declarations, i)
+            if c.a.is_function_like(d) && !c.is_deprecated_declaration(d) { return false }
+        }
+        return true
+    }
+    true
+}
+
+pub fn Checker.check_property_not_used_before_declaration(mut c: Checker, prop: Symbol, node: Node, right: Node) {
+    let value_declaration = c.a.sym_value_declaration(prop)
+    if value_declaration.nil() || c.file(c.a.get_source_file_of_node(node)).is_declaration_file {
+        return
+    }
+    let diagnostic: Diag = NIL_DIAG
+    let declaration_name = c.a.text(right)
+    if c.is_in_property_initializer_or_class_static_block(node, false) && !c.is_optional_property_declaration(value_declaration) && !(c.a.is_access_expression(node) && c.a.is_access_expression(c.a.expression(node))) && !c.is_block_scoped_name_declared_before_use(value_declaration, right) && !(c.a.is_method_declaration(value_declaration) && c.get_combined_modifier_flags_cached(value_declaration) & ModifierFlagsStatic != 0) && (c.options.get_use_define_for_class_fields() || !c.is_property_declared_in_ancestor_class(prop)) {
+        diagnostic = c.error(right, .Property_0_is_used_before_its_initialization, [c.str(declaration_name)])
+    } else if c.a.is_class_declaration(value_declaration) && !c.a.is_type_reference_node(c.a.parent(node)) && c.a.node_flags(value_declaration) & NodeFlagsAmbient == 0 && !c.is_block_scoped_name_declared_before_use(value_declaration, right) {
+        diagnostic = c.error(right, .Class_0_used_before_its_declaration, [c.str(declaration_name)])
+    }
+    if diagnostic.some() {
+        c.diag_add_related_info(diagnostic, c.new_diagnostic_for_node(value_declaration, .X_0_is_declared_here, [c.str(declaration_name)]))
+    }
+}
+
+pub fn Checker.is_optional_property_declaration(mut c: Checker, node: Node) -> bool {
+    c.a.is_property_declaration(node) && !c.a.has_accessor_modifier(node) && c.a.is_question_token(c.a.postfix_token(node))
+}
+
+pub fn Checker.is_property_declared_in_ancestor_class(mut c: Checker, prop: Symbol) -> bool {
+    if c.a.sym_flags(c.a.sym_parent(prop)) & SymbolFlagsClass != 0 {
+        let base_types = c.get_base_types(c.get_declared_type_of_symbol(c.a.sym_parent(prop)))
+        if c.len(base_types) != 0 {
+            let super_property = c.get_property_of_type(c.at(base_types, 0), c.a.sym_name(prop))
+            return super_property.some() && c.a.sym_value_declaration(super_property).some()
+        }
+    }
+    false
+}
+
+pub fn Checker.check_property_accessibility(mut c: Checker, node: Node, is_super: bool, writing: bool, t: Type, prop: Symbol) -> bool {
+    c.check_property_accessibility_ex(node, is_super, writing, t, prop, true)
+}
+
+pub fn Checker.check_property_accessibility_ex(mut c: Checker, node: Node, is_super: bool, writing: bool, t: Type, prop: Symbol, report_error: bool) -> bool {
+    let error_node: Node = NIL
+    if report_error {
+        match c.a.kind(node) {
+            .PropertyAccessExpression => {
+                error_node = c.a.name(node)
+            }
+            .QualifiedName => {
+                error_node = c.a.right(node)
+            }
+            .ImportType => {
+                error_node = node
+            }
+            .BindingElement => {
+                error_node = c.get_binding_element_property_name(node)
+            }
+            _ => {
+                error_node = c.a.name(node)
+            }
+        }
+    }
+    c.check_property_accessibility_at_location(node, is_super, writing, t, prop, error_node)
+}
+
+pub fn Checker.check_property_accessibility_at_location(mut c: Checker, location: Node, is_super: bool, writing: bool, accessed_type: Type, prop: Symbol, error_node: Node) -> bool {
+    let containing_type = accessed_type
+    let flags = c.get_declaration_modifier_flags_from_symbol_ex(prop, writing)
+    if is_super {
+        // TS 1.0 spec (April 2014): 4.8.2
+        // - In a constructor, instance member function, instance member accessor, or
+        //   instance member variable initializer where this references a derived class instance,
+        //   a super property access is permitted and must specify a public instance member function of the base class.
+        // - In a static member function or static member accessor
+        //   where this references the constructor function object of a derived class,
+        //   a super property access is permitted and must specify a public static member function of the base class.
+        if flags & ModifierFlagsAbstract != 0 {
+            // A method cannot be accessed in a super property access if the method is abstract.
+            // This error could mask a private property access error. But, a member
+            // cannot simultaneously be private and abstract, so this will trigger an
+            // additional error elsewhere.
+            if error_node.some() {
+                c.error(error_node, .Abstract_method_0_in_class_1_cannot_be_accessed_via_super_expression, [c.symbol_to_string(prop), c.type_to_string(c.get_declaring_class(prop))])
+            }
+            return false
+        }
+        // A class field cannot be accessed via super.* from a derived class.
+        // This is true for both [[Set]] (old) and [[Define]] (ES spec) semantics.
+        if flags & ModifierFlagsStatic == 0 && c.has_class_instance_property(prop) {
+            if error_node.some() {
+                c.error(error_node, .Class_field_0_defined_by_the_parent_class_is_not_accessible_in_the_child_class_via_super, [c.symbol_to_string(prop)])
+            }
+            return false
+        }
+    }
+    // Referencing abstract properties within their own constructors is not allowed
+    if flags & ModifierFlagsAbstract != 0 && c.symbol_has_non_method_declaration(prop) && (c.is_this_property(location) || c.is_this_initialized_object_binding_expression(location) || c.a.is_object_binding_pattern(c.a.parent(location)) && c.is_this_initialized_declaration(c.a.parent(c.a.parent(location)))) {
+        let parent_symbol = c.get_parent_of_symbol(prop)
+        if parent_symbol.some() && c.a.sym_flags(parent_symbol) & SymbolFlagsClass != 0 && c.is_node_used_during_class_initialization(location) {
+            if error_node.some() {
+                c.error(error_node, .Abstract_property_0_in_class_1_cannot_be_accessed_in_the_constructor, [c.symbol_to_string(prop), c.symbol_to_string(parent_symbol)])
+            }
+            return false
+        }
+    }
+    // Public properties are otherwise accessible.
+    if flags & ModifierFlagsNonPublicAccessibilityModifier == 0 {
+        return true
+    }
+    // Property is known to be private or protected at this point
+    // Private property is accessible if the property is within the declaring class
+    if flags & ModifierFlagsPrivate != 0 {
+        let declaring_class_declaration: Node = NIL
+        let parent = c.get_parent_of_symbol(prop)
+        if parent.some() {
+            declaring_class_declaration = c.a.get_class_like_declaration_of_symbol(parent)
+        }
+        if declaring_class_declaration.nil() || !c.is_node_within_class(location, declaring_class_declaration) {
+            if error_node.some() {
+                let class_ = or_else(c.get_declaring_class(prop), containing_type)
+                c.error(error_node, .Property_0_is_private_and_only_accessible_within_class_1, [c.symbol_to_string(prop), c.type_to_string(class_)])
+            }
+            return false
+        }
+        return true
+    }
+    // Property is known to be protected at this point
+    // All protected properties of a supertype are accessible in a super access
+    if is_super {
+        return true
+    }
+    // Find the first enclosing class that has the declaring classes of the protected constituents
+    // of the property as base classes
+    let enclosing_class: Type = NIL_TYPE
+    let container = c.a.get_containing_class(location)
+    while container.some() {
+        let class_ = c.get_declared_type_of_symbol(c.get_symbol_of_declaration(container))
+        if c.is_class_derived_from_declaring_classes(class_, prop, writing) {
+            enclosing_class = class_
+            break
+        }
+        container = c.a.get_containing_class(container)
+    }
+    // A protected property is accessible if the property is within the declaring class or classes derived from it
+    if enclosing_class.nil() {
+        // allow PropertyAccessibility if context is in function with this parameter
+        // static member access is disallowed
+        let class_ = c.get_enclosing_class_from_this_parameter(location)
+        if class_.some() && c.is_class_derived_from_declaring_classes(class_, prop, writing) {
+            enclosing_class = class_
+        }
+        if flags & ModifierFlagsStatic != 0 || enclosing_class.nil() {
+            if error_node.some() {
+                let class_ = or_else(c.get_declaring_class(prop), containing_type)
+                c.error(error_node, .Property_0_is_protected_and_only_accessible_within_class_1_and_its_subclasses, [c.symbol_to_string(prop), c.type_to_string(class_)])
+            }
+            return false
+        }
+    }
+    // No further restrictions for static properties
+    if flags & ModifierFlagsStatic != 0 {
+        return true
+    }
+    if c.type_flags(containing_type) & TypeFlagsTypeParameter != 0 {
+        // get the original type -- represented as the type constraint of the 'this' type
+        if c.type_parameter_is_this_type(containing_type) {
+            containing_type = c.get_constraint_of_type_parameter(containing_type)
+        } else {
+            containing_type = c.get_base_constraint_of_type(containing_type)
+        }
+    }
+    if containing_type.nil() || !c.has_base_type(containing_type, enclosing_class) {
+        if error_node.some() && containing_type.some() {
+            c.error(error_node, .Property_0_is_protected_and_only_accessible_through_an_instance_of_class_1_This_is_an_instance_of_class_2, [c.symbol_to_string(prop), c.type_to_string(enclosing_class), c.type_to_string(containing_type)])
+        }
+        return false
+    }
+    true
+}
+
+priv fn Checker.has_class_instance_property(c: Checker, prop: Symbol) -> bool {
+    let declarations = c.a.sym_declarations(prop)
+    for i in 0..c.a.len(declarations) { if c.is_class_instance_property(c.a.at(declarations, i)) { return true } }
+    false
+}
+
+pub fn Checker.symbol_has_non_method_declaration(mut c: Checker, symbol: Symbol) -> bool {
+    for prop in c.constituent_properties(symbol) { if c.a.sym_flags(prop) & SymbolFlagsMethod == 0 { return true } }
+    false
+}
+
+/// The properties `forEachProperty` visits: `prop`, or what a union's or intersection's property is made of.
+pub fn Checker.constituent_properties(mut c: Checker, prop: Symbol) -> Vec<Symbol> {
+    let out: Vec<Symbol> = []
+    c.push_constituent_properties(prop, mut out)
+    out
+}
+priv fn Checker.push_constituent_properties(mut c: Checker, prop: Symbol, mut out: Vec<Symbol>) {
+    if c.a.sym_check_flags(prop) & CheckFlagsSynthetic == 0 {
+        out.push(prop)
+        return
+    }
+    let types = c.type_types(c.value_symbol_links.rows[c.value_symbol_links.peek(prop.i)].containing_type)
+    for i in 0..c.len(types) {
+        let p = c.get_property_of_type(c.at(types, i), c.a.sym_name(prop))
+        if p.some() { c.push_constituent_properties(p, mut out) }
+    }
+}
+
+pub fn Checker.get_declaring_class(mut c: Checker, prop: Symbol) -> Type {
+    if c.a.sym_parent(prop).some() && c.a.sym_flags(c.a.sym_parent(prop)) & SymbolFlagsClass != 0 {
+        return c.get_declared_type_of_symbol(c.get_parent_of_symbol(prop))
+    }
+    NIL_TYPE
+}
+
+pub fn Checker.is_valid_override_of(mut c: Checker, source_prop: Symbol, target_prop: Symbol) -> bool {
+    for tp in c.constituent_properties(target_prop) {
+        if c.get_declaration_modifier_flags_from_symbol(tp) & ModifierFlagsProtected != 0 {
+            let declaring_class = c.get_declaring_class(tp)
+            if !c.is_property_in_class_derived_from(source_prop, declaring_class) { return false }
+        }
+    }
+    true
+}
+
+pub fn Checker.is_property_in_class_derived_from(mut c: Checker, prop: Symbol, base_class: Type) -> bool {
+    for sp in c.constituent_properties(prop) {
+        let source_class = c.get_declaring_class(sp)
+        if source_class.some() && c.has_base_type(source_class, base_class) { return true }
+    }
+    false
+}
+
+pub fn Checker.is_node_used_during_class_initialization(c: Checker, node: Node) -> bool {
+    c.a.find_ancestor_or_quit(node, { element =>
+        if c.a.is_constructor_declaration(element) && c.a.node_is_present(c.a.body(element)) || c.a.is_property_declaration(element) {
+            FindAncestorTrue
+        } else if c.a.is_class_like(element) || c.a.is_function_like_declaration(element) {
+            FindAncestorQuit
+        } else {
+            FindAncestorFalse
+        }
+    }).some()
+}
+
+pub fn Checker.is_node_within_class(c: Checker, node: Node, class_declaration: Node) -> bool {
+    let containing_class = c.a.get_containing_class(node)
+    while containing_class.some() {
+        if containing_class == class_declaration { return true }
+        containing_class = c.a.get_containing_class(containing_class)
+    }
+    false
+}
+
+
+pub fn Checker.is_class_derived_from_declaring_classes(mut c: Checker, check_class: Type, prop: Symbol, writing: bool) -> bool {
+    for p in c.constituent_properties(prop) {
+        if c.get_declaration_modifier_flags_from_symbol_ex(p, writing) & ModifierFlagsProtected != 0 {
+            let declaring_class = c.get_declaring_class(p)
+            if !c.has_base_type(check_class, declaring_class) { return false }
+        }
+    }
+    true
+}
+
+pub fn Checker.get_enclosing_class_from_this_parameter(mut c: Checker, node: Node) -> Type {
+    // 'this' type for a node comes from, in priority order...
+    // 1. The type of a syntactic 'this' parameter in the enclosing function scope
+    let this_parameter = c.get_this_parameter_from_node_context(node)
+    let this_type: Type = NIL_TYPE
+    if this_parameter.some() && c.a.ty(this_parameter).some() {
+        this_type = c.get_type_from_type_node(c.a.ty(this_parameter))
+    }
+    if this_type.some() {
+        // 2. The constraint of a type parameter used for an explicit 'this' parameter
+        if c.type_flags(this_type) & TypeFlagsTypeParameter != 0 {
+            this_type = c.get_constraint_of_type_parameter(this_type)
+        }
+    } else {
+        // 3. The 'this' parameter of a contextual type
+        let this_container = c.a.get_this_container(node, false, false)
+        if this_container.some() && c.a.is_function_like(this_container) {
+            this_type = c.get_contextual_this_parameter_type(this_container)
+        }
+    }
+    if this_type.some() && c.type_object_flags(this_type) & (ObjectFlagsClassOrInterface | ObjectFlagsReference) != 0 {
+        return c.get_target_type(this_type)
+    }
+    NIL_TYPE
+}
+
+/// `ast.IsPlainJSFile` for the file `node` is in: JavaScript that nothing asked to check.
+pub fn Checker.is_plain_js_file(c: Checker, node: Node) -> bool {
+    let file: view SourceFile = c.file(node)
+    (file.script_kind == ScriptKindJS || file.script_kind == ScriptKindJSX) && file.check_js_directive == 0
+        && c.options.check_js == Tristate.Unknown
+}
