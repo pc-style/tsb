@@ -32,9 +32,11 @@ BENCHMARKS.md have the measured results.
 - [ ] After a new import, keep the files that didn't change. It takes 58 ms in zod and 66 ms in tRPC, where `tsc` takes 14 and 25.
       Check: `tests/lsp/edits.mjs`.
 - [ ] Stop requests that nobody waits for, and follow the user's `locale`.
-- [ ] Pass TypeScript's own editor tests: 2,899 of 4,726 did on December 23, and the reference skips 408. The largest groups are code
-      actions (554), formatting (253), completions that import a name (143) and source definition (91). Check:
-      `tests/conformance/editor/failing.txt`, which should end up with only the tests that look inside the reference's server.
+- [ ] Pass TypeScript's own editor tests: 3,411 of 4,726 did at 298bfd0 on December 23, and the reference skips 408. The largest
+      groups are import fixes (249), completions (248), organizing imports (108), implementing an interface (92) and source
+      definition (91). Check: `tests/conformance/editor/failing.txt`, which should end up with only the tests that look inside the
+      reference's server.
+- [ ] Answers that agree with `tsc --lsp`, and with a freshly started `tsb --lsp`, after random edits of real projects.
 
 ## 3. JavaScript tools
 

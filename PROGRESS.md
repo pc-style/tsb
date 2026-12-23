@@ -46,7 +46,7 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 28: where the instructions go that tsrs doesn't need, then the largest part of that.
 - 01: memory and CPU time of `-b`: first how malloc keeps freed memory, then sharing parsed files between projects.
 - 07: what loading keeps in memory, and loading speed.
-- 18: TypeScript's own editor tests. `tests/conformance/editor/failing.txt` lists those that don't pass, by group.
+- 18: editor bugs that TypeScript's tests don't cover, found with random edits and requests; and the pass list of the editor tests.
 - 20: edits that change imports. Left: a file created after its import, and closing one.
 - 21: the `--api` server. Then code that nothing calls in `src/ls`, once the editor threads are done.
 - 25: content mappers in the language server, and their other gaps.
@@ -54,7 +54,7 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - The groups of failing editor tests:
   - 08: organizing imports. Formatting is done; `src/ls/format*.blood` stays with 08.
   - 15: source definition.
-  - 22: class member and `switch` completions that need imports.
+  - 22: the import adder, then the 11 completion tests that need it.
   - 24: call hierarchy, workspace symbols, linked editing, code lens, multi-document highlights, `_vs_*`.
   - 26: declaration maps, project references, file renames; also stopping requests, `locale`, and `src/lsp/server.blood`.
   - 27: the change tracker, and code actions other than import fixes and organizing imports.
