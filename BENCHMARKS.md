@@ -81,12 +81,12 @@ disk, except for `-b`.
 
 - Each table names the commit and the kind of build of the tsb it timed. `tsc` and tsrs are the binaries that their npm
   packages contain.
-- **A profile-guided tsb has seen the typescript-5.9 project before.** `tools/release.sh` compiles tsb twice, the second
-  time with a profile of the first one at work, and it records that profile on TypeScript's compiler and type system
-  tests. 99% of those compiler lines are also in typescript-5.9, and most of the solution depends on them, so these two
-  can look better than unseen code would. So the row under each of theirs times the plain build that README.md describes,
-  of the same commit. It has no profile, and it keeps the frame pointers that `tools/release.sh` leaves out, which cost
-  about 3%. No other project here is in the profile.
+- **A profile-guided tsb has seen the typescript-5.9 project before.** `tools/release.sh` compiles tsb with a profile of
+  an earlier build at work, and it records that profile on TypeScript's compiler and type system tests. 99% of those
+  compiler lines are also in typescript-5.9, and most of the solution depends on them, so these two can look better than
+  unseen code would. So the row under each of theirs times the plain build that README.md describes, of the same commit.
+  It has no profile, and it keeps the frame pointers that `tools/release.sh` leaves out, which cost about 3%. No other
+  project here is in the profile.
 - `tsc` is the native binary from the npm package, called directly. Its garbage collector runs on other cores even with
   `--singleThreaded`, so its CPU time is higher than its wall time there.
 - tsrs runs in its default mode, which follows `tsc`'s order of work. With `--fast` it was up to 1.4x faster still with
