@@ -72,11 +72,13 @@ the thread that wrote the code.
 
 - `Did you mean 'constructor public'?` (TS1435): `tsc` answers this or `'const ructorpublic'` at random. `tsb` always gives the first.
 - `` `${A}${B}${never}` `` with more than 2^32 combinations: `tsb` reports TS2590, and `tsc` doesn't finish.
-- `tsc` crashes on two valid programs, and `tsb` compiles them. `tests/program/emit.py crash` runs the output of both with node.
+- `tsc` crashes on three valid programs, and `tsb` compiles them. `tests/program/emit.py crash` runs the output of both with node.
   - `@dec class P { static accessor x = 4 }` at `--target esnext --useDefineForClassFields false`. `tsb` lowers the static accessor
     and leaves instance accessors as they are.
   - `class C { static x; static { this.x = 1; } static y = this.x; }` without `strictNullChecks`. `tsb` takes a static block before
     the use as the one that sets the property, so it reports no TS2729.
+  - `const x: T = { *[yield 0]() {} }` in a generator, with `T` an index signature of methods. `tsb` checks the `yield` as if `x`
+    had no type annotation.
 - `export default class { @dec accessor b }` below ES2022: `tsc` prints an invalid name in the JavaScript, and `tsb` a valid one.
 - `tsb` has the library declarations inside it, so messages name them `bundled:///libs/lib.dom.d.ts`, where `tsc` from npm names the
   file on disk. This also changes where they sort among other errors.

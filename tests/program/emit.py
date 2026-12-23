@@ -111,6 +111,10 @@ TSC_CRASHES = {
                               [*BASE, "--target", "esnext", "--useDefineForClassFields", "false"], b"6 5 1\n"),
     "crash static block": ({"src/index.ts": "class C { static x: number; static { this.x = 1; } static y = this.x + 1; }\nconsole.log(C.y);\n"},
                            [*BASE, "--target", "es2022", "--strict", "false"], b"2\n"),
+    "crash yield in a method name": ({"src/index.ts": "interface T { [k: string]: () => Generator<number> }\n"
+                                      "function* g(): Generator<number, T, string> { let x: T = { *[yield 0]() { yield 1; } }; return x; }\n"
+                                      "const i = g();\ni.next();\nconsole.log(Object.keys(i.next(\"m\").value));\n"},
+                                     [*BASE, "--target", "es2015", "--strict", "false"], b"[ 'm' ]\n"),
 }
 
 
