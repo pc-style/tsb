@@ -1,0 +1,205 @@
+// What the names in a file stand for, for an editor to color: internal/ls/semantictokens.go.
+namespace ts.ls
+
+/// The names of the protocol for `SemanticToken.type_index`, in the order of the legend.
+pub const SEMANTIC_TOKEN_TYPES: [str; 23] = [
+    "namespace", "class", "enum", "interface", "struct", "typeParameter", "type", "parameter", "variable", "property", "enumMember",
+    "decorator", "event", "function", "method", "macro", "label", "comment", "string", "keyword", "number", "regexp", "operator",
+]
+
+const TOKEN_NAMESPACE: u32 = 0
+const TOKEN_CLASS: u32 = 1
+const TOKEN_ENUM: u32 = 2
+const TOKEN_INTERFACE: u32 = 3
+const TOKEN_TYPE_PARAMETER: u32 = 5
+const TOKEN_TYPE: u32 = 6
+const TOKEN_PARAMETER: u32 = 7
+const TOKEN_VARIABLE: u32 = 8
+const TOKEN_PROPERTY: u32 = 9
+const TOKEN_ENUM_MEMBER: u32 = 10
+const TOKEN_FUNCTION: u32 = 13
+const TOKEN_METHOD: u32 = 14
+
+/// The names of the protocol for the bits of `SemanticToken.modifiers`, from the lowest.
+pub const SEMANTIC_TOKEN_MODIFIERS: [str; 11] = [
+    "declaration", "definition", "readonly", "static", "deprecated", "abstract", "async", "modification", "documentation",
+    "defaultLibrary", "local",
+]
+
+const MODIFIER_DECLARATION: u32 = 1 << 0
+const MODIFIER_READONLY: u32 = 1 << 2
+const MODIFIER_STATIC: u32 = 1 << 3
+const MODIFIER_ASYNC: u32 = 1 << 6
+const MODIFIER_DEFAULT_LIBRARY: u32 = 1 << 9
+const MODIFIER_LOCAL: u32 = 1 << 10
+
+/// A name, by byte offsets, with its index in `SEMANTIC_TOKEN_TYPES` and a bit for each of the `SEMANTIC_TOKEN_MODIFIERS`.
+@derive(Copy)
+pub struct SemanticToken { pub pos: u32, pub end: u32, pub type_index: u32, pub modifiers: u32 }
+
+/// The names in the nodes of a file that reach into `start..end`, in the order of the text.
+pub fn get_semantic_tokens(p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, start: u32, end: u32) -> Vec<SemanticToken> {
+    let out: Vec<SemanticToken> = []
+    collect_semantic_tokens(mut out, p.program, mut c, file, p.program.files[file.i.to_u64()].node, (start, end), false)
+    out.sort_by { a, b => a.pos.cmp(b.pos) }
+    out
+}
+
+fn collect_semantic_tokens(
+    mut out: Vec<SemanticToken>, program: ts.Program, mut c: ts.Checker, file: ts.FileId, node: ts.Node, span: (u32, u32),
+    in_jsx_element: bool,
+) {
+    if c.a.node_flags(node) & ts.NodeFlagsReparsed != 0 || c.a.pos(node) >= span.1 || c.a.end(node) <= span.0 { return }
+    let in_jsx_element = match c.a.kind(node) {
+        .JsxElement | .JsxSelfClosingElement => true,
+        .JsxExpression => false,
+        .Identifier | .PrivateIdentifier => {
+            if !in_jsx_element && !(c.a.kind(c.a.parent(node)) is .ImportClause | .ImportSpecifier | .NamespaceImport)
+                && !(c.a.str(c.a.text(node)) is "" | "Infinity" | "NaN") {
+                push_semantic_token(mut out, program, mut c, file, node)
+            }
+            in_jsx_element
+        }
+        _ => in_jsx_element,
+    }
+    let it = c.a.child_cursor(node)
+    loop {
+        let child = c.a.next_child(mut it)
+        if child.nil() { return }
+        collect_semantic_tokens(mut out, program, mut c, file, child, span, in_jsx_element)
+    }
+}
+
+fn push_semantic_token(mut out: Vec<SemanticToken>, program: ts.Program, mut c: ts.Checker, file: ts.FileId, node: ts.Node) {
+    let source: view ts.SourceFile = program.files[file.i.to_u64()]
+    let symbol = c.get_api_symbol_at_location(node)
+    if symbol.nil() { return }
+    // Resolve aliases
+    if c.a.sym_flags(symbol) & ts.SymbolFlagsAlias != 0 { symbol = c.resolve_alias(symbol) }
+    let meaning = get_meaning_from_location(mut c, source, node)
+    let .Some(type_index) = classify_symbol(c.a, symbol, meaning) else { return }
+
+    let modifiers: u32 = 0
+    // Check if this is a declaration
+    let parent = c.a.parent(node)
+    if (c.a.is_binding_element(parent) || token_from_declaration_mapping(c.a.kind(parent)) == .Some(type_index)) && c.a.name(parent) == node {
+        modifiers |= MODIFIER_DECLARATION
+    }
+    // Property declaration in constructor: reclassify parameters as properties in property access context
+    if type_index == TOKEN_PARAMETER && c.a.is_right_side_of_qualified_name_or_property_access(node) { type_index = TOKEN_PROPERTY }
+    type_index = reclassify_by_type(mut c, node, type_index)
+
+    // Get the value declaration to check modifiers
+    let declaration = c.a.sym_value_declaration(symbol)
+    if declaration.some() {
+        let flags = c.a.get_combined_modifier_flags(declaration)
+        if flags & ts.ModifierFlagsStatic != 0 { modifiers |= MODIFIER_STATIC }
+        if flags & ts.ModifierFlagsAsync != 0 { modifiers |= MODIFIER_ASYNC }
+        if type_index != TOKEN_CLASS && type_index != TOKEN_INTERFACE && (flags & ts.ModifierFlagsReadonly != 0
+            || c.a.get_combined_node_flags(declaration) & ts.NodeFlagsConst != 0
+            || c.a.sym_flags(symbol) & ts.SymbolFlagsEnumMember != 0) { modifiers |= MODIFIER_READONLY }
+        if (type_index == TOKEN_VARIABLE || type_index == TOKEN_FUNCTION) && is_local_declaration(program, c.a, declaration, file) {
+            modifiers |= MODIFIER_LOCAL
+        }
+        if program.is_source_file_default_library(program.file_of(declaration)) { modifiers |= MODIFIER_DEFAULT_LIBRARY }
+    } else {
+        let declarations = c.a.sym_declarations(symbol)
+        for i in 0..c.a.len(declarations) {
+            if program.is_source_file_default_library(program.file_of(c.a.at(declarations, i))) {
+                modifiers |= MODIFIER_DEFAULT_LIBRARY
+                break
+            }
+        }
+    }
+    out.push(SemanticToken { pos: get_start_of_node(c.a, source, node, false), end: c.a.end(node), type_index, modifiers })
+}
+
+fn classify_symbol(a: ts.Ast, symbol: ts.Symbol, meaning: u32) -> Option<u32> {
+    let flags = a.sym_flags(symbol)
+    if flags & ts.SymbolFlagsClass != 0 { return .Some(TOKEN_CLASS) }
+    if flags & ts.SymbolFlagsEnum != 0 { return .Some(TOKEN_ENUM) }
+    if flags & ts.SymbolFlagsTypeAlias != 0 { return .Some(TOKEN_TYPE) }
+    if flags & ts.SymbolFlagsInterface != 0 && meaning & ts.SemanticMeaningType != 0 { return .Some(TOKEN_INTERFACE) }
+    if flags & ts.SymbolFlagsTypeParameter != 0 { return .Some(TOKEN_TYPE_PARAMETER) }
+    // Check the value declaration
+    let declaration = a.sym_value_declaration(symbol)
+    if declaration.nil() && a.len(a.sym_declarations(symbol)) > 0 { declaration = a.at(a.sym_declarations(symbol), 0) }
+    token_from_declaration_mapping(a.kind(a.get_root_declaration(declaration)))
+}
+
+fn token_from_declaration_mapping(kind: ts.Kind) -> Option<u32> {
+    match kind {
+        .VariableDeclaration => .Some(TOKEN_VARIABLE),
+        .Parameter => .Some(TOKEN_PARAMETER),
+        .PropertyDeclaration | .GetAccessor | .SetAccessor | .PropertySignature | .PropertyAssignment | .ShorthandPropertyAssignment => {
+            .Some(TOKEN_PROPERTY)
+        }
+        .ModuleDeclaration => .Some(TOKEN_NAMESPACE),
+        .EnumDeclaration => .Some(TOKEN_ENUM),
+        .EnumMember => .Some(TOKEN_ENUM_MEMBER),
+        .ClassDeclaration | .ClassExpression => .Some(TOKEN_CLASS),
+        .MethodDeclaration | .MethodSignature => .Some(TOKEN_METHOD),
+        .FunctionDeclaration | .FunctionExpression => .Some(TOKEN_FUNCTION),
+        .InterfaceDeclaration => .Some(TOKEN_INTERFACE),
+        .TypeAliasDeclaration => .Some(TOKEN_TYPE),
+        .TypeParameter => .Some(TOKEN_TYPE_PARAMETER),
+        _ => .None,
+    }
+}
+
+/// Type-based reclassification for variables, properties, and parameters
+fn reclassify_by_type(mut c: ts.Checker, node: ts.Node, type_index: u32) -> u32 {
+    if type_index != TOKEN_VARIABLE && type_index != TOKEN_PROPERTY && type_index != TOKEN_PARAMETER { return type_index }
+    let t = c.get_type_at_location(node)
+    if t.nil() { return type_index }
+    let candidates: Vec<ts.Type> = [t]
+    if c.type_flags(t) & ts.TypeFlagsUnion != 0 {
+        let types = c.union_types(t)
+        for i in 0..c.len(types) { candidates.push(c.at(types, i)) }
+    }
+    // Check for constructor signatures (class-like)
+    if type_index != TOKEN_PARAMETER {
+        for x in candidates { if has_signatures(mut c, x, ts.SignatureKindConstruct) { return TOKEN_CLASS } }
+    }
+    // Check for call signatures (function-like)
+    // Must have call signatures AND (no properties OR be used in call context)
+    let callable = false
+    for x in candidates {
+        if has_signatures(mut c, x, ts.SignatureKindCall) {
+            callable = true
+            break
+        }
+    }
+    if !callable { return type_index }
+    let has_properties = false
+    for x in candidates {
+        let kind = c.type_kind(x)
+        if kind >= ts.TypeKindObject && kind <= ts.TypeKindEvolvingArray && c.structured_has_properties(x) { has_properties = true }
+    }
+    if has_properties && !is_expression_in_call_expression(c.a, node) { return type_index }
+    if type_index == TOKEN_PROPERTY { TOKEN_METHOD } else { TOKEN_FUNCTION }
+}
+
+fn has_signatures(mut c: ts.Checker, t: ts.Type, kind: u32) -> bool {
+    let signatures = c.get_signatures_of_type(t, kind)
+    c.len(signatures) > 0
+}
+
+fn is_local_declaration(program: ts.Program, a: ts.Ast, declaration: ts.Node, file: ts.FileId) -> bool {
+    let declaration = a.get_root_declaration(declaration)
+    let parent = a.parent(declaration)
+    let local = if a.is_variable_declaration(declaration) {
+        // Check if this is a catch clause parameter
+        a.is_catch_clause(parent) || a.is_variable_declaration_list(parent)
+            && (!a.is_source_file(a.parent(a.parent(parent))) || a.is_catch_clause(a.parent(parent)))
+    } else {
+        a.is_function_declaration(declaration) && !a.is_source_file(parent)
+    }
+    local && program.file_of(declaration) == file
+}
+
+fn is_expression_in_call_expression(a: ts.Ast, node: ts.Node) -> bool {
+    let n = node
+    while a.is_right_side_of_qualified_name_or_property_access(n) { n = a.parent(n) }
+    a.is_call_expression(a.parent(n)) && a.expression(a.parent(n)) == n
+}

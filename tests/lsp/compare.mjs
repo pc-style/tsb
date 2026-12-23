@@ -29,11 +29,14 @@ const atIdentifiers = {
     rename: ["textDocument/rename", p => ({ position: p, newName: "renamed" })],
     signatureHelp: ["textDocument/signatureHelp", position],
     completion: ["textDocument/completion", position],
+    selectionRange: ["textDocument/selectionRange", p => ({ positions: [p] })],
 };
 /** What to ask once per file. */
 const atFiles = {
     diagnostic: "textDocument/diagnostic",
     documentSymbol: "textDocument/documentSymbol",
+    foldingRange: "textDocument/foldingRange",
+    semanticTokens: "textDocument/semanticTokens/full",
 };
 const wanted = name => options.only === "" || options.only.split(",").includes(name);
 
@@ -46,6 +49,13 @@ const capabilities = {
         definition: { linkSupport: true },
         typeDefinition: { linkSupport: true },
         rename: { prepareSupport: true },
+        foldingRange: { lineFoldingOnly: true, foldingRange: { collapsedText: true } },
+        semanticTokens: {
+            requests: { full: true, range: true },
+            tokenTypes: ["namespace", "type", "class", "enum", "interface", "struct", "typeParameter", "parameter", "variable", "property", "enumMember", "event", "function", "method", "macro", "keyword", "modifier", "comment", "string", "number", "regexp", "operator", "decorator"],
+            tokenModifiers: ["declaration", "definition", "readonly", "static", "deprecated", "abstract", "async", "modification", "documentation", "defaultLibrary", "local"],
+            formats: ["relative"],
+        },
         signatureHelp: { signatureInformation: { documentationFormat: ["markdown"], parameterInformation: { labelOffsetSupport: true }, activeParameterSupport: true } },
     },
 };
