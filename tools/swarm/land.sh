@@ -8,7 +8,9 @@ for try in 1 2 3 4 5 6; do
   git rebase -q --autostash origin/main
   if [ "${SKIP_CHECK:-0}" != 1 ]; then
     tools/port/stubs.sh >/tmp/land-stubs.log 2>&1 || { echo "stubs.sh failed"; cat /tmp/land-stubs.log; exit 1; }
-    if ! blood check >/tmp/land-check.log 2>&1; then
+    # An empty store: one that has lived through a big rebase can take minutes instead of seconds.
+    rm -rf /tmp/land-db
+    if ! blood --db /tmp/land-db check >/tmp/land-check.log 2>&1; then
       echo "blood check failed on the rebased tree; not landed. First errors:"; head -60 /tmp/land-check.log; exit 1
     fi
   fi
