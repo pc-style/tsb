@@ -370,6 +370,16 @@ With a layer that does the work, the whole build stops with `[lower] rejected em
 Taking `p.mappers[i].clone()` before the call avoids it. To find such a function, make the package's entry a `main` that calls one
 suspect at a time: Blood lowers only what `main` reaches, so each try takes seconds.
 
+## A mutex in a widely used struct makes `blood build` refuse a loop elsewhere
+
+With a field `shared: Option<[Mutex<SharedFiles>]>` in `FileLoader`, a release build stops with `[lower] rejected emit: unverified BIR
+proof (index bounds) at expr 183 (block 40 inst 13) (fn_3bfc3ab9...)`, even when nothing reads the field. Without the field it builds.
+`blood check` and `blood build --dev` accept both. The refused function isn't found: it's none of those that use the field, and a small
+package of the same shape builds. Perhaps the optimizer takes every call with such a struct for one that can change a vector's length.
+Pass the mutexes as a parameter of their own, as `FileLoader.load` does.
+
+To find such a cause, keep the store of the failed build (`--db`): each further try fails after 25 s instead of 4 minutes.
+
 ## A package from Blood's repository stops `blood check` until it is fetched
 
 `test_deps: [Dep { name: "verify", source: .Blood }]` in any member's manifest needs a `package.lock`, and then `blood check`
@@ -438,6 +448,28 @@ one's `build/`. Tests then pass or fail for the wrong tree. Give each checkout a
 because the whole command is killed. No flag asks for fewer jobs, but the variable `BLOOD_JOBS` does: with `BLOOD_JOBS=2` and an empty
 store (`--db`), the build peaks at 3.8 GB and takes 3.5 minutes on 4 CPUs. `--dev --opt 2` stays near 2.5 GB and is enough for
 comparing output with tsc's, but not for timings.
+
+## `fork` lends out a slice of mutexes, but no vector or struct with several
+
+```blood
+struct Rows { rows: Vec<u32> }
+linear struct Shards { all: Vec<Mutex<Rows>> }
+fn work(s: view Shards) { s.all[0].with { mut r => r.rows.push(1) } }
+// scope { .. fork { work(shards) } .. }
+```
+
+`rejected worker_violation: parallel callbacks can only read captures`, also with `view Vec<Mutex<Rows>>` as the parameter and with a
+struct of two `Mutex` fields. A `[Mutex<Rows>]` parameter works, and so does a tuple of mutexes. `src/program/shared_files.blood` passes
+the slice.
+
+## `retain` inside `Mutex.with` passes `blood check` and fails `blood build`
+
+```blood
+struct Rows { rows: Map<str, str> }
+fn forget(m: view Mutex<Rows>, owner: str) { m.with { mut s => s.rows.retain { _, r => r != owner } } }
+```
+
+`unsupported construct: malformed`, only from `blood build`. Put the inner call into a function that takes `mut s: Rows`.
 
 ## A `move` parameter that can hold a view can't be returned inside another struct
 

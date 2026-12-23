@@ -13,6 +13,8 @@ struct Schedule {
     tasks: Vec<BuildTask>
     /// For each project, how many of its references aren't done, or `STARTED`.
     waits_for: Vec<u64>
+    /// For each project, how many projects that refer to it, directly or not, aren't done.
+    users: Vec<u64>
     /// Each project's place in `Builder.order`.
     places: Vec<u64>
     /// Everything before this place has been started.
@@ -30,7 +32,35 @@ fn Schedule.new(order: Vec<u32>, move tasks: Vec<BuildTask>) -> Schedule {
     for i in 0..order.len() { places[order[i].to_u64()] = i }
     let finished: Vec<Option<BuildJob>> = []
     for _ in 0..order.len() { finished.push(.None) }
-    Schedule { waits_for: [t.up_stream.len() for t in tasks], tasks, places, finished }
+    let users: Vec<u64> = Vec.filled(tasks.len(), 0u64)
+    for project in order { for other in all_up_stream(tasks, project) { users[other.to_u64()] += 1 } }
+    Schedule { waits_for: [t.up_stream.len() for t in tasks], tasks, users, places, finished }
+}
+
+/// The projects that this one refers to, directly or not.
+fn all_up_stream(tasks: Vec<BuildTask>, project: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let is_known: Vec<bool> = Vec.filled(tasks.len(), false)
+    let at = project
+    let next: u64 = 0
+    loop {
+        for u in tasks[at.to_u64()].up_stream {
+            if is_known[u.task.to_u64()] { continue }
+            is_known[u.task.to_u64()] = true
+            out.push(u.task)
+        }
+        if next == out.len() { return out }
+        at = out[next]
+        next += 1
+    }
+}
+
+/// Drops the parsed outputs that no project needs once this one is done.
+fn Schedule.forget_outputs(mut s: Schedule, project: u32, parsed: [std.sync.Mutex<ts.SharedFiles>]) {
+    for other in all_up_stream(s.tasks, project) {
+        s.users[other.to_u64()] -= 1
+        if s.users[other.to_u64()] == 0 { ts.forget_shared_outputs(parsed, s.tasks[other.to_u64()].config) }
+    }
 }
 
 /// The first project that can be built now, with everything a builder needs.
@@ -103,16 +133,20 @@ fn Builder.build_projects_in_order(mut b: Builder, mut out: std.bytes.Bytes) -> 
 {
     let schedule = Schedule.new(b.order, std.mem.take(mut b.tasks))
     let shared = std.sync.Mutex.new(SharedState { times: std.mem.take(mut b.times), files: b.files.clone() })
+    let parsed = ts.new_shared_files()
     let builders = b.builder_count()
-    if builders > 1 { b.build_in_parallel(mut schedule, shared, builders, mut out) }
+    if builders > 1 { b.build_in_parallel(mut schedule, shared, parsed, builders, mut out) }
     else {
         loop {
             let next = schedule.start_next(b)
             let .Some(job) = move next else { break }
-            b.build_project(mut job, shared, false)
+            b.build_project(mut job, shared, parsed, false)
+            let project = job.project
             schedule.finish(b, move job, mut out)
+            schedule.forget_outputs(project, parsed)
         }
     }
+    ts.release_shared_files(move parsed)
     let SharedState { times, files } = std.sync.Mutex.into_inner(move shared)
     b.times = move times
     b.files = move files
@@ -129,13 +163,14 @@ fn Builder.builder_count(b: Builder) -> u64 {
 }
 
 fn Builder.build_in_parallel(
-    b: Builder, mut schedule: Schedule, shared: view std.sync.Mutex<SharedState>, builders: u64, mut out: std.bytes.Bytes,
+    b: Builder, mut schedule: Schedule, shared: view std.sync.Mutex<SharedState>, parsed: [std.sync.Mutex<ts.SharedFiles>], builders: u64,
+    mut out: std.bytes.Bytes,
 ) needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } {
     let ready: std.sync.Channel<BuildJob> = std.sync.Channel.unbounded()
     let done: std.sync.Channel<BuildJob> = std.sync.Channel.unbounded()
     scope {
         let threads = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..builders { threads.push_linear(fork { b.build_from_channel(ready, done, shared) }) }
+        for _ in 0..builders { threads.push_linear(fork { b.build_from_channel(ready, done, shared, parsed) }) }
         let running: u64 = 0
         loop {
             while running < builders {
@@ -147,8 +182,10 @@ fn Builder.build_in_parallel(
             if running == 0 { break }
             let job = try { done.recv()? } catch { std.sync.ChannelClosed { .. } => break }
             running -= 1
-            if job.is_too_deep { b.compile_program(mut job, shared, false) }
+            if job.is_too_deep { b.compile_program(mut job, shared, parsed, false) }
+            let project = job.project
             schedule.finish(b, move job, mut out)
+            schedule.forget_outputs(project, parsed)
         }
         ready.close()
         threads.drain_with { move t => std.tasks.Task.join_ok(move t) }
@@ -160,10 +197,11 @@ fn Builder.build_in_parallel(
 /// What a builder does until there are no more projects.
 fn Builder.build_from_channel(
     b: Builder, ready: view std.sync.Channel<BuildJob>, done: view std.sync.Channel<BuildJob>, shared: view std.sync.Mutex<SharedState>,
+    parsed: [std.sync.Mutex<ts.SharedFiles>],
 ) needs { std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } {
     loop {
         let job = try { ready.recv()? } catch { std.sync.ChannelClosed { .. } => return }
-        b.build_project(mut job, shared, true)
+        b.build_project(mut job, shared, parsed, true)
         let _ = done.send(move job)
     }
 }

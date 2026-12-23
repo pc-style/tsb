@@ -105,12 +105,12 @@ pub struct LoadedProgram {
 pub fn new_program(
     move config: ParsedCommandLine, mut config_files: DiagFileList, default_library_path: str = ts.vfs.LIB_PATH,
     libs: Option<view ParsedLibs> = .None, earlier: Option<view ParsedFiles> = .None, configs: Option<view ProjectConfigs> = .None,
-    move kept: KeptProgram = KeptProgram {}, use_sources_of_references: bool = false,
+    move kept: KeptProgram = KeptProgram {}, use_sources_of_references: bool = false, shared: Option<[Mutex<SharedFiles>]> = .None,
 ) -> LoadedProgram
     needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks }
 {
     let p = process_all_program_files(
-        move config, configs, mut config_files, default_library_path, libs, earlier, move kept, use_sources_of_references, false,
+        move config, configs, mut config_files, default_library_path, libs, earlier, move kept, use_sources_of_references, shared, false,
     ) ?? unreachable("a program that the main thread can't load")
     p.finish_loading()
     p
@@ -120,10 +120,13 @@ pub fn new_program(
 /// the program and to do all other work on it.
 pub fn new_program_on_worker(
     move config: ParsedCommandLine, mut config_files: DiagFileList, default_library_path: str, configs: Option<view ProjectConfigs>,
+    shared: Option<[Mutex<SharedFiles>]>,
 ) -> Option<LoadedProgram>
     needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks }
 {
-    let p = process_all_program_files(move config, configs, mut config_files, default_library_path, .None, .None, KeptProgram {}, false, true)?
+    let p = process_all_program_files(
+        move config, configs, mut config_files, default_library_path, .None, .None, KeptProgram {}, false, shared, true,
+    )?
     p.finish_loading()
     .Some(move p)
 }
@@ -138,7 +141,7 @@ fn LoadedProgram.finish_loading(mut p: LoadedProgram) needs { ts.vfs.Fs, ts.modu
 fn process_all_program_files(
     move config: ParsedCommandLine, configs: Option<view ProjectConfigs>, mut config_files: DiagFileList,
     default_library_path: str, libs: Option<view ParsedLibs>, earlier: Option<view ParsedFiles>, move kept: KeptProgram,
-    use_sources_of_references: bool, on_worker: bool,
+    use_sources_of_references: bool, shared: Option<[Mutex<SharedFiles>]>, on_worker: bool,
 ) -> Option<LoadedProgram> needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks } {
     let l = FileLoader.new(config.options.clone(), config.base_directory.clone(), default_library_path.clone())
     l.libs = libs
@@ -157,7 +160,7 @@ fn process_all_program_files(
     w.add_root_tasks(l, config)
     w.root_tasks = w.tasks.len().to_u32()
     w.mapping = ContentMapping.new(config)
-    w.parse(l, config, store)
+    w.parse(l, config, store, shared)
     if w.is_too_deep {
         // The main thread goes on with the same project of the tools.
         let _ = w.mapping.finish()
@@ -242,7 +245,7 @@ fn FilesParser.add_root_lib_task(mut w: FilesParser, l: FileLoader, name: str, m
 
 // ---- Loading
 
-fn FilesParser.parse(mut w: FilesParser, l: FileLoader, config: ParsedCommandLine, store: Ast)
+fn FilesParser.parse(mut w: FilesParser, l: FileLoader, config: ParsedCommandLine, store: Ast, shared: Option<[Mutex<SharedFiles>]>)
     needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks }
 {
     let round: Vec<(u32, u32)> = []
@@ -251,7 +254,8 @@ fn FilesParser.parse(mut w: FilesParser, l: FileLoader, config: ParsedCommandLin
     for t in 0..w.root_tasks { if !w.tasks[t].failed_lookup { roots.push(w.tasks[t].load_job(t)) } }
     // A content mapper makes a file's text before it loads, and which files are mapped is only known round by round. When most
     // files are current, there is little to load.
-    let files = if config.content_mappers.is_empty() && !w.kept.is_current { l.load_ahead(roots, store, w.loaded) } else { LoadedFiles {} }
+    let files = LoadedFiles {}
+    if config.content_mappers.is_empty() && !w.kept.is_current { files = l.load_ahead(roots, store, w.loaded, shared) }
     while !round.is_empty() {
         let jobs: Vec<LoadJob> = []
         let visits: Vec<Visited> = []
@@ -263,7 +267,9 @@ fn FilesParser.parse(mut w: FilesParser, l: FileLoader, config: ParsedCommandLin
             let key = job.key()
             if !w.loaded.is_current(key) && !files.rows.contains(key) { rest.push(job.clone()) }
         }
-        files.add(rest, std.tasks.par_map_dynamic(rest, 1) { job => Box.new(l.load(job, true, store, w.loaded.find(job.key()), w.loaded.holds_of(job.key()))) })
+        files.add(rest, std.tasks.par_map_dynamic(rest, 1) { job =>
+            Box.new(l.load(job, true, store, w.loaded.find(job.key()), w.loaded.holds_of(job.key()), shared))
+        })
         for job in jobs {
             let key = job.key()
             if w.loaded.is_current(key) {
@@ -278,7 +284,7 @@ fn FilesParser.parse(mut w: FilesParser, l: FileLoader, config: ParsedCommandLin
                 w.is_too_deep = true
                 return
             }
-            if loaded.view().too_deep { loaded = Box.new(l.load(job, false, store, w.loaded.find(key), w.loaded.holds_of(key))) }
+            if loaded.view().too_deep { loaded = Box.new(l.load(job, false, store, w.loaded.find(key), w.loaded.holds_of(key), shared)) }
             w.finish(job, move loaded, l.case_sensitive)
         }
         let next: Vec<(u32, u32)> = []
@@ -389,7 +395,9 @@ fn LoadQueue.finish(mut q: LoadQueue, job: LoadJob, loaded: LoadedFile) -> u64 {
 }
 
 /// Loads `roots` and every file they lead to, as many at once as there are threads.
-fn FileLoader.load_ahead(l: FileLoader, roots: Vec<LoadJob>, store: Ast, known: LoadedFiles) -> LoadedFiles
+fn FileLoader.load_ahead(
+    l: FileLoader, roots: Vec<LoadJob>, store: Ast, known: LoadedFiles, shared: Option<[Mutex<SharedFiles>]>,
+) -> LoadedFiles
     needs { ts.vfs.Fs, ts.module.Cache, std.tasks.Tasks }
 {
     let out = LoadedFiles {}
@@ -401,7 +409,7 @@ fn FileLoader.load_ahead(l: FileLoader, roots: Vec<LoadJob>, store: Ast, known: 
     let waiting = std.sync.Semaphore.new(ready)
     let workers: Vec<u64> = []
     for i in 0..std.tasks.Tasks.width() { workers.push(i) }
-    let done = std.tasks.par_map_dynamic(workers, 1) { _ => l.load_from_queue(queue, waiting, workers.len(), store, known) }
+    let done = std.tasks.par_map_dynamic(workers, 1) { _ => l.load_from_queue(queue, waiting, workers.len(), store, known, shared) }
     let _ = std.sync.Mutex.into_inner(move queue)
     for one in move done {
         let (jobs, files) = move one
@@ -413,7 +421,7 @@ fn FileLoader.load_ahead(l: FileLoader, roots: Vec<LoadJob>, store: Ast, known: 
 /// What one worker does until all files are loaded. There is a permit for each file that waits, and in the end one for each worker.
 fn FileLoader.load_from_queue(
     l: FileLoader, queue: view std.sync.Mutex<LoadQueue>, waiting: view std.sync.Semaphore, workers: u64, store: Ast,
-    known: LoadedFiles,
+    known: LoadedFiles, shared: Option<[Mutex<SharedFiles>]>,
 ) -> (Vec<LoadJob>, Vec<Box<LoadedFile>>) needs { ts.vfs.Fs, ts.module.Cache } {
     let jobs: Vec<LoadJob> = []
     let files: Vec<Box<LoadedFile>> = []
@@ -427,7 +435,7 @@ fn FileLoader.load_from_queue(
             finish_job(queue, waiting, workers, job, kept.view())
             continue
         }
-        let loaded = Box.new(l.load(job, true, store, before, holds))
+        let loaded = Box.new(l.load(job, true, store, before, holds, shared))
         finish_job(queue, waiting, workers, job, loaded.view())
         jobs.push(move job)
         files.push(move loaded)
