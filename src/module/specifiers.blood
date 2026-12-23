@@ -1,0 +1,475 @@
+// How a file would import another one: internal/modulespecifiers and internal/symlinks, for `import("./x").Y` in type text.
+//
+// Only what the node builder asks for: the first specifier under the `project-relative` preference, without an old specifier or
+// excluded patterns. Auto-imports, which want every specifier and other preferences, belong to the language service.
+namespace ts.module
+
+/// The ways to end a specifier: `ModuleSpecifierEnding`.
+@derive(Copy, Eq)
+enum SpecifierEnding { Minimal, Index, JsExtension, TsExtension }
+
+priv struct ModulePath {
+    file_name: str
+    is_in_node_modules: bool
+    is_redirect: bool
+}
+
+/// What a specifier is made for.
+pub struct SpecifierRequest {
+    pub p: view ts.Program
+    /// The file with the import.
+    pub file: ts.FileId
+    /// `None` takes the file's own mode.
+    pub override_mode: ts.ModuleKind = .None
+    /// `ImportModuleSpecifierEndingPreferenceJs`
+    pub js_ending: bool = false
+}
+
+fn SpecifierRequest.file_name(x: SpecifierRequest) -> view str { x.p.files[x.file.i].file_name }
+fn SpecifierRequest.options(x: SpecifierRequest) -> view ts.CompilerOptions { x.p.options }
+fn SpecifierRequest.source_directory(x: SpecifierRequest) -> view str { ts.directory_of(x.file_name()) }
+fn SpecifierRequest.key(x: SpecifierRequest, path: str) -> str from {} { ts.path_key(path, x.p.case_sensitive) }
+fn SpecifierRequest.same(x: SpecifierRequest, a: str, b: str) -> bool { ts.compare_rooted_paths(a, b, x.p.case_sensitive) == .Equal }
+fn SpecifierRequest.contains(x: SpecifierRequest, directory: str, path: str) -> bool { ts.contains_rooted_path(directory, path, x.p.case_sensitive) }
+
+/// `GetModuleSpecifiersForFileWithInfo`: the first specifier for a module's file, or "" when it can't be named.
+pub fn SpecifierRequest.specifier_of(x: SpecifierRequest, module_file_name: str) -> str from {} {
+    let paths = x.all_module_paths(module_file_name)
+    let import_mode = if x.override_mode == .None { x.p.get_default_resolution_mode_for_file(x.file) } else { x.override_mode }
+    let existing = x.existing_specifier(paths, import_mode)
+    if !existing.is_empty() { return existing }
+
+    let is_in_node_modules = false
+    for m in paths { if m.is_in_node_modules { is_in_node_modules = true } }
+    // The first of each kind; a module specifier is chosen in the order from paths, redirect, node_modules, relative.
+    let from_paths = ""
+    let from_redirect = ""
+    let from_node_modules = ""
+    let relative = ""
+    for m in paths {
+        let specifier = if m.is_in_node_modules { x.name_as_node_module(m) } else { "" }
+        let named = !specifier.is_empty()
+        if named {
+            if from_node_modules.is_empty() { from_node_modules = specifier }
+            // If we got a specifier for a redirect, it was a bare package specifier (e.g. "@foo/bar",
+            // not "@foo/bar/path/to/file"). No other specifier will be this good, so stop looking.
+            if m.is_redirect { return from_node_modules }
+        }
+        let local = x.local_specifier(m.file_name, import_mode, m.is_redirect || named)
+        if local.is_empty() { continue }
+        if m.is_redirect {
+            if from_redirect.is_empty() { from_redirect = local }
+        } else if !ts.path_is_absolute(local) && !ts.path_is_relative(local) {
+            // We could be in this branch due to inappropriate use of `baseUrl`, not intentional `paths`
+            // usage. It's impossible to reason about where to prioritize baseUrl-generated module
+            // specifiers, but if they contain `/node_modules/`, they're going to trigger a portability
+            // error, so *at least* don't prioritize those.
+            if local.contains("/node_modules/") {
+                if relative.is_empty() { relative = local }
+            } else if from_paths.is_empty() {
+                from_paths = local
+            }
+        } else if (!is_in_node_modules || m.is_in_node_modules) && relative.is_empty() {
+            relative = local
+        }
+    }
+    if !from_paths.is_empty() { return from_paths }
+    if !from_redirect.is_empty() { return from_redirect }
+    if !from_node_modules.is_empty() { return from_node_modules }
+    relative
+}
+
+/// What the file already imports one of these paths as.
+fn SpecifierRequest.existing_specifier(x: SpecifierRequest, paths: [ModulePath], target_mode: ts.ModuleKind) -> str from {} {
+    let a: view ts.Ast = x.p.ast
+    for m in paths {
+        let target = x.key(m.file_name)
+        for specifier in x.p.files[x.file.i].imports {
+            let .Some(row) = x.p.get_resolved_module_from_module_specifier(x.file, specifier) else { continue }
+            if !x.p.resolved_modules[row].is_resolved() || x.p.resolved_modules[row].resolved_path != target { continue }
+            let existing_mode = x.p.get_mode_for_usage_location(x.file, specifier)
+            // If the candidate import mode doesn't match the mode we're generating for, don't consider it
+            if existing_mode != target_mode && existing_mode != .None && target_mode != .None { break }
+            return a.str(a.text(specifier)).to_owned()
+        }
+    }
+    ""
+}
+
+// ---- The paths a module has
+
+/// The names of a module's file, through links and redirects too, from the directory of the import outwards: `getAllModulePaths`.
+fn SpecifierRequest.all_module_paths(x: SpecifierRequest, module_file_name: str) -> Vec<ModulePath> from {} {
+    let left = x.each_file_name(module_file_name)
+    let sorted: Vec<ModulePath> = []
+    let directory = x.source_directory().to_owned()
+    while !left.is_empty() {
+        let (near, far): (Vec<ModulePath>, Vec<ModulePath>) = ([], [])
+        for m in move left { if ts.starts_with_directory(m.file_name, directory, x.p.case_sensitive) { near.push(m) } else { far.push(m) } }
+        left = far
+        near.sort_by({ a, b => a.compare(b, x.p.case_sensitive) })
+        sorted.append_move(near)
+        let parent = ts.get_directory_path(directory)
+        if parent == directory { break }
+        directory = parent
+    }
+    left.sort_by({ a, b => a.compare(b, x.p.case_sensitive) })
+    sorted.append_move(left)
+    sorted
+}
+
+/// `comparePathsByRedirect`
+fn ModulePath.compare(a: ModulePath, b: ModulePath, case_sensitive: bool) -> std.Ordering {
+    if a.is_redirect != b.is_redirect { return if b.is_redirect { .Greater } else { .Less } }
+    let separators = ts.compare_number_of_directory_separators(a.file_name, b.file_name)
+    if separators != .Equal { separators } else { ts.compare_rooted_paths(a.file_name, b.file_name, case_sensitive) }
+}
+
+/// `GetEachFileNameOfModule`, links first, each name once.
+fn SpecifierRequest.each_file_name(x: SpecifierRequest, module_file_name: str) -> Vec<ModulePath> from {} {
+    let targets: Vec<str> = [module_file_name.clone()]
+    if x.p.redirect_targets.get_cloned(x.key(module_file_name)) is .Some(redirects) { targets.append_move(redirects) }
+    let filter_ignored = false
+    for t in targets { if !ts.contains_ignored_path(t) { filter_ignored = true } }
+    let out: Vec<ModulePath> = []
+    let links = x.directory_links()
+    let directory = ts.get_directory_path(module_file_name)
+    while !links.is_empty() {
+        let key = x.key(directory)
+        let is_linked = false
+        for link in links { if link.real_path == key { is_linked = true } }
+        if is_linked {
+            // Don't want to a package to globally import from itself
+            if x.contains(directory, x.file_name()) { break }
+            for t in targets {
+                let .Some(rest) = ts.relative_path_within_directory(directory, t, x.p.case_sensitive) else { continue }
+                for link in links {
+                    if link.real_path != key { continue }
+                    push_new_path(mut out, ts.resolve_in_directory(link.symlink, owned(rest)))
+                    filter_ignored = true // We found a non-ignored path in symlinks, so we can reject ignored-path realpaths
+                }
+            }
+        }
+        let parent = ts.get_directory_path(directory)
+        if parent == directory { break }
+        directory = parent
+    }
+    for t in move targets { if !(filter_ignored && ts.contains_ignored_path(t)) { push_new_path(mut out, t) } }
+    out
+}
+
+fn push_new_path(mut out: Vec<ModulePath>, move file_name: str) {
+    for m in out { if m.file_name == file_name { return } }
+    // `is_redirect` is for the output of a referenced project, which programs can't have yet.
+    out.push(ModulePath { is_in_node_modules: file_name.contains("/node_modules/"), is_redirect: false, file_name })
+}
+
+// ---- Links (symlinks/knownsymlinks.go)
+
+/// A directory that a resolution reached through a link.
+struct DirectoryLink { symlink: str, real_path: str }
+
+/// The linked directories behind the program's resolutions: `DirectoriesByRealpath`.
+fn SpecifierRequest.directory_links(x: SpecifierRequest) -> Vec<DirectoryLink> from {} {
+    let out: Vec<DirectoryLink> = []
+    for r in x.p.resolved_modules { x.add_directory_link(r.original_path, r.resolved_file_name, mut out) }
+    for f in x.p.facts { for r in f.type_references { x.add_directory_link(r.resolved.original_path, r.resolved.resolved_file_name, mut out) } }
+    out
+}
+
+/// `ProcessResolution` and `guessDirectorySymlinkFromFilePaths`: the paths without the last names they share.
+fn SpecifierRequest.add_directory_link(x: SpecifierRequest, original: str, resolved: str, mut out: Vec<DirectoryLink>) {
+    if original.is_empty() || resolved.is_empty() { return }
+    let (real, link): (str, str) = (resolved.clone(), original.clone())
+    let is_directory = false
+    loop {
+        let real_parent = ts.get_directory_path(real)
+        let link_parent = ts.get_directory_path(link)
+        if real_parent == real || link_parent == link || x.is_node_modules_or_scope(real_parent) || x.is_node_modules_or_scope(link_parent)
+            || ts.canonicalize(ts.get_base_file_name(real), x.p.case_sensitive) != ts.canonicalize(ts.get_base_file_name(link), x.p.case_sensitive) { break }
+        real = real_parent
+        link = link_parent
+        is_directory = true
+    }
+    if !is_directory || ts.contains_ignored_path(x.key(link)) { return }
+    let key = x.key(link)
+    for known in out { if x.key(known.symlink) == key { return } }
+    out.push(DirectoryLink { real_path: x.key(real), symlink: link })
+}
+
+fn SpecifierRequest.is_node_modules_or_scope(x: SpecifierRequest, directory: str) -> bool {
+    let name = ts.get_base_file_name(directory)
+    name.starts_with("@") || ts.canonicalize(name, x.p.case_sensitive) == "node_modules"
+}
+
+// ---- Endings (preferences.go)
+
+/// `getModuleSpecifierEndingPreference`
+fn SpecifierRequest.preferred_ending(x: SpecifierRequest, mode: ts.ModuleKind, is_node_next: bool) -> SpecifierEnding {
+    let allows_ts = x.options().get_allow_importing_ts_extensions()
+    if x.js_ending || mode == .ESNext && is_node_next {
+        // Extensionless imports are not supported in Node ESM, so an extension is a must.
+        return if allows_ts && x.inferred_ending(mode, is_node_next) != .JsExtension { .TsExtension } else { .JsExtension }
+    }
+    if !allows_ts { return if x.uses_extensions_on_imports() { .JsExtension } else { .Minimal } }
+    x.inferred_ending(mode, is_node_next)
+}
+
+/// Whether the first relative import with any extension to speak of has one: `usesExtensionsOnImports`.
+fn SpecifierRequest.uses_extensions_on_imports(x: SpecifierRequest) -> bool {
+    let a: view ts.Ast = x.p.ast
+    for specifier in x.p.files[x.file.i].imports {
+        let text: view str = a.str(a.text(specifier))
+        if ts.path_is_relative(text) && !ts.file_extension_is_one_of(text, ts.EXTENSIONS_NOT_SUPPORTING_EXTENSIONLESS_RESOLUTION) {
+            return ts.has_ts_file_extension(text) || ts.has_js_file_extension(text)
+        }
+    }
+    false
+}
+
+/// `inferPreference`: the ending that the file's own relative imports have.
+fn SpecifierRequest.inferred_ending(x: SpecifierRequest, mode: ts.ModuleKind, is_node_next: bool) -> SpecifierEnding {
+    // In a file that Node reads as CommonJS extensions are optional, so its imports say nothing.
+    if is_node_next && mode == .CommonJS { return .Minimal }
+    let a: view ts.Ast = x.p.ast
+    let uses_js = false
+    for specifier in x.p.files[x.file.i].imports {
+        let text: view str = a.str(a.text(specifier))
+        if !ts.path_is_relative(text) || ts.file_extension_is_one_of(text, ts.EXTENSIONS_NOT_SUPPORTING_EXTENSIONLESS_RESOLUTION) { continue }
+        if ts.has_ts_file_extension(text) { return .TsExtension }
+        if ts.has_js_file_extension(text) { uses_js = true }
+    }
+    if uses_js { .JsExtension } else { .Minimal }
+}
+
+/// `GetAllowedEndingsInPreferredOrder`
+fn SpecifierRequest.allowed_endings(x: SpecifierRequest, syntax_mode: ts.ModuleKind) -> Vec<SpecifierEnding> {
+    let mode = if syntax_mode == .None { x.p.get_default_resolution_mode_for_file(x.file) } else { syntax_mode }
+    let resolution = x.options().get_module_resolution_kind()
+    let is_node_next = resolution is .Node16 | .NodeNext
+    let allows_ts = x.options().get_allow_importing_ts_extensions() || ts.is_declaration_file_name(x.file_name())
+    if mode == .ESNext && is_node_next { return if allows_ts { [.TsExtension, .JsExtension] } else { [.JsExtension] } }
+    match x.preferred_ending(mode, is_node_next) {
+        .JsExtension => if allows_ts { [.JsExtension, .TsExtension, .Minimal, .Index] } else { [.JsExtension, .Minimal, .Index] }
+        .TsExtension => [.TsExtension, .Minimal, .JsExtension, .Index]
+        .Index => if allows_ts { [.Index, .Minimal, .TsExtension, .JsExtension] } else { [.Index, .Minimal, .JsExtension] }
+        .Minimal => if allows_ts { [.Minimal, .Index, .TsExtension, .JsExtension] } else { [.Minimal, .Index, .JsExtension] }
+    }
+}
+
+/// The place of an ending, or -1.
+fn priority(endings: [SpecifierEnding], e: SpecifierEnding) -> i64 {
+    for i in 0..endings.len() { if endings[i] == e { return i.to_i64() } }
+    -1
+}
+
+/// `getJSExtensionForFile`
+fn js_extension(file_name: str, options: ts.CompilerOptions) -> str from {} {
+    let extension = try_get_js_extension_for_file(file_name, options)
+    assert !extension.is_empty()
+    extension
+}
+
+/// `GetJSExtensionForDeclarationFileExtension`: also `.css` for `.d.css.ts`.
+fn js_extension_for_declaration(extension: str) -> str from {} {
+    match extension {
+        ".d.ts" => ".js"
+        ".d.mts" => ".mjs"
+        ".d.cts" => ".cjs"
+        _ => owned(extension[2..extension.len() - 3])
+    }
+}
+
+/// `./x.css` for `./x.d.css.ts`, or "": `TryGetRealFileNameForNonJSDeclarationFileName`.
+fn real_file_name_of_non_js_declaration(file_name: str) -> str from {} {
+    let base = ts.get_base_file_name(file_name)
+    if !file_name.ends_with(".ts") || !base.contains(".d.") || base.ends_with(".d.ts") { return "" }
+    let no_extension: view str = file_name[..file_name.len() - 3]
+    let dot = no_extension.rfind(".") catch { NotFound { .. } => return "" }
+    let declaration = no_extension.find(".d.") catch { NotFound { .. } => return "" }
+    "${no_extension[..declaration]}${no_extension[dot..]}"
+}
+
+/// `specifier` with the first ending that fits; `file_name` is the file it stands for.
+fn SpecifierRequest.process_ending(x: SpecifierRequest, specifier: str, file_name: str, endings: [SpecifierEnding]) -> str from {} {
+    if ts.file_extension_is_one_of(specifier, [".json", ".mjs", ".cjs"]) { return specifier.clone() }
+    let bare = ts.remove_file_extension(specifier).to_owned()
+    if bare == specifier { return bare }
+    let js_priority = priority(endings, .JsExtension)
+    let ts_priority = priority(endings, .TsExtension)
+    if ts.file_extension_is_one_of(specifier, [".mts", ".cts"]) && ts_priority != -1 && ts_priority < js_priority { return specifier.clone() }
+    if ts.file_extension_is_one_of(specifier, [".d.mts", ".d.cts"]) {
+        let extension = ts.get_declaration_file_extension(specifier)
+        return "${ts.remove_extension(specifier, extension)}${js_extension_for_declaration(extension)}"
+    }
+    if ts.file_extension_is_one_of(specifier, [".mts", ".cts"]) { return "$bare${js_extension(specifier, x.options())}" }
+    if !ts.file_extension_is(specifier, ".d.ts") && ts.file_extension_is(specifier, ".ts") && specifier.contains(".d.") {
+        // `foo.d.json.ts` and the like - remap back to `foo.json`
+        let real = real_file_name_of_non_js_declaration(specifier)
+        if !real.is_empty() { return real }
+    }
+    match endings[0] {
+        .Minimal => {
+            if !bare.ends_with("/index") { return bare }
+            // Can't remove index if there's a file by the same name as the directory.
+            // Probably more callers should pass `host` so we can determine this?
+            if x.has_file_named(ts.directory_of(file_name)) { return bare }
+            owned(bare[..bare.len() - 6])
+        }
+        .Index => bare
+        .JsExtension => "$bare${js_extension(specifier, x.options())}"
+        .TsExtension => {
+            // For now, we don't know if this import is going to be type-only, which means we don't
+            // know if a .d.ts extension is valid, so use no extension or a .js extension
+            if !ts.is_declaration_file_name(specifier) { return specifier.clone() }
+            let extensionless = -1i64
+            for i in 0..endings.len() { if extensionless < 0 && endings[i] is .Minimal | .Index { extensionless = i.to_i64() } }
+            if extensionless != -1 && extensionless < js_priority { return bare }
+            "$bare${js_extension(specifier, x.options())}"
+        }
+    }
+}
+
+const MODULE_FILE_EXTENSIONS: [str; 13] = [".ts", ".tsx", ".d.ts", ".js", ".jsx", ".cts", ".d.cts", ".cjs", ".mts", ".d.mts", ".mjs", ".node", ".json"]
+
+/// `tryGetAnyFileFromPath`. The reference asks the file system; the checker can't, so only files of the program count here.
+fn SpecifierRequest.has_file_named(x: SpecifierRequest, path: str) -> bool {
+    for i in 0..MODULE_FILE_EXTENSIONS.len() {
+        if x.p.get_source_file("$path${MODULE_FILE_EXTENSIONS[i]}").is_some() { return true }
+    }
+    false
+}
+
+// ---- Relative names, `paths` and `imports`
+
+/// `getLocalModuleSpecifier`: a relative name, or one from `paths` or package.json's `imports` for a file of another project.
+/// With `paths_only`, only `paths` count.
+fn SpecifierRequest.local_specifier(x: SpecifierRequest, module_file_name: str, import_mode: ts.ModuleKind, paths_only: bool) -> str from {} {
+    let options = x.options()
+    let has_paths = options.paths.is_some()
+    if paths_only && !has_paths { return "" }
+    let endings = x.allowed_endings(import_mode)
+    let relative = x.relative_specifier(module_file_name, endings)
+    if !has_paths && !options.get_resolve_package_json_imports() { return if paths_only { "" } else { relative } }
+    let paths_base = options.get_paths_base_path(x.p.base_directory)
+    let base_directory = if paths_base.is_empty() { x.p.base_directory.clone() } else { paths_base }
+    let relative_to_base = ts.relative_path_from_directory(base_directory, module_file_name, x.p.case_sensitive) ?? ""
+    if relative_to_base.is_empty() { return if paths_only { "" } else { relative } }
+
+    let non_relative = if paths_only { "" } else { x.name_from_package_json_imports(module_file_name, import_mode, prefers_ts_extension(endings)) }
+    if non_relative.is_empty() && options.paths is .Some(paths) {
+        non_relative = x.name_from_paths(relative_to_base, module_file_name, paths, endings, base_directory)
+    }
+    if paths_only { return non_relative }
+    if non_relative.is_empty() { return relative }
+    if !ts.path_is_relative(non_relative) { return if x.crosses_projects(module_file_name) { non_relative } else { relative } }
+    // Prefer a relative import over a baseUrl import if it has fewer components.
+    if non_relative.starts_with("..") || count_path_components(relative) < count_path_components(non_relative) { relative } else { non_relative }
+}
+
+fn SpecifierRequest.relative_specifier(x: SpecifierRequest, module_file_name: str, endings: [SpecifierEnding]) -> str from {} {
+    let from_root_dirs = x.name_from_root_dirs(module_file_name, endings)
+    if !from_root_dirs.is_empty() { return from_root_dirs }
+    let path = match ts.relative_path_from_directory(x.source_directory(), module_file_name, x.p.case_sensitive) {
+        .Some(r) => ts.ensure_path_is_non_module_name(r)
+        .None => module_file_name.clone()
+    }
+    x.process_ending(path, module_file_name, endings)
+}
+
+/// `RelativePreferenceExternalNonRelative`: whether the file and the module are on different sides of the project's directory, or
+/// belong to different packages.
+fn SpecifierRequest.crosses_projects(x: SpecifierRequest, module_file_name: str) -> bool {
+    let config: view str = x.options().config_file_path
+    let project_directory = if config.is_empty() { x.p.base_directory.clone() } else { ts.get_directory_path(config) }
+    // The reference compares canonical keys.
+    let key = x.key(project_directory)
+    let source_directory = x.source_directory().to_owned()
+    let source_is_internal = ts.contains_rooted_path(key, x.key(source_directory), true)
+    let target_is_internal = ts.contains_rooted_path(key, x.key(module_file_name), true)
+    if source_is_internal != target_is_internal { return true }
+    let target = x.nearest_package_json_directory(ts.get_directory_path(module_file_name))
+    let source = x.nearest_package_json_directory(source_directory)
+    target != source && (target.is_empty() || source.is_empty() || !x.same(target, source))
+}
+
+fn prefers_ts_extension(endings: [SpecifierEnding]) -> bool {
+    let ts_priority = priority(endings, .TsExtension)
+    ts_priority > -1 && ts_priority < priority(endings, .JsExtension)
+}
+
+fn SpecifierRequest.paths_relative_to_root_dirs(x: SpecifierRequest, path: str, root_dirs: [str]) -> Vec<str> from {} {
+    let out: Vec<str> = []
+    for d in root_dirs {
+        let relative = ts.relative_path_from_directory(d, path, x.p.case_sensitive) ?? ""
+        if relative != ".." && !relative.starts_with("../") { out.push(relative) }
+    }
+    out
+}
+
+fn SpecifierRequest.name_from_root_dirs(x: SpecifierRequest, module_file_name: str, endings: [SpecifierEnding]) -> str from {} {
+    let .Some(root_dirs) = x.options().root_dirs else { return "" }
+    let targets = x.paths_relative_to_root_dirs(module_file_name, root_dirs)
+    if targets.is_empty() { return "" }
+    let shortest = ""
+    for source in x.paths_relative_to_root_dirs(x.source_directory(), root_dirs) {
+        for target in targets {
+            let candidate = ts.ensure_path_is_non_module_name(ts.get_relative_path_from_directory(source, target, x.p.case_sensitive))
+            if shortest.is_empty() || count_byte(candidate, '/') < count_byte(shortest, '/') { shortest = candidate }
+        }
+    }
+    if shortest.is_empty() { "" } else { x.process_ending(shortest, module_file_name, endings) }
+}
+
+/// `CountPathComponents`: the separators after a leading `./`.
+pub fn count_path_components(path: [u8]) -> u32 {
+    let count: u32 = 0
+    for ch in path { if ch == '/' { count += 1 } }
+    if path.len() > 1 && path[0] == '.' && path[1] == '/' { count - 1 } else { count }
+}
+
+fn count_byte(text: [u8], b: u8) -> u64 {
+    let n = 0u64
+    for ch in text { if ch == b { n += 1 } }
+    n
+}
+
+fn replace_first_star(text: str, replacement: str) -> str from {} {
+    let star = text.find("*") catch { NotFound { .. } => return text.clone() }
+    "${text[..star]}$replacement${text[star + 1..]}"
+}
+
+/// `tryGetModuleNameFromPaths`: the first pattern of `paths` that leads to the file.
+fn SpecifierRequest.name_from_paths(
+    x: SpecifierRequest, relative_to_base: str, file_name: str, paths: [ts.PathMapping], endings: [SpecifierEnding], base_directory: str,
+) -> str from {} {
+    let candidates: Vec<(SpecifierEnding, str)> = []
+    for e in endings { candidates.push((e, x.process_ending(relative_to_base, file_name, [e]))) }
+    for mapping in paths {
+        for text in mapping.substitutions {
+            let normalized = ts.normalize_path(text)
+            let pattern = ts.resolve_relative_path_to_directory_or_url(base_directory, normalized, false, base_directory, x.p.case_sensitive)
+            if ts.is_rooted_disk_path(pattern) || pattern.is_empty() { pattern = normalized }
+            let has_extension = !ts.try_get_extension_from_path(pattern).is_empty()
+            if pattern.contains("*") {
+                for c in candidates {
+                    let matched = x.match_star(pattern, c.1)
+                    if matched is .Some(star) { return replace_first_star(mapping.pattern, star) }
+                }
+                if has_extension && x.match_star(pattern, relative_to_base) is .Some(star) { return replace_first_star(mapping.pattern, star) }
+                continue
+            }
+            for c in candidates { if pattern == c.1 { return mapping.pattern.clone() } }
+            if has_extension && pattern == relative_to_base { return mapping.pattern.clone() }
+        }
+    }
+    ""
+}
+
+/// What the pattern's `*` stands for in `value`, unless that would be a relative path.
+fn SpecifierRequest.match_star(x: SpecifierRequest, pattern: str, value: str) -> Option<str> from {} {
+    let star = pattern.find("*") catch { NotFound { .. } => return .None }
+    if !ts.has_prefix_and_suffix_without_overlap(value, pattern[..star], pattern[star + 1..], x.p.case_sensitive) { return .None }
+    let matched: view str = value[star..value.len() - (pattern.len() - star - 1)]
+    if ts.path_is_relative(matched) { .None } else { .Some(matched.to_owned()) }
+}

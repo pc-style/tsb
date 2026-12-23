@@ -474,54 +474,134 @@ fn Checker.compare_by_best_name(mut c: Checker, x: (Symbol, Atom), y: (Symbol, A
         let is_y_relative = path_is_relative(c.a.str(y.1))
         if path_is_relative(c.a.str(x.1)) == is_y_relative {
             // Both relative or both non-relative, sort by number of parts
-            return count_path_components(c.a.str(x.1)).to_i32() - count_path_components(c.a.str(y.1)).to_i32()
+            return ts.module.count_path_components(c.a.str(x.1)).to_i32() - ts.module.count_path_components(c.a.str(y.1)).to_i32()
         }
         return if is_y_relative { -1 } else { 1 } // Prefer a non-relative specifier
     }
     c.compare_symbols(x.0, y.0) // must sort symbols for stable ordering
 }
 
-/// `modulespecifiers.CountPathComponents`: the separators after a leading `./`.
-fn count_path_components(path: [u8]) -> u32 {
-    let count: u32 = 0
-    for ch in path { if ch == '/' { count += 1 } }
-    if path.len() > 1 && path[0] == '.' && path[1] == '/' { count - 1 } else { count }
-}
-
 // ---- Module specifiers
 
 /// `Program.GetEmitModuleFormatOfFile`
-fn Checker.emit_module_format_of(c: Checker, file: Node) -> ModuleKind { todo("Program.GetEmitModuleFormatOfFile") }
+fn Checker.emit_module_format_of(c: Checker, file: Node) -> ModuleKind { c.p.get_emit_module_format_of_file(c.p.file_of(file)) }
 
 fn NodeBuilderImpl.get_specifier_for_module_symbol(mut b: NodeBuilderImpl, mut c: Checker, symbol: Symbol, override_import_mode: ModuleKind) -> ModuleSpecifierResult {
-    let file = c.a.get_declaration_of_kind(symbol, .SourceFile)
-    if file.nil() {
-        let declarations = c.a.sym_declarations(symbol)
-        for i in 0..c.a.len(declarations) {
-            let equivalent_symbol = c.get_file_symbol_if_file_symbol_export_equals_container(c.a.at(declarations, i), symbol)
-            if equivalent_symbol.some() {
-                file = c.a.get_declaration_of_kind(equivalent_symbol, .SourceFile)
-                break
-            }
-        }
+    let original_module_specifier = NIL
+    if b.ctx.enclosing_declaration.some() {
+        let enclosing_declaration = c.e.most_original(b.ctx.enclosing_declaration)
+        if c.can_have_module_specifier(enclosing_declaration) { original_module_specifier = c.try_get_module_specifier_from_declaration(enclosing_declaration) }
     }
-    if b.ctx.enclosing_file.some() { return todo("getSpecifierForModuleSymbol") }
-    if file.nil() {
+    let original_attributes_type = if original_module_specifier.some() { c.get_import_attributes_type_for_module_specifier(original_module_specifier) } else { NIL_TYPE }
+    if c.file_of_module_symbol(symbol).nil() {
         let declarations = c.a.sym_declarations(symbol)
         for i in 0..c.a.len(declarations) {
             let d = c.a.at(declarations, i)
-            if c.a.is_module_with_string_literal_name(d) {
-                let import_attributes_type = c.get_type_of_module_import_attributes(symbol)
-                return ModuleSpecifierResult { specifier: c.a.text(c.a.name(d)), import_attributes_type }
-            }
+            if !c.a.is_module_with_string_literal_name(d) { continue }
+            let specifier = c.a.text(c.a.name(d))
+            let is_original = original_attributes_type.some() && b.module_specifier_resolves_to_symbol(mut c, specifier, original_attributes_type, symbol)
+            let import_attributes_type = if is_original { original_attributes_type } else { c.get_type_of_module_import_attributes(symbol) }
+            return ModuleSpecifierResult { specifier, import_attributes_type }
         }
     }
-    // If there's no context declaration, we can't lookup a non-ambient specifier, so we just use the symbol name
-    if c.a.try_get_ambient_module_name_from_symbol_name(c.a.sym_name(symbol)) is .Some(name) {
-        return ModuleSpecifierResult { specifier: c.a.intern(name), import_attributes_type: NIL_TYPE }
+    let file = b.ctx.enclosing_file
+    if file.nil() || c.file_of_module_symbol(symbol).nil() {
+        // If there's no context declaration, we can't lookup a non-ambient specifier, so we just use the symbol name
+        if c.a.try_get_ambient_module_name_from_symbol_name(c.a.sym_name(symbol)) is .Some(name) {
+            return ModuleSpecifierResult { specifier: c.a.intern(name), import_attributes_type: NIL_TYPE }
+        }
     }
-    let file_name = c.file(c.a.get_source_file_of_module(symbol)).file_name.clone()
-    ModuleSpecifierResult { specifier: c.a.intern(file_name), import_attributes_type: NIL_TYPE }
+    if file.nil() {
+        let file_name = c.file(c.a.get_source_file_of_module(symbol)).file_name.clone()
+        return ModuleSpecifierResult { specifier: c.a.intern(file_name), import_attributes_type: NIL_TYPE }
+    }
+
+    let file_id = c.p.file_of(file)
+    let mode = override_import_mode
+    if mode is .None {
+        mode = if original_module_specifier.some() { c.p.get_mode_for_usage_location(file_id, original_module_specifier) } else { c.p.get_default_resolution_mode_for_file(file_id) }
+    }
+    let key = resolution_key(file_id, Atom { i: symbol.i }, mode)
+    let row = b.specifier_cache.get(key)
+    if row == 0 {
+        let result = c.compute_module_specifier(symbol, file_id, override_import_mode, mode)
+        b.specifier_results.push(result)
+        row = b.specifier_results.len().to_u32()
+        b.specifier_cache.set(key, row)
+    }
+    let result = b.specifier_results[row - 1]
+    if original_attributes_type.some() && b.module_specifier_resolves_to_symbol(mut c, result.specifier, original_attributes_type, symbol) {
+        result.import_attributes_type = original_attributes_type
+    }
+    result.specifier = b.rewrite_content_mapped_module_specifier(c, result.specifier)
+    result
+}
+
+/// The source file that a module symbol stands for, also when the file's `export =` is the symbol; nil for an ambient module.
+fn Checker.file_of_module_symbol(mut c: Checker, symbol: Symbol) -> Node {
+    let file = c.a.get_declaration_of_kind(symbol, .SourceFile)
+    if file.some() { return file }
+    let declarations = c.a.sym_declarations(symbol)
+    for i in 0..c.a.len(declarations) {
+        let equivalent_symbol = c.get_file_symbol_if_file_symbol_export_equals_container(c.a.at(declarations, i), symbol)
+        if equivalent_symbol.some() { return c.a.get_declaration_of_kind(equivalent_symbol, .SourceFile) }
+    }
+    NIL
+}
+
+fn NodeBuilderImpl.module_specifier_resolves_to_symbol(b: NodeBuilderImpl, mut c: Checker, specifier: Atom, import_attributes_type: Type, symbol: Symbol) -> bool {
+    let location = if b.ctx.enclosing_declaration.some() { b.ctx.enclosing_declaration } else { b.ctx.enclosing_file }
+    if location.nil() { return false }
+    let resolved = c.resolve_external_module(location, specifier, .None, NIL, false, import_attributes_type)
+    if resolved.nil() { return false }
+    let resolved = c.get_merged_symbol(resolved)
+    resolved == c.get_merged_symbol(symbol)
+}
+
+/// `modulespecifiers.GetModuleSpecifiers` with the node builder's preferences.
+fn Checker.compute_module_specifier(mut c: Checker, symbol: Symbol, file: FileId, override_mode: ModuleKind, mode: ModuleKind) -> ModuleSpecifierResult {
+    let (name, ambient_module) = c.name_from_ambient_module(symbol)
+    if ambient_module.some() {
+        return ModuleSpecifierResult { specifier: name, import_attributes_type: c.get_type_of_module_import_attributes(ambient_module) }
+    }
+    let module_file_name = c.file(c.a.get_source_file_of_module(symbol)).file_name.clone()
+    let request = ts.module.SpecifierRequest { p: c.p, file, override_mode, js_ending: mode is .ESNext }
+    let specifier = request.specifier_of(module_file_name)
+    assert !specifier.is_empty()
+    ModuleSpecifierResult { specifier: c.a.intern(specifier), import_attributes_type: NIL_TYPE }
+}
+
+/// `tryGetModuleNameFromAmbientModule`: the ambient module that is the symbol, or whose `export =` is.
+fn Checker.name_from_ambient_module(mut c: Checker, symbol: Symbol) -> (Atom, Symbol) {
+    let declarations = c.a.sym_declarations(symbol)
+    for i in 0..c.a.len(declarations) {
+        let d = c.a.at(declarations, i)
+        if !c.a.is_module_with_string_literal_name(d) { continue }
+        let name = c.a.text(c.a.name(d))
+        if !c.a.is_module_augmentation_external(d) || !is_external_module_name_relative(c.a.str(name)) { return (name, symbol) }
+    }
+    // declare module "m" {
+    //     namespace ns {
+    //         class c {}
+    //     }
+    //     export = ns;
+    // }
+    for i in 0..c.a.len(declarations) {
+        let d = c.a.at(declarations, i)
+        if !(c.a.kind(d) is .ModuleDeclaration) { continue }
+        let container = d
+        while container.some() && !c.a.is_module_with_string_literal_name(container) { container = c.a.parent(container) }
+        if container.nil() || !(c.a.kind(c.a.parent(container)) is .SourceFile) { continue }
+        let export_equals = c.a.get(c.a.sym_exports(c.a.symbol(container)), Atom.EXPORT_EQUALS)
+        if export_equals.nil() { continue }
+        let assignment = c.a.sym_value_declaration(export_equals)
+        if assignment.nil() || !(c.a.kind(assignment) is .ExportAssignment) { continue }
+        let export_symbol = c.get_symbol_at_location(c.a.expression(assignment), false)
+        if export_symbol.nil() { continue }
+        if c.a.sym_flags(export_symbol) & SymbolFlagsAlias != 0 { export_symbol = c.resolve_alias(export_symbol) }
+        if export_symbol == c.a.symbol(d) { return (c.a.text(c.a.name(container)), c.a.symbol(container)) }
+    }
+    (Atom.EMPTY, NIL_SYMBOL)
 }
 
 fn NodeBuilderImpl.create_import_attributes_for_module_specifier(

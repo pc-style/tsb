@@ -1,0 +1,317 @@
+// Names for files inside packages: `exports`, `imports`, `typesVersions` and `main` read backwards. From the second half of
+// modulespecifiers/specifiers.go.
+namespace ts.module
+
+/// What a path under `node_modules` consists of: `NodeModulePathParts`.
+struct NodeModulePathParts {
+    /// The directory that holds the outermost `node_modules`.
+    search_root: str
+    node_modules: str
+    /// "" for a file directly in `node_modules`.
+    package_root: str
+    /// The path below `package_root`.
+    package_relative_path: str
+}
+
+/// `GetNodeModulePathParts`
+fn node_module_path_parts(path: str) -> Option<NodeModulePathParts> from {} {
+    let top = path.find("/node_modules/") catch { NotFound { .. } => return .None }
+    let start = top
+    let root_end = 0u64
+    // The innermost package counts, below any `node_modules` inside a package.
+    loop {
+        let name = start + 14
+        if name >= path.len() { return .None }
+        let end = index_of_byte_from(path, name, '/')
+        if path.byte(name) == '@' && end < path.len() { end = index_of_byte_from(path, end + 1, '/') }
+        root_end = end
+        if end >= path.len() { break }
+        let nested = path[end..].find("/node_modules/") catch { NotFound { .. } => break }
+        start = end + nested
+    }
+    let search_root = owned(path[..std.num.max(top, ts.get_root_length(path))])
+    let node_modules = owned(path[..top + 13])
+    if root_end >= path.len() { return .Some(NodeModulePathParts { search_root, node_modules, package_root: "", package_relative_path: "" }) }
+    .Some(NodeModulePathParts {
+        search_root, node_modules, package_root: owned(path[..root_end]), package_relative_path: owned(path[root_end + 1..]),
+    })
+}
+
+fn index_of_byte_from(text: [u8], from: u64, b: u8) -> u64 {
+    let i = from
+    while i < text.len() && text[i] != b { i += 1 }
+    i
+}
+
+/// The nearest directory with a package.json, `directory` or above, or "". The program has looked there for each of its files.
+fn SpecifierRequest.nearest_package_json_directory(x: SpecifierRequest, directory: str) -> str from {} {
+    let d = directory.clone()
+    loop {
+        if x.p.package_jsons.contains(x.key(d)) { return d }
+        let parent = ts.get_directory_path(d)
+        if parent == d { return "" }
+        d = parent
+    }
+}
+
+struct PackageAttempt {
+    module_file: str
+    /// Set when the package's own name leads to the file.
+    package_root: str = ""
+    /// `exports` keeps the file out of reach.
+    is_blocked: bool = false
+    from_exports: str = ""
+}
+
+/// `tryGetModuleNameAsNodeModule`: `pkg`, `pkg/file` or what the package's `exports` call it; "" when it can't be reached.
+fn SpecifierRequest.name_as_node_module(x: SpecifierRequest, m: ModulePath) -> str from {} {
+    let .Some(parts) = node_module_path_parts(m.file_name) else { return "" }
+    // Get a path that's relative to node_modules or the importing file's path
+    // if node_modules folder is in this folder or any of its parent folders, no need to keep it.
+    if !x.contains(parts.search_root, x.source_directory()) { return "" }
+    // Simplify the full file path to something that can be resolved by Node.
+    let endings = x.allowed_endings(.None)
+    let specifier = ""
+    let is_package_root = false
+    if parts.package_root.is_empty() {
+        specifier = x.process_ending(m.file_name, m.file_name, endings)
+    } else {
+        let package_root = parts.package_root.clone()
+        let module_file = ""
+        let rest: view str = parts.package_relative_path
+        // Each directory below the package can have a package.json of its own.
+        loop {
+            let .Some(package_name) = ts.relative_path_within_directory(parts.node_modules, package_root, true) else { return "" }
+            let r = x.try_package_directory(package_root, parts.package_root, owned(package_name), m)
+            if r.is_blocked { return "" } // File is under this package.json, but is not publicly exported - there's no way to name it via `node_modules` resolution
+            if !r.from_exports.is_empty() { return r.from_exports }
+            if !r.package_root.is_empty() {
+                specifier = r.package_root
+                is_package_root = true
+                break
+            }
+            if module_file.is_empty() { module_file = r.module_file }
+            // try with next level of directory
+            let slash = index_of_byte_from(rest, 0, '/')
+            if slash == rest.len() {
+                specifier = x.process_ending(module_file, module_file, endings)
+                break
+            }
+            package_root = ts.resolve_in_directory(package_root, owned(rest[..slash]))
+            rest = rest[slash + 1..]
+        }
+    }
+    if m.is_redirect && !is_package_root { return "" }
+    // If the module was found in @types, get the actual Node package name
+    let .Some(name) = ts.relative_path_within_directory(parts.node_modules, specifier, true) else { return "" }
+    get_package_name_from_types_package_name(owned(name))
+}
+
+/// `tryDirectoryWithPackageJson`
+fn SpecifierRequest.try_package_directory(x: SpecifierRequest, directory: str, package_root: str, package_name: str, m: ModulePath) -> PackageAttempt from {} {
+    let .Some(json) = x.p.package_jsons.get_view(x.key(directory)) else {
+        // No package.json exists; an index.js will still resolve as the package name
+        let name = ts.relative_path_within_directory(package_root, m.file_name, true) ?? ""
+        let is_index = name == "index.d.ts" || name == "index.js" || name == "index.ts" || name == "index.tsx"
+        return PackageAttempt { module_file: m.file_name.clone(), package_root: if is_index { directory.clone() } else { "" } }
+    }
+    let options = x.options()
+    let exports = json.field(.Exports)
+    if options.get_resolve_package_json_exports() && json.kind(exports) != .NotPresent {
+        let mode = if x.override_mode == .None { x.p.get_default_resolution_mode_for_file(x.file) } else { x.override_mode }
+        // The package name that we found in node_modules could be different from the package
+        // name in the package.json content via url/filepath dependency specifiers. We need to
+        // use the actual directory name, so don't look at `packageJsonContent.name` here.
+        if ts.file_extension_is_one_of(m.file_name, [".cjs", ".cts", ".d.cts"]) {
+            mode = .CommonJS
+        } else if ts.file_extension_is_one_of(m.file_name, [".mjs", ".mts", ".d.mts"]) {
+            mode = .ESNext
+        }
+        let t = ExportTarget { file_name: m.file_name.clone(), directory: directory.clone(), conditions: get_conditions(options, mode) }
+        let name = x.name_from_exports(json, exports, t, get_package_name_from_types_package_name(package_name))
+        return PackageAttempt { module_file: m.file_name.clone(), is_blocked: name.is_empty(), from_exports: name }
+    }
+
+    let module_file = m.file_name.clone()
+    let version_paths: Vec<ts.PathMapping> = []
+    let is_blocked_by_types_versions = false
+    if json.kind(json.field(.TypesVersions)) == .Object && json.version_paths(mut Tracer {}) is .Some(v) {
+        version_paths = v.paths
+        let sub_module = ts.relative_path_within_directory(directory, module_file, true) ?? ""
+        let from_paths = x.name_from_paths(sub_module, module_file, version_paths, x.allowed_endings(.None), directory)
+        if from_paths.is_empty() { is_blocked_by_types_versions = true } else { module_file = ts.resolve_in_directory(directory, from_paths) }
+    }
+    // If the file is the main module, it can be imported by the package name
+    let main = (json.string_field(.Typings) ?? json.string_field(.Types) ?? json.string_field(.Main) ?? "index.js").to_owned()
+    let is_blocked_main = is_blocked_by_types_versions && match_pattern_or_exact(try_parse_patterns(version_paths), main).is_some()
+    if !main.is_empty() && !is_blocked_main && x.is_package_main_file(module_file, directory, main, (json.string_field(.Type) ?? "") == "module") {
+        return PackageAttempt { module_file, package_root: directory.clone() }
+    }
+    PackageAttempt { module_file }
+}
+
+/// `isPackageMainFile`
+fn SpecifierRequest.is_package_main_file(x: SpecifierRequest, module_file: str, directory: str, main: str, is_esm: bool) -> bool {
+    let main_file = ts.resolve_in_directory(directory, main)
+    if !ts.has_trailing_directory_separator(main) && x.same(ts.remove_file_extension(main_file), ts.remove_file_extension(module_file)) { return true }
+    // if mainFileRelative is a directory, which contains an index file
+    !is_esm && !ts.file_extension_is_one_of(module_file, ts.EXTENSIONS_NOT_SUPPORTING_EXTENSIONLESS_RESOLUTION)
+        && x.same(ts.directory_of(module_file), main_file)
+        && ts.remove_file_extension(ts.base_name_of(module_file)) == "index"
+}
+
+// ---- `exports` and `imports`
+
+/// The file to find in `exports` or `imports`, the package's directory, and the conditions that hold.
+struct ExportTarget { file_name: str, directory: str, conditions: Vec<str>, is_imports: bool = false, prefers_ts_extension: bool = false }
+
+@derive(Copy, Eq)
+enum MatchingMode { Exact, Directory, Pattern }
+
+fn matching_mode(key: str) -> MatchingMode { if key.ends_with("/") { .Directory } else if key.contains("*") { .Pattern } else { .Exact } }
+
+/// `tryGetModuleNameFromExports`
+fn SpecifierRequest.name_from_exports(x: SpecifierRequest, json: PackageJson, exports: Json, t: ExportTarget, package_name: str) -> str from {} {
+    if json.object_kind(exports) == .Subpaths {
+        // sub-mappings
+        // 3 cases:
+        // * directory mappings (legacyish, key ends with / (technically allows index/extension resolution under cjs mode))
+        // * pattern mappings (contains a *)
+        // * exact mappings (no *, does not end with /)
+        let key = json.first(exports)
+        for _ in 0..json.len(exports) {
+            let value = json.next(key)
+            let text: view str = json.string(key)
+            let name = ts.resolve_path_without_trailing_directory_separator(package_name, [text.to_owned()])
+            let r = x.name_from_export(json, value, t, name, matching_mode(text))
+            if !r.is_empty() { return r }
+            key = json.next(value)
+        }
+    }
+    x.name_from_export(json, exports, t, package_name, .Exact)
+}
+
+/// `tryGetModuleNameFromPackageJsonImports`
+fn SpecifierRequest.name_from_package_json_imports(
+    x: SpecifierRequest, module_file_name: str, import_mode: ts.ModuleKind, prefers_ts_extension: bool,
+) -> str from {} {
+    let options = x.options()
+    if !options.get_resolve_package_json_imports() { return "" }
+    let directory = x.nearest_package_json_directory(owned(x.source_directory()))
+    let .Some(json) = x.p.package_jsons.get_view(x.key(directory)) else { return "" }
+    let imports = json.field(.Imports)
+    if json.kind(imports) != .Object { return "" }
+    let conditions = get_conditions(options, import_mode)
+    let t = ExportTarget { file_name: module_file_name.clone(), directory, conditions, is_imports: true, prefers_ts_extension }
+    let allows_root = options.get_module_resolution_kind() is .NodeNext | .Bundler
+    let key = json.first(imports)
+    for _ in 0..json.len(imports) {
+        let value = json.next(key)
+        let text: view str = json.string(key)
+        // "#/" imports keys are only valid in nodenext/bundler
+        if text != "#" && text != "#/" && text.starts_with("#") && (allows_root || !text.starts_with("#/")) {
+            let r = x.name_from_export(json, value, t, text.to_owned(), matching_mode(text))
+            if !r.is_empty() { return r }
+        }
+        key = json.next(value)
+    }
+    ""
+}
+
+/// `tryGetModuleNameFromExportsOrImports`
+fn SpecifierRequest.name_from_export(x: SpecifierRequest, json: PackageJson, v: Json, t: ExportTarget, package_name: str, mode: MatchingMode) -> str from {} {
+    match json.kind(v) {
+        .String => x.name_from_export_path(owned(json.string(v)), t, package_name, mode)
+        .Array => {
+            let e = json.first(v)
+            for _ in 0..json.len(v) {
+                let r = x.name_from_export(json, e, t, package_name, mode)
+                if !r.is_empty() { return r }
+                e = json.next(e)
+            }
+            ""
+        }
+        .Object => {
+            let key = json.first(v)
+            for _ in 0..json.len(v) {
+                let value = json.next(key)
+                let text: view str = json.string(key)
+                if text == "default" || t.has_condition(text) || t.has_condition("types") && is_applicable_versioned_types_key(text) {
+                    let r = x.name_from_export(json, value, t, package_name, mode)
+                    if !r.is_empty() { return r }
+                }
+                key = json.next(value)
+            }
+            ""
+        }
+        _ => ""
+    }
+}
+
+fn ExportTarget.has_condition(t: ExportTarget, name: str) -> bool {
+    for c in t.conditions { if c == name { return true } }
+    false
+}
+
+/// The string case: whether `target` in the package is the file, or what the file is compiled to.
+fn SpecifierRequest.name_from_export_path(x: SpecifierRequest, target: str, t: ExportTarget, package_name: str, mode: MatchingMode) -> str from {} {
+    // The forms of the file to look for, in order. An empty one can't match.
+    let swapped = ""
+    if ts.has_ts_file_extension(t.file_name) { swapped = "${ts.remove_file_extension(t.file_name)}${try_get_js_extension_for_file(t.file_name, x.options())}" }
+    let can_try_ts = t.prefers_ts_extension && ts.has_implementation_ts_file_extension(t.file_name)
+    let output = ""
+    let declaration = ""
+    if t.is_imports {
+        let paths = ts.get_output_paths_for(
+            t.file_name, x.options(), x.p.common_source_directory, x.p.case_sensitive, ts.ForceEmitPaths { dts: true, js: true })
+        output = paths.js_file_path.clone()
+        declaration = paths.declaration_file_path.clone()
+    }
+    match mode {
+        .Exact => {
+            if ts.has_trailing_directory_separator(target) { return "" }
+            let resolved = ts.resolve_in_directory(t.directory, target)
+            for form in [swapped, t.file_name.clone(), output, declaration] {
+                if !form.is_empty() && x.same(form, resolved) { return package_name.clone() }
+            }
+            ""
+        }
+        .Directory => {
+            let directory = ts.resolve_in_directory(t.directory, owned(ts.remove_trailing_directory_separator(target)))
+            // As in the reference, whose test for a `.ts` file asks whether the file contains the directory.
+            if can_try_ts && x.contains(t.file_name, directory) { return x.append_to_target(package_name, target, directory, t.file_name) }
+            if !swapped.is_empty() && x.contains(directory, swapped) { return x.append_to_target(package_name, target, directory, swapped) }
+            if !can_try_ts && x.contains(directory, t.file_name) { return x.append_to_target(package_name, target, directory, t.file_name) }
+            for form in [output, declaration.clone()] {
+                if form.is_empty() || !x.contains(directory, form) { continue }
+                let fragment = ts.relative_path_from_directory(directory, form, x.p.case_sensitive) ?? ""
+                if form == declaration { fragment = ts.change_extension(fragment, js_extension(declaration, x.options())) }
+                return ts.combine_paths(package_name, fragment)
+            }
+            ""
+        }
+        .Pattern => {
+            let path = ts.resolve_path(t.directory, [target.clone()])
+            for form in if can_try_ts { [t.file_name.clone(), swapped, output] } else { [swapped, t.file_name.clone(), output] } {
+                if !form.is_empty() && x.match_export_star(path, form) is .Some(star) { return replace_first_star(package_name, star) }
+            }
+            if !declaration.is_empty() && x.match_export_star(path, declaration) is .Some(star) {
+                let extension = try_get_js_extension_for_file(declaration, x.options())
+                if !extension.is_empty() { return ts.change_full_extension(replace_first_star(package_name, star), extension) }
+            }
+            ""
+        }
+    }
+}
+
+fn SpecifierRequest.append_to_target(x: SpecifierRequest, package_name: str, target: str, directory: str, file_name: str) -> str from {} {
+    let fragment = ts.relative_path_from_directory(directory, file_name, x.p.case_sensitive) ?? ""
+    ts.resolve_path_without_trailing_directory_separator(package_name, [target.clone(), fragment])
+}
+
+fn SpecifierRequest.match_export_star(x: SpecifierRequest, pattern: str, path: str) -> Option<str> from {} {
+    let star = index_of_byte_from(pattern, 0, '*')
+    let rest: view str = if star < pattern.len() { pattern[star + 1..] } else { "" }
+    if !ts.has_prefix_and_suffix_without_overlap(path, pattern[..star], rest, x.p.case_sensitive) { return .None }
+    .Some(owned(path[star..path.len() - rest.len()]))
+}
