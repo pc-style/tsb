@@ -391,6 +391,9 @@ func (g *gen) results(s *types.Signature) string {
 	case 1:
 		t := s.Results().At(0).Type()
 		if cls(t) == cPtr {
+			if tyName(t, false) == "Msg" {
+				return " -> Msg"
+			}
 			return " -> Option<" + tyName(t, false) + ">"
 		}
 		return " -> " + tyName(t, false)
