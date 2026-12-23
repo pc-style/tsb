@@ -401,6 +401,7 @@ func dumpFile(path string, text string) (result string) {
 		d.diagnostic("D", diag)
 	}
 	d.resolveNames()
+	d.resolveReferences()
 	return d.sb.String()
 }
 
@@ -452,6 +453,28 @@ func (d *dumper) resolveNames() {
 				fmt.Fprintf(&d.sb, "R %d %d %s%s\n", i, m, shown, log.String())
 			}
 		}
+	}
+}
+
+// Asks the emitter's questions about every identifier, without a checker: the export container with and without locals, the
+// import, the value's declarations, first the main one, and the member's.
+func (d *dumper) resolveReferences() {
+	r := binder.NewReferenceResolver(&core.CompilerOptions{Target: core.ScriptTargetES2015}, binder.ReferenceResolverHooks{})
+	for i, n := range d.list {
+		if n.Kind != ast.KindIdentifier {
+			continue
+		}
+		answers := []*ast.Node{r.GetReferencedExportContainer(n, false), r.GetReferencedExportContainer(n, true),
+			r.GetReferencedImportDeclaration(n), r.GetReferencedMemberValueDeclaration(n), r.GetReferencedValueDeclaration(n)}
+		answers = append(answers, r.GetReferencedValueDeclarations(n)...)
+		if !slices.ContainsFunc(answers, func(a *ast.Node) bool { return a != nil }) {
+			continue
+		}
+		fmt.Fprintf(&d.sb, "Q %d", i)
+		for _, a := range answers {
+			d.sb.WriteString(" " + d.node(a))
+		}
+		d.sb.WriteString("\n")
 	}
 }
 
