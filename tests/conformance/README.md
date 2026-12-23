@@ -26,6 +26,9 @@ processes: a trap, a stack overflow or a case over `--timeout` costs that case o
   Written by `write-answers --kind load`. Errors in JSON files have no position here.
 - `oracle.mjs`: compiles cases with the 7.1.2 binary, for `--engine oracle`, `write-answers` and `reduce`.
 
+`reduce` keeps the codes that only one side reports. For a kind without codes, or with equal codes, it keeps the first missing
+line and the first line too many.
+
 A case can be right about one kind and stop in unported code at a later one: `syntax`, `trace`, `load`, `js`, then `errors`.
 Each kind is recorded as soon as it is known.
 
