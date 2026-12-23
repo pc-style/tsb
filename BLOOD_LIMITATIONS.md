@@ -242,6 +242,19 @@ pub fn first(v: Vec<u32>) -> u32 { if v.get_view(0) is .Some(x) { x } else { 0 }
 
 `block_expand: remove @inline to pass a multi-site stack closure`. Drop `@inline`, or call the closure once.
 
+## A function can't answer a view of a struct that it reaches through two indexes in one expression
+
+`view_escapes: borrowed view (borrowed at expr 0)`, with or without `from { p }`:
+
+```blood
+pub struct Item { pub name: str }
+pub struct File { pub items: Vec<Item> = [] }
+pub fn item(all: Vec<File>, file: u64, i: u64) -> view Item { all[file].items[i] }
+```
+
+It compiles with the file in a variable of its own: `let f: view File = all[file]`, then `f.items[i]`. A `view str` from the same
+two indexes compiles as it is.
+
 ## There is no unchecked index
 
 An index in a hot loop always has its compare and branch. It costs little: 0.5 ns for a random read from a `Vec<u32>`, the same as

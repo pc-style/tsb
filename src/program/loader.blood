@@ -108,34 +108,16 @@ pub fn FileLoader.new(move options: CompilerOptions, move base_directory: str, m
     }
 }
 
-pub struct LibFile {
-    pub name: str
-    pub file_name: str
-    pub path: str
-    /// It comes from a package instead of the compiler, because of `--libReplacement`.
-    pub replaced: bool = false
-}
-
 /// One file to load.
 pub struct LoadJob {
-    pub task: u32
+    /// Its row in `FilesParser.fresh`, when it was asked for ahead.
+    pub row: u32 = NO_TASK
     pub file_name: str
     pub path: str
     pub is_lib_file: bool = false
     pub is_for_automatic_type_directive: bool = false
     /// For a content-mapped file: what its mapper made, with the supplemental files after it.
     pub mapped: Option<Vec<MappedSource>> = .None
-}
-
-/// A file that another one needs, and why.
-pub struct ResolvedRef {
-    pub file_name: str
-    pub path: str
-    pub increase_depth: bool = false
-    pub elide_on_depth: bool = false
-    pub reason: FileIncludeReason
-    pub package_id: ts.module.PackageId = ts.module.PackageId {}
-    pub lib_file: Option<LibFile> = .None
 }
 
 /// A `ProcessingDiagnostic` whose reason has no number yet. Without a reason it's about the file being loaded.
@@ -145,14 +127,6 @@ pub struct LoadProblem {
     pub args: Vec<str> = []
 }
 
-/// `specifier` is the node whose text was resolved. Its atom is the name, so nobody has to look the text up again. A program that has
-/// the file replaces it with `name`, an atom of the program's store, which stays when the tree goes.
-pub struct ModuleResolution {
-    pub specifier: Node
-    pub name: Atom = Atom.NONE
-    pub mode: ModuleKind
-    pub resolved: ts.module.ResolvedModule
-}
 pub struct TypeReferenceResolution { pub name: str, pub mode: ModuleKind, pub resolved: ts.module.ResolvedTypeReferenceDirective }
 
 /// The lookup of a package to use in place of a lib file, reported as if `resolve_from` had imported it.
@@ -175,9 +149,16 @@ pub struct LoadedFile {
     /// Without `parts`, the tree is the one in `FileLoader.libs`.
     pub file: Option<SourceFile> = .None
     pub meta: SourceFileMetaData = SourceFileMetaData {}
-    pub refs: Vec<ResolvedRef> = []
+    /// The files that this one needs, and why it needs each of them.
+    refs: Vec<ParseTask> = []
+    pub reasons: Vec<FileIncludeReason> = []
     pub problems: Vec<LoadProblem> = []
-    pub modules: Vec<ModuleResolution> = []
+    /// What the imports led to, and the specifier and mode of each. The atom of a specifier's text is the name, so nobody has to
+    /// look the text up again.
+    pub modules: Vec<ts.module.ResolvedModule> = []
+    pub module_names: Vec<(Node, ModuleKind)> = []
+    /// `FileFacts.module_rows`, once the file has its place in the program.
+    pub module_rows: Vec<u64> = []
     pub types: Vec<TypeReferenceResolution> = []
     pub libs: Vec<LibResolution> = []
     pub traces: Vec<ts.module.Trace> = []
@@ -197,8 +178,6 @@ pub struct LoadedFile {
     pub has_same_tree: bool = false
     /// The store has an older tree of the file.
     pub replaces_tree: bool = false
-    /// Where the file's `modules` begin in `Program.resolved_modules`, which has what they led to.
-    pub first_module: u64 = 0
 }
 
 /// When a file began to be read, and when it was parsed and bound and its references were resolved, by `std.perf.now_ns`. All 0 for
@@ -484,15 +463,18 @@ fn is_in_node_modules(file_name: str) -> bool { file_name.contains("/node_module
 
 // ---- References
 
-fn reference_reason(kind: FileIncludeKind, file: SourceFile, index: u64) -> FileIncludeReason {
-    FileIncludeReason { kind, file: file.path.clone(), index: index.to_u32() }
+fn reference_reason(kind: FileIncludeKind, index: u64) -> FileIncludeReason { FileIncludeReason { kind, index: index.to_u32() } }
+
+fn LoadedFile.ask_for(mut out: LoadedFile, move task: ParseTask, move reason: FileIncludeReason) {
+    out.refs.push(move task)
+    out.reasons.push(move reason)
 }
 
 fn FileLoader.resolve_tripleslash_path_reference(l: FileLoader, file: SourceFile, index: u64, mut out: LoadedFile)
     needs { ts.vfs.Fs }
 {
     let name = file.referenced_files[index].file_name.clone()
-    let reason = reference_reason(.ReferenceFile, file, index)
+    let reason = reference_reason(.ReferenceFile, index)
     let file_name = resolve_in_directory(get_directory_path(file.file_name), name)
     match l.get_source_file_from_reference(file_name, name) {
         .Err((msg, args)) => out.problems.push(LoadProblem { reason: .Some(move reason), msg, args: args.clone() }),
@@ -500,7 +482,7 @@ fn FileLoader.resolve_tripleslash_path_reference(l: FileLoader, file: SourceFile
             if path == file.path {
                 out.problems.push(LoadProblem { reason: .Some(move reason), msg: .A_file_cannot_have_a_reference_to_itself })
             } else {
-                out.refs.push(ResolvedRef { file_name: resolved.clone(), path: path.clone(), reason: move reason })
+                out.ask_for(ParseTask { file_name: resolved.clone(), path: path.clone() }, move reason)
             }
         }
     }
@@ -513,7 +495,7 @@ fn FileLoader.resolve_type_reference_directive(l: FileLoader, file: SourceFile, 
     let written = ModuleKind.from_value(file.type_reference_directives[index].resolution_mode.to_i64()) ?? .None
     let mode = if written != .None { written } else { get_default_resolution_mode_for_file_worker(file.module_format_name(), out.meta, l.options_for(out.project_file)) }
     let containing_file = l.name_for_resolution(file.file_name, out.project_file)
-    let reason = reference_reason(.TypeReferenceDirective, file, index)
+    let reason = reference_reason(.TypeReferenceDirective, index)
     let (resolved, traces) = l.resolver.resolve_type_reference_directive(
         name, containing_file, mode, l.resolver_project(out.project_file))
     out.traces.append_move(move traces)
@@ -526,13 +508,13 @@ fn LoadedFile.add_type_reference(
     mut out: LoadedFile, resolved: ts.module.ResolvedTypeReferenceDirective, move reason: FileIncludeReason, msg: Msg,
 ) {
     if resolved.is_resolved() {
-        out.refs.push(ResolvedRef {
+        let task = ParseTask {
             file_name: resolved.resolved_file_name.clone(), path: resolved.resolved_path.clone(),
-            increase_depth: resolved.is_external_library_import, reason: move reason,
-            package_id: resolved.package_id.clone(),
-        })
+            increase_depth: resolved.is_external_library_import, package_id: boxed_package_id(resolved.package_id),
+        }
+        out.ask_for(move task, move reason)
     } else {
-        let args: Vec<str> = if msg is .None { [] } else { [reason.type_reference.clone()] }
+        let args: Vec<str> = if reason.type_library is .Some(library) { [library.view().name.clone()] } else { [] }
         out.problems.push(LoadProblem { reason: .Some(move reason), msg, args: move args })
     }
 }
@@ -544,28 +526,24 @@ fn FileLoader.resolve_automatic_type_directives(l: FileLoader, containing_file: 
         // Without a mode, `types` resolve as CommonJS under node16 and nodenext, and with the `import` condition under bundler.
         let (resolved, traces) = l.resolver.resolve_type_reference_directive(name, containing_file, RESOLUTION_MODE_NONE, .None)
         out.traces.append_move(move traces)
-        let reason = FileIncludeReason {
-            kind: .AutomaticTypeDirectiveFile, type_reference: name.clone(), package_id: resolved.package_id.clone(),
-        }
+        let library = TypeLibrary { name: name.clone(), package_id: resolved.package_id.clone() }
+        let reason = FileIncludeReason { kind: .AutomaticTypeDirectiveFile, type_library: .Some(Box.new(move library)) }
         out.add_type_reference(resolved, move reason, .Cannot_find_type_definition_file_for_0)
         out.types.push(TypeReferenceResolution { name: name.clone(), mode: RESOLUTION_MODE_NONE, resolved: move resolved })
     }
 }
 
 fn FileLoader.resolve_lib_reference(l: FileLoader, file: SourceFile, index: u64, mut out: LoadedFile) needs { ts.vfs.Fs, ts.module.Cache } {
-    let reason = reference_reason(.LibReferenceDirective, file, index)
+    let reason = reference_reason(.LibReferenceDirective, index)
     let .Some(name) = get_lib_file_name(file.lib_reference_directives[index].file_name) else {
         out.problems.push(LoadProblem { reason: .Some(move reason) })
         return
     }
-    let lib_file = l.path_for_lib_file(name, mut out.libs)
-    out.refs.push(ResolvedRef {
-        file_name: lib_file.file_name.clone(), path: lib_file.path.clone(), reason: move reason, lib_file: .Some(move lib_file),
-    })
+    out.ask_for(l.path_for_lib_file(name, mut out.libs), move reason)
 }
 
-/// Where the lib file `name` is. A lookup under `--libReplacement` is added to `libs`.
-pub fn FileLoader.path_for_lib_file(l: FileLoader, name: str, mut libs: Vec<LibResolution>) -> LibFile needs { ts.vfs.Fs, ts.module.Cache } {
+/// The request for the lib file `name`. A lookup under `--libReplacement` is added to `libs`.
+fn FileLoader.path_for_lib_file(l: FileLoader, name: str, mut libs: Vec<LibResolution>) -> ParseTask needs { ts.vfs.Fs, ts.module.Cache } {
     let file_name = resolve_in_directory(l.default_library_path, name)
     let path = l.to_path(file_name)
     let replaced = false
@@ -580,7 +558,7 @@ pub fn FileLoader.path_for_lib_file(l: FileLoader, name: str, mut libs: Vec<LibR
         }
         libs.push(LibResolution { library_name, resolve_from, resolved: move resolved, traces: move traces })
     }
-    LibFile { name: name.clone(), file_name, path, replaced }
+    ParseTask { file_name, path, is_lib_file: true, is_replaced_library: replaced }
 }
 
 // ---- Imports
@@ -610,7 +588,8 @@ fn FileLoader.resolve_imports_and_module_augmentations(l: FileLoader, a: Ast, fi
                     args: [name.clone(), file.file_name.clone()],
                 })
             }
-            out.modules.push(ModuleResolution { specifier: entry, mode, resolved: ts.module.ResolvedModule {} })
+            out.module_names.push((entry, mode))
+            out.modules.push(ts.module.ResolvedModule {})
             continue
         }
         let (resolved, traces) = l.resolver.resolve_module_name(name, containing_file, mode, project)
@@ -625,7 +604,8 @@ fn FileLoader.resolve_imports_and_module_augmentations(l: FileLoader, a: Ast, fi
                 || is_import && (a.is_in_js_file(entry) || a.node_flags(entry) & NodeFlagsJSDoc == 0)
             if counts { l.add_imported_file(file, resolved, synthetic, if is_import { i - imports_start } else { 0 }, mut out) }
         }
-        out.modules.push(ModuleResolution { specifier: entry, mode, resolved: move resolved })
+        out.module_names.push((entry, mode))
+        out.modules.push(move resolved)
     }
 }
 
@@ -655,12 +635,12 @@ fn FileLoader.add_imported_file(
     if options.no_resolve.is_true() || is_js_file && !options.get_allow_js()
         || ts.module.get_resolution_diagnostic(options, resolved, file.is_declaration_file).is_some() { return }
     let is_from_node_modules = resolved.is_external_library_import && is_in_node_modules(resolved.resolved_file_name)
-    out.refs.push(ResolvedRef {
+    let task = ParseTask {
         file_name: resolved.resolved_file_name.clone(), path: resolved.resolved_path.clone(),
         increase_depth: resolved.is_external_library_import, elide_on_depth: is_js_file && is_from_node_modules,
-        reason: FileIncludeReason { kind: .Import, file: file.path.clone(), index: index.to_u32(), synthetic },
-        package_id: resolved.package_id.clone(),
-    })
+        package_id: boxed_package_id(resolved.package_id),
+    }
+    out.ask_for(move task, FileIncludeReason { kind: .Import, index: index.to_u32(), synthetic })
 }
 
 /// An import declaration that no text stands behind, as if it were at the top of the file. Returns its module specifier.
