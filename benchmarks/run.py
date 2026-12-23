@@ -48,8 +48,8 @@ COMPILERS = {
                   "single_env": {"RAYON_NUM_THREADS": "1"}},
     "tsb": {"binary": HERE.parent / "build/tsb", "single_env": {"BLOOD_THREADS": "1"}},
 }
-# The project whose source tools/release.sh records its profile on. `--plain` times it with a tsb built without the profile
-# too, so that readers see what the profile adds there.
+# The project whose source tools/release.sh records its profile on. `--plain` times it with the README's plain build of tsb too,
+# which has no profile, so that readers see what tools/release.sh adds there.
 PROFILED = "typescript-5.9"
 PLAIN = "tsb-plain"
 PHASES = ["Config time", "Parse time", "Bind time", "Check time", "Emit time", "Total time"]
@@ -128,14 +128,15 @@ def preflight(compiler, project, mode, scenario):
             "statistics": corpora.parse_statistics(done["stdout"]), "stderr": done["stderr"][-2000:]}
 
 
-def compare(reference, candidate):
-    """Why the candidate's work differs from the reference's; an empty list means the times are comparable."""
+def compare(reference, candidate, exact):
+    """Why the candidate's work differs from the reference's; an empty list means the times are comparable. `exact` asks for equal
+    types and instantiations, instead of nearly as many types."""
     reasons = []
-    for name, minimum in (("Files", 1), ("Lines", 1), ("Types", MIN_TYPES)):
+    for name in ("Files", "Lines", "Types") + (("Instantiations",) if exact else ()):
         expected, actual = reference["statistics"].get(name), candidate["statistics"].get(name)
         if actual is None:
             reasons.append(f"doesn't report {name}")
-        elif actual < expected * minimum or (minimum == 1 and actual != expected):
+        elif actual != expected and (exact or name != "Types" or actual < expected * MIN_TYPES):
             reasons.append(f"{name} {actual}, expected {expected}")
     return reasons + compare_results(reference, candidate)
 
@@ -159,7 +160,8 @@ def compare_files(expected, actual):
     return [f"files written: {missing} missing, {extra} extra, {different} different"]
 
 
-# A compiler that skips checks can match on a project without errors. One that creates far fewer types did less work.
+# A compiler that skips checks can match on a project without errors. One that creates far fewer types did less work. tsb has to
+# create exactly as many as tsc. tsrs leaves a few out nearly everywhere, and an equal count would drop the rows that it wins.
 MIN_TYPES = 0.8
 
 
@@ -178,7 +180,7 @@ def measure(project, mode, compilers, options):
     reference = checks[compilers[0]]
     entry = {"project": project, "mode": mode, "files_written": len(reference["output"]), "compilers": {}}
     for compiler, check in checks.items():
-        reasons = compare(reference, check) if compiler != compilers[0] else []
+        reasons = compare(reference, check, compiler in ("tsb", PLAIN)) if compiler != compilers[0] else []
         worded = 0 if reasons else sum(a[4] != b[4] for a, b in zip(reference["diagnostics"], check["diagnostics"]))
         entry["compilers"][compiler] = {
             "command": command(compiler, project, mode, options.scenario), "exit_code": check["exit_code"],
@@ -289,7 +291,7 @@ def describe(compiler, build):
               "library_bytes": sum(p.stat().st_size for p in binary.parent.glob("lib*.d.ts")),
               "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}
     if compiler in ("tsb", PLAIN):
-        result["build"] = "the same without a profile" if compiler == PLAIN else build
+        result["build"] = "the plain build of README.md" if compiler == PLAIN else build
         git = ["git", "-C", str(HERE.parent)]
         result["commit"] = subprocess.run([*git, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
         result["modified"] = bool(subprocess.run([*git, "status", "--porcelain", "src"], capture_output=True, text=True).stdout)
@@ -308,35 +310,38 @@ def spread(value):
     return f"±{(value['max'] - value['min']) / 2 / value['median'] * 100:.0f}%"
 
 
-def judge(entries, reference):
-    """Which projects tsb is faster and slower on, in words, so that no table has to be searched for a loss."""
+def judge(entries, reference, key="wall"):
+    """Which projects tsb is ahead and behind on, in words, so that no table has to be searched for a loss."""
     lines = []
+    ahead, level, behind = ("faster on" if key == "wall" else "less on"), "within 5% on", ("slower on" if key == "wall" else "more on")
     for other in (c for c in entries[0]["compilers"] if c not in ("tsb", PLAIN)):
-        groups = {"faster on": [], "within 5% on": [], "slower on": []}
+        groups = {ahead: [], level: [], behind: []}
         for entry in entries:
             base, tsb = entry["compilers"][reference], entry["compilers"].get("tsb", {})
             theirs = entry["compilers"].get(other, {})
             if any("summary" not in d or d["not_comparable"] for d in (base, tsb, theirs)):
                 continue
-            ratio = theirs["summary"]["wall"]["median"] / tsb["summary"]["wall"]["median"]
-            group = "faster on" if ratio > 1.05 else "slower on" if ratio < 1 / 1.05 else "within 5% on"
+            ratio = theirs["summary"][key]["median"] / tsb["summary"][key]["median"]
+            group = ahead if ratio > 1.05 else behind if ratio < 1 / 1.05 else level
             groups[group].append((ratio, label(entry)))
         words = []
         for name, rows in groups.items():
-            if rows and name == "within 5% on":
+            if rows and name == level:
                 words.append(f"{name} {', '.join(row[1] for row in rows)}")
             elif rows:
-                factors = sorted(ratio if name == "faster on" else 1 / ratio for ratio, _ in rows)
+                low, high = (f(ratio if name == ahead else 1 / ratio for ratio, _ in rows) for f in (min, max))
                 which = f"all {len(rows)}" if len(rows) == len(entries) else ", ".join(row[1] for row in rows)
-                words.append(f"**{name}** {which} ({factors[0]:.2f}x to {factors[-1]:.2f}x)")
-        lines.append(f"- tsb against {other}: {'; '.join(words) or 'nothing comparable'}.")
+                words.append(f"**{name}** {which} ({f'{low:.2f}x' if len(rows) == 1 else f'{low:.2f}x to {high:.2f}x'})")
+        lines.append(f"- {'tsb' if key == 'wall' else 'Peak memory of tsb'} against {other}: {'; '.join(words) or 'nothing comparable'}.")
+    if key != "wall":
+        return lines
     gains = []
     for entry in entries:
         sides = [entry["compilers"].get(c, {}) for c in (PLAIN, "tsb")]
         if all("summary" in d and not d["not_comparable"] for d in sides):
             plain, profiled = (d["summary"]["wall"]["median"] for d in sides)
             gains.append(f"{plain / profiled:.2f}x on {label(entry)}")
-    return lines + ([f"- What the profile adds to tsb, on the source it was recorded on: {', '.join(gains)}."] if gains else []) + [""]
+    return lines + ([f"- What `tools/release.sh` adds to the plain build, on the source that its profile was recorded on: {', '.join(gains)}."] if gains else [])
 
 
 def label(entry):
@@ -363,7 +368,7 @@ def render(result):
             rows.append(f"| {label(e)}{fewer(e)} | " + " | ".join(
                 cell(e, e["compilers"][c]) if c in e["compilers"] else "not run" for c in compilers) + " |")
             if PLAIN in e["compilers"]:
-                rows.append(f"| {label(e)}, tsb without the profile | " + " | ".join(
+                rows.append(f"| {label(e)}, plain build | " + " | ".join(
                     cell(e, e["compilers"][PLAIN]) if c == "tsb" else "" for c in compilers) + " |")
         return [f"{title[0].upper()}{title[1:]}:", "", "| | " + " | ".join(compilers) + " |",
                 "| --- |" + " ---: |" * len(compilers), *rows, ""]
@@ -400,7 +405,8 @@ def render(result):
     for mode in dict.fromkeys(e["mode"] for e in result["results"]):
         entries = [e for e in result["results"] if e["mode"] == mode]
         main += table(f"wall time, {names[mode]}", entries, wall)
-        main += judge(entries, reference) if tsb else []
+        if tsb:
+            main += [*judge(entries, reference), *(judge(entries, reference, "rss") if scenario != "check" else []), ""]
         if scenario in ("check", "build"):
             main += table(f"milliseconds for parse and bind + check{' + emit' if scenario == 'build' else ''}, {names[mode]}", entries, phases)
         for entry in entries:
@@ -412,7 +418,9 @@ def render(result):
     sections = {scenario: main + notes + [""]}
     if scenario == "check":
         entries = list({label(e): e for e in reversed(result["results"])}.values())[::-1]
-        sections["memory"] = [*intro, *table("peak memory, one thread / four checkers", entries, both_modes("rss", mebibytes)),
+        verdicts = [line for mode in names if tsb and (rows := [e for e in result["results"] if e["mode"] == mode])
+                    for line in (f"With {names[mode]}:", "", *judge(rows, reference, "rss"), "")]
+        sections["memory"] = [*intro, *table("peak memory, one thread / four checkers", entries, both_modes("rss", mebibytes)), *verdicts,
                               *table("CPU time, one thread / four checkers", entries, both_modes("cpu", seconds))]
     return {name: "\n".join(lines).rstrip() + "\n" for name, lines in sections.items()}
 
@@ -456,7 +464,7 @@ def main():
     parser.add_argument("--label", help="part of the results file's name, by default the scenario")
     parser.add_argument("--tsb", type=Path, help="the tsb binary, default build/tsb")
     parser.add_argument("--build", default="not recorded", help="how that binary was built, for the tables")
-    parser.add_argument("--plain", type=Path, help=f"the same tsb built without a profile, timed on {PROFILED} only")
+    parser.add_argument("--plain", type=Path, help=f"the plain build of the same commit, timed on {PROFILED} only")
     parser.add_argument("--scenario", choices=list(SCENARIOS), default="check")
     parser.add_argument("--no-save", action="store_true")
     parser.add_argument("--publish", type=Path, nargs="+", metavar="FILE")

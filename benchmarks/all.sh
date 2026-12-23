@@ -5,9 +5,9 @@
 #   benchmarks/all.sh                                     builds tsb from the checked-out commit first
 #   TSB=path/to/tsb BUILD="how it was built" benchmarks/all.sh     times that binary, which has to be of this commit;
 #                                                         for a build by tools/release.sh, BUILD has to say
-#                                                         "profile-guided, trained on typescript-5.9". The same
-#                                                         commit is then built without a profile, unless PLAIN names
-#                                                         that binary, and timed on typescript-5.9 and its solution
+#                                                         "profile-guided, trained on typescript-5.9". The plain build
+#                                                         of README.md is then made too, unless PLAIN names it, and
+#                                                         timed on typescript-5.9 and its solution
 #   TYPE_FEST=1 ...                                       also type-fest, which needs 6 GB of free memory and 3 minutes more
 #   RUNS=5 ...                                            fewer runs than 7
 #
@@ -27,7 +27,7 @@ heavy=()
 [ "${TYPE_FEST:-0}" != 1 ] || heavy+=(type-fest)
 [ "$memory" -lt 12 ] || heavy+=(vscode)
 
-# The flags of tools/release.sh, so that the profile is the only difference between the two builds.
+# The plain build of README.md. tools/release.sh uses the same flags, and adds a profile and leaves out frame pointers.
 build() {
   tools/port/stubs.sh >/dev/null
   # With an old store and a job per CPU, this build has been killed for taking 6 GB on an 8 GB machine.
