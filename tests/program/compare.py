@@ -7,9 +7,9 @@ usage: tests/program/compare.py [--mode list|trace|explain] [--tsb PATH] [--all]
 Each test case is written to a directory of its own and both compilers run there with --listFilesOnly, which loads the
 files and reports syntax, option and loading errors but checks no types. Standard output and the exit code must be equal,
 except for where the lib files are. Without --all only cases with several files run. A case is the first configuration of
-its test. Answers of tsc are kept in /tmp/tsb-program; delete that when the options below change.
+its test; one with a tsconfig.json runs with -p. Answers of tsc are kept in /tmp/tsb-program; delete that when the options below change.
 """
-import argparse, concurrent.futures, difflib, hashlib, json, os, re, shutil, subprocess, sys
+import argparse, collections, concurrent.futures, difflib, hashlib, json, os, re, shutil, subprocess, sys
 from pathlib import Path
 
 HOME = Path.home()
@@ -114,10 +114,11 @@ def compare_case(path, o):
     # The path is in the output, so it must be the same in every run.
     root = WORK / "cases" / hashlib.sha1(str(path).encode()).hexdigest()[:12]
     names = write_case(root, files, links)
-    args = ["--listFilesOnly", "--ignoreConfig", "--pretty", "false", *MODES[o.mode]]
+    args = ["--listFilesOnly", "--pretty", "false", *MODES[o.mode]]
     for k, v in options.items():
         args += [f"--{k}", v]
-    args += names
+    configs = [n for n, _ in files if n.lower().endswith("tsconfig.json") and "node_modules/" not in n]
+    args += ["-p", str(inside(root, configs[0]).relative_to(root))] if configs else ["--ignoreConfig", *names]
     want = cached_oracle(args, root, f"{path} {args}")
     got = run(o.tsb, args, root)
     shutil.rmtree(root, ignore_errors=True)
@@ -155,10 +156,18 @@ def main():
                 same += 1
             else:
                 failed.append({"case": name, "args": args, "want": want, "got": got})
-    for f in failed[: o.diff]:
-        print(f"---- {f['case']}\n     {' '.join(f['args'])}")
-        lines = difflib.unified_diff(f["want"].splitlines(), f["got"].splitlines(), "tsc", "tsb", lineterm="", n=1)
-        print("\n".join(list(lines)[:40]))
+    kinds = collections.defaultdict(list)
+    for i, f in enumerate(failed):
+        lines = list(difflib.unified_diff(f["want"].splitlines(), f["got"].splitlines(), "tsc", "tsb", lineterm="", n=1))
+        trap = re.search(r".*\bdbg\b.*|blood trap.*", f["got"])
+        if i < o.diff:
+            print(f"---- {f['case']}\n     {' '.join(f['args'])}")
+            print(trap[0] if trap else "\n".join(lines[:40]))
+        first = next((x for x in lines[2:] if x[0] in "-+" and not x[1:].startswith("exit")), "only the exit code")
+        code = re.search(r"TS\d+", first)
+        kinds[trap[0][:120] if trap else first[0] + code[0] if code else re.sub(r"/tmp/\S*/", "", first)[:100]].append(f["case"])
+    for kind, cases in sorted(kinds.items(), key=lambda x: -len(x[1])):
+        print(f"{len(cases):5}  {kind}   e.g. {cases[0]}")
     (WORK / f"failed-{o.mode}.json").write_text(json.dumps(failed))
     print(f"{o.mode}: {same} of {len(todo)} equal; the others are in {WORK}/failed-{o.mode}.json")
     return 1 if failed else 0
