@@ -306,14 +306,19 @@ def mebibytes(value):
     return f"{value / 2**20:.0f} MiB" if value < 2**30 else f"{value / 2**30:.2f} GiB"
 
 
+def half_range(value):
+    return (value["max"] - value["min"]) / 2 / value["median"]
+
+
 def spread(value):
-    return f"±{(value['max'] - value['min']) / 2 / value['median'] * 100:.0f}%"
+    return f"±{half_range(value) * 100:.0f}%"
 
 
 def judge(entries, reference, key="wall"):
-    """Which projects tsb is ahead and behind on, in words, so that no table has to be searched for a loss."""
+    """Which projects tsb is ahead and behind on, in words, so that no table has to be searched for a loss. A lead of at most 5%, or
+    one that is no larger than the ± of either side, is level."""
     lines = []
-    ahead, level, behind = ("faster on" if key == "wall" else "less on"), "within 5% on", ("slower on" if key == "wall" else "more on")
+    ahead, level, behind = ("faster on" if key == "wall" else "less on"), "level on", ("slower on" if key == "wall" else "more on")
     for other in (c for c in entries[0]["compilers"] if c not in ("tsb", PLAIN)):
         groups = {ahead: [], level: [], behind: []}
         for entry in entries:
@@ -322,7 +327,8 @@ def judge(entries, reference, key="wall"):
             if any("summary" not in d or d["not_comparable"] for d in (base, tsb, theirs)):
                 continue
             ratio = theirs["summary"][key]["median"] / tsb["summary"][key]["median"]
-            group = ahead if ratio > 1.05 else behind if ratio < 1 / 1.05 else level
+            margin = 1 + max(0.05, *(half_range(d["summary"][key]) for d in (tsb, theirs)))
+            group = ahead if ratio > margin else behind if ratio < 1 / margin else level
             groups[group].append((ratio, label(entry)))
         words = []
         for name, rows in groups.items():
