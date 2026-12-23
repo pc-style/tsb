@@ -416,9 +416,10 @@ one's `build/`. Tests then pass or fail for the wrong tree. Give each checkout a
 
 ## A release build of tsb needs more than 6 GB of memory
 
-`blood build --symbols` is killed at an orb's limit of 6 GB for one command, and Blood has no flag for fewer parallel jobs. The log
-stays empty, because the whole command is killed. `--dev --opt 2` stays near 2.5 GB and is enough for comparing output with tsc's,
-but not for timings.
+`blood build --symbols` with one job for each CPU is killed at an orb's limit of 6 GB for one command, and the log stays empty,
+because the whole command is killed. No flag asks for fewer jobs, but the variable `BLOOD_JOBS` does: with `BLOOD_JOBS=2` and an empty
+store (`--db`), the build peaks at 3.8 GB and takes 3.5 minutes on 4 CPUs. `--dev --opt 2` stays near 2.5 GB and is enough for
+comparing output with tsc's, but not for timings.
 
 ## A `move` parameter that can hold a view can't be returned inside another struct
 
