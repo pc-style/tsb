@@ -1,0 +1,335 @@
+// Members of mapped, union and intersection types (checker.go, resolveMappedTypeMembers to findMixins).
+namespace ts
+
+/// What `resolve_mapped_type_members` works out before it adds members: the variables its closures capture.
+struct MappedMembers {
+    t: Type
+    type_parameter: Type
+    name_type: Type
+    template_type: Type
+    modifiers_type: Type
+    template_modifiers: u32
+    should_link_prop_declarations: bool
+    members: SymbolTable
+    index_infos: List<IndexInfo>
+}
+
+/// Resolve the members of a mapped type { [P in K]: T }
+pub fn Checker.resolve_mapped_type_members(mut c: Checker, t: Type) {
+    let none: List<Signature> = List { i: 0 }
+    let members = c.a.new_table()
+    // Resolve upfront such that recursive references see an empty object type.
+    c.set_structured_type_members(t, NIL_TABLE, none, none, List { i: 0 })
+    // In { [P in K]: T }, we refer to P as the type parameter type, K as the constraint type,
+    // and T as the template type.
+    let type_parameter = c.get_type_parameter_from_mapped_type(t)
+    let constraint_type = c.get_constraint_type_from_mapped_type(t)
+    let mapped_type = if c.object_target(t).some() { c.object_target(t) } else { t }
+    let name_type = c.get_name_type_from_mapped_type(mapped_type)
+    let should_link_prop_declarations = c.get_mapped_type_name_type_kind(mapped_type) != MappedTypeNameTypeKindRemapping
+    let template_type = c.get_template_type_from_mapped_type(mapped_type)
+    let modifiers_type = c.get_apparent_type(c.get_modifiers_type_from_mapped_type(t))
+    // The 'T' in 'keyof T'
+    let template_modifiers = c.get_mapped_type_modifiers(t)
+    let include = TypeFlagsStringOrNumberLiteralOrUnique
+    let m = MappedMembers {
+        t, type_parameter, name_type, template_type, modifiers_type, template_modifiers, should_link_prop_declarations, members,
+        index_infos: List { i: 0 },
+    }
+    if c.is_mapped_type_with_keyof_constraint_declaration(t) {
+        // We have a { [P in keyof T]: X }. This is forEachMappedTypePropertyKeyTypeAndIndexSignatureKeyType, whose callback
+        // can't carry `m`.
+        let properties = c.get_properties_of_type(modifiers_type)
+        for i in 0..c.len(properties) {
+            let key_type = c.get_literal_type_from_property(c.at(properties, i), include, false)
+            c.add_member_for_key_type(mut m, key_type)
+        }
+        if c.type_flags(modifiers_type) & TypeFlagsAny != 0 {
+            c.add_member_for_key_type(mut m, c.string_type)
+        } else {
+            let infos = c.get_index_infos_of_type(modifiers_type)
+            for i in 0..c.len(infos) { c.add_member_for_key_type(mut m, c.index_info_key_type(c.at(infos, i))) }
+        }
+    } else {
+        let keys = c.distributed_for_each(c.get_lower_bound_of_key_type(constraint_type))
+        for i in 0..c.len(keys) { c.add_member_for_key_type(mut m, c.at(keys, i)) }
+    }
+    c.set_structured_type_members(t, members, none, none, m.index_infos)
+}
+
+/// The types `forEachType(t, f)` visits: a union's constituents, or the type itself, even `never`.
+priv fn Checker.distributed_for_each(mut c: Checker, t: Type) -> List<Type> {
+    if c.type_flags(t) & TypeFlagsUnion != 0 { c.union_types(t) } else { c.list([t]) }
+}
+
+priv fn Checker.add_member_for_key_type(mut c: Checker, mut m: MappedMembers, key_type: Type) {
+    let prop_name_type = key_type
+    if m.name_type.some() {
+        let mapper = c.append_type_mapping(c.object_mapper(m.t), m.type_parameter, key_type)
+        prop_name_type = c.instantiate_type(m.name_type, mapper)
+    }
+    let names = c.distributed_for_each(prop_name_type)
+    for i in 0..c.len(names) { c.add_member_for_key_type_worker(mut m, key_type, c.at(names, i)) }
+}
+
+priv fn Checker.add_member_for_key_type_worker(mut c: Checker, mut m: MappedMembers, key_type: Type, prop_name_type: Type) {
+    // If the current iteration type constituent is a string literal type, create a property.
+    // Otherwise, for type string create a string index signature.
+    if c.is_type_usable_as_property_name(prop_name_type) {
+        let prop_name = c.get_property_name_from_type(prop_name_type)
+        // String enum members from separate enums with identical values
+        // are distinct types with the same property name. Make the resulting
+        // property symbol's name type be the union of those enum member types.
+        let existing_prop = c.a.get(m.members, prop_name)
+        if existing_prop.some() {
+            let value_links = c.value_symbol_links.at(existing_prop.i)
+            let name_type = c.get_union_type(c.list([c.value_symbol_links.rows[value_links].name_type, prop_name_type]))
+            c.value_symbol_links.rows[value_links].name_type = name_type
+            let mapped_links = c.mapped_symbol_links.at(existing_prop.i)
+            let union_key = c.get_union_type(c.list([c.mapped_symbol_links.rows[mapped_links].key_type, key_type]))
+            c.mapped_symbol_links.rows[mapped_links].key_type = union_key
+            return
+        }
+        let modifiers_prop = NIL_SYMBOL
+        if c.is_type_usable_as_property_name(key_type) {
+            modifiers_prop = c.get_property_of_type(m.modifiers_type, c.get_property_name_from_type(key_type))
+        }
+        let was_optional = modifiers_prop.some() && c.a.sym_flags(modifiers_prop) & SymbolFlagsOptional != 0
+        let is_optional = m.template_modifiers & MappedTypeModifiersIncludeOptional != 0 ||
+            m.template_modifiers & MappedTypeModifiersExcludeOptional == 0 && was_optional
+        let is_readonly = m.template_modifiers & MappedTypeModifiersIncludeReadonly != 0 ||
+            m.template_modifiers & MappedTypeModifiersExcludeReadonly == 0 && modifiers_prop.some() && c.is_readonly_symbol(modifiers_prop)
+        let strip_optional = c.strict_null_checks && !is_optional && was_optional
+        let check_flags = CheckFlagsMapped
+        if modifiers_prop.some() { check_flags |= c.a.sym_check_flags(modifiers_prop) & CheckFlagsLate }
+        if is_readonly { check_flags |= CheckFlagsReadonly }
+        if strip_optional { check_flags |= CheckFlagsStripOptional }
+        let flags = if is_optional { SymbolFlagsProperty | SymbolFlagsOptional } else { SymbolFlagsProperty }
+        let prop = c.new_symbol_ex(flags, prop_name, check_flags)
+        let value_links = c.value_symbol_links.at(prop.i)
+        c.value_symbol_links.rows[value_links].containing_type = m.t
+        c.value_symbol_links.rows[value_links].name_type = prop_name_type
+        let mapped_links = c.mapped_symbol_links.at(prop.i)
+        c.mapped_symbol_links.rows[mapped_links].key_type = key_type
+        if modifiers_prop.some() {
+            c.mapped_symbol_links.rows[mapped_links].synthetic_origin = modifiers_prop
+            if m.should_link_prop_declarations { c.a.set_sym_declarations(prop, c.a.sym_declarations(modifiers_prop)) }
+        }
+        c.a.set(m.members, prop_name, prop)
+    } else if c.is_valid_index_key_type(prop_name_type) || c.type_flags(prop_name_type) & (TypeFlagsAny | TypeFlagsEnum) != 0 {
+        let index_key_type = prop_name_type
+        if c.type_flags(prop_name_type) & (TypeFlagsAny | TypeFlagsString) != 0 {
+            index_key_type = c.string_type
+        } else if c.type_flags(prop_name_type) & (TypeFlagsNumber | TypeFlagsEnum) != 0 {
+            index_key_type = c.number_type
+        }
+        let mapper = c.append_type_mapping(c.object_mapper(m.t), m.type_parameter, key_type)
+        let prop_type = c.instantiate_type(m.template_type, mapper)
+        let modifiers_index_info = c.get_applicable_index_info(m.modifiers_type, prop_name_type)
+        let is_readonly = m.template_modifiers & MappedTypeModifiersIncludeReadonly != 0 ||
+            m.template_modifiers & MappedTypeModifiersExcludeReadonly == 0 && modifiers_index_info.some() &&
+                c.index_info_is_readonly(modifiers_index_info)
+        let index_info = c.new_index_info(index_key_type, prop_type, is_readonly, NIL, List { i: 0 })
+        m.index_infos = c.append_index_info(m.index_infos, index_info, true)
+    }
+}
+
+pub fn Checker.get_type_of_mapped_symbol(mut c: Checker, symbol: Symbol) -> Type {
+    let links = c.value_symbol_links.at(symbol.i)
+    if c.value_symbol_links.rows[links].resolved_type.nil() {
+        let mapped_type = c.value_symbol_links.rows[links].containing_type
+        if !c.push_type_resolution(.Symbol(symbol), TypeSystemPropertyNameType) {
+            c.set_mapped_contains_error(mapped_type, true)
+            return c.error_type
+        }
+        let target = c.object_target(mapped_type)
+        let template_type = c.get_template_type_from_mapped_type(if target.some() { target } else { mapped_type })
+        let type_parameter = c.get_type_parameter_from_mapped_type(mapped_type)
+        let key_type = c.mapped_symbol_links.rows[c.mapped_symbol_links.peek(symbol.i)].key_type
+        let mapper = c.append_type_mapping(c.object_mapper(mapped_type), type_parameter, key_type)
+        let prop_type = c.instantiate_type(template_type, mapper)
+        // When creating an optional property in strictNullChecks mode, if 'undefined' isn't assignable to the
+        // type, we include 'undefined' in the type. Similarly, when creating a non-optional property in strictNullChecks
+        // mode, if the underlying property is optional we remove 'undefined' from the type.
+        if c.strict_null_checks && c.a.sym_flags(symbol) & SymbolFlagsOptional != 0 &&
+            !c.maybe_type_of_kind(prop_type, TypeFlagsUndefined | TypeFlagsVoid) {
+            prop_type = c.get_optional_type(prop_type, true)
+        } else if c.a.sym_check_flags(symbol) & CheckFlagsStripOptional != 0 {
+            prop_type = c.remove_missing_or_undefined_type(prop_type)
+        }
+        if c.pop_type_resolution() {
+            if c.value_symbol_links.rows[links].resolved_type.nil() { c.value_symbol_links.rows[links].resolved_type = prop_type }
+        } else {
+            if c.value_symbol_links.rows[links].resolved_type.nil() { c.value_symbol_links.rows[links].resolved_type = c.error_type }
+            let name = c.symbol_to_string(symbol)
+            let of = c.type_to_string(mapped_type)
+            c.error(c.current_node, .Type_of_property_0_circularly_references_itself_in_mapped_type_1, [name, of])
+        }
+    }
+    c.value_symbol_links.rows[links].resolved_type
+}
+
+/// Return the lower bound of the key type in a mapped type. Intuitively, the lower
+/// bound includes those keys that are known to always be present, for example because
+/// because of constraints on type parameters (e.g. 'keyof T' for a constrained T).
+pub fn Checker.get_lower_bound_of_key_type(mut c: Checker, t: Type) -> Type {
+    let flags = c.type_flags(t)
+    if flags & TypeFlagsIndex != 0 {
+        let target = c.get_apparent_type(c.index_target(t))
+        if c.is_generic_tuple_type(target) { return c.get_known_keys_of_tuple_type(target) }
+        return c.get_index_type(target)
+    }
+    if flags & TypeFlagsConditional != 0 {
+        let root = c.conditional_root(t)
+        if c.root_is_distributive(root) {
+            let check_type = c.conditional_check_type(t)
+            let constraint = c.get_lower_bound_of_key_type(check_type)
+            if constraint != check_type {
+                let mapper = c.prepend_type_mapping(c.root_check_type(root), constraint, c.conditional_mapper(t))
+                return c.get_conditional_type_instantiation(t, mapper, false, NIL_ALIAS)
+            }
+        }
+        return t
+    }
+    if flags & TypeFlagsUnion != 0 { return c.map_type_ex(t, { mut c, t => c.get_lower_bound_of_key_type(t) }, true) }
+    if flags & TypeFlagsIntersection != 0 {
+        // Similarly to getTypeFromIntersectionTypeNode, we preserve the special string & {}, number & {},
+        // and bigint & {} intersections that are used to prevent subtype reduction in union types.
+        let types = c.union_types(t)
+        if c.len(types) == 2 && c.type_flags(c.at(types, 0)) & (TypeFlagsString | TypeFlagsNumber | TypeFlagsBigInt) != 0 &&
+            c.at(types, 1) == c.empty_type_literal_type {
+            return t
+        }
+        let bounds: Vec<Type> = []
+        for i in 0..c.len(types) { bounds.push(c.get_lower_bound_of_key_type(c.at(types, i))) }
+        return c.get_intersection_type(c.list(bounds))
+    }
+    t
+}
+
+pub fn Checker.resolve_union_type_members(mut c: Checker, t: Type) {
+    // The members and properties collections are empty for union types. To get all properties of a union
+    // type use getPropertiesOfType (only the language service uses this).
+    let types = c.union_types(t)
+    let call_lists: Vec<List<Signature>> = []
+    for i in 0..c.len(types) {
+        let u = c.at(types, i)
+        call_lists.push(if u == c.global_function_type { c.list([c.unknown_signature]) } else { c.get_signatures_of_type(u, SignatureKindCall) })
+    }
+    let call_signatures = c.get_union_signatures(call_lists)
+    if c.len(call_signatures) == 0 { call_signatures = c.get_array_member_call_signatures(t) }
+    let construct_lists: Vec<List<Signature>> = []
+    for i in 0..c.len(types) { construct_lists.push(c.get_signatures_of_type(c.at(types, i), SignatureKindConstruct)) }
+    let construct_signatures = c.get_union_signatures(construct_lists)
+    let index_infos = c.get_union_index_infos(types)
+    c.set_structured_type_members(t, NIL_TABLE, call_signatures, construct_signatures, index_infos)
+}
+
+pub fn Checker.resolve_intersection_type_members(mut c: Checker, t: Type) {
+    // The members and properties collections are empty for intersection types. To get all properties of an
+    // intersection type use getPropertiesOfType (only the language service uses this).
+    let call_signatures: List<Signature> = List { i: 0 }
+    let construct_signatures: List<Signature> = List { i: 0 }
+    let index_infos: List<IndexInfo> = List { i: 0 }
+    let types = c.union_types(t)
+    let (mixin_flags, mixin_count) = c.find_mixins(types)
+    for i in 0..c.len(types) {
+        let u = c.at(types, i)
+        // When an intersection type contains mixin constructor types, the construct signatures from
+        // those types are discarded and their return types are mixed into the return types of all
+        // other construct signatures in the intersection type. For example, the intersection type
+        // '{ new(...args: any[]) => A } & { new(s: string) => B }' has a single construct signature
+        // 'new(s: string) => A & B'.
+        if !mixin_flags[i] {
+            let signatures = c.get_signatures_of_type(u, SignatureKindConstruct)
+            if c.len(signatures) != 0 && mixin_count > 0 {
+                let mixed: Vec<Signature> = []
+                for j in 0..c.len(signatures) {
+                    let s = c.at(signatures, j)
+                    let clone = c.clone_signature(s)
+                    let return_type = c.get_return_type_of_signature(s)
+                    let with_mixins = c.include_mixin_type(return_type, types, mixin_flags, i)
+                    c.set_signature_resolved_return_type(clone, with_mixins)
+                    mixed.push(clone)
+                }
+                signatures = c.list(mixed)
+            }
+            construct_signatures = c.append_signatures(construct_signatures, signatures)
+        }
+        let of_call = c.get_signatures_of_type(u, SignatureKindCall)
+        call_signatures = c.append_signatures(call_signatures, of_call)
+        let infos = c.get_index_infos_of_type(u)
+        for j in 0..c.len(infos) { index_infos = c.append_index_info(index_infos, c.at(infos, j), false) }
+    }
+    c.set_structured_type_members(t, NIL_TABLE, call_signatures, construct_signatures, index_infos)
+}
+
+pub fn Checker.append_signatures(mut c: Checker, signatures: List<Signature>, new_signatures: List<Signature>) -> List<Signature> {
+    let out = c.vec(signatures)
+    for i in 0..c.len(new_signatures) {
+        let sig = c.at(new_signatures, i)
+        let distinct = true
+        for j in 0..out.len() {
+            let s = out[j]
+            if c.compare_signatures_identical(s, sig, false, false, false, { mut c, a, b => c.compare_types_identical(a, b) }) != TernaryFalse {
+                distinct = false
+                break
+            }
+        }
+        if distinct { out.push(sig) }
+    }
+    if out.is_empty() { signatures } else { c.list(out) }
+}
+
+pub fn Checker.append_index_info(mut c: Checker, index_infos: List<IndexInfo>, new_info: IndexInfo, union: bool) -> List<IndexInfo> {
+    for i in 0..c.len(index_infos) {
+        let info = c.at(index_infos, i)
+        if c.index_info_key_type(info) == c.index_info_key_type(new_info) {
+            let both = c.list([c.index_info_value_type(info), c.index_info_value_type(new_info)])
+            let value_type = if union { c.get_union_type(both) } else { c.get_intersection_type(both) }
+            let is_readonly = if union {
+                c.index_info_is_readonly(info) || c.index_info_is_readonly(new_info)
+            } else {
+                c.index_info_is_readonly(info) && c.index_info_is_readonly(new_info)
+            }
+            let out = c.vec(index_infos)
+            out[i] = c.new_index_info(c.index_info_key_type(info), value_type, is_readonly, NIL, List { i: 0 })
+            return c.list(out)
+        }
+    }
+    c.append(index_infos, new_info)
+}
+
+pub fn Checker.find_mixins(mut c: Checker, types: List<Type>) -> (Vec<bool>, u32) {
+    let mixin_flags: Vec<bool> = []
+    for i in 0..c.len(types) { mixin_flags.push(c.is_mixin_constructor_type(c.at(types, i))) }
+    let constructor_type_count: u32 = 0
+    let mixin_count: u32 = 0
+    let first_mixin_index: u32 = 0
+    for i in 0..c.len(types) {
+        let signatures = c.get_signatures_of_type(c.at(types, i), SignatureKindConstruct)
+        if c.len(signatures) > 0 { constructor_type_count += 1 }
+        if mixin_flags[i] {
+            if mixin_count == 0 { first_mixin_index = i }
+            mixin_count += 1
+        }
+    }
+    if constructor_type_count > 0 && constructor_type_count == mixin_count {
+        mixin_flags[first_mixin_index] = false
+        mixin_count -= 1
+    }
+    (move mixin_flags, mixin_count)
+}
+
+pub fn Checker.include_mixin_type(mut c: Checker, t: Type, types: List<Type>, mixin_flags: [bool], index: u32) -> Type {
+    let mixed_types: Vec<Type> = []
+    for i in 0..c.len(types) {
+        if i == index {
+            mixed_types.push(t)
+        } else if mixin_flags[i] {
+            let signatures = c.get_signatures_of_type(c.at(types, i), SignatureKindConstruct)
+            mixed_types.push(c.get_return_type_of_signature(c.at(signatures, 0)))
+        }
+    }
+    c.get_intersection_type(c.list(mixed_types))
+}

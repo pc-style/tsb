@@ -1,0 +1,318 @@
+// Properties of unions and intersections (checker.go, getPropertyOfUnionOrIntersectionType and below).
+namespace ts
+
+/// If the given type is an object type and that type has a property by the given name,
+/// return the symbol for that property. Otherwise return nil.
+pub fn Checker.get_property_of_object_type(mut c: Checker, t: Type, name: Atom) -> Symbol {
+    if c.type_flags(t) & TypeFlagsObject != 0 {
+        let resolved = c.resolve_structured_type_members(t)
+        let symbol = c.structured_member(resolved, name)
+        if symbol.some() && c.symbol_is_value(symbol) { return symbol }
+    }
+    NIL_SYMBOL
+}
+
+pub fn Checker.get_property_of_union_or_intersection_type(mut c: Checker, t: Type, name: Atom, skip_object_function_property_augment: bool) -> Symbol {
+    let prop = c.get_union_or_intersection_property(t, name, skip_object_function_property_augment)
+    // We need to filter out partial properties in union types
+    if prop.some() && c.a.sym_check_flags(prop) & CheckFlagsReadPartial != 0 { return NIL_SYMBOL }
+    prop
+}
+
+/// Return the symbol for a given property in a union or intersection type, or nil if the property
+/// does not exist in any constituent type. Note that the returned property may only be present in some
+/// constituents, in which case the isPartial flag is set when the containing type is union type. We need
+/// these partial properties when identifying discriminant properties, but otherwise they are filtered out
+/// and do not appear to be present in the union type.
+pub fn Checker.get_union_or_intersection_property(mut c: Checker, t: Type, name: Atom, skip_object_function_property_augment: bool) -> Symbol {
+    let unaugmented = c.a.get(c.union_property_cache_without_function_property_augment(t), name)
+    if skip_object_function_property_augment {
+        if unaugmented.some() { return unaugmented }
+    } else {
+        let cached = c.a.get(c.union_property_cache(t), name)
+        if cached.some() { return cached }
+        // Complete non-augmented properties are also valid for augmented
+        // lookup. Share the entry instead of retaining it in both tables.
+        if unaugmented.some() && c.a.sym_check_flags(unaugmented) & CheckFlagsPartial == 0 { return unaugmented }
+    }
+    let prop = c.create_union_or_intersection_property(t, name, skip_object_function_property_augment)
+    if prop.some() {
+        if skip_object_function_property_augment {
+            if c.union_property_cache_without_function_property_augment(t).i == 0 {
+                let table = c.a.new_table()
+                c.set_union_property_cache_without_function_property_augment(t, table)
+            }
+            c.a.set(c.union_property_cache_without_function_property_augment(t), name, prop)
+        } else {
+            if c.union_property_cache(t).i == 0 {
+                let table = c.a.new_table()
+                c.set_union_property_cache(t, table)
+            }
+            c.a.set(c.union_property_cache(t), name, prop)
+        }
+    }
+    prop
+}
+
+pub fn Checker.create_union_or_intersection_property(mut c: Checker, containing_type: Type, name: Atom, skip_object_function_property_augment: bool) -> Symbol {
+    let prop_flags = SymbolFlagsNone
+    let single_prop = NIL_SYMBOL
+    let prop_set: Vec<Symbol> = []
+    let index_types: Vec<Type> = []
+    let is_union = c.type_flags(containing_type) & TypeFlagsUnion != 0
+    // Flags we want to propagate to the result if they exist in all source symbols
+    let check_flags: u32 = if is_union { 0 } else { CheckFlagsReadonly }
+    let optional_flag: u32 = if is_union { 0 } else { SymbolFlagsOptional }
+    let synthetic_flag = CheckFlagsSyntheticMethod
+    let merged_instantiations = false
+    let types = c.union_types(containing_type)
+    for i in 0..c.len(types) {
+        let t = c.at(types, i)
+        let (prop, found) = c.get_value_member_of_resolved_object_type(t, name, skip_object_function_property_augment)
+        if !found {
+            t = c.get_apparent_type(t)
+            if c.is_error_type(t) || c.type_flags(t) & TypeFlagsNever != 0 { continue }
+            prop = c.get_property_of_type_ex(t, name, skip_object_function_property_augment, false)
+        }
+        if prop.some() {
+            let flags = c.a.sym_flags(prop)
+            let modifiers = c.get_declaration_modifier_flags_from_symbol(prop)
+            let write_modifiers = c.get_declaration_modifier_flags_from_symbol_ex(prop, true)
+            if flags & SymbolFlagsClassMember != 0 {
+                if is_union { optional_flag |= flags & SymbolFlagsOptional } else { optional_flag &= flags }
+            }
+            if single_prop.nil() {
+                single_prop = prop
+                prop_flags = if flags & SymbolFlagsAccessor != 0 { flags & SymbolFlagsAccessor } else { SymbolFlagsProperty }
+            } else if prop != single_prop {
+                let is_instantiation = c.get_target_symbol(prop) == c.get_target_symbol(single_prop)
+                // If the symbols are instances of one another with identical types - consider the symbols
+                // equivalent and just use the first one, which thus allows us to avoid eliding private
+                // members when intersecting a (this-)instantiations of a class with its raw base or another instance
+                if is_instantiation && c.compare_properties(single_prop, prop, { mut c, s, t => c.compare_types_equal(s, t) }) == TernaryTrue {
+                    // If we merged instantiations of a generic type, we replicate the symbol parent resetting behavior we used
+                    // to do when we recorded multiple distinct symbols so that we still get, eg, `Array<T>.length` printed
+                    // back and not `Array<string>.length` when we're looking at a `.length` access on a `string[] | number[]`
+                    let parent = c.a.sym_parent(single_prop)
+                    merged_instantiations = false
+                    if parent.some() {
+                        let local = c.get_local_type_parameters_of_class_or_interface_or_type_alias(parent)
+                        merged_instantiations = c.len(local) != 0
+                    }
+                } else {
+                    if prop_set.is_empty() { prop_set.push(single_prop) }
+                    if !prop_set.contains(prop) { prop_set.push(prop) }
+                }
+                // classes created by mixins are represented as intersections
+                // and overriding a property in a derived class redefines it completely at runtime
+                // so a get accessor can't be merged with a set accessor in a base class,
+                // for that reason the accessor flags are only used when they are the same in all constituents
+                if prop_flags & SymbolFlagsAccessor != 0 && flags & SymbolFlagsAccessor != prop_flags & SymbolFlagsAccessor {
+                    prop_flags = prop_flags & ~SymbolFlagsAccessor | SymbolFlagsProperty
+                }
+            }
+            let readonly = c.is_readonly_symbol(prop)
+            if is_union && readonly {
+                check_flags |= CheckFlagsReadonly
+            } else if !is_union && !readonly {
+                check_flags &= ~CheckFlagsReadonly
+            }
+            if modifiers & ModifierFlagsProtected != 0 && modifiers & ModifierFlagsPublic == 0 {
+                check_flags |= CheckFlagsContainsProtected
+            } else if modifiers & ModifierFlagsPrivate != 0 && modifiers & ModifierFlagsPublic == 0 {
+                check_flags |= CheckFlagsContainsPrivate
+            } else {
+                check_flags |= CheckFlagsContainsPublic
+            }
+            if write_modifiers & ModifierFlagsProtected != 0 && write_modifiers & ModifierFlagsPublic == 0 {
+                check_flags |= CheckFlagsContainsWriteProtected
+            } else if write_modifiers & ModifierFlagsPrivate != 0 && write_modifiers & ModifierFlagsPublic == 0 {
+                check_flags |= CheckFlagsContainsWritePrivate
+            } else {
+                check_flags |= CheckFlagsContainsWritePublic
+            }
+            if modifiers & ModifierFlagsStatic != 0 { check_flags |= CheckFlagsContainsStatic }
+            if !c.is_prototype_property(prop) { synthetic_flag = CheckFlagsSyntheticProperty }
+        } else if is_union {
+            let index_info = if c.is_late_bound_name(name) { NIL_INDEX_INFO } else { c.get_applicable_index_info_for_name(t, name) }
+            if index_info.some() {
+                prop_flags = prop_flags & ~SymbolFlagsAccessor | SymbolFlagsProperty
+                check_flags |= CheckFlagsWritePartial
+                if c.index_info_is_readonly(index_info) { check_flags |= CheckFlagsReadonly }
+                let index_type = c.index_info_value_type(index_info)
+                if c.is_tuple_type(t) {
+                    index_type = c.get_rest_type_of_tuple_type(t)
+                    if index_type.nil() { index_type = c.undefined_type }
+                }
+                index_types.push(index_type)
+            } else if c.is_object_literal_type(t) && c.type_object_flags(t) & ObjectFlagsContainsSpread == 0 {
+                check_flags |= CheckFlagsWritePartial
+                index_types.push(c.undefined_type)
+            } else {
+                check_flags |= CheckFlagsReadPartial
+            }
+        }
+    }
+    if single_prop.nil() { return NIL_SYMBOL }
+    if is_union && (!prop_set.is_empty() || check_flags & CheckFlagsPartial != 0) &&
+        check_flags & (CheckFlagsContainsPrivate | CheckFlagsContainsProtected | CheckFlagsContainsWritePrivate | CheckFlagsContainsWriteProtected) != 0 &&
+        !(!prop_set.is_empty() && c.has_common_declaration(prop_set)) {
+        // A property in a union has a private or protected declaration in one constituent, but is missing
+        // or has a different declaration in another constituent. If the private or protected declaration is
+        // for reading, we don't create a property.
+        if check_flags & (CheckFlagsContainsPrivate | CheckFlagsContainsProtected) != 0 { return NIL_SYMBOL }
+        // Otherwise, if the private or protected declaration is for writing, reduce accessibility to that of
+        // the most restricted constituent.
+        if check_flags & CheckFlagsContainsWritePrivate != 0 {
+            check_flags &= ~(CheckFlagsContainsWritePublic | CheckFlagsContainsWriteProtected)
+        } else if check_flags & CheckFlagsContainsWriteProtected != 0 {
+            check_flags &= ~CheckFlagsContainsWritePublic
+        }
+    }
+    if prop_set.is_empty() && check_flags & CheckFlagsReadPartial == 0 && index_types.is_empty() {
+        if !merged_instantiations { return single_prop }
+        // No symbol from a union/intersection should have a `.parent` set (since unions/intersections don't act as symbol parents)
+        // Unless that parent is "reconstituted" from the "first value declaration" on the symbol (which is likely different than its instantiated parent!)
+        // They also have a `.containingType` set, which affects some services endpoints behavior, like `getRootSymbol`
+        let single_prop_type = NIL_TYPE
+        let single_prop_mapper = NIL_MAPPER
+        if c.a.sym_flags(single_prop) & SymbolFlagsTransient != 0 {
+            let links = c.value_symbol_links.peek(single_prop.i)
+            single_prop_type = c.value_symbol_links.rows[links].resolved_type
+            single_prop_mapper = c.value_symbol_links.rows[links].mapper
+        }
+        let clone = c.create_symbol_with_type(single_prop, single_prop_type)
+        let declaration = c.a.sym_value_declaration(single_prop)
+        if declaration.some() { c.a.set_sym_parent(clone, c.a.sym_parent(c.a.symbol(declaration))) }
+        let links = c.value_symbol_links.at(clone.i)
+        c.value_symbol_links.rows[links].containing_type = containing_type
+        c.value_symbol_links.rows[links].mapper = single_prop_mapper
+        let write_type = c.get_write_type_of_symbol(single_prop)
+        c.value_symbol_links.rows[links].write_type = write_type
+        return clone
+    }
+    if prop_set.is_empty() { prop_set.push(single_prop) }
+    let declarations: Vec<Node> = []
+    let first_type = NIL_TYPE
+    let name_type = NIL_TYPE
+    let prop_types: Vec<Type> = []
+    let write_types: Vec<Type> = []
+    let has_write_types = false
+    let first_value_declaration = NIL
+    let has_non_uniform_value_declaration = false
+    for prop in prop_set {
+        let value_declaration = c.a.sym_value_declaration(prop)
+        if first_value_declaration.nil() {
+            first_value_declaration = value_declaration
+        } else if value_declaration.some() && value_declaration != first_value_declaration {
+            has_non_uniform_value_declaration = true
+        }
+        let of_prop = c.a.sym_declarations(prop)
+        for i in 0..c.a.len(of_prop) {
+            let declaration = c.a.at(of_prop, i)
+            if !declarations.contains(declaration) { declarations.push(declaration) }
+        }
+        let t = c.get_type_of_symbol(prop)
+        if first_type.nil() {
+            first_type = t
+            name_type = c.value_symbol_links.rows[c.value_symbol_links.peek(prop.i)].name_type
+        }
+        let write_type = c.get_write_type_of_symbol(prop)
+        if has_write_types || write_type != t {
+            if !has_write_types {
+                write_types = prop_types.clone()
+                has_write_types = true
+            }
+            write_types.push(write_type)
+        }
+        if t != first_type { check_flags |= CheckFlagsHasNonUniformType }
+        if c.is_literal_type(t) || c.is_pattern_literal_type(t) { check_flags |= CheckFlagsHasLiteralType }
+        if c.type_flags(t) & TypeFlagsNever != 0 && t != c.unique_literal_type { check_flags |= CheckFlagsHasNeverType }
+        prop_types.push(t)
+    }
+    for t in index_types { prop_types.push(t) }
+    let result = c.new_symbol_ex(prop_flags | optional_flag, name, check_flags | synthetic_flag)
+    if !declarations.is_empty() {
+        let list = c.a.new_list(declarations, 0, 0)
+        c.a.set_sym_declarations(result, list)
+    }
+    if !has_non_uniform_value_declaration && first_value_declaration.some() {
+        c.a.set_sym_value_declaration(result, first_value_declaration)
+        // Inherit information about parent type.
+        c.a.set_sym_parent(result, c.a.sym_parent(c.a.symbol(first_value_declaration)))
+    }
+    let links = c.value_symbol_links.at(result.i)
+    c.value_symbol_links.rows[links].containing_type = containing_type
+    c.value_symbol_links.rows[links].name_type = name_type
+    let constituents = c.list(prop_types)
+    let write_constituents: List<Type> = List { i: 0 }
+    if has_write_types { write_constituents = c.list(write_types) }
+    if prop_types.len() > 2 {
+        // When `propTypes` has the potential to explode in size when normalized, defer normalization until absolutely needed
+        c.a.set_sym_check_flags(result, c.a.sym_check_flags(result) | CheckFlagsDeferredType)
+        let deferred = c.deferred_symbol_links.at(result.i)
+        c.deferred_symbol_links.rows[deferred] = DeferredSymbolLinks { parent: containing_type, constituents, write_constituents }
+        return result
+    }
+    let resolved_type = if is_union { c.get_union_type(constituents) } else { c.get_intersection_type(constituents) }
+    c.value_symbol_links.rows[links].resolved_type = resolved_type
+    if has_write_types {
+        let write_type = if is_union { c.get_union_type(write_constituents) } else { c.get_intersection_type(write_constituents) }
+        c.value_symbol_links.rows[links].write_type = write_type
+    }
+    result
+}
+
+pub fn Checker.get_target_symbol(c: Checker, s: Symbol) -> Symbol {
+    // if symbol is instantiated its flags are not copied from the 'target'
+    // so we'll need to get back original 'target' symbol to work with correct set of flags
+    if s.some() && c.a.sym_check_flags(s) & CheckFlagsInstantiated != 0 {
+        return c.value_symbol_links.rows[c.value_symbol_links.peek(s.i)].target
+    }
+    s
+}
+
+/// Return whether this symbol is a member of a prototype somewhere
+/// Note that this is not tracked well within the compiler, so the answer may be incorrect.
+pub fn Checker.is_prototype_property(c: Checker, symbol: Symbol) -> bool {
+    c.a.sym_flags(symbol) & SymbolFlagsMethod != 0 || c.a.sym_check_flags(symbol) & CheckFlagsSyntheticMethod != 0
+}
+
+pub fn Checker.has_common_declaration(c: Checker, symbols: [Symbol]) -> bool {
+    let common: Vec<Node> = []
+    for symbol in symbols {
+        let declarations = c.a.nodes(c.a.sym_declarations(symbol))
+        if declarations.is_empty() { return false }
+        if common.is_empty() {
+            common = move declarations
+            continue
+        }
+        common.retain({ d => declarations.contains(d) })
+        if common.is_empty() { return false }
+    }
+    !common.is_empty()
+}
+
+pub fn Checker.create_symbol_with_type(mut c: Checker, source: Symbol, t: Type) -> Symbol {
+    let symbol = c.new_symbol_ex(c.a.sym_flags(source), c.a.sym_name(source), c.a.sym_check_flags(source) & CheckFlagsReadonly)
+    c.a.set_sym_declarations(symbol, c.a.sym_declarations(source))
+    c.a.set_sym_parent(symbol, c.a.sym_parent(source))
+    c.a.set_sym_value_declaration(symbol, c.a.sym_value_declaration(source))
+    let name_type = c.value_symbol_links.rows[c.value_symbol_links.peek(source.i)].name_type
+    let links = c.value_symbol_links.at(symbol.i)
+    c.value_symbol_links.rows[links].resolved_type = t
+    c.value_symbol_links.rows[links].target = source
+    c.value_symbol_links.rows[links].name_type = name_type
+    symbol
+}
+
+pub fn Checker.is_mapped_type_generic_indexed_access(mut c: Checker, t: Type) -> bool {
+    if c.type_flags(t) & TypeFlagsIndexedAccess != 0 {
+        let object_type = c.indexed_access_object_type(t)
+        return c.type_object_flags(object_type) & ObjectFlagsMapped != 0 && !c.is_generic_mapped_type(object_type) &&
+            c.is_generic_index_type(c.indexed_access_index_type(t)) &&
+            c.get_mapped_type_modifiers(object_type) & MappedTypeModifiersExcludeOptional == 0 &&
+            c.a.name_type(c.mapped_declaration(object_type)).nil()
+    }
+    false
+}
