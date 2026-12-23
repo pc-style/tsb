@@ -471,6 +471,13 @@ fn forget(m: view Mutex<Rows>, owner: str) { m.with { mut s => s.rows.retain { _
 
 `unsupported construct: malformed`, only from `blood build`. Put the inner call into a function that takes `mut s: Rows`.
 
+## One refused function in the checker can use up the memory instead of being reported
+
+`if c.len(c.get_index_infos_of_type(t)) != 0` is refused (`live_view`), because the inner call changes `c`. In a function that nothing
+called yet, `blood check` said so at 3.4 GB. Once the functions of the checker that call each other called it too, `blood check` grew
+until it was killed at 6 GB and printed nothing. Without that line it is back at 3.4 GB. When a check of a change dies like that, look for a
+refused line in the new functions: check them before anything calls them. We have no small program that shows it.
+
 ## A `move` parameter that can hold a view can't be returned inside another struct
 
 ```blood

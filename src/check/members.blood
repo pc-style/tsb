@@ -321,6 +321,10 @@ pub fn Checker.get_index_infos_of_type(mut c: Checker, t: Type) -> List<IndexInf
 
 pub fn Checker.get_index_infos_of_structured_type(mut c: Checker, t: Type) -> List<IndexInfo> {
     if c.type_flags(t) & TypeFlagsStructuredType != 0 {
+        // A mapped type that takes its members from another one has no index signatures.
+        if c.type_object_flags(t) & (ObjectFlagsMapped | ObjectFlagsMembersResolved) == ObjectFlagsMapped && c.mapped_members_models.get(t.i) != 0 {
+            return List { i: 0 }
+        }
         let structured_type_members = c.resolve_structured_type_members(t)
         return c.structured_index_infos(structured_type_members)
     }
@@ -518,16 +522,27 @@ pub fn Checker.propagate_resolved_declared_members(mut c: Checker) {
 pub fn Checker.get_member_layout(mut c: Checker, t: Type, base_types: List<Type>) -> MemberLayout {
     if c.type_object_flags(t) & ObjectFlagsReference == 0 { return c.create_member_layout(t, base_types) }
     let source = c.get_target_type(t)
-    let key = c.get_member_layout_key(source, base_types)
+    let key = c.get_member_layout_key(source, base_types, base_types)
     let layout = MemberLayout { i: c.member_layout_cache.get(key) }
     if layout.nil() {
-        layout = c.create_member_layout(source, base_types)
+        let listed = c.get_layout_base_types(base_types)
+        if listed == base_types {
+            layout = c.create_member_layout(source, base_types)
+        } else {
+            let shared_key = c.get_member_layout_key(source, base_types, listed)
+            layout = MemberLayout { i: c.member_layout_cache.get(shared_key) }
+            if layout.nil() {
+                layout = c.create_member_layout(source, listed)
+                c.member_layout_cache.set(shared_key, layout.i)
+            }
+        }
         c.member_layout_cache.set(key, layout.i)
     }
     layout
 }
 
-pub fn Checker.get_member_layout_key(mut c: Checker, t: Type, base_types: List<Type>) -> u32 {
+/// `listed` has the base types whose members the layout takes: `base_types`, or what `get_layout_base_types` made of them.
+pub fn Checker.get_member_layout_key(mut c: Checker, t: Type, base_types: List<Type>, listed: List<Type>) -> u32 {
     // Late binding may add new declared members, so include the declared member count in the key
     let words: Vec<u32> = [t.i, c.a.table_len(c.interface_declared_members(t))]
     for i in 0..c.len(base_types) {
@@ -537,11 +552,67 @@ pub fn Checker.get_member_layout_key(mut c: Checker, t: Type, base_types: List<T
             words.push(1)
             words.push(c.lazy_layout(c.object_lazy(base_type)).i)
         } else {
-            words.push(0)
-            words.push(base_type.i)
+            words.push(if c.at(listed, i) == base_type { 0 } else { 2 })
+            words.push(c.at(listed, i).i)
         }
     }
     c.key(words)
+}
+
+/// The base types with each one replaced that has the members of an earlier mapped type but for their types, as in vitest's
+/// `interface Assertion<T> extends VitestAssertion<Chai.Assertion, T>`. The reference lists the members of the base anew for
+/// each T, and a layout reads only their names, flags and declarations. The other bases are listed here, in order.
+priv fn Checker.get_layout_base_types(mut c: Checker, base_types: List<Type>) -> List<Type> {
+    let listed: Vec<Type> = []
+    for i in 0..c.len(base_types) {
+        let base_type = c.at(base_types, i)
+        if c.type_object_flags(base_type) & (ObjectFlagsReference | ObjectFlagsClassOrInterface) != 0 {
+            c.resolve_structured_type_members(base_type)
+        } else {
+            let model = c.find_layout_model(base_type)
+            if model.some() { base_type = model } else { let _ = c.get_properties_of_type(base_type) }
+        }
+        listed.push(base_type)
+    }
+    c.list(listed)
+}
+
+/// The mapped type whose members can stand for those of `base_type`: a mapped type, or an intersection of one and type literals
+/// that only have signatures. This computes what listing the members does, except the members.
+priv fn Checker.find_layout_model(mut c: Checker, base_type: Type) -> Type {
+    let is_intersection = c.type_flags(base_type) & TypeFlagsIntersection != 0
+    let mapped = if is_intersection { c.at(c.type_types(base_type), 0) } else { base_type }
+    if c.type_flags(mapped) & TypeFlagsObject == 0 || c.type_object_flags(mapped) & (ObjectFlagsMapped | ObjectFlagsMembersResolved) != ObjectFlagsMapped {
+        return NIL_TYPE
+    }
+    if is_intersection {
+        if c.type_object_flags(base_type) & ObjectFlagsIsNeverIntersectionComputed != 0 { return NIL_TYPE }
+        let types = c.type_types(base_type)
+        for i in 1..c.len(types) { if !c.is_signature_type_literal(c.at(types, i)) { return NIL_TYPE } }
+        let _ = c.get_modifiers_type_from_mapped_type(mapped)
+    }
+    if c.get_apparent_type(mapped) != mapped { return NIL_TYPE }
+    let model = c.find_mapped_members_model(mapped)
+    if model.some() && is_intersection {
+        // No property is in two of the types, so none reduces the intersection to never.
+        let types = c.type_types(base_type)
+        for i in 1..c.len(types) { c.resolve_structured_type_members(c.at(types, i)) }
+        c.add_object_flags(base_type, ObjectFlagsIsNeverIntersectionComputed)
+    }
+    model
+}
+
+/// Whether `t` is a type literal with only call and construct signatures.
+priv fn Checker.is_signature_type_literal(c: Checker, t: Type) -> bool {
+    if c.type_flags(t) & TypeFlagsObject == 0 || c.type_object_flags(t) & (ObjectFlagsAnonymous | ObjectFlagsReverseMapped) != ObjectFlagsAnonymous { return false }
+    let symbol = c.type_symbol(t)
+    if symbol.nil() || c.a.sym_flags(symbol) & SymbolFlagsTypeLiteral == 0 { return false }
+    let members = c.a.sym_members(symbol)
+    for i in 0..c.a.table_len(members) {
+        let name = c.a.table_name_at(members, i)
+        if name != Atom.INTERNAL_CALL && name != Atom.INTERNAL_NEW { return false }
+    }
+    true
 }
 
 pub fn Checker.create_member_layout(mut c: Checker, t: Type, base_types: List<Type>) -> MemberLayout {

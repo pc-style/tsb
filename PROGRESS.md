@@ -133,6 +133,9 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 - `--outDir` with bytes that aren't UTF-8 writes to a folder with another name.
 - A content mapper with `dynamicConfig` gets `openProject` up to three times in a build, where `tsc` sends it once.
 - References in zod: `tsc` also lists an empty range in a `.js` file of a package.
+- `--extendedDiagnostics` prints fewer `Symbols`: 623,481 for zod, where `tsc` prints 831,429. When an interface extends a mapped type,
+  `tsc` makes the members of that type again for every type argument, and `tsb` makes them when they are asked for. `Types` and
+  `Instantiations` are the same.
 - The error TS4118 can name a property such as `__@hasInstance@281474976713156`. `tsc` prints another number in each run.
 
 ## Missing
