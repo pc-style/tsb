@@ -564,3 +564,11 @@ No case has been attempted yet.
 | Where | Reference | tsb | Reason |
 |---|---|---|---|
 | A function in a TypeScript file with a JSDoc `@param` tag and a local variable named `arguments` | Reports TS2448 at the declaration, beside the strict mode error TS1100 or TS1210 | Reports only the strict mode error | The reference parses the comment when the checker asks for it. tsb parses comments of TypeScript files only for `@see` and `@link` |
+
+## Known differences in files and exit codes
+
+| Where | Reference | tsb | Reason |
+|---|---|---|---|
+| `-b --clean` in a project with a source file outside of `rootDir` | Deletes `outDir/../x.js`, where no build writes, whoever made it | Leaves that file alone. Neither deletes the real output beside the source | It can be a file that someone wrote by hand |
+| The build after one that couldn't write an output with `incremental` or `composite`, on a full disk for example | Counts the output as written: `tsc` repeats the old TS5033 error, and `tsc -b` can say that the project is up to date | Writes the output | The missing or half-written file would stay until its source changes |
+| Output to a pipe that closes early, as in `tsb --listFiles \| head` | Dies of SIGPIPE, status 141 in a shell | Ends with its usual exit code | Files are written before the output in both, so nothing else changes |

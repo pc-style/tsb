@@ -5,7 +5,8 @@ usage: python3 tests/cli/projects.py [-v] [--seed N] [--count N] [--show N] [GRO
   references  tsc builds some of the projects, then each compiler compiles the one that refers to them
   build       each compiler builds the folder with --build, files change, and it builds again
   status      tsc builds the folder, files change, then each compiler says what is out of date, or cleans it
-Every case is a random folder. Both compilers get it at the same path, one after the other, so that absolute paths in the
+  fixed       the cases of FIXED, which once made the compilers differ
+Every other case is a random folder. Both compilers get it at the same path, one after the other, so that absolute paths in the
 output are equal. Build tsb first: blood build --dev -o /tmp/tsb-cli (or set TSB)."""
 import argparse
 import collections
@@ -331,7 +332,36 @@ def status_case(r):
     return files, links, steps
 
 
-GROUPS = {"references": references_case, "build": build_case, "status": status_case}
+# The files, the links and the steps of each case.
+FIXED = [
+    # b.ts is outside of rootDir, so its output isn't where --clean looks.
+    ({"tsconfig.json": '{"compilerOptions": {"rootDir": "src/in", "outDir": "dist"}}', "src/in/a.ts": "let a = 1;", "src/b.ts": "let b = 1;"}, [],
+     [("both", ["-b", "--verbose"]), ("both", ["-b", "--verbose"]), ("both", ["-b", "--clean", "--dry"]), ("both", ["-b", "--clean"])]),
+    # A .tsbuildinfo that can't be written doesn't mean that nothing was, unless there is nothing else to write.
+    *(({"tsconfig.json": '{"compilerOptions": {"incremental": true, "noEmit": %s}}' % no_emit, "a.ts": "let a = 1;", "tsconfig.tsbuildinfo/x": ""}, [],
+       [("both", ["-p", "."]), ("both", ["-b"])]) for no_emit in ("true", "false")),
+]
+
+
+GROUPS = {"fixed": None, "references": references_case, "build": build_case, "status": status_case}
+
+
+def writes_again():
+    """Says what is wrong with the build after one that couldn't write all output. tsc never writes the rest, so this is about
+    tsb alone: see COMPATIBILITY.md."""
+    for options in ({"incremental": True}, {"composite": True}):
+        for args in (["-b"], ["-p", "."]):
+            at = WORK / "again"
+            write_folder(at, {"tsconfig.json": json.dumps({"compilerOptions": {"outDir": "out", **options}}), "a.ts": "export let a = 1;",
+                              "out/a.js/x": "", "out/a.d.ts/x": ""}, [])
+            first = run(TSB, args, at)
+            shutil.rmtree(at / "out/a.js")
+            shutil.rmtree(at / "out/a.d.ts")
+            second = run(TSB, args, at)
+            missing = [n for n in ("a.js", "a.d.ts")[:1 + ("composite" in options)] if not (at / "out" / n).is_file()]
+            if first[1] != 2 or second[1] != 0 or missing:
+                return f"{options} {args}: exit {first[1]}, then {second[1]}, without {missing}\n{second[0]}{second[2]}"
+    return None
 
 
 def main():
@@ -343,14 +373,17 @@ def main():
     parser.add_argument("groups", nargs="*", default=list(GROUPS))
     o = parser.parse_args()
     for group in o.groups:
+        count = len(FIXED) if group == "fixed" else o.count
         def one(seed):
-            files, links, steps = GROUPS[group](random.Random(f"{group} {seed}"))
+            files, links, steps = FIXED[seed % len(FIXED)] if group == "fixed" else GROUPS[group](random.Random(f"{group} {seed}"))
             return seed, *play(WORK / f"{group}{seed}", files, links, steps)
 
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
-            results = list(pool.map(one, range(o.seed, o.seed + o.count)))
+            results = list(pool.map(one, range(o.seed, o.seed + count)))
+        if group == "fixed" and (wrong := writes_again()):
+            print(f"after a failed write: {wrong}")
         kinds = collections.Counter(kind for _, kind, _ in results)
-        compared = o.count - kinds["stopped"]
+        compared = count - kinds["stopped"]
         print(f"{group}: {kinds['same']} of {compared} the same, {kinds['stopped']} unanswered")
         for kind in ("status", "output", "files"):
             if kinds[kind]:
