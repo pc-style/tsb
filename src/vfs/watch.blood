@@ -42,17 +42,16 @@ priv const IN_MOVE_SELF: u32 = 0x800
 priv const IN_Q_OVERFLOW: u32 = 0x4000
 priv const IN_IGNORED: u32 = 0x8000
 priv const IN_ONLYDIR: u32 = 0x0100_0000
-priv const IN_DONT_FOLLOW: u32 = 0x0200_0000
 priv const IN_EXCL_UNLINK: u32 = 0x0400_0000
 priv const IN_ISDIR: u32 = 0x4000_0000
 priv const WATCH_MASK: u32 = IN_MODIFY | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF
-    | IN_ONLYDIR | IN_DONT_FOLLOW | IN_EXCL_UNLINK
+    | IN_ONLYDIR | IN_EXCL_UNLINK
 
 /// In milliseconds: how long it has to be quiet after a change, and how long to wait for that at most.
 priv const MIN_WAIT: i32 = 50
 priv const MAX_WAIT: u64 = 500
 
-/// A directory that the kernel watches. It has no way to watch those below, so each has its own.
+/// A directory that the kernel watches. It has no way to watch those below, so each has its own watch.
 @derive(Eq)
 priv struct Watched { path: str, is_recursive: bool, is_root: bool }
 
@@ -61,7 +60,8 @@ priv struct Inotify {
     /// The descriptors, or -1 before the first use.
     ifd: i32 = -1
     ep: i32 = -1
-    by_id: Map<i32, Watched> = Map.new()
+    /// The kernel has one watch for a directory, also when links lead to it under other paths.
+    by_id: Map<i32, Vec<Watched>> = Map.new()
     /// What the last call of `watch` asked for.
     roots: Vec<WatchedDirectory> = []
 }
@@ -104,12 +104,14 @@ priv fn Inotify.set_roots(mut w: Inotify, roots: [WatchedDirectory]) needs { std
     if w.roots == roots { return }
     let wanted: Map<str, bool> = Map.new()
     for root in roots { add_directories(root.path, root.recursive, mut wanted) }
-    let stale: Vec<i32> = []
+    let stale: Vec<str> = []
     let kept: Set<str> = Set.new()
-    w.by_id.for_each { id, d =>
-        if wanted.lookup(d.path) == .Some(d.is_recursive) { let _ = kept.insert(d.path.clone()) } else { stale.push(id) }
+    w.by_id.for_each { _, list =>
+        for d in list {
+            if wanted.lookup(d.path) == .Some(d.is_recursive) { let _ = kept.insert(d.path.clone()) } else { stale.push(d.path.clone()) }
+        }
     }
-    for id in stale { w.forget(id) }
+    if !stale.is_empty() { w.forget({ d => stale.contains(d.path) }) }
     w.roots = []
     let failed = ""
     wanted.for_each { path, is_recursive =>
@@ -135,13 +137,24 @@ priv fn add_directories(path: str, recursive: bool, mut out: Map<str, bool>) nee
 priv fn Inotify.add(mut w: Inotify, path: str, is_recursive: bool, is_root: bool) -> bool needs { std.sys.Fs } {
     let id = std.sys.pal_watch_linux_add_watch(w.ifd, path, WATCH_MASK)
     if id < 0 { return false }
-    w.by_id.insert(id, Watched { path: path.clone(), is_recursive, is_root })
+    let list = w.by_id.get_cloned(id) ?? []
+    list.push(Watched { path: path.clone(), is_recursive, is_root })
+    w.by_id.insert(id, list)
     true
 }
 
-priv fn Inotify.forget(mut w: Inotify, id: i32) needs { std.sys.Fs } {
-    std.sys.pal_watch_linux_rm_watch(w.ifd, id)
-    let _ = w.by_id.remove(id)
+/// Stops watching the directories that `is_stale` picks.
+priv fn Inotify.forget(mut w: Inotify, is_stale: |Watched| -> bool) needs { std.sys.Fs } {
+    let ids: Vec<i32> = []
+    w.by_id.for_each { id, list => if list.any({ d => is_stale(d) }) { ids.push(id) } }
+    for id in ids {
+        let kept: Vec<Watched> = []
+        for d in w.by_id.get_cloned(id) ?? [] { if !is_stale(d) { kept.push(d.clone()) } }
+        if kept.is_empty() {
+            std.sys.pal_watch_linux_rm_watch(w.ifd, id)
+            let _ = w.by_id.remove(id)
+        } else { w.by_id.insert(id, kept) }
+    }
 }
 
 /// Waits for the first change without an end.
@@ -178,11 +191,12 @@ priv fn Inotify.read_events(mut w: Inotify, mut removed: std.OrderedMap<str, boo
             continue
         }
         let id = raw_id.to_i32()
-        let .Some(at) = w.by_id.get_cloned(id) else { continue }
+        let .Some(list) = w.by_id.get_cloned(id) else { continue }
         if mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED) != 0 {
             // The directory above tells of it too, unless this is the topmost.
-            w.forget(id)
-            if at.is_root {
+            std.sys.pal_watch_linux_rm_watch(w.ifd, id)
+            let _ = w.by_id.remove(id)
+            if list.any({ d => d.is_root }) {
                 overflow = true
                 w.roots = []
             }
@@ -190,19 +204,19 @@ priv fn Inotify.read_events(mut w: Inotify, mut removed: std.OrderedMap<str, boo
         }
         let end: u64 = 0
         while end < padded.len() && padded[end] != 0 { end += 1 }
-        let path = std.path.join(at.path, std.text.from_utf8_lossy(padded[..end]))
-        if should_ignore_watch_path(path) { continue }
-        let is_removed = mask & (IN_DELETE | IN_MOVED_FROM) != 0
-        removed.insert(path.clone(), is_removed)
-        if mask & IN_ISDIR == 0 || !at.is_recursive { continue }
-        if is_removed {
-            let below: Vec<i32> = []
-            w.by_id.for_each { other, d => if ts.contains_rooted_path(path, d.path, true) { below.push(other) } }
-            for other in below { w.forget(other) }
-        } else {
-            let found: Map<str, bool> = Map.new()
-            add_directories(path, true, mut found)
-            found.for_each { directory, _ => let _ = w.add(directory, true, false) }
-        }
+        let name = std.text.from_utf8_lossy(padded[..end])
+        for at in list { w.note_event(at, std.path.join(at.path, name), mask, mut removed) }
     }
+}
+
+/// Something happened to `path`, which is directly in `at`.
+priv fn Inotify.note_event(mut w: Inotify, at: Watched, path: str, mask: u32, mut removed: std.OrderedMap<str, bool>) needs { std.sys.Fs } {
+    if should_ignore_watch_path(path) { return }
+    let is_removed = mask & (IN_DELETE | IN_MOVED_FROM) != 0
+    removed.insert(path.clone(), is_removed)
+    if mask & IN_ISDIR == 0 || !at.is_recursive { return }
+    if is_removed { return w.forget({ d => ts.contains_rooted_path(path, d.path, true) }) }
+    let found: Map<str, bool> = Map.new()
+    add_directories(path, true, mut found)
+    found.for_each { directory, _ => let _ = w.add(directory, true, false) }
 }

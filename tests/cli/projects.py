@@ -5,6 +5,7 @@ usage: python3 tests/cli/projects.py [-v] [--seed N] [--count N] [--show N] [GRO
   references  tsc builds some of the projects, then each compiler compiles the one that refers to them
   build       each compiler builds the folder with --build, files change, and it builds again
   status      tsc builds the folder, files change, then each compiler says what is out of date, or cleans it
+  watch       each compiler watches the folder, or its last project, while files change; what it says last and the files count
   fixed       the cases of FIXED, which once made the compilers differ
 Every other case is a random folder. Both compilers get it at the same path, one after the other, so that absolute paths in the
 output are equal. Build tsb first: blood build --dev -o /tmp/tsb-cli (or set TSB)."""
@@ -187,8 +188,7 @@ def change(at, edits):
 def run(compiler, args, at):
     environment = {**os.environ, "NO_COLOR": "1"}
     p = subprocess.run([str(compiler), *args], cwd=at, capture_output=True, timeout=120, env=environment)
-    text = CLOCK.sub("HH:MM:SS AM", p.stdout.decode(errors="replace"))
-    return re.sub(r"(?:\.\./)*bundled:///libs", "bundled:///libs", LIB.sub("bundled:///libs", text)), p.returncode, p.stderr.decode(errors="replace")
+    return clean_output(p.stdout.decode(errors="replace")), p.returncode, p.stderr.decode(errors="replace")
 
 
 def stopped_at(stderr, status):
@@ -231,6 +231,56 @@ def play(at, files, links, steps):
         where = " ".join(args)
         if status != own_status:
             return "status", f"{where}: exit {status}, tsb {own_status}\n{difference(output, own_output)}"
+        if output != own_output:
+            return "output", f"{where}\n{difference(output, own_output)}"
+        for name in sorted(tree.keys() | own_tree.keys()):
+            if tree.get(name) != own_tree.get(name):
+                texts = [t.get(name, b"(no such file)").decode(errors="replace") for t in (tree, own_tree)]
+                return "files", f"{where}: {name}\n{difference(*texts)}"
+    return "same", ""
+
+
+def clean_output(text):
+    return re.sub(r"(?:\.\./)*bundled:///libs", "bundled:///libs", LIB.sub("bundled:///libs", CLOCK.sub("HH:MM:SS AM", text)))
+
+
+def play_watch(at, files, links, steps):
+    """Like `play`, for one command that goes on while the later steps change files. How many builds there are depends on when each
+    change is noticed, so only the last one counts, once nothing more is printed for a while."""
+    (_, args), *changes = steps
+    seen = []
+    for compiler in (ORACLE, TSB):
+        write_folder(at, files, links)
+        if "-b" not in args:
+            run(ORACLE, ["-b", args[1]], at)
+        log = at.parent / f"{at.name}.log"
+        results = []
+        with open(log, "wb") as out:
+            process = subprocess.Popen([str(compiler), *args], cwd=at, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                       env={**os.environ, "NO_COLOR": "1"})
+            for i in range(len(changes) + 1):
+                if i:
+                    change(at, changes[i - 1][1])
+                size, since, started = -1, time.time(), time.time()
+                while True:
+                    time.sleep(0.05)
+                    text = log.read_bytes().decode(errors="replace")
+                    if process.poll() is not None or time.time() - started > 60:
+                        break
+                    if len(text) != size:
+                        size, since = len(text), time.time()
+                    elif time.time() - since > 1.5 and text.rstrip().endswith("Watching for file changes."):
+                        break
+                if process.poll() is not None:
+                    return "stopped", "tsc crashes" if compiler == ORACLE else stopped_at(text, 0) or f"exit {process.returncode}"
+                last = re.split(r"[^\n]*(?:Starting incremental compilation|Starting compilation in watch mode)\.\.\.\n", text)[-1]
+                results.append((clean_output(last), read_folder(at)))
+            process.terminate()
+            process.wait()
+        log.unlink()
+        seen.append(results)
+    for i, ((output, tree), (own_output, own_tree)) in enumerate(zip(*seen)):
+        where = f"{' '.join(args)}, after {[c for c, *_ in changes][:i]} {changes[i - 1][1] if i else ''}"
         if output != own_output:
             return "output", f"{where}\n{difference(output, own_output)}"
         for name in sorted(tree.keys() | own_tree.keys()):
@@ -332,6 +382,17 @@ def status_case(r):
     return files, links, steps
 
 
+def watch_case(r):
+    files, links, projects = random_folder(r)
+    without_composite(r, files, r.choice([0, 0.2, 1]))
+    args = [*build_arguments(r, files, projects), "-w"] if r.random() < 0.6 else ["-p", f"p{len(projects) - 1}", "-w"]
+    for option, chance in [("--stopBuildOnErrors", 0.1 if "-b" in args else 0), ("--noEmit", 0.07), ("--incremental", 0.1), ("--noEmitOnError", 0 if "-b" in args else 0.1)]:
+        if r.random() < chance:
+            args.append(option)
+    changes = [edits for _ in range(r.choice([3, 4, 5])) if (edits := random_edits(r, files, projects))]
+    return files, links, [("both", args), *(("change", edits) for edits in changes)]
+
+
 # The files, the links and the steps of each case.
 FIXED = [
     # b.ts is outside of rootDir, so its output isn't where --clean looks.
@@ -346,7 +407,7 @@ FIXED = [
 ]
 
 
-GROUPS = {"fixed": None, "references": references_case, "build": build_case, "status": status_case}
+GROUPS = {"fixed": None, "watch": watch_case, "references": references_case, "build": build_case, "status": status_case}
 
 
 def writes_again():
@@ -379,7 +440,7 @@ def main():
         count = len(FIXED) if group == "fixed" else o.count
         def one(seed):
             files, links, steps = FIXED[seed % len(FIXED)] if group == "fixed" else GROUPS[group](random.Random(f"{group} {seed}"))
-            return seed, *play(WORK / f"{group}{seed}", files, links, steps)
+            return seed, *(play_watch if group == "watch" else play)(WORK / f"{group}{seed}", files, links, steps)
 
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
             results = list(pool.map(one, range(o.seed, o.seed + count)))

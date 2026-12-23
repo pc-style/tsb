@@ -1,0 +1,204 @@
+// `tsc -b --watch`: `Orchestrator.Watch` and `DoCycle` in internal/execute/build/orchestrator.go, and what the projects do for them
+// in buildtask.go.
+namespace ts.cli
+
+fn Builder.report_watch_status(b: Builder, msg: ts.Msg, move args: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Clock } {
+    b.reporter.report_watch_status(msg, move args, clears_screen(b.command.compiler_options), mut out)
+}
+
+fn BuildTask.reset_status(mut t: BuildTask) {
+    t.status = .None
+    t.is_pending = true
+    t.errors = []
+}
+
+fn Builder.do_cycle(mut b: Builder, changes: ts.vfs.Changes, mut out: std.bytes.Bytes)
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    ts.vfs.Fs.clear_cache()
+    b.times = FileTimes {}
+    if changes.overflow { for t in b.order.clone() { b.tasks[t.to_u64()].is_dirty = true } }
+    else if !b.check_tasks_for_event_changes(changes) { return }
+    b.report_watch_status(.File_change_detected_Starting_incremental_compilation, [], mut out)
+    b.sys.flush(mut out)
+    b.start = std.sys.Clock.now()
+    b.statistics = Statistics {}
+    b.files_to_delete = []
+    if b.tasks.any({ t => t.is_dirty }) {
+        let old_tasks = std.mem.take(mut b.tasks)
+        let old_projects = std.mem.take(mut b.projects)
+        b.order = []
+        b.errors = []
+        b.generate_graph(old_tasks, old_projects)
+    }
+    let _ = b.build_or_clean(mut out)
+    b.directories = b.compute_desired_watches()
+}
+
+// ---- What a change means for the projects
+
+/// The paths of an event, as path keys.
+struct ChangedPaths { all: Set<str> = Set.new(), removed: Vec<str> = [] }
+
+/// Marks the projects that a change could matter for. Returns whether there are any.
+fn Builder.check_tasks_for_event_changes(mut b: Builder, changes: ts.vfs.Changes) -> bool needs { ts.vfs.Fs } {
+    let changed = ChangedPaths {}
+    for c in changes.list {
+        let key = ts.path_key(c.path, b.case_sensitive)
+        if c.is_removed { changed.removed.push(key.clone()) }
+        changed.all.insert(key)
+    }
+    let needs_update = false
+    for t in b.order.clone() {
+        if b.has_changed_config(t, changed) {
+            b.tasks[t.to_u64()].is_dirty = true
+            needs_update = true
+            continue
+        }
+        if b.projects.configs[t.to_u64()].is_missing { continue }
+        if b.has_changed_input(t, changed) {
+            b.tasks[t.to_u64()].reset_status()
+            needs_update = true
+        }
+        let names = b.config(t).file_names.clone()
+        b.projects.configs[t.to_u64()].config.reload_file_names()
+        if b.config(t).file_names != names {
+            b.tasks[t.to_u64()].reset_status()
+            needs_update = true
+        }
+    }
+    if needs_update { return true }
+    // A directory could be one that an import goes through.
+    let has_directory = changes.list.any({ c =>
+        ts.vfs.Fs.directory_exists(c.path) && b.directories.any({ d => ts.contains_rooted_path(d.path, c.path, b.case_sensitive) })
+    })
+    if has_directory { for t in b.order.clone() { b.tasks[t.to_u64()].reset_status() } }
+    has_directory
+}
+
+/// Whether the config changed, or one that it extends, or a tool that it asks for.
+fn Builder.has_changed_config(b: Builder, t: u32, changed: ChangedPaths) -> bool {
+    let files: Vec<str> = [b.tasks[t.to_u64()].config.clone()]
+    files.append_move(b.config(t).extended_source_files())
+    files.append_move(get_content_mapper_manifests(b.config(t)))
+    files.any({ file => changed.all.contains(ts.path_key(file, b.case_sensitive)) })
+}
+
+/// Whether one of the files that the project was built from changed.
+fn Builder.has_changed_input(b: Builder, t: u32, changed: ChangedPaths) -> bool {
+    if b.config(t).file_names.any({ file => changed.all.contains(ts.path_key(file, b.case_sensitive)) }) { return true }
+    b.files_of_build_info(t).any({ file => changed.all.contains(ts.path_key(file, b.case_sensitive)) })
+        || b.package_jsons_of(t).any({ file => changed.has_package_json(ts.path_key(file, b.case_sensitive)) })
+}
+
+/// `packageJsonLookupChanged`: the file, or a directory above it that was removed.
+fn ChangedPaths.has_package_json(changed: ChangedPaths, key: str) -> bool {
+    changed.all.contains(key) || changed.removed.any({ directory => ts.contains_rooted_path(directory, key, true) })
+}
+
+/// The files of the project's program, as far as its `.tsbuildinfo` file has them.
+fn Builder.files_of_build_info(b: Builder, t: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    if b.tasks[t.to_u64()].build_info is .Some(e) && e.build_info is .Some(info) {
+        let directory = ts.get_directory_path(e.file_name)
+        for name in info.file_names { out.push(ts.incremental.resolve_build_info_file_name(name, directory, b.sys.default_library_path)) }
+    }
+    out
+}
+
+fn Builder.package_jsons_of(b: Builder, t: u32) -> Vec<str> {
+    let out = b.tasks[t.to_u64()].package_jsons.clone()
+    if b.tasks[t.to_u64()].build_info is .Some(e) && e.build_info is .Some(info) {
+        let directory = ts.get_directory_path(e.file_name)
+        out.append_move(info.get_package_jsons(directory))
+        out.append_move(info.get_missing_package_jsons(directory))
+    }
+    out
+}
+
+/// Every package.json file that module resolution has looked for: `PackageJsonLookupPaths`.
+fn package_json_lookup_paths() -> Vec<str> needs { ts.vfs.Fs, ts.module.Cache } {
+    let out: Vec<str> = []
+    for (directory, _) in ts.module.Cache.package_json_entries() {
+        let .Some(entry) = ts.module.Cache.package_json(directory) else { continue }
+        match entry {
+            .Found(_) => out.push(ts.vfs.Fs.realpath(ts.resolve_in_directory(directory, "package.json"))),
+            .Missing { directory: name, directory_exists } => {
+                let path = ts.resolve_in_directory(name, "package.json")
+                out.push(if directory_exists { ts.vfs.Fs.realpath(path) } else { path })
+            }
+        }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// Tells the projects that refer to this one that it was built again.
+fn Builder.update_down_stream(mut b: Builder, t: u32, has_changed_dts_file: bool) {
+    if b.tasks[t.to_u64()].is_first { return }
+    if b.command.build_options.stop_build_on_errors.is_true() && b.status_kind(t).is_error() { return }
+    let config = b.tasks[t.to_u64()].config.clone()
+    for other in b.tasks[t.to_u64()].down_stream.clone() {
+        b.tasks[other.to_u64()].is_pending = true
+        let .Some(s) = std.mem.take(mut b.tasks[other.to_u64()].status) else { continue }
+        if has_changed_dts_file && s.kind is .UpToDate | .UpToDateWithUpstreamTypes | .UpToDateWithInputFileText {
+            let output = if s.oldest_output is .Some(o) { o.file.clone() } else { "" }
+            s = UpToDateStatus.newer(config.clone(), output)
+        } else if s.kind == .UpToDate {
+            s.kind = .UpToDateWithUpstreamTypes
+        } else if s.kind == .UpstreamErrors {
+            let reference = ts.resolve_config_file_name_of_project_reference(s.subject)
+            if ts.path_key(reference, b.case_sensitive) == ts.path_key(config, b.case_sensitive) {
+                b.tasks[other.to_u64()].reset_status()
+                continue
+            }
+        }
+        b.tasks[other.to_u64()].status = .Some(move s)
+    }
+}
+
+// ---- What to watch
+
+fn Builder.compute_desired_watches(b: Builder) -> Vec<ts.vfs.WatchedDirectory> needs { ts.vfs.Fs } {
+    let wanted = DirWatchSet { case_sensitive: b.case_sensitive }
+    for t in b.order {
+        wanted.set(ts.vfs.Fs.realpath(ts.get_directory_path(b.tasks[t.to_u64()].config)), false)
+        if b.projects.configs[t.to_u64()].is_missing { continue }
+        let config = b.config(t)
+        for file in config.extended_source_files() { wanted.set(ts.get_directory_path(ts.vfs.Fs.realpath(file)), false) }
+        for d in config.wildcard_directories() { wanted.set(ts.vfs.Fs.realpath(d.path), d.recursive) }
+        let roots: Set<str> = Set.new()
+        for file in config.file_names {
+            roots.insert(ts.path_key(file.clone(), b.case_sensitive))
+            wanted.add_uncovered(ts.get_directory_path(file))
+        }
+        for file in get_content_mapper_manifests(config) { wanted.add_watchable(ts.get_directory_path(file)) }
+        for file in b.files_of_build_info(t) {
+            let path = ts.vfs.Fs.realpath(file)
+            if !roots.contains(ts.path_key(path, b.case_sensitive)) { wanted.add_uncovered(ts.get_directory_path(path)) }
+        }
+        for file in b.package_jsons_of(t) { wanted.add_package_json(file) }
+    }
+    wanted.resolved().sorted()
+}
+
+fn DirWatchSet.add_uncovered(mut s: DirWatchSet, directory: str) { if !s.covered(directory) { s.set(directory, false) } }
+
+fn DirWatchSet.add_watchable(mut s: DirWatchSet, directory: str) { if can_watch_directory(directory) { s.add_uncovered(directory) } }
+
+/// In node_modules every directory on the way counts, up to the one that has node_modules, because installing replaces them.
+fn DirWatchSet.add_package_json(mut s: DirWatchSet, file: str) {
+    let directory = ts.get_directory_path(file)
+    let on_the_way: Vec<str> = [directory.clone()]
+    let at = directory.clone()
+    loop {
+        let parent = ts.get_directory_path(at)
+        if parent == at || parent.is_empty() { return s.add_watchable(directory) }
+        on_the_way.push(parent.clone())
+        at = move parent
+        if ts.get_base_file_name(at) == "node_modules" { break }
+    }
+    on_the_way.push(ts.get_directory_path(at))
+    for d in on_the_way { s.add_watchable(d) }
+}

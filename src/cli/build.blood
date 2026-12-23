@@ -32,6 +32,18 @@ struct BuildTask {
     errors: Vec<ts.Diagnostic> = []
     /// How long it took to read the config, in nanoseconds.
     config_time: u64 = 0
+
+    // For `--watch`.
+    /// The projects that refer to this one.
+    down_stream: Vec<u32> = []
+    /// The project has to be looked at in the next build.
+    is_pending: bool = true
+    /// It hasn't been looked at since the command started.
+    is_first: bool = true
+    /// Its config has to be read again.
+    is_dirty: bool = false
+    /// The package.json files that its imports depend on, those that aren't there among them.
+    package_jsons: Vec<str> = []
 }
 
 /// The state of the command: `Orchestrator`.
@@ -53,31 +65,41 @@ struct Builder {
     /// When the command started, by the clock of `CompileTimes`.
     start: u64
     statistics: Statistics = Statistics {}
+    /// For `--watch`.
+    directories: Vec<ts.vfs.WatchedDirectory> = []
 }
 
 /// Builds or cleans, and reports on it: `Orchestrator.Start`.
 fn build_projects(
-    move command: ts.ParsedBuildCommandLine, sys: System, move reporter: Reporter, mut out: std.bytes.Bytes,
+    move command: ts.ParsedBuildCommandLine, sys: System, move reporter: Reporter, mut watcher: Option<Watching>, mut out: std.bytes.Bytes,
 ) -> ExitStatus needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } {
-    if command.compiler_options.watch.is_true() { ts.todo<()>("Orchestrator.Watch") }
     let b = Builder {
         start: std.sys.Clock.now(), command, sys: sys.clone(), reporter, case_sensitive: ts.vfs.Fs.use_case_sensitive_file_names(),
         projects: ts.ProjectConfigs.new(),
     }
-    b.generate_graph()
-    b.build_or_clean(mut out)
+    if b.is_watching() { b.report_watch_status(.Starting_compilation_in_watch_mode, [], mut out) }
+    b.generate_graph([], ts.ProjectConfigs.new())
+    let status = b.build_or_clean(mut out)
+    if b.is_watching() {
+        b.directories = b.compute_desired_watches()
+        watcher = .Some(.Projects(move b))
+    }
+    status
 }
+
+fn Builder.is_watching(b: Builder) -> bool { b.command.compiler_options.watch.is_true() }
 
 // ---- The graph
 
-fn Builder.generate_graph(mut b: Builder) needs { std.sys.Clock, ts.vfs.Fs } {
+/// Projects that `old_tasks` has keep their row there, unless it's dirty.
+fn Builder.generate_graph(mut b: Builder, old_tasks: Vec<BuildTask>, old_projects: ts.ProjectConfigs) needs { std.sys.Clock, ts.vfs.Fs } {
     let roots: Vec<u32> = []
-    for name in b.command.resolved_project_paths() { roots.push(b.add_task(name)) }
+    for name in b.command.resolved_project_paths() { roots.push(b.add_task(name, old_tasks, old_projects)) }
     // This list grows while it is walked.
     let next: u64 = 0
     while next < b.tasks.len() {
         for reference in b.projects.configs[next].config.project_references.clone() ?? [] {
-            let _ = b.add_task(ts.resolve_project_reference_path(reference))
+            let _ = b.add_task(ts.resolve_project_reference_path(reference), old_tasks, old_projects)
         }
         next += 1
     }
@@ -88,13 +110,28 @@ fn Builder.generate_graph(mut b: Builder) needs { std.sys.Clock, ts.vfs.Fs } {
 }
 
 /// The row of a project. Its config is read when it's new, with the command line's options over its own.
-fn Builder.add_task(mut b: Builder, file_name: str) -> u32 needs { std.sys.Clock, ts.vfs.Fs } {
+fn Builder.add_task(mut b: Builder, file_name: str, old_tasks: Vec<BuildTask>, old_projects: ts.ProjectConfigs) -> u32
+    needs { std.sys.Clock, ts.vfs.Fs }
+{
     if b.projects.find(file_name, b.case_sensitive) is .Some(known) { return known }
+    let task = BuildTask { config: file_name.clone(), is_first: old_tasks.is_empty() }
+    if old_projects.find(file_name, b.case_sensitive) is .Some(old) {
+        let before: view BuildTask = old_tasks[old.to_u64()]
+        if !before.is_dirty {
+            task = before.to_owned()
+            task.up_stream = []
+            task.down_stream = []
+            b.tasks.push(move task)
+            return b.projects.add(old_projects.configs[old.to_u64()].clone(), b.case_sensitive)
+        }
+        task.build_info = before.build_info.clone()
+    }
     let raw = ts.ConfigObject.new()
     raw.set("compilerOptions", .Object(b.command.raw.clone()))
     let start = std.sys.Clock.now()
     let row = b.projects.read(file_name, b.case_sensitive, b.command.compiler_options, raw, mut b.files)
-    b.tasks.push(BuildTask { config: file_name.clone(), config_time: std.sys.Clock.now() - start })
+    task.config_time = std.sys.Clock.now() - start
+    b.tasks.push(move task)
     row
 }
 
@@ -119,6 +156,7 @@ fn Builder.set_up_task(
         let is_circular = in_circular_context || references[i].circular
         if b.set_up_task(other, is_circular, mut completed, mut analyzing, mut stack) is .Some(task) {
             b.tasks[t.to_u64()].up_stream.push(UpstreamTask { task, reference: i })
+            b.tasks[task.to_u64()].down_stream.push(t)
         }
     }
     stack.truncate(stack.len() - 1)
@@ -171,7 +209,10 @@ fn Builder.build_or_clean(mut b: Builder, mut out: std.bytes.Bytes) -> ExitStatu
         errors = b.errors.clone()
         b.reporter.report(b.files, errors, mut out)
     }
-    b.reporter.report_error_summary(b.files, errors, mut out)
+    if b.is_watching() {
+        if errors.len() == 1 { b.report_watch_status(.Found_1_error_Watching_for_file_changes, [], mut out) }
+        else { b.report_watch_status(.Found_0_errors_Watching_for_file_changes, ["${errors.len()}"], mut out) }
+    } else { b.reporter.report_error_summary(b.files, errors, mut out) }
     if !b.files_to_delete.is_empty() {
         let names = ""
         for name in b.files_to_delete { names.push("\r\n * $name") }
@@ -196,11 +237,31 @@ fn Builder.report_diagnostic(mut b: Builder, t: u32, move d: ts.Diagnostic, mut 
 fn Builder.build_project(mut b: Builder, t: u32, mut out: std.bytes.Bytes) -> ExitStatus
     needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
-    b.load_build_info(t)
-    let times = std.mem.take(mut b.times)
-    let status = b.check_up_to_date(t, mut times)
-    b.times = move times
-    b.tasks[t.to_u64()].status = .Some(status)
+    if !b.tasks[t.to_u64()].is_pending {
+        // Nothing changed since the last build of `--watch`, but its errors are still there.
+        if !b.tasks[t.to_u64()].errors.is_empty() {
+            b.report_up_to_date_status(t, mut out)
+            b.reporter.report(b.files, b.tasks[t.to_u64()].errors, mut out)
+        }
+        return .Success
+    }
+    let status = b.build_pending_project(t, mut out)
+    b.tasks[t.to_u64()].is_pending = false
+    b.tasks[t.to_u64()].is_first = false
+    status
+}
+
+fn Builder.build_pending_project(mut b: Builder, t: u32, mut out: std.bytes.Bytes) -> ExitStatus
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    // With `--watch`, a project that this one refers to may have set it already.
+    if b.tasks[t.to_u64()].status.is_none() {
+        b.load_build_info(t)
+        let times = std.mem.take(mut b.times)
+        let status = b.check_up_to_date(t, mut times)
+        b.times = move times
+        b.tasks[t.to_u64()].status = .Some(status)
+    }
     b.report_up_to_date_status(t, mut out)
     if !b.handle_status_that_doesnt_require_build(t, mut out) { return b.compile_and_emit(t, mut out) }
     if !b.projects.configs[t.to_u64()].is_missing {
@@ -213,6 +274,7 @@ fn Builder.build_project(mut b: Builder, t: u32, mut out: std.bytes.Bytes) -> Ex
 fn Builder.load_build_info(mut b: Builder, t: u32) needs { ts.vfs.Fs } {
     if b.command.build_options.force.is_true() || b.projects.configs[t.to_u64()].is_missing { return }
     let file_name = ts.get_build_info_file_name(b.config(t).options, b.case_sensitive)
+    if b.tasks[t.to_u64()].build_info is .Some(known) && known.path == ts.path_key(file_name, b.case_sensitive) { return }
     let build_info = ts.incremental.read_build_info(file_name)
     let time = if build_info.is_some() { b.times.get(file_name, b.case_sensitive) } else { NO_TIME }
     let path = ts.path_key(file_name, b.case_sensitive)
@@ -323,18 +385,23 @@ fn Builder.compile_and_emit(mut b: Builder, t: u32, mut out: std.bytes.Bytes) ->
             if ts.vfs.Fs.stat(name) is .Some(info) { old_times.insert(name.clone(), info.modified) }
         }
     }
+    let package_jsons: Vec<str> = []
     let c = provide { ts.module.Cache.Live } {
-        compile(b.config(t).to_owned(), mut files, .Some(b.projects), earlier, b.sys, b.reporter, times, mut out)
+        let compiled = compile(b.config(t).to_owned(), mut files, .Some(b.projects), earlier, b.sys, b.reporter, times, mut out)
+        if b.is_watching() { package_jsons = package_json_lookup_paths() }
+        compiled
     }
+    b.tasks[t.to_u64()].package_jsons = package_jsons
     // The program goes, and the count of errors at the end still names their files.
     b.tasks[t.to_u64()].errors = files.adopt(c.loaded.program, c.errors)
     b.files = move files
 
     let emitted: view ts.EmitResult = c.emitted
-    if b.sys.testing { b.set_emit_times(emitted.emitted_files, old_times) }
     if c.snapshot is .Some(s) && s.written_build_info is .Some(build_info) {
         b.note_build_info(t, build_info.clone(), s.has_changed_dts_file)
     }
+    // After the time of the `.tsbuildinfo` file was noted, as in the reference's tests.
+    if b.sys.testing { b.set_emit_times(emitted.emitted_files, old_times) }
     if (!b.config(t).options.no_emit_on_error.is_true() || c.errors.is_empty())
         && (!emitted.emitted_files.is_empty() || b.status_kind(t) != .OutOfDateBuildInfoWithErrors) {
         b.update_time_stamps(t, emitted.emitted_files, .Updating_unchanged_output_timestamps_of_project_0, mut out)
@@ -342,7 +409,13 @@ fn Builder.compile_and_emit(mut b: Builder, t: u32, mut out: std.bytes.Bytes) ->
     if c.statistics is .Some(own) { b.statistics.add(own) }
     b.statistics.projects_built += 1
     c.describe_for_tests(b.sys, mut out)
-    b.tasks[t.to_u64()].status = .Some(UpToDateStatus.new(if c.status == .Success { .UpToDate } else { .BuildErrors }))
+    let status = UpToDateStatus.new(.BuildErrors)
+    if c.status == .Success {
+        let outputs = if emitted.emitted_files.is_empty() { b.config(t).get_output_file_names() } else { emitted.emitted_files.clone() }
+        status = UpToDateStatus { kind: .UpToDate, oldest_output: .Some(FileAndTime { file: if outputs.is_empty() { "" } else { outputs[0].clone() } }) }
+    }
+    b.tasks[t.to_u64()].status = .Some(status)
+    b.update_down_stream(t, if c.snapshot is .Some(s) { s.has_changed_dts_file } else { false })
     c.status
 }
 
