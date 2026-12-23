@@ -51,8 +51,12 @@ gate() {
 attempt() {
   stack "$@"
   [ ${#batch[@]} = 0 ] && return 0
-  local start=$SECONDS
-  if gate; then
+  # One heavy thing at a time on this machine: whoever times something holds the same lock.
+  exec 9>/tmp/machine.lock; flock 9
+  local start=$SECONDS ok=0
+  gate 9>&- && ok=1
+  exec 9>&-
+  if [ $ok = 1 ]; then
     if git push -q origin HEAD:main 2>/dev/null; then
       local id
       for id in "${batch[@]}"; do echo "landed $(git rev-parse --short HEAD) with ${#batch[@]} in the batch, checked in $((SECONDS - start)) s" | answer "$id"; done
