@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
 """Compares tsb with tsc 7.1.2 and tsrs on the same projects with the same options.
 
-  python3 -I benchmarks/run.py [project ...] [--compilers tsc,tsrs,tsb] [--modes single,parallel]
-                               [--runs 7] [--warmups 1] [--label NAME] [--tsb build/tsb]
-  python3 -I benchmarks/run.py --render benchmarks/results/<file>.json     prints an earlier run's tables
-  python3 -I benchmarks/run.py --publish benchmarks/results/<file>.json    puts them into BENCHMARKS.md
+  benchmarks/all.sh                                                         everything BENCHMARKS.md shows
+  python3 -I benchmarks/run.py [project ...] [--scenario check] [--compilers tsc,tsrs,tsb] [--modes single,parallel]
+                               [--runs 7] [--warmups 1] [--tsb build/tsb] [--no-save]
+  python3 -I benchmarks/run.py --publish benchmarks/results/<file>.json    puts its tables into BENCHMARKS.md; later files
+                                                                           of the same programs add projects
 
-Every compiler first reports its diagnostics and statistics once, untimed. A speed ratio appears only when both
-compilers loaded the same files and reported the same errors at the same positions. Timed runs are interleaved, and the
-order rotates each round. Results go to benchmarks/results/ as JSON with every sample.
+Scenarios:
+  check        reports errors and writes nothing
+  build        also writes JavaScript, declarations and maps for both
+  incremental  --noEmit --incremental: a first run, one without edits, and one after each of two kinds of edit
+  solution     the same four steps with -b on the TypeScript 5.9 solution, 13 projects
+
+A speed ratio appears only when both compilers did the same work: the same errors at the same positions and, where files
+are written, the same bytes in every file of every run. Timed runs are interleaved, and the order rotates each round.
+Results go to benchmarks/results/ as JSON with every sample.
 """
 import argparse
 import datetime
@@ -16,6 +23,8 @@ import hashlib
 import json
 import os
 import platform
+import re
+import shutil
 import signal
 import statistics
 import subprocess
@@ -39,13 +48,46 @@ COMPILERS = {
                   "single_env": {"RAYON_NUM_THREADS": "1"}},
     "tsb": {"binary": HERE.parent / "build/tsb", "single_env": {"BLOOD_THREADS": "1"}},
 }
-PHASES = ["Config time", "Parse time", "Bind time", "Check time", "Total time"]
+PHASES = ["Config time", "Parse time", "Bind time", "Check time", "Emit time", "Total time"]
+SCENARIOS = {"check": None, "build": ["zod", "trpc", "hono", "query-core", "typescript-5.9"],
+             "incremental": ["zod", "trpc", "hono", "query-core", "typescript-5.9"], "solution": ["typescript-5.9"]}
+# In memory, so that a disk doesn't decide the times. One name for every compiler, because source maps hold paths.
+OUTPUT = Path("/dev/shm/tsb-output")
 
 
-def command(compiler, project, mode, extra=()):
+def output_of(scenario):
+    return corpora.CORPORA / corpora.SOLUTION["output"] if scenario == "solution" else OUTPUT
+
+
+def command(compiler, project, mode, scenario, extra=()):
     spec = COMPILERS[compiler]
-    return [str(spec["binary"]), "-p", str(corpora.project_config(project)), *corpora.FLAGS, *corpora.MODES[mode],
-            *spec.get("flags", []), *extra]
+    shared = [*corpora.MODES[mode], *spec.get("flags", []), *extra]
+    if scenario == "solution":
+        return [str(spec["binary"]), "-b", corpora.SOLUTION["config"], "--pretty", "false", *shared]
+    flags = corpora.FLAGS
+    if scenario == "build":
+        flags = [*corpora.BUILD_FLAGS, *corpora.PROJECTS[project].get("build", []), "--outDir", str(OUTPUT)]
+    if scenario == "incremental":
+        flags = ["--noEmit", "--composite", "false", "--pretty", "false", "--incremental", "true",
+                 "--tsBuildInfoFile", str(OUTPUT / "project.tsbuildinfo")]
+    return [str(spec["binary"]), "-p", str(corpora.project_config(project)), *flags, *shared]
+
+
+def hash_files(directory):
+    """A hash per file. tsrs adds its own version to build info files; that one field is left out."""
+    return {str(p.relative_to(directory)): hashlib.sha256(re.sub(rb'"tsrsVersion":"[^"]*",', b"", p.read_bytes())
+                                                          if p.suffix == ".tsbuildinfo" else p.read_bytes()).hexdigest()
+            for p in directory.rglob("*") if p.is_file()}
+
+
+def clear(directory):
+    shutil.rmtree(directory, ignore_errors=True)
+
+
+def take_output():
+    files = hash_files(OUTPUT)
+    clear(OUTPUT)
+    return files
 
 
 def environment(compiler, mode):
@@ -76,28 +118,41 @@ def execute(arguments, env, timeout=600):
                 "stdout": out.read_text(errors="replace"), "stderr": err.read_text(errors="replace")}
 
 
-def preflight(compiler, project, mode):
-    done = execute(command(compiler, project, mode, ["--extendedDiagnostics"]), environment(compiler, mode))
-    return {"exit_code": done["exit_code"], "diagnostics": corpora.parse_diagnostics(done["stdout"]),
+def preflight(compiler, project, mode, scenario):
+    done = execute(command(compiler, project, mode, scenario, ["--extendedDiagnostics"]), environment(compiler, mode))
+    return {"output": take_output(), "exit_code": done["exit_code"], "diagnostics": corpora.parse_diagnostics(done["stdout"]),
             "statistics": corpora.parse_statistics(done["stdout"]), "stderr": done["stderr"][-2000:]}
 
 
 def compare(reference, candidate):
     """Why the candidate's work differs from the reference's; an empty list means the times are comparable."""
     reasons = []
-    if candidate["exit_code"] != reference["exit_code"]:
-        reasons.append(f"exit code {candidate['exit_code']}, expected {reference['exit_code']}")
     for name, minimum in (("Files", 1), ("Lines", 1), ("Types", MIN_TYPES)):
         expected, actual = reference["statistics"].get(name), candidate["statistics"].get(name)
         if actual is None:
             reasons.append(f"doesn't report {name}")
         elif actual < expected * minimum or (minimum == 1 and actual != expected):
             reasons.append(f"{name} {actual}, expected {expected}")
+    return reasons + compare_results(reference, candidate)
+
+
+def compare_results(reference, candidate):
+    reasons = []
+    if candidate["exit_code"] != reference["exit_code"]:
+        reasons.append(f"exit code {candidate['exit_code']}, expected {reference['exit_code']}")
     places = [Counter(tuple(row[:4]) for row in side["diagnostics"]) for side in (reference, candidate)]
     missing, extra = (places[0] - places[1]).total(), (places[1] - places[0]).total()
     if missing or extra:
         reasons.append(f"{missing} errors missing, {extra} extra")
-    return reasons
+    return reasons + compare_files(reference["output"], candidate["output"])
+
+
+def compare_files(expected, actual):
+    if expected == actual:
+        return []
+    missing, extra = len(expected.keys() - actual.keys()), len(actual.keys() - expected.keys())
+    different = sum(expected[name] != actual[name] for name in expected.keys() & actual.keys())
+    return [f"files written: {missing} missing, {extra} extra, {different} different"]
 
 
 # A compiler that skips checks can match on a project without errors. One that creates far fewer types did less work.
@@ -113,14 +168,15 @@ def summarize(samples):
 
 
 def measure(project, mode, compilers, options):
-    checks = {c: preflight(c, project, mode) for c in compilers}
+    take_output()
+    checks = {c: preflight(c, project, mode, options.scenario) for c in compilers}
     reference = checks[compilers[0]]
-    entry = {"project": project, "mode": mode, "compilers": {}}
+    entry = {"project": project, "mode": mode, "files_written": len(reference["output"]), "compilers": {}}
     for compiler, check in checks.items():
         reasons = compare(reference, check) if compiler != compilers[0] else []
         worded = 0 if reasons else sum(a[4] != b[4] for a, b in zip(reference["diagnostics"], check["diagnostics"]))
         entry["compilers"][compiler] = {
-            "command": command(compiler, project, mode), "exit_code": check["exit_code"],
+            "command": command(compiler, project, mode, options.scenario), "exit_code": check["exit_code"],
             "errors": len(check["diagnostics"]), "statistics": check["statistics"],
             "not_comparable": reasons, "messages_worded_differently": worded, "samples": [], "phase_samples": []}
         if reasons and check["stderr"]:
@@ -132,8 +188,10 @@ def measure(project, mode, compilers, options):
             shift = turn % len(running)
             for compiler in running[shift:] + running[:shift]:
                 extra = ["--extendedDiagnostics"] if kind == "phase_samples" else []
-                done = execute(command(compiler, project, mode, extra), environment(compiler, mode))
+                done = execute(command(compiler, project, mode, options.scenario, extra), environment(compiler, mode))
                 target = entry["compilers"][compiler]
+                if options.scenario == "build" and take_output() != checks[compiler]["output"]:
+                    target["not_comparable"].append("wrote other files in a timed run")
                 if done["exit_code"] != target["exit_code"]:
                     target["not_comparable"].append(f"exit code changed to {done['exit_code']} in a timed run")
                 if kind == "phase_samples":
@@ -149,6 +207,68 @@ def measure(project, mode, compilers, options):
     return entry
 
 
+# The edited file ends with these two lines from the start. Changing the first number leaves the file's declarations as
+# they were; changing the second one changes them, for every file that imports this one.
+EDIT = "\nexport function tsbBenchmarkEdit(): number { return %d; }\nexport type TsbBenchmarkEdit = %d;\n"
+STEPS = ["first run", "no edit", "edited body", "edited export"]
+
+
+def measure_rebuilds(project, mode, compilers, options):
+    """The four steps, each repeated. Every compiler continues from its own output, moved into place before it runs."""
+    solution = options.scenario == "solution"
+    name = corpora.SOLUTION["name"] if solution else project
+    output = output_of(options.scenario)
+    kept = {c: output.with_name(f"{output.name}.{c}") for c in compilers}
+    source = corpora.CORPORA / (corpora.SOLUTION if solution else corpora.PROJECTS[project])["edit"]
+    original, numbers, entries = source.read_text(), {"edited body": 0, "edited export": 0}, []
+    try:
+        clear(output)
+        source.write_text(original + EDIT % tuple(numbers.values()))
+        for step in STEPS:
+            entry = {"project": name, "mode": mode, "step": step, "compilers": {
+                c: {"command": command(c, project, mode, options.scenario), "not_comparable": [], "samples": []} for c in compilers}}
+            entries.append(entry)
+            for turn in range(options.warmups + options.runs):
+                if step in numbers:
+                    numbers[step] += 1
+                    source.write_text(original + EDIT % tuple(numbers.values()))
+                results = {}
+                for compiler in compilers[turn % len(compilers):] + compilers[:turn % len(compilers)]:
+                    if step == STEPS[0]:
+                        clear(kept[compiler])
+                    else:
+                        kept[compiler].rename(output)
+                    done = execute(entry["compilers"][compiler]["command"], environment(compiler, mode))
+                    output.mkdir(exist_ok=True)  # a compiler that crashed may have written nothing
+                    results[compiler] = {"exit_code": done["exit_code"], "output": hash_files(output),
+                                         "diagnostics": corpora.parse_diagnostics(done["stdout"])}
+                    output.rename(kept[compiler])
+                    if turn >= options.warmups:
+                        entry["compilers"][compiler]["samples"].append({key: done[key] for key in ("wall", "user", "sys", "rss")})
+                for compiler in compilers[1:]:
+                    reasons = entry["compilers"][compiler]["not_comparable"]
+                    reasons += [r for r in compare_results(results[compilers[0]], results[compiler]) if r not in reasons]
+            entry |= {"files_written": len(results[compilers[0]]["output"]), "errors": len(results[compilers[0]]["diagnostics"])}
+            for data in entry["compilers"].values():
+                data["summary"] = summarize(data["samples"])
+    finally:
+        source.write_text(original)
+        for directory in (output, *kept.values()):
+            clear(directory)
+    return entries
+
+
+def measure_startup(compilers, runs):
+    """Seconds that `--version` takes: loading the program and nothing else."""
+    samples = {c: [] for c in compilers}
+    for turn in range(runs + 1):
+        for compiler in compilers[turn % len(compilers):] + compilers[:turn % len(compilers)]:
+            done = execute([str(COMPILERS[compiler]["binary"]), "--version"], environment(compiler, "single"))
+            if turn:
+                samples[compiler].append({key: done[key] for key in ("wall", "user", "sys", "rss")})
+    return {c: {"samples": rows, "summary": summarize(rows)} for c, rows in samples.items()}
+
+
 def machine():
     cpu = next(line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
                if line.startswith("model name"))
@@ -161,6 +281,7 @@ def describe(compiler):
     binary = Path(COMPILERS[compiler]["binary"])
     version = subprocess.run([binary, "--version"], capture_output=True, text=True).stdout.strip()
     result = {"version": version, "path": str(binary), "bytes": binary.stat().st_size,
+              "library_bytes": sum(p.stat().st_size for p in binary.parent.glob("lib*.d.ts")),
               "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}
     if compiler == "tsb":
         git = ["git", "-C", str(HERE.parent)]
@@ -181,55 +302,117 @@ def spread(value):
     return f"±{(value['max'] - value['min']) / 2 / value['median'] * 100:.0f}%"
 
 
-def render(result):
-    """Two Markdown tables per mode, then the reasons for every row without a ratio."""
-    lines, compilers = [], list(result["compilers"])
-    reference, others = compilers[0], compilers[1:]
-    for mode in dict.fromkeys(entry["mode"] for entry in result["results"]):
-        entries = [e for e in result["results"] if e["mode"] == mode]
-        name = {"single": "One thread (`--singleThreaded`)", "parallel": "Four checkers (`--checkers 4`)"}[mode]
-
-        def table(title, columns, cell):
-            rows = [f"| {e['project']} | " + " | ".join(cell(e, e["compilers"][c]) for c in columns) + " |" for e in entries]
-            return [f"**{name}: {title}**", "", "| Project | " + " | ".join(columns) + " |",
-                    "| --- |" + " ---: |" * len(columns), *rows, ""]
-
-        def wall(entry, data):
-            if "summary" not in data:
-                return f"failed, exit {data['exit_code']}"
-            value, base = data["summary"]["wall"], entry["compilers"][reference]
-            text = f"{seconds(value['median'])} {spread(value)}"
-            if data["not_comparable"]:
-                return f"{text}, not comparable"
-            return text if data is base else f"{text}, **{base['summary']['wall']['median'] / value['median']:.1f}x**"
-
-        def resources(entry, data):
-            if "summary" not in data:
-                return "failed"
-            return f"{seconds(data['summary']['cpu']['median'])}, {mebibytes(data['summary']['rss']['median'])}"
-
-        lines += table("wall time", compilers, wall) + table("CPU time and peak memory", compilers, resources)
-        notes = []
+def judge(entries, reference):
+    """Which projects tsb is faster and slower on, in words, so that no table has to be searched for a loss."""
+    lines = []
+    for other in (c for c in entries[0]["compilers"] if c != "tsb"):
+        groups = {"faster on": [], "within 5% on": [], "slower on": []}
         for entry in entries:
-            for compiler in others:
-                data = entry["compilers"][compiler]
+            base, tsb = entry["compilers"][reference], entry["compilers"].get("tsb", {})
+            theirs = entry["compilers"].get(other, {})
+            if any("summary" not in d or d["not_comparable"] for d in (base, tsb, theirs)):
+                continue
+            ratio = theirs["summary"]["wall"]["median"] / tsb["summary"]["wall"]["median"]
+            group = "faster on" if ratio > 1.05 else "slower on" if ratio < 1 / 1.05 else "within 5% on"
+            groups[group].append((ratio, label(entry)))
+        words = []
+        for name, rows in groups.items():
+            if rows and name == "within 5% on":
+                words.append(f"{name} {', '.join(row[1] for row in rows)}")
+            elif rows:
+                factors = sorted(ratio if name == "faster on" else 1 / ratio for ratio, _ in rows)
+                which = f"all {len(rows)}" if len(rows) == len(entries) else ", ".join(row[1] for row in rows)
+                words.append(f"**{name}** {which} ({factors[0]:.2f}x to {factors[-1]:.2f}x)")
+        lines.append(f"- tsb against {other}: {'; '.join(words) or 'nothing comparable'}.")
+    return lines + [""]
+
+
+def label(entry):
+    return f"{entry['project']} ({entry['step']})" if "step" in entry else entry["project"]
+
+
+def render(result):
+    """Markdown for BENCHMARKS.md, by section."""
+    compilers, scenario = list(result["compilers"]), result["scenario"]
+    reference, computer, settings = compilers[0], result["machine"], result["settings"]
+    names = {"single": "one thread (`--singleThreaded`)", "parallel": "four checkers (`--checkers 4`)"}
+    tsb = result["compilers"].get("tsb", {})
+    intro = [f"**{computer['logical_cpus']} logical CPUs**, {computer['cpu']}, {computer['memory'] / 2**30:.0f} GiB. tsb at "
+             f"`{tsb.get('commit')}`, {result['started'][:16].replace('T', ' ')} UTC, medians of {settings['runs']} runs.", ""]
+
+    def table(title, entries, cell):
+        rows = [f"| {label(e)} | " + " | ".join(cell(e, e["compilers"][c]) if c in e["compilers"] else "not run"
+                                                  for c in compilers) + " |" for e in entries]
+        return [f"{title[0].upper()}{title[1:]}:", "", "| | " + " | ".join(compilers) + " |",
+                "| --- |" + " ---: |" * len(compilers), *rows, ""]
+
+    def wall(entry, data):
+        if "summary" not in data:
+            return f"failed, exit {data['exit_code']}"
+        value, base = data["summary"]["wall"], entry["compilers"][reference]
+        text = f"{seconds(value['median'])} {spread(value)}"
+        if data["not_comparable"] or base["not_comparable"]:
+            return f"{text}, not comparable"
+        return text if data is base else f"{text}, **{base['summary']['wall']['median'] / value['median']:.2f}x**"
+
+    def phases(_, data):
+        if "phases" not in data:
+            return "failed"
+        # tsb binds a file while it parses it, and so does tsrs with several threads.
+        sums = [("Parse time", "Bind time"), ("Check time",)] + ([("Emit time",)] if scenario == "build" else [])
+        return " + ".join(f"{sum(data['phases'].get(key, 0) for key in keys) * 1000:.0f}" for keys in sums)
+
+    def both_modes(key, show):
+        def cell(entry, _data, compiler):
+            pair = [e["compilers"].get(compiler, {}) for e in result["results"] if label(e) == label(entry)]
+            return " / ".join(show(d["summary"][key]["median"]) if "summary" in d else "-" for d in pair)
+        return lambda entry, data: cell(entry, data, next(c for c, d in entry["compilers"].items() if d is data))
+
+    main, notes = list(intro), []
+    if "startup" in result:
+        rows = [("`--version`", lambda c: f"{result['startup'][c]['summary']['wall']['median'] * 1000:.1f} ms"),
+                ("Program", lambda c: f"{result['compilers'][c]['bytes'] / 1e6:.1f} MB"),
+                ("Library files beside it", lambda c: f"{result['compilers'][c]['library_bytes'] / 1e6:.1f} MB")]
+        main += ["Startup and size:", "", "| | " + " | ".join(compilers) + " |", "| --- |" + " ---: |" * len(compilers),
+                 *(f"| {name} | " + " | ".join(cell(c) for c in compilers) + " |" for name, cell in rows), ""]
+    for mode in dict.fromkeys(e["mode"] for e in result["results"]):
+        entries = [e for e in result["results"] if e["mode"] == mode]
+        main += table(f"wall time, {names[mode]}", entries, wall)
+        main += judge(entries, reference) if tsb else []
+        if scenario in ("check", "build"):
+            main += table(f"milliseconds for parse and bind + check{' + emit' if scenario == 'build' else ''}, {names[mode]}", entries, phases)
+        for entry in entries:
+            for compiler, data in list(entry["compilers"].items())[1:]:
                 if data["not_comparable"]:
-                    notes.append(f"- {entry['project']}, {compiler}: not comparable ({'; '.join(data['not_comparable'])}).")
-                elif data["messages_worded_differently"]:
-                    notes.append(f"- {entry['project']}, {compiler}: same errors, {data['messages_worded_differently']} worded differently.")
-        lines += notes + [""] if notes else []
-    return "\n".join(lines).rstrip() + "\n"
+                    notes.append(f"- {label(entry)}, {mode}, {compiler}: not comparable ({'; '.join(data['not_comparable'])}).")
+                elif data.get("messages_worded_differently"):
+                    notes.append(f"- {label(entry)}, {mode}, {compiler}: same errors, {data['messages_worded_differently']} worded differently.")
+    sections = {scenario: main + notes + [""]}
+    if scenario == "check":
+        entries = list({label(e): e for e in reversed(result["results"])}.values())[::-1]
+        sections["memory"] = [*intro, *table("peak memory, one thread / four checkers", entries, both_modes("rss", mebibytes)),
+                              *table("CPU time, one thread / four checkers", entries, both_modes("cpu", seconds))]
+    return {name: "\n".join(lines).rstrip() + "\n" for name, lines in sections.items()}
 
 
-def publish(path):
-    """Replaces the tables in BENCHMARKS.md with those of one results file, so the two can't drift apart."""
-    result, document = json.loads(path.read_text()), HERE.parent / "BENCHMARKS.md"
-    begin, end = f"<!-- begin {result['label']} -->\n", f"<!-- end {result['label']} -->"
-    before, _, rest = document.read_text().partition(begin)
-    _, found, after = rest.partition(end)
-    if not found:
-        sys.exit(f"BENCHMARKS.md has no {begin.strip()} section")
-    document.write_text(before + begin + f"\nFrom `{path.resolve().relative_to(HERE.parent)}`.\n\n" + render(result) + "\n" + end + after)
+def publish(paths):
+    """Replaces the tables in BENCHMARKS.md with those of results files, so the two can't drift apart."""
+    (result, *more), document = [json.loads(p.read_text()) for p in paths], HERE.parent / "BENCHMARKS.md"
+    for other in more:
+        if any(result["compilers"][c]["sha256"] != d["sha256"] for c, d in other["compilers"].items()):
+            sys.exit("these results come from different programs")
+        result["results"] += other["results"]
+    text = document.read_text()
+    for section, tables in render(result).items():
+        slot = f"{section}, {'small' if result['machine']['logical_cpus'] < 8 else 'large'} machine"
+        begin, end = f"<!-- begin {slot} -->\n", f"<!-- end {slot} -->"
+        before, _, rest = text.partition(begin)
+        _, found, after = rest.partition(end)
+        if not found:
+            sys.exit(f"BENCHMARKS.md has no {begin.strip()} section")
+        names = " and ".join(f"`{p.resolve().relative_to(HERE.parent)}`" for p in paths)
+        text = f"{before}{begin}\n{tables}\nFrom {names}.\n\n{end}{after}"
+    document.write_text(text)
 
 
 def install_tsrs():
@@ -241,45 +424,47 @@ def install_tsrs():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("projects", nargs="*", help="default: every project that isn't marked heavy")
+    parser.add_argument("projects", nargs="*", help="default: the scenario's projects; for check, all that aren't marked heavy")
     parser.add_argument("--compilers", default="tsc,tsrs,tsb", help=f"any of {', '.join(COMPILERS)}; tsc comes first")
     parser.add_argument("--modes", default="single,parallel")
     parser.add_argument("--runs", type=int, default=7)
     parser.add_argument("--warmups", type=int, default=1)
     parser.add_argument("--phase-runs", type=int, default=3)
-    parser.add_argument("--label", default="run")
+    parser.add_argument("--startup-runs", type=int, default=20)
+    parser.add_argument("--label", help="part of the results file's name, by default the scenario")
     parser.add_argument("--tsb", type=Path, help="the tsb binary, default build/tsb")
+    parser.add_argument("--scenario", choices=list(SCENARIOS), default="check")
     parser.add_argument("--no-save", action="store_true")
-    parser.add_argument("--render", type=Path, metavar="FILE")
-    parser.add_argument("--publish", type=Path, metavar="FILE")
+    parser.add_argument("--publish", type=Path, nargs="+", metavar="FILE")
     options = parser.parse_args()
     if options.publish:
         publish(options.publish)
-        return
-    if options.render:
-        print(render(json.loads(options.render.read_text())), end="")
         return
     if options.tsb:
         COMPILERS["tsb"]["binary"] = options.tsb.resolve()
     compilers = ["tsc"] + [c for c in options.compilers.split(",") if c != "tsc"]
     install_tsrs()
-    projects = corpora.select(options.projects)
+    projects = corpora.select(options.projects or SCENARIOS[options.scenario] or [])
     started = datetime.datetime.now(datetime.timezone.utc)
-    result = {"started": started.isoformat(timespec="seconds"), "label": options.label, "machine": machine(),
+    result = {"started": started.isoformat(timespec="seconds"), "scenario": options.scenario, "machine": machine(),
               "settings": {"runs": options.runs, "warmups": options.warmups, "phase_runs": options.phase_runs,
                            "minimum_types_share": MIN_TYPES},
               "load_before": os.getloadavg(), "compilers": {c: describe(c) for c in compilers}, "results": []}
+    if options.startup_runs and options.scenario == "check":
+        result["startup"] = measure_startup(compilers, options.startup_runs)
     for project in projects:
         for mode in options.modes.split(","):
-            entry = measure(project, mode, compilers, options)
-            result["results"].append(entry)
-            cells = [f"{c} {seconds(d['summary']['wall']['median']) if 'summary' in d else 'failed'}"
-                     f"{' (not comparable)' if d['not_comparable'] else ''}" for c, d in entry["compilers"].items()]
-            print(f"{project}, {mode}: {', '.join(cells)}", file=sys.stderr, flush=True)
+            rebuilds = options.scenario in ("incremental", "solution")
+            entries = measure_rebuilds(project, mode, compilers, options) if rebuilds else [measure(project, mode, compilers, options)]
+            result["results"] += entries
+            for entry in entries:
+                cells = [f"{c} {seconds(d['summary']['wall']['median']) if 'summary' in d else 'failed'}"
+                         f"{' (not comparable)' if d['not_comparable'] else ''}" for c, d in entry["compilers"].items()]
+                print(f"{label(entry)}, {mode}: {', '.join(cells)}", file=sys.stderr, flush=True)
     result["load_after"] = os.getloadavg()
-    print(render(result), end="")
+    print("\n".join(render(result).values()), end="")
     if not options.no_save:
-        path = HERE / "results" / f"{started:%Y%m%dT%H%MZ}-{options.label}.json"
+        path = HERE / "results" / f"{started:%Y%m%dT%H%MZ}-{options.label or options.scenario}.json"
         path.parent.mkdir(exist_ok=True)
         path.write_text(json.dumps(result, indent=1) + "\n")
         print(f"\nSaved {path.relative_to(HERE.parent)}", file=sys.stderr)

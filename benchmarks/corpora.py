@@ -21,10 +21,13 @@ HERE = Path(__file__).resolve().parent
 CORPORA = Path(os.environ.get("TSB_CORPORA", Path.home() / "ref/corpora"))
 TSC = Path.home() / "ref/tsc/node_modules/@typescript/typescript-linux-x64/lib/tsc"
 FLAGS = ["--noEmit", "--incremental", "false", "--composite", "false", "--pretty", "false"]
+# JavaScript, declarations and maps for both. `allowImportingTsExtensions` can't be on when writing JavaScript.
+BUILD_FLAGS = ["--noEmit", "false", "--emitDeclarationOnly", "false", "--sourceMap", "true", "--declaration", "true",
+               "--declarationMap", "true", "--allowImportingTsExtensions", "false", *FLAGS[1:]]
 MODES = {"single": ["--singleThreaded"], "parallel": ["--checkers", "4"]}
 
 CATALOG = json.loads((HERE / "corpora.json").read_text())
-SOURCES, PROJECTS = CATALOG["sources"], CATALOG["projects"]
+SOURCES, PROJECTS, SOLUTION = CATALOG["sources"], CATALOG["projects"], CATALOG["solution"]
 
 
 def project_config(name):
