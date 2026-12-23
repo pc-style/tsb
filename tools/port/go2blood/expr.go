@@ -741,6 +741,9 @@ func (g *gen) args(c *ast.CallExpr) []string {
 				t = sig.Params().At(i).Type()
 			}
 		}
+		if isHoverOnly(t) {
+			continue
+		}
 		x := g.exprT(a, t)
 		if t != nil && cls(t) == cPtr && tyName(t, false) == "std.bytes.Bytes" {
 			x = "mut " + x

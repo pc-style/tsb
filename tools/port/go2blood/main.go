@@ -439,6 +439,16 @@ func pkgShort(o types.Object) string {
 	return strings.TrimPrefix(o.Pkg().Path(), modPath)
 }
 
+// isHoverOnly: every caller in the compiler passes nil for a `*VerbosityContext`, so the parameter is dropped.
+func isHoverOnly(t types.Type) bool {
+	p, ok := types.Unalias(t).(*types.Pointer)
+	if t == nil || !ok {
+		return false
+	}
+	_, n := pkgOf(p.Elem())
+	return n == "VerbosityContext"
+}
+
 func isCtxType(t types.Type) bool {
 	if t == nil {
 		return false

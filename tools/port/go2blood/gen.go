@@ -274,7 +274,7 @@ func (g *gen) funcDecl(d *ast.FuncDecl) {
 	}
 	for _, f := range d.Type.Params.List {
 		t := info.TypeOf(f.Type)
-		if isCtxType(t) || isChecker(t) {
+		if isCtxType(t) || isChecker(t) || isHoverOnly(t) {
 			continue
 		}
 		ty := tyName(t, true)
@@ -288,6 +288,9 @@ func (g *gen) funcDecl(d *ast.FuncDecl) {
 			m := ""
 			if cls(t) == cStr && atomName(n.Name, false) {
 				ty = "Atom"
+			}
+			if checkMode && ty == "[str]" && (n.Name == "texts" || strings.HasSuffix(n.Name, "Texts")) {
+				ty = "List<Atom>" // the texts of a template literal type
 			}
 			if cls(t) == cPtr && ty == "std.bytes.Bytes" {
 				m = "mut "
