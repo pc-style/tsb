@@ -69,7 +69,7 @@ func setupCheck(root string) {
 			typeNames[n] = "Type"
 		}
 	}
-	for n, nil_ := range map[string]string{"LazyState": "LazyState { i: 0 }", "MemberLayout": "MemberLayout { i: 0 }", "ConditionalRoot": "ConditionalRoot { i: 0 }", "InferenceInfo": "InferenceInfo { i: 0 }", "Diagnostic": "NIL_DIAG"} {
+	for n, nil_ := range map[string]string{"LazyState": "LazyState { i: 0 }", "MemberLayout": "MemberLayout { i: 0 }", "ConditionalRoot": "ConditionalRoot { i: 0 }", "InferenceInfo": "InferenceInfo { i: 0 }", "Diagnostic": "NIL_DIAG", "SymbolMap": "NIL_TABLE"} {
 		handles[n] = nil_
 	}
 	typeNames["Diagnostic"] = "Diag"

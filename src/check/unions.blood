@@ -1,0 +1,620 @@
+// Unions: `mapType`, `filterType` and friends, and building a union with its reductions (checker.go, `mapTypeWithAlias` to
+// `removeSubtypes`, and `forEachType` to `getCrossProductUnionSize`).
+namespace ts
+
+// ---- Lists of types
+
+/// `core.Some(types, f)`
+pub fn Checker.some_of(mut c: Checker, types: List<Type>, f: (mut Checker, Type) -> bool) -> bool {
+    for i in 0..c.len(types) { if f(mut c, c.at(types, i)) { return true } }
+    false
+}
+/// `core.Every(types, f)`
+pub fn Checker.every_of(mut c: Checker, types: List<Type>, f: (mut Checker, Type) -> bool) -> bool {
+    for i in 0..c.len(types) { if !f(mut c, c.at(types, i)) { return false } }
+    true
+}
+/// Whether some type in the list has one of the flags: `core.Some(types, isUnitType)` and the like.
+pub fn Checker.some_has_flags(c: Checker, types: List<Type>, flags: u32) -> bool {
+    for i in 0..c.len(types) { if c.type_flags(c.at(types, i)) & flags != 0 { return true } }
+    false
+}
+pub fn Checker.every_has_flags(c: Checker, types: List<Type>, flags: u32) -> bool {
+    for i in 0..c.len(types) { if c.type_flags(c.at(types, i)) & flags == 0 { return false } }
+    true
+}
+
+// ---- Mapping
+
+pub fn Checker.map_type_with_alias(mut c: Checker, t: Type, f: (mut Checker, Type) -> Type, alias: TypeAlias) -> Type {
+    if c.type_flags(t) & TypeFlagsUnion != 0 && alias.some() {
+        let types = c.union_types(t)
+        let mapped: Vec<Type> = Vec.with_capacity(c.len(types).to_u64())
+        for i in 0..c.len(types) { mapped.push(f(mut c, c.at(types, i))) }
+        return c.union_of(mapped, UnionReductionLiteral, alias, NIL_TYPE)
+    }
+    c.map_type(t, f)
+}
+pub fn Checker.map_type(mut c: Checker, t: Type, f: (mut Checker, Type) -> Type) -> Type { c.map_type_ex(t, f, false) }
+pub fn Checker.map_type_ex(mut c: Checker, t: Type, f: (mut Checker, Type) -> Type, no_reductions: bool) -> Type {
+    let flags = c.type_flags(t)
+    if flags & TypeFlagsNever != 0 { return t }
+    if flags & TypeFlagsUnion == 0 { return f(mut c, t) }
+    let types = c.mapped_constituents(t)
+    let mapped_types: Vec<Type> = []
+    let changed = false
+    for i in 0..c.len(types) {
+        let s = c.at(types, i)
+        let mapped = if c.type_flags(s) & TypeFlagsUnion != 0 { c.map_type_ex(s, f, no_reductions) } else { f(mut c, s) }
+        if mapped != s && !changed {
+            changed = true
+            for k in 0..i { mapped_types.push(c.at(types, k)) }
+        }
+        if changed && mapped.some() { mapped_types.push(mapped) }
+    }
+    if !changed { return t }
+    if mapped_types.is_empty() { return NIL_TYPE }
+    c.union_of(mapped_types, if no_reductions { UnionReductionNone } else { UnionReductionLiteral }, NIL_ALIAS, NIL_TYPE)
+}
+/// The types `mapType` visits: the origin's when a union was made from named unions, otherwise its own.
+priv fn Checker.mapped_constituents(c: Checker, t: Type) -> List<Type> {
+    let origin = c.union_origin(t)
+    if origin.some() && c.type_flags(origin) & TypeFlagsUnion != 0 { c.union_types(origin) } else { c.union_types(t) }
+}
+
+// ---- Building unions
+
+pub fn Checker.get_union_or_intersection_type(mut c: Checker, types: List<Type>, is_union: bool, union_reduction: u32) -> Type {
+    if is_union { return c.get_union_type_ex(types, union_reduction, NIL_ALIAS, NIL_TYPE) }
+    c.get_intersection_type(types)
+}
+pub fn Checker.get_union_type(mut c: Checker, types: List<Type>) -> Type { c.get_union_type_ex(types, UnionReductionLiteral, NIL_ALIAS, NIL_TYPE) }
+// We sort and deduplicate the constituent types based on object identity. If the subtypeReduction
+// flag is specified we also reduce the constituent type set to only include types that aren't subtypes
+// of other types. Subtype reduction is expensive for large union types and is possible only when union
+// types are known not to circularly reference themselves (as is the case with union types created by
+// expression constructs such as array literals and the || and ?: operators). Named types can
+// circularly reference themselves and therefore cannot be subtype reduced during their declaration.
+// For example, "type Item = string | (() => Item" is a named type that circularly references itself.
+pub fn Checker.get_union_type_ex(mut c: Checker, types: List<Type>, union_reduction: u32, alias: TypeAlias, origin: Type) -> Type {
+    if c.len(types) == 0 { return c.never_type }
+    if c.len(types) == 1 { return c.at(types, 0) }
+    c.union_of(c.vec(types), union_reduction, alias, origin)
+}
+/// `getUnionTypeEx` for types that are in a buffer, which saves pooling the list.
+pub fn Checker.union_of(mut c: Checker, types: [Type], union_reduction: u32, alias: TypeAlias, origin: Type) -> Type {
+    if types.len() == 0 { return c.never_type }
+    if types.len() == 1 { return types[0] }
+    // We optimize for the common case of unioning a union type with some other type (such as `undefined`).
+    if types.len() == 2 && origin.nil() && (c.type_flags(types[0]) | c.type_flags(types[1])) & TypeFlagsUnion != 0 {
+        let id1 = types[0].i
+        let id2 = types[1].i
+        if id1 > id2 {
+            id1 = types[1].i
+            id2 = types[0].i
+        }
+        let alias_key = c.get_alias_key(alias)
+        let key = c.key([id1, id2, union_reduction, alias_key])
+        let t = Type { i: c.union_of_union_types.get(key) }
+        if t.nil() {
+            t = c.get_union_type_worker(types, union_reduction, alias, NIL_TYPE)
+            c.union_of_union_types.set(key, t.i)
+        }
+        return t
+    }
+    c.get_union_type_worker(types, union_reduction, alias, origin)
+}
+/// The union of two types.
+pub fn Checker.union_of_two(mut c: Checker, a: Type, b: Type) -> Type { c.union_of([a, b], UnionReductionLiteral, NIL_ALIAS, NIL_TYPE) }
+
+priv fn Checker.get_union_type_worker(mut c: Checker, types: [Type], union_reduction: u32, alias: TypeAlias, origin: Type) -> Type {
+    let origin = origin
+    let type_set: Vec<Type> = []
+    let includes = c.add_types_to_union(types, mut type_set)
+    if union_reduction != UnionReductionNone {
+        if includes & TypeFlagsAnyOrUnknown != 0 {
+            if includes & TypeFlagsAny != 0 {
+                if includes & TypeFlagsIncludesWildcard != 0 { return c.wildcard_type }
+                if includes & TypeFlagsIncludesError != 0 { return c.error_type }
+                return c.any_type
+            }
+            return c.unknown_type
+        }
+        if includes & TypeFlagsUndefined != 0 {
+            // If type set contains both undefinedType and missingType, remove missingType
+            if type_set.len() >= 2 && type_set[0] == c.undefined_type && type_set[1] == c.missing_type { delete_at(mut type_set, 1) }
+        }
+        if includes & (TypeFlagsEnum | TypeFlagsLiteral | TypeFlagsUniqueESSymbol | TypeFlagsTemplateLiteral | TypeFlagsStringMapping) != 0
+            || includes & TypeFlagsVoid != 0 && includes & TypeFlagsUndefined != 0 {
+            c.remove_redundant_literal_types(mut type_set, includes, union_reduction & UnionReductionSubtype != 0)
+        }
+        if includes & TypeFlagsStringLiteral != 0 && includes & (TypeFlagsTemplateLiteral | TypeFlagsStringMapping) != 0 {
+            c.remove_string_literals_matched_by_template_literals(mut type_set)
+        }
+        if includes & TypeFlagsIncludesConstrainedTypeVariable != 0 { c.remove_constrained_type_variables(mut type_set) }
+        if union_reduction == UnionReductionSubtype {
+            if !c.remove_subtypes(mut type_set, includes & TypeFlagsObject != 0) { return c.error_type }
+        }
+        if type_set.is_empty() {
+            if includes & TypeFlagsNull != 0 {
+                return if includes & TypeFlagsIncludesNonWideningType != 0 { c.null_type } else { c.null_widening_type }
+            }
+            if includes & TypeFlagsUndefined != 0 {
+                return if includes & TypeFlagsIncludesNonWideningType != 0 { c.undefined_type } else { c.undefined_widening_type }
+            }
+            return c.never_type
+        }
+    }
+    if origin.nil() && includes & TypeFlagsUnion != 0 {
+        let named_unions: Vec<Type> = []
+        for t in types { c.add_named_union(mut named_unions, t) }
+        // CompareTypes only returns 0 for identical types, so membership is a handle lookup.
+        let named_types_count = 0u64
+        let named_types = PagedMap {}
+        for u in named_unions {
+            let l = c.union_types(u)
+            named_types_count += c.len(l).to_u64()
+            for i in 0..c.len(l) { named_types.set(c.at(l, i).i, 1) }
+        }
+        let reduced_types: Vec<Type> = []
+        for t in type_set { if named_types.get(t.i) == 0 { reduced_types.push(t) } }
+        if alias.nil() && named_unions.len() == 1 && reduced_types.is_empty() { return named_unions[0] }
+        // We create a denormalized origin type only when the union was created from one or more named unions
+        // (unions with alias symbols or origins) and when there is no overlap between those named unions.
+        if named_types_count + reduced_types.len() == type_set.len() {
+            for t in named_unions { c.insert_type(mut reduced_types, t) }
+            let origin_types = c.list(reduced_types)
+            origin = c.new_union_type(ObjectFlagsNone, origin_types)
+        }
+    }
+    let object_flags = if includes & TypeFlagsNotPrimitiveUnion != 0 { ObjectFlagsNone } else { ObjectFlagsPrimitiveUnion }
+    if includes & TypeFlagsIntersection != 0 { object_flags |= ObjectFlagsContainsIntersections }
+    c.get_union_type_from_sorted_list(c.list(type_set), object_flags, alias, origin)
+}
+// This function assumes the constituent type list is sorted and deduplicated.
+pub fn Checker.get_union_type_from_sorted_list(mut c: Checker, types: List<Type>, precomputed_object_flags: u32, alias: TypeAlias, origin: Type) -> Type {
+    if c.len(types) == 0 { return c.never_type }
+    if c.len(types) == 1 { return c.at(types, 0) }
+    let key = c.get_union_key(types, origin, alias)
+    let t = Type { i: c.union_types.get(key) }
+    if t.nil() {
+        let propagating = c.get_propagating_flags_of_types(types, TypeFlagsNullable)
+        t = c.new_union_type(precomputed_object_flags | propagating, types)
+        c.set_union_origin(t, origin)
+        c.set_type_alias(t, alias)
+        if c.len(types) == 2 && c.every_has_flags(types, TypeFlagsBooleanLiteral) { c.set_type_flags(t, c.type_flags(t) | TypeFlagsBoolean) }
+        c.union_types.set(key, t.i)
+    }
+    t
+}
+
+/// `getUnionType`'s first step: the flattened constituents, sorted and without duplicates, and flags that say what they include.
+/// The constituents of a union are sorted already, so this merges sorted runs where the reference sorts from scratch.
+priv fn Checker.add_types_to_union(c: Checker, source_types: [Type], mut types: Vec<Type>) -> u32 {
+    let includes = 0u32
+    let runs: Vec<u64> = []
+    let last_type = NIL_TYPE
+    for t in source_types {
+        if t == last_type { continue }
+        let from_ = types.len()
+        if c.type_flags(t) & TypeFlagsUnion != 0 {
+            if c.type_alias(t).some() || c.union_origin(t).some() { includes |= TypeFlagsUnion }
+            let l = c.union_types(t)
+            for i in 0..c.len(l) { includes |= c.add_type_to_union(c.at(l, i), mut types) }
+        } else {
+            includes |= c.add_type_to_union(t, mut types)
+        }
+        if types.len() > from_ { runs.push(from_) }
+        last_type = t
+    }
+    while runs.len() > 1 { c.merge_runs(mut types, mut runs) }
+    includes
+}
+/// The `addType` closure of `addTypesToUnion`: adds a type that isn't a union and returns what it includes.
+priv fn Checker.add_type_to_union(c: Checker, t: Type, mut types: Vec<Type>) -> u32 {
+    let flags = c.type_flags(t)
+    // We ignore 'never' types in unions
+    if flags & TypeFlagsNever != 0 { return 0 }
+    let includes = flags & TypeFlagsIncludesMask
+    if flags & TypeFlagsInstantiable != 0 { includes |= TypeFlagsIncludesInstantiable }
+    if flags & TypeFlagsIntersection != 0 && c.type_object_flags(t) & ObjectFlagsIsConstrainedTypeVariable != 0 {
+        includes |= TypeFlagsIncludesConstrainedTypeVariable
+    }
+    if t == c.wildcard_type { includes |= TypeFlagsIncludesWildcard }
+    if c.is_error_type(t) { includes |= TypeFlagsIncludesError }
+    if !c.strict_null_checks && flags & TypeFlagsNullable != 0 {
+        if c.type_object_flags(t) & ObjectFlagsContainsWideningType == 0 { includes |= TypeFlagsIncludesNonWideningType }
+        return includes
+    }
+    types.push(t)
+    includes
+}
+/// Merges neighboring sorted runs in pairs and drops duplicates. `runs` holds where each run starts.
+priv fn Checker.merge_runs(c: Checker, mut types: Vec<Type>, mut runs: Vec<u64>) {
+    let out: Vec<Type> = Vec.with_capacity(types.len())
+    let starts: Vec<u64> = Vec.with_capacity(runs.len() / 2 + 1)
+    let r = 0u64
+    while r < runs.len() {
+        let i = runs[r]
+        let mid = if r + 1 < runs.len() { runs[r + 1] } else { types.len() }
+        let end = if r + 2 < runs.len() { runs[r + 2] } else { types.len() }
+        let j = mid
+        starts.push(out.len())
+        r += 2
+        if end - mid == 1 {
+            // One more type: find its place instead of comparing with every other.
+            let (at, found) = c.search_types(types, i, mid, types[mid])
+            for k in i..at { out.push(types[k]) }
+            if !found { out.push(types[mid]) }
+            for k in at..mid { out.push(types[k]) }
+            continue
+        }
+        while i < mid && j < end {
+            let order = if types[i] == types[j] { 0 } else { c.compare_types(types[i], types[j]) }
+            if order == 0 {
+                j += 1
+            } else if order < 0 {
+                out.push(types[i])
+                i += 1
+            } else {
+                out.push(types[j])
+                j += 1
+            }
+        }
+        for k in i..mid { out.push(types[k]) }
+        for k in j..end { out.push(types[k]) }
+    }
+    types = move out
+    runs = move starts
+}
+/// `slices.BinarySearchFunc(types[from:to], t, CompareTypes)`: where `t` is or belongs, and whether it's there.
+priv fn Checker.search_types(c: Checker, types: [Type], from_: u64, to: u64, t: Type) -> (u64, bool) {
+    let lo = from_
+    let hi = to
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let order = if types[mid] == t { 0 } else { c.compare_types(types[mid], t) }
+        if order == 0 { return (mid, true) }
+        if order < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    (lo, false)
+}
+/// `addNamedUnions` for one type.
+priv fn Checker.add_named_union(c: Checker, mut named_unions: Vec<Type>, t: Type) {
+    if c.type_flags(t) & TypeFlagsUnion == 0 { return }
+    let origin = c.union_origin(t)
+    let of_union = origin.some() && c.type_flags(origin) & TypeFlagsUnion != 0
+    if c.type_alias(t).some() || origin.some() && !of_union {
+        if !named_unions.contains(t) { named_unions.push(t) }
+    } else if of_union {
+        let l = c.union_types(origin)
+        for i in 0..c.len(l) { c.add_named_union(mut named_unions, c.at(l, i)) }
+    }
+}
+priv fn delete_at(mut types: Vec<Type>, i: u64) {
+    for k in i + 1..types.len() { types[k - 1] = types[k] }
+    types.truncate(types.len() - 1)
+}
+priv fn Checker.remove_redundant_literal_types(c: Checker, mut types: Vec<Type>, includes: u32, reduce_void_undefined: bool) {
+    let i = types.len()
+    while i > 0 {
+        i -= 1
+        let t = types[i]
+        let flags = c.type_flags(t)
+        let remove = flags & (TypeFlagsStringLiteral | TypeFlagsTemplateLiteral | TypeFlagsStringMapping) != 0 && includes & TypeFlagsString != 0
+            || flags & TypeFlagsNumberLiteral != 0 && includes & TypeFlagsNumber != 0
+            || flags & TypeFlagsBigIntLiteral != 0 && includes & TypeFlagsBigInt != 0
+            || flags & TypeFlagsUniqueESSymbol != 0 && includes & TypeFlagsESSymbol != 0
+            || reduce_void_undefined && flags & TypeFlagsUndefined != 0 && includes & TypeFlagsVoid != 0
+            || c.is_fresh_literal_type(t) && c.sorted_contains(types, c.literal_regular_type(t))
+        if remove { delete_at(mut types, i) }
+    }
+}
+priv fn Checker.remove_string_literals_matched_by_template_literals(mut c: Checker, mut types: Vec<Type>) {
+    let templates: Vec<Type> = []
+    for k in 0..types.len() { if c.is_pattern_literal_type(types[k]) { templates.push(types[k]) } }
+    if templates.is_empty() { return }
+    let i = types.len()
+    while i > 0 {
+        i -= 1
+        let t = types[i]
+        if c.type_flags(t) & TypeFlagsStringLiteral == 0 { continue }
+        for k in 0..templates.len() {
+            if c.is_type_matched_by_template_literal_or_string_mapping(t, templates[k]) {
+                delete_at(mut types, i)
+                break
+            }
+        }
+    }
+}
+pub fn Checker.is_type_matched_by_template_literal_or_string_mapping(mut c: Checker, t: Type, template: Type) -> bool {
+    if c.type_flags(template) & TypeFlagsTemplateLiteral != 0 {
+        return c.is_type_matched_by_template_literal_type(t, template, .Assignable)
+    }
+    c.is_member_of_string_mapping(t, template)
+}
+/// The type variable and the other type of an intersection marked `ObjectFlagsIsConstrainedTypeVariable`, or nil for others.
+priv fn Checker.constrained_type_variable(c: Checker, t: Type) -> (Type, Type) {
+    if c.type_flags(t) & TypeFlagsIntersection == 0 || c.type_object_flags(t) & ObjectFlagsIsConstrainedTypeVariable == 0 {
+        return (NIL_TYPE, NIL_TYPE)
+    }
+    let l = c.union_types(t)
+    if c.type_flags(c.at(l, 0)) & TypeFlagsTypeVariable == 0 { (c.at(l, 1), c.at(l, 0)) } else { (c.at(l, 0), c.at(l, 1)) }
+}
+priv fn Checker.remove_constrained_type_variables(mut c: Checker, mut types: Vec<Type>) {
+    let type_variables: Vec<Type> = []
+    // First collect a list of the type variables occurring in constraining intersections.
+    for k in 0..types.len() {
+        let (variable, _) = c.constrained_type_variable(types[k])
+        if variable.some() && !type_variables.contains(variable) { type_variables.push(variable) }
+    }
+    // For each type variable, check if the constraining intersections for that type variable fully
+    // cover the constraint of the type variable; if so, remove the constraining intersections and
+    // substitute the type variable.
+    for v in 0..type_variables.len() {
+        let type_variable = type_variables[v]
+        let primitives: Vec<Type> = []
+        // First collect the primitive types from the constraining intersections.
+        for k in 0..types.len() {
+            let (variable, primitive) = c.constrained_type_variable(types[k])
+            if variable == type_variable { c.insert_type(mut primitives, primitive) }
+        }
+        // If every constituent in the type variable's constraint is covered by an intersection of the type
+        // variable and that constituent, remove those intersections and substitute the type variable.
+        let constraint = c.get_base_constraint_of_type(type_variable)
+        let covered = true
+        if c.type_flags(constraint) & TypeFlagsUnion != 0 {
+            let l = c.union_types(constraint)
+            for i in 0..c.len(l) {
+                if !c.sorted_contains(primitives, c.at(l, i)) {
+                    covered = false
+                    break
+                }
+            }
+        } else {
+            covered = c.sorted_contains(primitives, constraint)
+        }
+        if covered {
+            let i = types.len()
+            while i > 0 {
+                i -= 1
+                let (variable, primitive) = c.constrained_type_variable(types[i])
+                if variable == type_variable && c.sorted_contains(primitives, primitive) { delete_at(mut types, i) }
+            }
+            c.insert_type(mut types, type_variable)
+        }
+    }
+}
+/// Removes the types that are subtypes of others. False when there are too many to compare, which it reports.
+priv fn Checker.remove_subtypes(mut c: Checker, mut types: Vec<Type>, has_object_types: bool) -> bool {
+    // [] and [T] immediately reduce to [] and [T] respectively
+    if types.len() < 2 { return true }
+    let key = c.list(types).key()
+    let cached: List<Type> = List { i: c.subtype_reduction_cache.get(key) }
+    if cached.some() {
+        types = c.vec(cached)
+        return true
+    }
+    // We assume that redundant primitive types have already been removed from the types array and that there
+    // are no any and unknown types in the array. Thus, the only possible supertypes for primitive types are empty
+    // object types, and if none of those are present we can exclude primitive types from the subtype check.
+    let has_empty_object = false
+    if has_object_types {
+        for k in 0..types.len() {
+            let t = types[k]
+            if c.type_flags(t) & TypeFlagsObject != 0 && !c.is_generic_mapped_type(t) {
+                let resolved = c.resolve_structured_type_members(t)
+                if c.is_empty_resolved_type(resolved) {
+                    has_empty_object = true
+                    break
+                }
+            }
+        }
+    }
+    let length = types.len()
+    let i = length
+    let count = 0u64
+    while i > 0 {
+        i -= 1
+        let source = types[i]
+        let source_flags = c.type_flags(source)
+        if !has_empty_object && source_flags & TypeFlagsStructuredOrInstantiable == 0 { continue }
+        // A type parameter with a union constraint may be a subtype of some union, but not a subtype of the
+        // individual constituents of that union. For example, `T extends A | B` is a subtype of `A | B`, but not
+        // a subtype of just `A` or just `B`. When we encounter such a type parameter, we therefore check if the
+        // type parameter is a subtype of a union of all the other types.
+        if source_flags & TypeFlagsTypeParameter != 0 && c.type_flags(c.get_base_constraint_or_type(source)) & TypeFlagsUnion != 0 {
+            let others: Vec<Type> = Vec.with_capacity(types.len())
+            for k in 0..types.len() { others.push(if types[k] == source { c.never_type } else { types[k] }) }
+            let union_ = c.union_of(others, UnionReductionLiteral, NIL_ALIAS, NIL_TYPE)
+            if c.is_type_related_to(source, union_, .StrictSubtype) { delete_at(mut types, i) }
+            continue
+        }
+        // Find the first property with a unit type, if any. When constituents have a property by the same name
+        // but of a different unit type, we can quickly disqualify them from subtype checks. This helps subtype
+        // reduction of large discriminated union types.
+        let key_property = NIL_SYMBOL
+        let key_property_type = NIL_TYPE
+        if source_flags & (TypeFlagsObject | TypeFlagsIntersection | TypeFlagsInstantiableNonPrimitive) != 0 {
+            let properties = c.get_properties_of_type(source)
+            for k in 0..c.len(properties) {
+                let p = c.at(properties, k)
+                let property_type = c.get_type_of_symbol(p)
+                if c.is_unit_type(property_type) {
+                    key_property = p
+                    key_property_type = c.get_regular_type_of_literal_type(property_type)
+                    break
+                }
+            }
+        }
+        for k in 0..types.len() {
+            let target = types[k]
+            if source == target { continue }
+            if count == 100000 {
+                // After 100000 subtype checks we estimate the remaining amount of work by assuming the
+                // same ratio of checks per element. If the estimated number of remaining type checks is
+                // greater than 1M we deem the union type too complex to represent. This for example
+                // caps union types at 1000 unique object types.
+                let estimated_count = count / (length - i) * length
+                if estimated_count > 1000000 {
+                    c.error(c.current_node, .Expression_produces_a_union_type_that_is_too_complex_to_represent, [])
+                    return false
+                }
+            }
+            count += 1
+            if key_property.some() && c.type_flags(target) & (TypeFlagsObject | TypeFlagsIntersection | TypeFlagsInstantiableNonPrimitive) != 0 {
+                let t = c.get_type_of_property_of_type(target, c.a.sym_name(key_property))
+                if t.some() && c.is_unit_type(t) && c.get_regular_type_of_literal_type(t) != key_property_type { continue }
+            }
+            if (source == c.empty_object_type || source == c.unknown_empty_object_type) && c.type_symbol(target).some()
+                && c.is_empty_anonymous_object_type(target) { continue }
+            if c.is_type_related_to(source, target, .StrictSubtype)
+                && (c.type_object_flags(c.get_target_type(source)) & ObjectFlagsClass == 0
+                    || c.type_object_flags(c.get_target_type(target)) & ObjectFlagsClass == 0
+                    || c.is_type_derived_from(source, target)) {
+                delete_at(mut types, i)
+                break
+            }
+        }
+    }
+    let reduced = c.list(types)
+    c.subtype_reduction_cache.set(key, reduced.i)
+    true
+}
+
+// ---- Visiting and filtering constituents
+
+pub fn Checker.for_each_type(mut c: Checker, t: Type, f: (mut Checker, Type) -> ()) {
+    if c.type_flags(t) & TypeFlagsUnion != 0 {
+        let types = c.union_types(t)
+        for i in 0..c.len(types) { f(mut c, c.at(types, i)) }
+    } else {
+        f(mut c, t)
+    }
+}
+pub fn Checker.some_type(mut c: Checker, t: Type, f: (mut Checker, Type) -> bool) -> bool {
+    if c.type_flags(t) & TypeFlagsUnion != 0 { c.some_of(c.union_types(t), f) } else { f(mut c, t) }
+}
+pub fn Checker.every_type(mut c: Checker, t: Type, f: (mut Checker, Type) -> bool) -> bool {
+    if c.type_flags(t) & TypeFlagsUnion != 0 { c.every_of(c.union_types(t), f) } else { f(mut c, t) }
+}
+pub fn Checker.some_contained_type(mut c: Checker, t: Type, f: (mut Checker, Type) -> bool) -> bool {
+    if c.type_flags(t) & TypeFlagsUnionOrIntersection != 0 { c.some_of(c.union_types(t), f) } else { f(mut c, t) }
+}
+pub fn Checker.every_contained_type(mut c: Checker, t: Type, f: (mut Checker, Type) -> bool) -> bool {
+    if c.type_flags(t) & TypeFlagsUnionOrIntersection != 0 { c.every_of(c.union_types(t), f) } else { f(mut c, t) }
+}
+pub fn Checker.filter_type(mut c: Checker, t: Type, f: (mut Checker, Type) -> bool) -> Type {
+    if c.type_flags(t) & TypeFlagsUnion == 0 { return if c.type_flags(t) & TypeFlagsNever != 0 || f(mut c, t) { t } else { c.never_type } }
+    let types = c.union_types(t)
+    let first_removed = c.len(types)
+    for i in 0..c.len(types) {
+        if !f(mut c, c.at(types, i)) {
+            first_removed = i
+            break
+        }
+    }
+    if first_removed == c.len(types) { return t }
+    let filtered: Vec<Type> = []
+    for i in 0..first_removed { filtered.push(c.at(types, i)) }
+    for i in first_removed + 1..c.len(types) {
+        let u = c.at(types, i)
+        if f(mut c, u) { filtered.push(u) }
+    }
+    let origin_filtered: Vec<Type> = []
+    let origin = c.union_origin(t)
+    if origin.some() && c.type_flags(origin) & TypeFlagsUnion != 0 {
+        let origin_types = c.union_types(origin)
+        for i in 0..c.len(origin_types) {
+            let u = c.at(origin_types, i)
+            if c.type_flags(u) & TypeFlagsUnion != 0 || f(mut c, u) { origin_filtered.push(u) }
+        }
+    }
+    c.filtered_union(t, filtered, origin_filtered)
+}
+/// The second half of `filterType`: the union of what is left of union `t`, given what is left of its origin's constituents.
+priv fn Checker.filtered_union(mut c: Checker, t: Type, filtered: [Type], origin_filtered: [Type]) -> Type {
+    let new_origin = NIL_TYPE
+    let origin = c.union_origin(t)
+    if origin.some() && c.type_flags(origin) & TypeFlagsUnion != 0 {
+        // If the origin type is a (denormalized) union type, filter its non-union constituents. If that ends
+        // up removing a smaller number of types than in the normalized constituent set (meaning some of the
+        // filtered types are within nested unions in the origin), then we can't construct a new origin type.
+        // Otherwise, if we have exactly one type left in the origin set, return that as the filtered type.
+        // Otherwise, construct a new filtered origin type.
+        let removed_from_origin = c.len(c.union_types(origin)).to_u64() - origin_filtered.len()
+        if removed_from_origin == c.len(c.union_types(t)).to_u64() - filtered.len() {
+            if origin_filtered.len() == 1 { return origin_filtered[0] }
+            let origin_types = c.list(origin_filtered)
+            new_origin = c.new_union_type(ObjectFlagsNone, origin_types)
+        }
+    }
+    // filtering could remove intersections so `ContainsIntersections` might be forwarded "incorrectly"
+    // it is purely an optimization hint so there is no harm in accidentally forwarding it
+    let kept = c.type_object_flags(t) & (ObjectFlagsPrimitiveUnion | ObjectFlagsContainsIntersections)
+    c.get_union_type_from_sorted_list(c.list(filtered), kept, NIL_ALIAS, new_origin)
+}
+pub fn Checker.remove_type(mut c: Checker, t: Type, target_type: Type) -> Type {
+    if c.type_flags(t) & TypeFlagsUnion == 0 { return if t == target_type { c.never_type } else { t } }
+    let origin = c.union_origin(t)
+    if origin.some() && c.type_flags(origin) & TypeFlagsUnion != 0 && c.contains_type(c.union_types(origin), target_type) {
+        return c.filter_type_by(t, target_type, 0, { mut c, x, n, u => u != x })
+    }
+    let types = c.union_types(t)
+    if c.len(types) == 2 {
+        if target_type == c.at(types, 0) { return c.at(types, 1) }
+        if target_type == c.at(types, 1) { return c.at(types, 0) }
+        return t
+    }
+    if !c.contains_type(types, target_type) { return t }
+    let filtered: Vec<Type> = Vec.with_capacity(c.len(types).to_u64())
+    for i in 0..c.len(types) { if c.at(types, i) != target_type { filtered.push(c.at(types, i)) } }
+    let kept = c.type_object_flags(t) & (ObjectFlagsPrimitiveUnion | ObjectFlagsContainsIntersections)
+    c.get_union_type_from_sorted_list(c.list(filtered), kept, NIL_ALIAS, NIL_TYPE)
+}
+/// Whether a sorted list holds the type. `CompareTypes` tells any two types apart, so this looks for the handle, and it
+/// compares by order only in a list that is long to scan.
+pub fn Checker.contains_type(c: Checker, types: List<Type>, t: Type) -> bool {
+    if c.len(types) <= 64 { return c.contains(types, t) }
+    let lo = 0u32
+    let hi = c.len(types)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let u = c.at(types, mid)
+        if u == t { return true }
+        if c.compare_types(u, t) < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+/// `contains_type` for a buffer.
+priv fn Checker.sorted_contains(c: Checker, types: [Type], t: Type) -> bool {
+    if types.len() <= 64 {
+        for u in types { if u == t { return true } }
+        return false
+    }
+    let (_, found) = c.search_types(types, 0, types.len(), t)
+    found
+}
+/// Puts a type into a sorted buffer unless it's there; says whether it did.
+pub fn Checker.insert_type(c: Checker, mut types: Vec<Type>, t: Type) -> bool {
+    let (at, found) = c.search_types(types, 0, types.len(), t)
+    if found { return false }
+    types.push(t)
+    let k = types.len() - 1
+    while k > at {
+        types[k] = types[k - 1]
+        k -= 1
+    }
+    types[at] = t
+    true
+}
+pub fn Checker.count_types(c: Checker, t: Type) -> u32 {
+    if c.type_flags(t) & TypeFlagsUnion != 0 { return c.len(c.union_types(t)) }
+    if c.type_flags(t) & TypeFlagsNever != 0 { 0 } else { 1 }
+}
+pub fn Checker.is_error_type(c: Checker, t: Type) -> bool {
+    // The only 'any' types that have alias symbols are those manufactured by getTypeFromTypeAliasReference for
+    // a reference to an unresolved symbol. We want those to behave like the errorType.
+    t == c.error_type || c.type_flags(t) & TypeFlagsAny != 0 && c.type_alias(t).some()
+}
+pub fn Checker.compare_type_ids(c: Checker, t1: Type, t2: Type) -> i32 { t1.i.to_i32() - t2.i.to_i32() }
