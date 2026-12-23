@@ -65,6 +65,14 @@ Nobody owns these yet: content mappers, completions in the language server.
   take it. If deep recursion crashes a worker, check that program on the main thread, whose limit Blood can raise with `setrlimit`.
 - `--generateTrace` is unsupported.
 
+## Known differences from tsc
+
+- `type-fest`: one of 2,093 errors shortens a long type at another place. The length it counts includes the internal name of a
+  unique symbol, which ends in that symbol's id, and `tsc` numbers symbols in the order it first asks for them.
+- `Did you mean 'constructor public'?` (TS1435): `tsc` answers this or `'const ructorpublic'` at random. `tsb` always gives the first.
+- `` `${A}${B}${never}` `` with more than 2^32 combinations: `tsb` reports TS2590, and `tsc` doesn't finish.
+- `@dec class P { static accessor x = 4 }` at `--target esnext --useDefineForClassFields false`: both crash.
+
 ## Checks
 
 - Build the runner with `blood --db /tmp/tdb build tsb_test.main -o build/tsb-test --dev --opt 2`, then `build/tsb-test check`. It

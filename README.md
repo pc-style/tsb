@@ -16,22 +16,42 @@ examples/mistakes/orders.ts:10:55 - error TS2551: Property 'prize' does not exis
                                                          ~~~~~
 ```
 
-**Declaration files, `--build`, `--incremental`, `--watch` and the language server are being written** and don't work yet.
+Still being written: the text of declaration files, `--build`, `--watch`, and most of the language server, which reports errors
+so far.
 [COMPATIBILITY.md](COMPATIBILITY.md) has the results of TypeScript's own test suite, with every test in the total.
 
 ## Build
 
-You need Blood 0.0.19 and nothing else.
+You need Blood 0.0.19, which links with clang and lld. On Debian or Ubuntu:
+
+```
+sudo apt-get install clang lld
+curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.19/tools/install/install.sh -o install.sh
+sh install.sh --version 0.0.19
+```
+
+Then, in this folder:
 
 ```
 blood --db /tmp/tsb-db build --release --lto thin -o build/tsb
 ```
 
-Then `build/tsb` takes the same command line as `tsc`: `build/tsb -p PROJECT`, or `build/tsb FILE.ts`. [examples/](examples)
-has two small projects to try.
+The binary needs nothing else: TypeScript's library declarations are inside it. It takes the same command line as `tsc`: `build/tsb -p PROJECT`, or `build/tsb FILE.ts`. [examples/](examples)
+has small projects to try.
 
 Use an empty `--db` directory for each full build. In Blood 0.0.19 an incremental build of a package this size is several
 times slower than a fresh one.
+
+## Test
+
+`tools/swarm/setup.sh` installs the TypeScript source and `tsc` 7.1.2 for comparison, in `~/ref`. The compiler never uses them.
+
+```
+blood --db /tmp/tsb-db build tsb_test.main -o build/tsb-test --dev --opt 2
+build/tsb-test check                                            # all of TypeScript's own compiler tests, in about a minute
+python3 -I tests/differential/mutate.py --count 1000            # programs changed at random, compared with tsc
+python3 -I benchmarks/run.py zod --compilers tsc,tsb            # a real project: errors and time
+```
 
 ## Read more
 

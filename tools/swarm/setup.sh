@@ -17,7 +17,7 @@ sudo ln -sf "$HOME/.blood/bin/blood" /usr/local/bin/blood
 mkdir -p "$HOME/ref"
 if [ ! -d "$HOME/ref/ts/.git" ]; then
   git clone -q --depth 1 --filter=blob:none --sparse -b v$TS_PIN https://github.com/microsoft/TypeScript "$HOME/ref/ts" 2>/dev/null
-  git -C "$HOME/ref/ts" sparse-checkout set tsc/internal tsc/cmd tools/scripts/tsc
+  git -C "$HOME/ref/ts" sparse-checkout set tsc/internal tsc/cmd tsc/testdata tools/scripts/tsc
 fi
 [ -x "$HOME/ref/tsc/node_modules/.bin/tsc" ] || npm install --silent --no-audit --no-fund --prefix "$HOME/ref/tsc" typescript@$TS_PIN
 blood --version; clang --version | head -1; "$HOME/ref/tsc/node_modules/.bin/tsc" --version
