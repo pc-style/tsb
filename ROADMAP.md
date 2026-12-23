@@ -29,7 +29,7 @@ BENCHMARKS.md have the measured results.
 - [ ] After a new import, keep the files that didn't change. It takes 58 ms in zod and 66 ms in tRPC, where `tsc` takes 14 and 25.
       Check: `tests/lsp/edits.mjs`.
 - [ ] See referenced projects through their sources, stop requests that nobody waits for, and follow the user's `locale`.
-- [ ] Completions that import a name, complete all cases of a `switch`, or insert a snippet.
+- [ ] Completions that import a name, or insert a snippet for a member or a JSX attribute.
 
 ## 3. Other systems
 

@@ -128,7 +128,7 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 
 ## Missing
 
-- The editor: completions that import a name, complete the cases of a `switch` or insert a snippet; colored hover text and icons for
+- The editor: completions that import a name or insert a snippet for a member; colored hover text and icons for
   Visual Studio; the user's `locale`; stopping a request that is under way; content mappers. A referenced project is seen through its
   declaration files, and a new import loads the whole program again.
 - TypeScript's own tests for editors and tools: the `lsp`, `api`, `astnav` and `project` baselines, 14 files, aren't run. The editor tests
