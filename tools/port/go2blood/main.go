@@ -327,14 +327,23 @@ func tyName(t types.Type, param bool) string {
 	return "TODO_" + t.String()
 }
 
-var typeNames = map[string]string{"NodeFactory": "EmitContext", "Tristate": "Tristate", "Builder": "std.bytes.Bytes"}
+var typeNames = map[string]string{"Ternary": "i32", "NodeFactory": "EmitContext", "Tristate": "Tristate", "Builder": "std.bytes.Bytes"}
 var enumTypes = map[string]string{"Tristate": "TS", "ModuleKind": "ModuleKind", "ScriptTarget": "ScriptTarget", "JsxEmit": "JsxEmit", "NewLineKind": "NewLineKind", "ModuleResolutionKind": "ModuleResolutionKind", "ModuleDetectionKind": "ModuleDetectionKind"}
 
 func isFlagType(name string) bool {
 	return strings.HasSuffix(name, "Flags") || flagTypes[name] || unsignedConstants[name]
 }
 
-var flagTypes = map[string]bool{"ListFormat": true, "OuterExpressionKinds": true}
+// Enumerations whose constants tools/gen/flags.py writes as `u32`.
+var flagTypes = map[string]bool{
+	"ListFormat": true, "OuterExpressionKinds": true,
+	"WideningKind": true, "CachedTypeKind": true, "DeclarationSpaces": true, "IntrinsicTypeKind": true,
+	"MappedTypeNameTypeKind": true, "ReferenceHint": true, "IterationTypeKind": true, "UnusedKind": true,
+	"UnionReduction": true, "JsxReferenceKind": true, "SignatureKind": true, "IndexKind": true,
+	"MemberOverrideStatus": true, "MembersOrExportsResolutionKind": true, "TypePredicateKind": true, "AssignmentKind": true,
+	"AccessKind": true, "JSDeclarationKind": true, "SemanticMeaning": true, "ModuleInstanceState": true,
+	"TypeSystemPropertyName": true, "TypePrecedence": true,
+}
 
 func typeIdent(s string) string {
 	r := []rune(s)
