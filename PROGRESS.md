@@ -172,10 +172,9 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 - References, implementations, renames, callers and workspace symbols come from the projects that are loaded. An earlier request can load
   more, so the same question can get another answer later, in both compilers. When many requests arrive at once, `tsb` answers them all
   from the projects at that time, while in `tsc` it depends on which is done first.
-- When a file is edited before such a request is answered, `tsb` finishes the answer for the text at the time of the request and takes in
-  the edit then. `tsc` asks some projects about the new text, so its answer can mix the lines of both. Check: `tests/lsp/timing.mjs`.
-  Until then nothing that the editor asks after the edit is answered: 11 s while `tsb` looks for `pipe` of effect in all projects that
-  refer to it, and up to 2 s in `tsc`.
+- When a file is edited before such a request is answered, `tsb` answers for the text at the time of the request. `tsc` asks some projects
+  about the new text, so its answer can mix the lines of both. Check: `tests/lsp/timing.mjs`. A project of `tsb` takes in the edit once
+  it has done its part of the search, so what the editor asks next doesn't wait for the other projects.
 - `--api`: with a file system of kind `full`, `tsc` doesn't find its own libraries, and `tsb` does. `tsc` also asks a client that supplies
   files (`--callbacks`) for them, and `tsb` doesn't. When a build is cleaned twice, only `tsc` names files the second time; we think that
   they are the ones it deleted before. A tree that the client changed can be printed with other line breaks after a comma.

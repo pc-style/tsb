@@ -33,9 +33,23 @@ struct SearchedProject {
     reason: SearchReason = .HasFile
 }
 
+/// What the server knows of the client's files. A search goes on with what was known when it began, whatever the client edits
+/// meanwhile, so that all projects answer for one text.
+struct State {
+    version: u64
+    documents: Documents
+    configs: Map<str, ConfigFacts>
+    root_files: Map<str, Set<str>>
+    loaded: Vec<str>
+    homes: Map<str, str>
+    searched_configs: Map<str, Vec<str>>
+}
+
 /// A request at work in several projects.
 struct Search {
     number: u64
+    /// Of the `State` that it is about.
+    version: u64
     id: str
     method: str
     params: str
@@ -57,6 +71,57 @@ struct Search {
 /// What a project said to a `SEARCH_PROJECT`. Without a body, its process has ended.
 struct SearchAnswer { config_name: str, id: str, body: Option<std.bytes.Bytes> }
 
+/// Comes before each change to the state. Keeps the one that a search is about.
+fn Server.begin_version(mut s: Server) {
+    if s.searches.any({ q => q.version == s.version }) {
+        s.others.push(State {
+            version: s.version, documents: s.documents.clone(), configs: s.configs.clone(), root_files: s.root_files.clone(),
+            loaded: s.loaded.clone(), homes: s.homes.clone(), searched_configs: s.searched_configs.clone(),
+        })
+    }
+    s.version += 1
+}
+
+/// Exchanges what the server knows for what it knew at another version, or back.
+fn Server.look_at(mut s: Server, version: u64) {
+    for i in 0..s.others.len() {
+        if s.others[i].version != version { continue }
+        std.mem.swap(mut s.version, mut s.others[i].version)
+        std.mem.swap(mut s.documents, mut s.others[i].documents)
+        std.mem.swap(mut s.configs, mut s.others[i].configs)
+        std.mem.swap(mut s.root_files, mut s.others[i].root_files)
+        std.mem.swap(mut s.loaded, mut s.others[i].loaded)
+        std.mem.swap(mut s.homes, mut s.others[i].homes)
+        std.mem.swap(mut s.searched_configs, mut s.others[i].searched_configs)
+        return
+    }
+}
+
+/// Whether a search may still ask a project about a text before `version`. If one does after all, another process answers it.
+fn Server.may_be_asked(s: Server, config_name: str, version: u64) -> bool {
+    s.searches.any { q => q.version < version && q.may_ask(config_name) }
+}
+
+fn Search.may_ask(q: Search, config_name: str) -> bool {
+    // The callers of the next declaration are looked for in all projects again.
+    if q.method == "callHierarchy/incomingCalls" && !(q.declarations is .Some(left) && left.is_empty()) { return true }
+    for p in q.projects {
+        if p.config_name != config_name { continue }
+        if p.answer.is_some() { return false }
+        if p.is_busy || p.told < p.places.len() { return true }
+    }
+    if q.method == WORKSPACE_SYMBOL || q.method == WILL_RENAME_FILES { return false }
+    // A project without the file is asked for the declaration once that is known.
+    q.projects.is_empty() || q.projects[0].answer.is_none() || !q.definition.is_empty() && q.looked_after == 0
+}
+
+/// Whether the project is at work on a search, or has to wait for one before it can answer anything else.
+fn Server.is_searching(s: Server, config_name: str) -> bool {
+    let .Some(i) = s.row_of(config_name) else { return false }
+    s.workers[i].running_method == SEARCH_PROJECT && !s.workers[i].running.is_empty() || s.workers[i].queue.any { q => q.method == SEARCH_PROJECT }
+        || s.workers[i].version < s.version && s.may_be_asked(config_name, s.version)
+}
+
 fn is_cross_project_request(method: str) -> bool {
     method is "callHierarchy/incomingCalls" | "codeLens/resolve" | "textDocument/_vs_references" | "textDocument/implementation"
         | "textDocument/references" | "textDocument/rename"
@@ -75,7 +140,7 @@ fn Search.add_place(mut q: Search, config_name: str, place: str, reason: SearchR
 fn Server.new_search(mut s: Server, id: str, method: str, params: [u8]) -> Search {
     let number = s.next_id
     s.next_id += 1
-    Search { number, id: id.clone(), method: method.clone(), params: std.text.from_utf8_lossy(params) }
+    Search { number, version: s.version, id: id.clone(), method: method.clone(), params: std.text.from_utf8_lossy(params) }
 }
 
 fn Server.start_search(mut s: Server, m: Message, home: str) needs { std.os.Libc } {
@@ -87,6 +152,7 @@ fn Server.start_search(mut s: Server, m: Message, home: str) needs { std.os.Libc
     }
     let .Some(at) = position_at(params, position) else { return s.send(error_message(m.id, .InvalidParams, "InvalidParams: no $position")) }
     let place = place_json(string_at(params, uri) ?? "", at)
+    if s.row_of(home) is .Some(row) { s.mark_used(row) }
     let k = s.searches.len()
     s.searches.push(s.new_search(m.id, m.method, params))
     // Which declarations are called is up to the file's own project.
@@ -147,12 +213,16 @@ fn Server.start_file_renames(mut s: Server, id: str, params: [u8], with_files: b
 fn Server.continue_searches(mut s: Server, libs: view ts.ParsedLibs)
     needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
+    let now = s.version
     while !s.search_answers.is_empty() {
         let answer = s.search_answers.remove(0) ?? break
         s.take_search_answer(answer, libs)
+        s.look_at(now)
     }
     let k: u64 = 0
     while k < s.searches.len() {
+        s.look_at(now)
+        s.look_at(s.searches[k].version)
         if s.ask_projects(k, libs) {
             k += 1
             continue
@@ -160,6 +230,24 @@ fn Server.continue_searches(mut s: Server, libs: view ts.ParsedLibs)
         if s.look_for_more_projects(k) || s.look_for_next_declaration(k) { continue }
         let q = s.searches.remove(k) ?? break
         s.send(q.finish(s.client, s.documents))
+    }
+    s.look_at(now)
+    s.forget_old_versions()
+    // Those that have done their part can have the edits.
+    for i in 0..s.workers.len() { s.pump(i) }
+    if !s.searches.is_empty() { s.keep_going() }
+}
+
+/// Drops what no search needs any more.
+fn Server.forget_old_versions(mut s: Server) needs { std.os.Libc, std.test.TrapChild } {
+    let used: Vec<u64> = []
+    for q in s.searches { used.push(q.version) }
+    s.others.retain { other => used.contains(other.version) }
+    let oldest = s.version
+    for version in used { oldest = std.num.min(oldest, version) }
+    s.recent.retain { q => q.version > oldest }
+    for i in 0..s.workers.len() {
+        if s.workers[i].alive && s.workers[i].is_extra && s.workers[i].is_idle() && !used.contains(s.workers[i].version) { s.stop(i) }
     }
 }
 
@@ -181,8 +269,7 @@ fn Server.ask_projects(mut s: Server, k: u64, libs: view ts.ParsedLibs) -> bool
         s.searches[k].projects[i].told = told
         s.searches[k].projects[i].is_busy = true
         let row = s.worker_for(name, libs)
-        s.workers[row].queue.push(Queued { id, method: SEARCH_PROJECT.clone(), body })
-        s.pump(row)
+        s.give(row, Queued { id, method: SEARCH_PROJECT.clone(), version: s.version, body })
     }
     waits
 }
@@ -201,9 +288,15 @@ fn Search.question(q: Search, i: u64) -> std.bytes.Bytes {
     w.out
 }
 
-/// Whether a project runs or can be started without ending one that is at work.
+/// Whether a project runs or can be started without ending one that is at work, or that the user may go on with: one with an open file.
+/// When many have open files, only those used last are kept, or else the search would have to ask one project after the other.
 fn Server.has_room_for(s: Server, config_name: str) -> bool {
-    s.workers.len() < MAX_PROJECTS || s.workers.any { w => !w.alive || w.config_name == config_name || w.running.is_empty() && w.queue.is_empty() }
+    if s.workers.len() < MAX_PROJECTS || s.row_of(config_name).is_some() || s.workers.any({ w => !w.alive }) { return true }
+    let .Some(i) = s.least_needed() else { return false }
+    // Those that nobody has asked anything yet count as well, or a search could wait for room forever.
+    let used_later: u64 = 0
+    for k in 0..s.workers.len() { if k != i && s.is_needed(k) && s.workers[k].last_used >= s.workers[i].last_used { used_later += 1 } }
+    !s.is_needed(i) || used_later >= MAX_PROJECTS - ROOM_FOR_SEARCHES
 }
 
 fn Server.take_search_answer(mut s: Server, a: SearchAnswer, libs: view ts.ParsedLibs)
@@ -213,6 +306,7 @@ fn Server.take_search_answer(mut s: Server, a: SearchAnswer, libs: view ts.Parse
     let k = s.searches.len()
     for i in 0..s.searches.len() { if search_id(s.searches[i].number) == a.id { k = i } }
     if k == s.searches.len() { return }
+    s.look_at(s.searches[k].version)
     let .Some(body) = a.body else {
         let q = s.searches.remove(k) ?? return
         return s.send(error_message(q.id, .InternalError, "InternalError: panic handling request ${q.method}"))

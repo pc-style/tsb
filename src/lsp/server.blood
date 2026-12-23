@@ -4,6 +4,8 @@ namespace ts.lsp
 
 /// As many as one `poll` can watch, with room for the client.
 const MAX_PROJECTS: u64 = 12
+/// How many of those a search can have at least, however many projects have open files.
+const ROOM_FOR_SEARCHES: u64 = 4
 /// The id of the server's own question to a project.
 const OWN_QUESTION: str = "\"$\""
 /// The id of the server's question to the client for its settings.
@@ -15,6 +17,8 @@ struct Queued {
     method: str
     /// The document of a request from the client.
     uri: str = ""
+    /// `State.version`: of the text that a request is about, or that a notification leads to.
+    version: u64
     body: std.bytes.Bytes
 }
 
@@ -26,7 +30,15 @@ struct Worker {
     to: i32 = -1
     from: FrameReader
     alive: bool = false
+    /// The version of the text that it has.
+    version: u64 = 0
+    /// It only answers searches about a text that the project's other process doesn't have any more.
+    is_extra: bool = false
     queue: Vec<Queued> = []
+    /// It gets its edits although a search may still ask about the text before them.
+    is_urgent: bool = false
+    /// When it was last given a request of the client, as a number that grows.
+    last_used: u64 = 0
     /// The request it is at work on, or an empty id.
     running: str = ""
     running_method: str = ""
@@ -54,8 +66,15 @@ pub struct Server {
     next_id: u64 = 1
     /// The client has been asked for its settings.
     awaits_settings: bool = false
-    /// What the client sent while that, or a search, had to be done first.
+    /// What the client sent while something else had to be done first.
     held: Vec<std.bytes.Bytes> = []
+    /// Grows with each notification that changes what an answer can be.
+    version: u64 = 0
+    /// What the server knew at the versions that searches are still at work on, and while it looks at one of those, what it knows now.
+    others: Vec<State> = []
+    /// The notifications since the oldest of those.
+    recent: Vec<Queued> = []
+    uses: u64 = 0
     workers: Vec<Worker> = []
     configs: Map<str, ConfigFacts> = Map.new()
     /// The paths of the files that each of those config files lists.
@@ -113,9 +132,11 @@ pub fn serve(current_directory: str, inferred: ts.CompilerOptions = inferred_opt
             }
         }
         s.continue_searches(libs)
-        while !s.held.is_empty() && !s.awaits_settings && s.searches.is_empty() {
+        while !s.held.is_empty() && !s.awaits_settings {
+            let held = s.held.len()
             for body in std.mem.take(mut s.held) { s.receive(body.clone(), libs) }
             s.continue_searches(libs)
+            if s.held.len() == held { break }
         }
         s.show_errors()
         s.update_watching()
@@ -153,7 +174,7 @@ fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.Parse
         if m.id == SETTINGS_QUESTION { s.settle(field(m.body, "result") ?? b"[]") }
         return
     }
-    if !(m.method is "exit" | "shutdown" | "$/cancelRequest") && s.has_to_wait(m) {
+    if !(m.method is "exit" | "shutdown" | "$/cancelRequest") && (s.awaits_settings || !s.held.is_empty()) {
         s.held.push(m.body.clone())
         return
     }
@@ -170,6 +191,7 @@ fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.Parse
         "workspace/didChangeConfiguration" => {
             if field(params, "settings") is .Some(settings) && settings.len() > 0 && settings[0] == '{' {
                 s.client.take_settings(Settings.new(settings))
+                s.begin_version()
                 s.tell_all(m)
             }
         }
@@ -180,6 +202,8 @@ fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.Parse
         "exit" => s.exit = .Some(if s.shut_down { 0 } else { 1 }),
         "$/cancelRequest" => s.cancel(std.text.from_utf8_lossy(field(params, "id") ?? b"")),
         "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose" | "textDocument/didSave" => {
+            if m.method == "textDocument/didChange" { s.give_up_outdated_lenses(string_at(params, "textDocument.uri") ?? "") }
+            if m.method != "textDocument/didSave" { s.begin_version() }
             let event = s.documents.apply(m.method, params)
             let file_name = file_name_of_uri(string_at(params, "textDocument.uri") ?? "")
             if event is .None | .Saved { return }
@@ -212,6 +236,7 @@ fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.Parse
             if !is_only_text { ts.vfs.Fs.clear_cache() }
             let changes = s.changes_that_matter(params)
             if changes.is_empty() { return }
+            s.begin_version()
             if !is_only_text && changes.any({ change => s.may_move_files(change) }) {
                 s.forget_configs()
                 s.homes.clear()
@@ -235,13 +260,17 @@ fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.Parse
             let .Some(home) = s.find_home(file_name, libs) else {
                 return s.send(no_project_message(m.id, m.method, string_at(params, "textDocument.uri") ?? s.documents.uri_of(file_name)))
             }
+            // Nothing would be read from the client while the server waits for a project that has to finish a search first.
+            if s.has_to_refresh_homes(home) && s.is_searching(home) {
+                s.held.push(m.body.clone())
+                return
+            }
             s.refresh_homes(home, libs)
             home = s.find_home(file_name, libs) ?? home
             if is_cross_project_request(m.method) { return s.start_search(m, home) }
             let i = s.worker_for(home, libs)
             let uri = string_at(params, "textDocument.uri") ?? ""
-            s.workers[i].queue.push(Queued { id: m.id.clone(), method: m.method.clone(), uri, body: m.body.clone() })
-            s.pump(i)
+            s.give(i, Queued { id: m.id.clone(), method: m.method.clone(), uri, version: s.version, body: m.body.clone() })
         }
     }
 }
@@ -283,15 +312,6 @@ fn Server.ask_for_settings(mut s: Server) needs { std.os.Libc } {
     s.next_id += 1
     let registration = "{\"id\":\"typescript-config-watch-id\",\"method\":\"workspace/didChangeConfiguration\",\"registerOptions\":{\"section\":[\"js/ts\",\"typescript\",\"javascript\",\"editor\"]}}"
     s.send(call_message(id, "client/registerCapability", "{\"registrations\":[$registration]}"))
-}
-
-/// Whether a message is for later. A search asks projects in turn, and all of them have to see the files as they were when the client
-/// asked. So an edit waits for the searches, and what comes after it waits as well.
-fn Server.has_to_wait(mut s: Server, m: Message) -> bool needs { std.os.Libc } {
-    if s.awaits_settings || !s.held.is_empty() { return true }
-    if !m.id.is_empty() { return false }
-    if m.method == "textDocument/didChange" { s.give_up_outdated_lenses(string_at(m.params(), "textDocument.uri") ?? "") }
-    !s.searches.is_empty()
 }
 
 /// Takes in the settings, a list with one object for each section.
@@ -390,19 +410,30 @@ fn outdated_message(id: str, method: str) -> Option<std.bytes.Bytes> {
 
 /// Queues a notification for every project.
 fn Server.tell_all(mut s: Server, m: Message) needs { std.os.Libc } {
-    for i in 0..s.workers.len() {
-        // A new process starts with the documents as they are.
-        if !s.workers[i].alive { continue }
-        s.workers[i].queue.push(Queued { id: "", method: m.method.clone(), body: m.body.clone() })
-        s.pump(i)
-    }
+    let q = Queued { id: "", method: m.method.clone(), version: s.version, body: m.body.clone() }
+    if !s.searches.is_empty() { s.recent.push(q.clone()) }
+    // A new process starts with the documents as they are.
+    for i in 0..s.workers.len() { if s.workers[i].alive && !s.workers[i].is_extra { s.give(i, q.clone()) } }
 }
 
-/// Hands a project its messages up to the next request, unless it is at work.
+/// Queues a message for a project, before the notifications that it mustn't know of yet.
+fn Server.give(mut s: Server, i: u64, move q: Queued) needs { std.os.Libc } {
+    let at: u64 = 0
+    while at < s.workers[i].queue.len() && s.workers[i].queue[at].version <= q.version { at += 1 }
+    s.workers[i].queue.insert(at, q) ?? return
+    s.pump(i)
+}
+
+/// Hands a project its messages up to the next request, unless it is at work. An edit waits as long as a search may ask the project
+/// about the text before it.
 fn Server.pump(mut s: Server, i: u64) needs { std.os.Libc } {
     while s.workers[i].alive && s.workers[i].running.is_empty() && !s.workers[i].queue.is_empty() {
+        let version = s.workers[i].queue[0].version
+        if version > s.workers[i].version && !s.workers[i].is_urgent && s.may_be_asked(s.workers[i].config_name, version) { return }
         let q = s.workers[i].queue.remove(0) ?? return
         let _ = write_frame(s.workers[i].to, q.body)
+        s.workers[i].version = version
+        if !q.id.is_empty() && q.method != SEARCH_PROJECT && q.method != CONTAINS_FILE { s.mark_used(i) }
         s.workers[i].running = q.id.clone()
         s.workers[i].running_method = q.method.clone()
         s.workers[i].running_uri = q.uri.clone()
@@ -412,6 +443,7 @@ fn Server.pump(mut s: Server, i: u64) needs { std.os.Libc } {
 
 /// Takes in what a project says on its own.
 fn Server.take_notice(mut s: Server, i: u64, body: [u8]) {
+    if s.workers[i].is_extra { return }
     let method = string_at(body, "method") ?? ""
     let params = field(body, "params") ?? b"[]"
     if method == PROJECT_ERRORS { s.workers[i].errors = std.text.from_utf8_lossy(params) }
@@ -467,13 +499,13 @@ fn Server.hear(mut s: Server, i: u64, libs: view ts.ParsedLibs)
         let id = std.text.from_utf8_lossy(field(body, "id") ?? b"")
         if id.is_empty() {
             if string_at(body, "method") != .Some(CONTENT_MAPPERS) { s.take_notice(i, body) }
-            else {
+            else if !s.workers[i].is_extra {
                 s.workers[i].content_mappers = std.text.from_utf8_lossy(field(body, "params") ?? b"{}")
                 s.update_content_mappers()
             }
             continue
         }
-        if id == OWN_QUESTION { s.workers[i].contains = .Some(Inclusion.from_number(number_at(body, "result") ?? 0)) }
+        if id == OWN_QUESTION { s.workers[i].tell(Inclusion.from_number(number_at(body, "result") ?? 0)) }
         else if s.workers[i].running_method == SEARCH_PROJECT {
             s.search_answers.push(SearchAnswer { config_name: s.workers[i].config_name.clone(), id, body: .Some(move body) })
         } else if !s.workers[i].dropped { s.send(body) }
@@ -482,41 +514,57 @@ fn Server.hear(mut s: Server, i: u64, libs: view ts.ParsedLibs)
     s.pump(i)
 }
 
+/// Takes in the answer to `CONTAINS_FILE`.
+fn Worker.tell(mut w: Worker, answer: Inclusion) {
+    w.contains = .Some(answer)
+    w.is_urgent = false
+}
+
 /// A project's process has ended by itself, which only a trap does. Its request fails, and another process does the rest.
 fn Server.recover(mut s: Server, i: u64, libs: view ts.ParsedLibs)
     needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
     let id = std.mem.take(mut s.workers[i].running)
     let method = s.workers[i].running_method.clone()
-    if id == OWN_QUESTION { s.workers[i].contains = .Some(.Missing) }
+    if id == OWN_QUESTION { s.workers[i].tell(.Missing) }
     else if method == SEARCH_PROJECT { s.search_answers.push(SearchAnswer { config_name: s.workers[i].config_name.clone(), id, body: .None }) }
     else if !id.is_empty() && !s.workers[i].dropped {
         s.send(error_message(id, .InternalError, "InternalError: panic handling request $method"))
     }
     s.stop(i)
-    // The new process has the documents already.
     let queue = std.mem.take(mut s.workers[i].queue)
-    queue.retain { q => !q.id.is_empty() }
+    if !queue.any({ q => !q.id.is_empty() }) { return }
+    // The new process has the documents of the first search in its queue already, or those of now.
+    let version = s.version
+    for other in s.others { version = std.num.max(version, other.version) }
+    for q in queue { if q.method == SEARCH_PROJECT { version = std.num.min(version, q.version) } }
+    queue.retain { q => !q.id.is_empty() || q.version > version }
     s.workers[i].queue = move queue
-    if !s.workers[i].queue.is_empty() {
-        s.start(i, libs)
-        s.pump(i)
-    }
+    s.start(i, version, libs)
+    s.pump(i)
 }
 
-/// The row of a project's process, which is started when there is none.
+/// The row of a project's process that has, or will get, the text that the server looks at. It is started when there is none.
 fn Server.worker_for(mut s: Server, config_name: str, libs: view ts.ParsedLibs) -> u64
     needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
-    if config_name != "" && !s.is_loaded(config_name) { s.loaded.push(config_name.clone()) }
+    if config_name != "" {
+        if !s.is_loaded(config_name) { s.loaded.push(config_name.clone()) }
+        for i in 0..s.others.len() {
+            if s.others[i].version > s.version && !s.others[i].loaded.contains(config_name) { s.others[i].loaded.push(config_name.clone()) }
+        }
+    }
+    if s.row_of(config_name) is .Some(row) { return row }
     let at = s.workers.len()
     let free = s.workers.len()
+    // Edits don't say which files have no config file.
+    let is_extra = config_name == "" && s.recent.any { q => q.version > s.version }
     for i in 0..s.workers.len() {
-        if s.workers[i].config_name == config_name { at = i }
-        else if !s.workers[i].alive { free = i }
+        let is_own = s.workers[i].config_name == config_name && !s.workers[i].is_extra
+        if s.workers[i].alive { if is_own { is_extra = true } } else if is_own && !is_extra { at = i } else { free = i }
     }
     if at == s.workers.len() {
-        let w = Worker { config_name: config_name.clone(), from: FrameReader.new(-1) }
+        let w = Worker { config_name: config_name.clone(), is_extra, from: FrameReader.new(-1) }
         if config_name == "" { w.roots = s.files_without_config() }
         if free < s.workers.len() {
             at = free
@@ -527,8 +575,19 @@ fn Server.worker_for(mut s: Server, config_name: str, libs: view ts.ParsedLibs) 
             s.workers.push(move w)
         }
     }
-    if !s.workers[at].alive { s.start(at, libs) }
+    s.start(at, s.version, libs)
+    s.workers[at].queue = []
+    if !s.workers[at].is_extra { for q in s.recent { if q.version > s.version { s.workers[at].queue.push(q.clone()) } } }
     at
+}
+
+/// The process of a project that has the text that the server looks at, or gets it with what is queued.
+fn Server.row_of(s: Server, config_name: str) -> Option<u64> {
+    for i in 0..s.workers.len() {
+        let w: view Worker = s.workers[i]
+        if w.alive && w.config_name == config_name && (w.version == s.version || w.version < s.version && !w.is_extra) { return .Some(i) }
+    }
+    .None
 }
 
 /// Ends the process of one project to make room for another: one that has nothing to do, and not an open file's if there is a choice.
@@ -537,26 +596,55 @@ fn Server.make_room(mut s: Server, libs: view ts.ParsedLibs)
     needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
     loop {
-        let at = s.workers.len()
-        let is_home = true
-        for i in 0..s.workers.len() {
-            if !s.workers[i].running.is_empty() || !s.workers[i].queue.is_empty() { continue }
-            if at < s.workers.len() && (!is_home || s.is_home(s.workers[i].config_name)) { continue }
-            at = i
-            is_home = s.is_home(s.workers[i].config_name)
-        }
-        if at < s.workers.len() {
+        if s.least_needed() is .Some(at) {
             s.stop(at)
             let _ = s.workers.remove(at) ?? return
             return
         }
+        s.keep_going()
         let fds: Vec<i32> = []
         for w in s.workers { fds.push(w.from.fd) }
         for i in wait_for_input(fds) { s.hear(i, libs) }
     }
 }
 
-fn Server.start(mut s: Server, i: u64, libs: view ts.ParsedLibs)
+/// The process to end for another one: that of no open file if there is a choice, and then the one used longest ago.
+fn Server.least_needed(s: Server) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.workers.len() {
+        if !s.workers[i].is_idle() { continue }
+        if found is .Some(best) {
+            let (is_home, best_is_home) = (s.is_needed(i), s.is_needed(best))
+            if is_home && !best_is_home || is_home == best_is_home && s.workers[i].last_used >= s.workers[best].last_used { continue }
+        }
+        found = .Some(i)
+    }
+    found
+}
+
+fn Server.mark_used(mut s: Server, i: u64) {
+    s.uses += 1
+    s.workers[i].last_used = s.uses
+}
+
+/// Whether nobody waits for an answer. A process that ends with edits in its queue misses nothing: the next one starts with them.
+fn Worker.is_idle(w: Worker) -> bool { w.running.is_empty() && !w.queue.any { q => !q.id.is_empty() } }
+
+/// Whether it is the process of a project with an open file.
+fn Server.is_needed(s: Server, i: u64) -> bool { !s.workers[i].is_extra && s.is_home(s.workers[i].config_name) }
+
+/// Lets all projects have their edits when none is at work, so that no search waits for the room of one that waits for the search.
+fn Server.keep_going(mut s: Server) needs { std.os.Libc } {
+    if s.workers.any({ w => !w.running.is_empty() }) { return }
+    for i in 0..s.workers.len() {
+        s.workers[i].is_urgent = true
+        s.pump(i)
+        s.workers[i].is_urgent = false
+    }
+}
+
+/// Starts a project's process with the text of a version.
+fn Server.start(mut s: Server, i: u64, version: u64, libs: view ts.ParsedLibs)
     needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
     let down = std.sys.PipePair { read: -1, write: -1 }
@@ -568,6 +656,7 @@ fn Server.start(mut s: Server, i: u64, libs: view ts.ParsedLibs)
     if pid == 0 {
         // Other projects end when nobody can write to them any more.
         for w in s.workers { if w.alive { close_fd(w.to) } }
+        s.look_at(version)
         close_fd(down.write)
         close_fd(up.read)
         let p = Project {
@@ -584,6 +673,7 @@ fn Server.start(mut s: Server, i: u64, libs: view ts.ParsedLibs)
     s.workers[i].to = down.write
     s.workers[i].from = FrameReader.new(up.read)
     s.workers[i].alive = pid > 0
+    s.workers[i].version = version
 }
 
 fn Server.stop(mut s: Server, i: u64) needs { std.os.Libc, std.test.TrapChild } {
@@ -600,6 +690,7 @@ fn Server.stop_all(mut s: Server) needs { std.os.Libc, std.test.TrapChild } { fo
 fn Server.is_home(s: Server, config_name: str) -> bool {
     let used = false
     s.homes.for_each { _, home => if home == config_name { used = true } }
+    for other in s.others { other.homes.for_each { _, home => if home == config_name { used = true } } }
     used
 }
 
@@ -630,7 +721,7 @@ fn Server.unload_unused(mut s: Server, opened: str) needs { std.os.Libc, std.tes
     s.loaded.retain { name => kept.contains(name) }
     s.watching_is_old = true
     for i in 0..s.workers.len() {
-        if !s.workers[i].alive || !s.workers[i].running.is_empty() || !s.workers[i].queue.is_empty() { continue }
+        if !s.workers[i].alive || s.workers[i].is_extra || !s.workers[i].running.is_empty() || !s.workers[i].queue.is_empty() { continue }
         if s.is_loaded(s.workers[i].config_name) || s.is_home(s.workers[i].config_name) { continue }
         s.stop(i)
         if s.workers[i].shown_errors != "" { s.take_back_errors(s.workers[i].config_name) }

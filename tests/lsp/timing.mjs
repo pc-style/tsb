@@ -1,7 +1,8 @@
-// Checks the answers to an editor that doesn't wait: one that edits files while searches in several projects run, one that asks for more
-// while a search needs all processes, and one that opens a new file before the file system tells of it.
+// Checks the answers to an editor that doesn't wait: one that edits and opens files while searches in several projects run, one that asks
+// for more while a search needs all processes, and one that opens a new file before the file system tells of it. Also ends processes.
 //   node tests/lsp/timing.mjs [--tsb PATH]
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { capabilities, Client, uriOf } from "./client.mjs";
@@ -74,6 +75,19 @@ check(`the canceled request says ${JSON.stringify(error)}`, error?.code === -328
 check("the answer after it is for the second text", places(await last, { b: 1 }) === right);
 await client.close();
 
+// The process of a project ends while it has nothing to do. The server learns that when it writes to it.
+const survivor = await start("b");
+await ask(survivor, "b", 0);
+for (let round = 0; round < 10; round++) {
+    spawnSync("pkill", ["-KILL", "-P", survivor.process.pid]);
+    await Promise.race([ask(survivor, "b", 0), survivor.exited]);
+}
+// A search fails when the server hasn't heard yet that one of its processes is gone.
+let after;
+for (let i = 0; i < 5 && !after?.result && !survivor.exit; i++) after = await Promise.race([ask(survivor, "b", 0), survivor.exited]);
+check("the server goes on without a project's process", !survivor.exit && places(after) === right);
+if (!survivor.exit) await survivor.close();
+
 // An import has looked for the folder of the new file.
 const creator = await start(), errors = async () => (await creator.request("textDocument/diagnostic", { textDocument: { uri: uriOf(file("b")) } })).result?.items.map(d => d.code).join();
 creator.open(file("b"), `import { two } from "./new/two";\nexport const one: string = two;\n`);
@@ -87,7 +101,7 @@ check(`the import leads to the new file: ${now}, not 6307,2322`, now === "6307,2
 await creator.close();
 
 // A search in more projects than run at once ends the process of the open file. Requests for that file need it again meanwhile.
-const many = join(root, "many"), names = Array.from({ length: 30 }, (_, i) => `user${i}`);
+const many = join(root, "many"), names = Array.from({ length: 60 }, (_, i) => `user${i}`);
 const add = (name, text, config) => { mkdirSync(join(many, name), { recursive: true }); writeFileSync(join(many, name, "main.ts"), text); writeFileSync(join(many, name, "tsconfig.json"), JSON.stringify(config)); };
 const composite = { composite: true, outDir: "out" };
 add("base", texts.a, { compilerOptions: composite, files: ["main.ts"] });
@@ -106,6 +120,59 @@ for (let round = 0; round < 3; round++) {
     check(`the search finds ${found?.result?.length} places, not ${2 + 2 * names.length}`, found?.result?.length === 2 + 2 * names.length);
     const answers = await Promise.race([Promise.all(hovers), wait(10000)]);
     check(`all ${hovers.length} requests during the search are answered`, answers !== "no answer" && answers.every(a => a.result));
+    asker.process.kill("SIGKILL");
+}
+
+// All processes belong to open files that nobody has asked anything about, and the search needs some of them for other projects.
+const collector = await start();
+for (const name of ["base", ...names.slice(0, 14)]) collector.open(join(many, name, "main.ts"), readFileSync(join(many, name, "main.ts"), "utf8"));
+const all = await Promise.race([collector.request("textDocument/references", { ...at, context: { includeDeclaration: true } }), wait(20000)]);
+check(`the search beside many open files finds ${all.result?.length} places, not ${2 + 2 * names.length}`, all.result?.length === 2 + 2 * names.length);
+collector.process.kill("SIGKILL");
+
+// What the user types while such a search runs is taken in at once, and doesn't get into the answer. Most projects are asked long after the edits.
+const late = join(many, "user29/main.ts"), lateText = readFileSync(late, "utf8"), other = join(many, "user28/main.ts");
+const comment = (asker, file, version) => asker.notify("textDocument/didChange", {
+    textDocument: { uri: uriOf(file), version }, contentChanges: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }, text: "//\n" }],
+});
+const hover = (asker, file, line) => asker.request("textDocument/hover", { textDocument: { uri: uriOf(file) }, position: { line, character: 1 } });
+const sorted = a => JSON.stringify(a?.result?.map(l => `${l.uri} ${l.range.start.line}`).sort());
+let expected;
+for (const [what, pause, cancels] of [["at once", 0], ["later", 300], ["after a cancel", 300, true]]) {
+    const asker = await start();
+    asker.open(base, texts.a);
+    asker.open(late, lateText);
+    await Promise.all([hover(asker, base, 1), hover(asker, late, 1)]);
+    let isDone = false;
+    const id = asker.next++, begun = Date.now();
+    const answer = asker.request("textDocument/references", { ...at, context: { includeDeclaration: true } }, id).then(a => { isDone = true; return a; });
+    await wait(pause);
+    if (cancels) asker.notify("$/cancelRequest", { id });
+    // The names are on their lines only in the text of the edit just before.
+    const edited = Date.now(), seen = [];
+    for (let i = 1; i <= 4; i++) {
+        for (const file of [base, late]) comment(asker, file, i + 1);
+        seen.push(hover(asker, base, 1 + i), hover(asker, late, 1 + i));
+    }
+    check(`edits ${what} are taken in one by one`, (await Promise.all(seen)).every(a => a.result));
+    const waited = Date.now() - edited;
+    if (!cancels) check(`edits ${what} don't wait for the search`, !isDone);
+    // A file that is opened meanwhile.
+    asker.open(other, `//\n//\n//\n${readFileSync(other, "utf8")}`);
+    check(`a file that is opened ${what} has its text`, (await hover(asker, other, 4)).result);
+    const found = await answer, took = Date.now() - begun;
+    if (cancels) check("the canceled search says so", found.error?.code === -32800);
+    else {
+        expected ??= sorted({ result: [0, 1].map(line => ({ uri: uriOf(base), range: { start: { line: line, character: 0 } } })).concat(
+            names.flatMap(name => [0, 1].map(line => ({ uri: uriOf(join(many, name, "main.ts")), range: { start: { line } } })))) });
+        check(`the search with edits ${what} is for the text before them`, sorted(found) === expected);
+    }
+    console.log(`edits ${what}: ${waited} ms, search: ${took} ms`);
+    // All have the new text now.
+    const again = await asker.request("textDocument/references", { ...at, position: { line: 5, character: 1 }, context: { includeDeclaration: true } });
+    const moved = l => l.uri === uriOf(base) || l.uri === uriOf(late) ? 4 : l.uri === uriOf(other) ? 3 : 0;
+    const back = { result: again.result?.map(l => ({ uri: l.uri, range: { start: { line: l.range.start.line - moved(l) } } })) };
+    check(`the search after edits ${what} is for the text after them`, sorted(back) === expected);
     asker.process.kill("SIGKILL");
 }
 

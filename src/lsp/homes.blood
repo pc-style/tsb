@@ -80,7 +80,7 @@ fn Server.find_loaded_home(mut s: Server, file_name: str, path: str, libs: view 
     needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
     let names: Vec<str> = []
-    for w in s.workers { if w.alive && s.is_loaded(w.config_name) { names.push(w.config_name.clone()) } }
+    for w in s.workers { if w.alive && !w.is_extra && s.is_loaded(w.config_name) { names.push(w.config_name.clone()) } }
     names.sort_by { a, b => a.cmp(b) }
     let all: Vec<str> = []
     let direct: Vec<str> = []
@@ -93,9 +93,7 @@ fn Server.find_loaded_home(mut s: Server, file_name: str, path: str, libs: view 
     if direct.len() == 1 { return .Some(direct[0].clone()) }
     if direct.len() > 1 && s.documents.find(path).is_some() && s.search_upwards(file_name, path, true, libs) is .Some(home) { return .Some(home) }
     if !all.is_empty() { return .Some(all[0].clone()) }
-    for i in 0..s.workers.len() {
-        if s.workers[i].alive && s.workers[i].config_name == "" && s.has_file(i, path, libs) != .Missing { return .Some("") }
-    }
+    if s.workers.any({ w => w.alive && !w.is_extra && w.config_name == "" }) && s.has_file(s.worker_for("", libs), path, libs) != .Missing { return .Some("") }
     .None
 }
 
@@ -135,7 +133,7 @@ fn Server.find_homes_by_inclusion(mut s: Server, libs: view ts.ParsedLibs)
     needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
     let loaded: Vec<str> = []
-    for w in s.workers { if w.alive && s.is_loaded(w.config_name) { loaded.push(w.config_name.clone()) } }
+    for w in s.workers { if w.alive && !w.is_extra && s.is_loaded(w.config_name) { loaded.push(w.config_name.clone()) } }
     if loaded == s.asked_for_homes { return }
     for file_name in s.files_without_config() {
         let path = ts.path_key(file_name, s.documents.case_sensitive)
@@ -149,7 +147,7 @@ fn Server.find_homes_by_inclusion(mut s: Server, libs: view ts.ParsedLibs)
 fn Server.refresh_homes(mut s: Server, config_name: str, libs: view ts.ParsedLibs)
     needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
-    if config_name == "" || s.asked_since_edit.contains(config_name) { return }
+    if !s.has_to_refresh_homes(config_name) { return }
     s.asked_since_edit.push(config_name.clone())
     let is_lost = false
     for i in 0..s.documents.open.len() {
@@ -165,6 +163,13 @@ fn Server.refresh_homes(mut s: Server, config_name: str, libs: view ts.ParsedLib
         }
     }
     if is_lost { s.find_homes(libs) } else { s.update_roots() }
+}
+
+/// Whether `refresh_homes` has something to ask the project.
+fn Server.has_to_refresh_homes(s: Server, config_name: str) -> bool {
+    config_name != "" && !s.asked_since_edit.contains(config_name) && s.documents.open.any { d =>
+        if s.homes.get_cloned(d.path) is .Some(home) { home == "" || home == config_name && !s.is_root_file(home, d.path) } else { false }
+    }
 }
 
 /// Looks in a project, then in those it refers to, level by level. The first that has the file directly wins, or else the first that
@@ -199,7 +204,7 @@ fn Server.search_projects(
 
 fn Server.is_loaded(s: Server, config_name: str) -> bool { s.loaded.contains(config_name) }
 
-/// Asks a project's process, and waits for the answer.
+/// Asks a project's process, and waits for the answer. The process gets its edits first, even if a search may still ask it.
 fn Server.has_file(mut s: Server, i: u64, path: str, libs: view ts.ParsedLibs) -> Inclusion
     needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
@@ -208,12 +213,11 @@ fn Server.has_file(mut s: Server, i: u64, path: str, libs: view ts.ParsedLibs) -
     w.string_field("path", path)
     w.close('}')
     s.workers[i].contains = .None
-    s.workers[i].queue.push(Queued { id: OWN_QUESTION.clone(), method: CONTAINS_FILE.clone(), body: call_message(OWN_QUESTION, CONTAINS_FILE, w.out) })
-    s.pump(i)
-    loop {
-        if s.workers[i].contains is .Some(answer) { return answer }
-        s.hear(i, libs)
-    }
+    s.workers[i].is_urgent = true
+    let body = call_message(OWN_QUESTION, CONTAINS_FILE, w.out)
+    s.give(i, Queued { id: OWN_QUESTION.clone(), method: CONTAINS_FILE.clone(), version: s.version, body })
+    while s.workers[i].contains.is_none() { s.hear(i, libs) }
+    s.workers[i].contains ?? .Missing
 }
 
 fn Server.files_without_config(s: Server) -> Vec<str> {
@@ -227,15 +231,14 @@ fn Server.files_without_config(s: Server) -> Vec<str> {
 fn Server.update_roots(mut s: Server) needs { std.os.Libc } {
     let roots = s.files_without_config()
     for i in 0..s.workers.len() {
-        if s.workers[i].config_name != "" || s.workers[i].roots == roots { continue }
+        if s.workers[i].config_name != "" || s.workers[i].is_extra || s.workers[i].roots == roots { continue }
         s.workers[i].roots = roots.clone()
         if !s.workers[i].alive { return }
         let w = JsonWriter.new()
         w.open('[')
         for r in roots { w.string(r) }
         w.close(']')
-        s.workers[i].queue.push(Queued { id: "", method: SET_ROOTS.clone(), body: call_message("", SET_ROOTS, w.out) })
-        return s.pump(i)
+        return s.give(i, Queued { id: "", method: SET_ROOTS.clone(), version: s.version, body: call_message("", SET_ROOTS, w.out) })
     }
 }
 
