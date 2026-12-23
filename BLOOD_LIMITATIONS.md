@@ -290,6 +290,24 @@ switches. Any threaded Blood program on Linux can do the same with `ffi` and an 
 `GLIBC_TUNABLES=glibc.malloc.top_pad=62000000` tries it without a build. Adding `glibc.malloc.hugetlb=1` saves another 5 to 10% of
 the time for 3 to 30% more memory, but a program can't set that for itself.
 
+## The runtime overwrites a program's `mallopt` settings
+
+```blood
+extern service Malloc { fn mallopt(parameter: i32, value: i32) -> i32 = "mallopt" }
+pub fn main() {
+    provide { Malloc } { let _ = Malloc.mallopt(-3, 1_048_576) } // M_MMAP_THRESHOLD
+    let block = Vec.with_capacity<u8>(131_072)                   // from here on it's 33,619,968
+}
+```
+
+`std.rt.tune_glibc_mmap` sets `M_MMAP_THRESHOLD` to 33,619,968 and `M_TRIM_THRESHOLD` to 67,239,936, once, when the first thread asks
+for a block of 128 KiB or has allocated that much in all. A preloaded `mallopt` that logs its arguments shows it. The runtime leaves
+this out when `GLIBC_TUNABLES`, `MALLOC_MMAP_THRESHOLD_` or `MALLOC_TRIM_THRESHOLD_` is in the environment, so an experiment with one
+of these also changes the other thresholds.
+
+Allocate such a block first and set the values afterwards, as `src/cli/memory.blood` does. `M_TOP_PAD` and `M_ARENA_MAX` stay as they
+are set.
+
 ## `to_vec` on a byte slice copies one byte at a time
 
 ```blood
