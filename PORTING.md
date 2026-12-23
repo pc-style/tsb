@@ -27,7 +27,7 @@ The reference is `~/ref/ts/tsc/internal`. Keep its function names, order and str
 | `symbol.Flags()`, `symbol.Exports()` | `a.sym_flags(s)`, `a.sym_exports(s)` |
 | `table.Get(name)`, `for i := range table.Len()` | `a.get(t, name)`, `for i in 0..a.table_len(t) { a.table_symbol_at(t, i) }` |
 | `factory.NewIdentifier(text)` | `a.new_identifier(atom)`; set ranges with `a.set_range`, parents with `a.adopt_children` |
-| `[]*Type` stored in a type, or returned | a pooled list handle (`TypeList`); build with a local `Vec<Type>`, then `c.types_of(v)` |
+| `[]*Type` stored in a type, or returned | a pooled list handle (`TypeList`); build with a local `Vec<Type>`, then `c.list(v)` |
 | a `map` keyed by a pointer | a `PagedMap` keyed by the handle, or a field in a links record |
 | a method on `Checker` | `pub fn Checker.name(mut c: Checker, ...)`, called as `c.name(...)` |
 | a nil-able function parameter | an enum of the cases, or two functions |
