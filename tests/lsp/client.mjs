@@ -111,6 +111,7 @@ export const capabilities = {
             tokenModifiers: ["declaration", "definition", "readonly", "static", "deprecated", "abstract", "async", "modification", "documentation", "defaultLibrary", "local"],
             formats: ["relative"],
         },
+        completion: { completionItem: { documentationFormat: ["markdown", "plaintext"] } },
         signatureHelp: { signatureInformation: { documentationFormat: ["markdown"], parameterInformation: { labelOffsetSupport: true }, activeParameterSupport: true } },
     },
 };

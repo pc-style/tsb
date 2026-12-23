@@ -105,6 +105,16 @@ async function ask(server, root, file, text) {
         }
     }
     await Promise.all(pending);
+    if (wanted("completionDetails")) {
+        // Of three completions at each name.
+        for (const { at, name } of names(text)) {
+            const list = supported("completion", await client.request("textDocument/completion", { textDocument: { uri }, position: at }));
+            const items = list.result?.items ?? [];
+            for (const item of new Set([items[0], items[Math.floor(items.length / 2)], items.at(-1)])) {
+                if (item) answers.set(`completionDetails ${at.line + 1}:${at.character + 1} ${name} ${item.label}`, await client.request("completionItem/resolve", item));
+            }
+        }
+    }
     await client.close();
     return answers;
 }
