@@ -1,7 +1,8 @@
 """Collects the drafted checker functions that compile, so that they can stand in for `todo` stubs.
 
 usage: python3 tools/port/drafts.py          redraft, and write tools/port/drafts.txt
-       python3 tools/port/drafts.py merge    put drafts.txt into src/check/stubs_gen.blood (stubs.sh does this)
+       python3 tools/port/drafts.py use      put drafts.txt into src/check/stubs_gen.blood, less what newer code breaks;
+                                             `DRAFTS=1 tools/port/stubs.sh` does this, and a plain `stubs.sh` undoes it
 
 A draft here passed `blood check` and lowering, and nobody has compared it with the Go source. A function leaves the stubs, draft or
 not, when a file under src defines it.
@@ -46,13 +47,18 @@ def stub_lines(tree):
     return open(f"{tree}/{STUBS}").read().split("\n")
 
 
+def header(line):
+    """The signature of a stub's line."""
+    return re.sub(r" \{ (c\.was_canceled = true; )?todo\(.*", "", line)
+
+
 def merge(tree, pool):
     """Puts each draft in the place of the stub with the same signature."""
     used, out = 0, []
     for line in stub_lines(tree):
         m = re.match(r"pub fn (Checker\.\w+)\(", line)
         body = pool.get(m[1]) if m else None
-        if body and line.startswith(body[0] + " { todo("):
+        if body and header(line) == body[0]:
             out.append(body[1])
             used += 1
         else:
@@ -77,11 +83,10 @@ def redraft():
     shutil.rmtree(SCRATCH, ignore_errors=True)
     os.makedirs(SCRATCH)
     subprocess.run(f"git ls-files -co --exclude-standard | tar cT - | tar x -C {SCRATCH}", shell=True, cwd=ROOT, check=True)
-    subprocess.run([f"{ROOT}/tools/port/stubs.sh"], check=True, stdout=subprocess.DEVNULL, env=dict(os.environ, NO_DRAFTS="1"))
-    shutil.copy(f"{ROOT}/{STUBS}", f"{SCRATCH}/{STUBS}")
     subprocess.run([f"{ROOT}/tools/port/stubs.sh"], check=True, stdout=subprocess.DEVNULL)
+    shutil.copy(f"{ROOT}/{STUBS}", f"{SCRATCH}/{STUBS}")
     plain = stub_lines(SCRATCH)
-    headers = {m[1]: line[:line.index(" { todo(")] for line in plain if (m := re.match(r"pub fn (Checker\.\w+)\(", line))}
+    headers = {m[1]: header(line) for line in plain if (m := re.match(r"pub fn (Checker\.\w+)\(", line))}
     pool, dropped = {}, collections.Counter()
     for f in sorted(os.listdir(drafts)):
         for name, (head, body) in functions(open(f"{drafts}/{f}").read()).items():
@@ -100,6 +105,9 @@ def redraft():
     paths = {f"src/check/d/{i:04d}.blood": name for i, name in enumerate(pool)}
     for p, name in paths.items():
         open(f"{SCRATCH}/{p}", "w").write(f"namespace ts\n\n{pool[name][1]}\n")
+    subprocess.run([sys.executable, f"{ROOT}/tools/port/nested.py", "--fix", *paths], cwd=SCRATCH, check=True, stdout=subprocess.DEVNULL)
+    for p, name in paths.items():
+        pool[name] = (pool[name][0], open(f"{SCRATCH}/{p}").read().split("\n", 2)[2].rstrip("\n"))
     why = {}
 
     def drop(name, path, reason):
@@ -130,7 +138,9 @@ def redraft():
                     drop(name, p, m[0])
         if before == len(pool):
             # Blood infers what a function borrows from its body, so a draft can break a finished function that calls it.
-            called = set(re.findall(r"\bc\.(\w+)\(", "\n".join(re.findall(r"^ *\d+ \|.*$", log, re.M))))
+            called = set()
+            for f, n in set(re.findall(r"(src/[\w/]+\.blood):(\d+)", log)):
+                called |= set(re.findall(r"\bc\.(\w+)\(", "\n".join(open(f"{SCRATCH}/{f}").read().split("\n")[max(0, int(n) - 6):int(n) + 6])))
             for p, name in paths.items():
                 if name[len("Checker."):] in called:
                     drop(name, p, "breaks a finished function that calls it")
@@ -163,7 +173,40 @@ def redraft():
     print(f"{len(pool)} drafts in tools/port/drafts.txt; why {len(why)} were dropped is in /tmp/drafts-dropped.txt")
 
 
-if sys.argv[1:] == ["merge"]:
-    print(f"{merge(ROOT, read_pool())} of the stubs have a draft as their body")
+def use():
+    """Merges the drafts into this checkout's stubs, dropping the ones that newer code breaks until `blood check` passes."""
+    plain, pool = "\n".join(stub_lines(ROOT)), read_pool()
+    for _ in range(12):
+        open(f"{ROOT}/{STUBS}", "w").write(plain)
+        used = merge(ROOT, pool)
+        r = subprocess.run(["blood", "check", "--all-errors"], cwd=ROOT, env=ENV, capture_output=True, text=True)
+        if r.returncode == 0:
+            print(f"{used} of the stubs have a draft as their body")
+            return
+        log, bad = r.stdout + r.stderr, set()
+        text = open(f"{ROOT}/{STUBS}").read().split("\n")
+        for m in re.finditer(r"^\[\w+\] .*$", log, re.M):
+            at = re.search(rf"{STUBS}:(\d+)", m[0])
+            if at:
+                n = int(at[1]) - 1
+                while n >= 0 and not text[n].startswith("pub fn "):
+                    n -= 1
+                bad |= set(re.findall(r"^pub fn (Checker\.\w+)", text[n]))
+            bad |= {x for x in re.findall(r"\((?:tsb:)?ts\.(Checker\.\w+)\)", m[0]) if x in pool}
+        if not bad & set(pool):
+            for f, n in set(re.findall(r"(src/[\w/]+\.blood):(\d+)", log)):
+                near = "\n".join(open(f"{ROOT}/{f}").read().split("\n")[max(0, int(n) - 6):int(n) + 6])
+                bad |= {"Checker." + x for x in re.findall(r"\bc\.(\w+)\(", near)}
+        if not bad & set(pool):
+            open(f"{ROOT}/{STUBS}", "w").write(plain)
+            sys.exit("this checkout fails `blood check` without the drafts too:\n" + log[:1500])
+        for name in bad:
+            pool.pop(name, None)
+    open(f"{ROOT}/{STUBS}", "w").write(plain)
+    sys.exit("too many drafts are out of date; run tools/port/drafts.py")
+
+
+if sys.argv[1:] == ["use"]:
+    use()
 else:
     redraft()
