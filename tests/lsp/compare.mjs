@@ -114,6 +114,9 @@ function inOrder(answer) {
     return { result: answer.result.map(call => [canonical(call), call]).sort(([a], [b]) => a < b ? -1 : 1).map(([, call]) => call) };
 }
 
+/** The errors that tsb has fixes for: a missing type annotation with `isolatedDeclarations`. */
+const fixed = code => code >= 9005 && code <= 9039;
+
 async function ask(server, root, file, text) {
     const client = server === "tsb" ? new Client(resolve(options.tsb), ["--lsp", "--stdio"], root) : new Client(options.ref, ["--lsp", "--stdio"], root);
     if (options.settings) client.settings = JSON.parse(options.settings);
@@ -160,6 +163,19 @@ async function ask(server, root, file, text) {
                 const { line, character } = lens.range.start;
                 answers.set(`codeLensResolve ${line + 1}:${character + 1} ${lens.data.kind}`, await client.request("codeLens/resolve", lens));
             }
+        }
+    }
+    if (wanted("codeAction") || wanted("fixAll")) {
+        const { result } = await client.request("textDocument/diagnostic", { textDocument: { uri } });
+        const fixable = (result?.items ?? []).filter(d => fixed(d.code));
+        const actions = (range, context) => client.request("textDocument/codeAction", { textDocument: { uri }, range, context });
+        for (const d of wanted("codeAction") ? fixable : []) {
+            const at = `${d.range.start.line + 1}:${d.range.start.character + 1}-${d.range.end.line + 1}:${d.range.end.character + 1}`;
+            answers.set(`codeAction ${at} ${d.code}`, await actions(d.range, { diagnostics: [d] }));
+        }
+        if (wanted("fixAll") && fixable.length) {
+            const start = { line: 0, character: 0 };
+            answers.set("fixAll", await actions({ start, end: start }, { diagnostics: [], only: ["source.fixAll"] }));
         }
     }
     await client.close();

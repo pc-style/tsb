@@ -1,0 +1,567 @@
+// Writes the types that `isolatedDeclarations` asks for: internal/ls/codeactions_fixmissingtypeannotation.go. What it does to the
+// expressions themselves is in code_actions_type_spreads.blood.
+//
+// The reference never imports a type from another module here. It only adds a name to an import that the file has already.
+namespace ts.ls
+
+@derive(Copy, Eq)
+enum TypePrintMode {
+    Full
+    /// `typeof X`
+    Relative
+    /// The widened type of a literal.
+    Widened
+}
+
+/// `isolatedDeclarationsFixer`
+struct AnnotationFixer {
+    file: ts.FileId
+    mode: TypePrintMode = .Full
+    t: ChangeTracker
+    fixed_nodes: Vec<ts.Node> = []
+    symbols_to_import: Vec<ts.Symbol> = []
+    /// Writing the type took the expression apart into variables.
+    mutated_target: bool = false
+}
+
+@derive(Copy, Eq)
+enum AnnotationFix { TypeAnnotation, InlineAssertion, ExtractAsVariable }
+
+/// The nodes that can have a type annotation: `canHaveTypeAnnotationKinds`.
+fn can_have_type_annotation(a: ts.Ast, node: ts.Node) -> bool {
+    a.kind(node) is .GetAccessor | .MethodDeclaration | .PropertyDeclaration | .FunctionDeclaration | .FunctionExpression | .ArrowFunction
+        | .VariableDeclaration | .Parameter | .ExportAssignment | .ClassDeclaration | .ObjectBindingPattern | .ArrayBindingPattern
+}
+
+/// The flags that declaration emit builds types with.
+const ANNOTATION_FLAGS: u32 = ts.NodeBuilderFlagsMultilineObjectLiterals | ts.NodeBuilderFlagsWriteClassExpressionAsTypeLiteral
+    | ts.NodeBuilderFlagsUseTypeOfFunction | ts.NodeBuilderFlagsUseStructuralFallback | ts.NodeBuilderFlagsAllowEmptyTuple
+    | ts.NodeBuilderFlagsGenerateNamesForShadowedTypeParams | ts.NodeBuilderFlagsNoTruncation
+
+/// `getIsolatedDeclarationsCodeActions`
+fn get_isolated_declarations_fixes(p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, error: ErrorToFix, format: FormatCodeSettings) -> Vec<CodeFix> {
+    let out: Vec<CodeFix> = []
+    let attempts: [(AnnotationFix, TypePrintMode); 7] = [
+        (.TypeAnnotation, .Full), (.TypeAnnotation, .Relative), (.TypeAnnotation, .Widened),
+        (.InlineAssertion, .Full), (.InlineAssertion, .Relative), (.InlineAssertion, .Widened), (.ExtractAsVariable, .Full),
+    ]
+    for (fix, mode) in attempts {
+        // `tryCodeAction`
+        let f = AnnotationFixer { file, mode, t: ChangeTracker.new(p, format) }
+        let description = match fix {
+            .TypeAnnotation => f.add_type_annotation(p, mut c, error.pos),
+            .InlineAssertion => f.add_inline_assertion(p, mut c, error.pos, error.end),
+            .ExtractAsVariable => f.extract_as_variable(p, mut c, error.pos, error.end),
+        }
+        if description == "" { continue }
+        let edits = f.finish(p, mut c)
+        if !edits.is_empty() { out.push(CodeFix { description, edits }) }
+    }
+    out
+}
+
+/// `getAllIsolatedDeclarationsCodeActions`
+fn get_all_isolated_declarations_fixes(p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, format: FormatCodeSettings) -> Option<CodeFix> {
+    let f = AnnotationFixer { file, t: ChangeTracker.new(p, format) }
+    for d in get_all_diagnostics(p, mut c, file) {
+        if CodeFixProvider.IsolatedDeclarations.can_fix(d) { let _ = f.add_type_annotation(p, mut c, d.pos) }
+    }
+    let edits = f.finish(p, mut c)
+    if edits.is_empty() { return .None }
+    .Some(CodeFix { description: ts.Msg.Add_all_missing_type_annotations.text(), edits })
+}
+
+fn AnnotationFixer.finish(mut f: AnnotationFixer, p: ts.LoadedProgram, mut c: ts.Checker) -> Vec<RenameEdit> {
+    for symbol in std.mem.take(mut f.symbols_to_import) { f.add_symbol_to_existing_import(p, mut c, symbol) }
+    f.t.get_changes(p, mut c)
+}
+
+fn describe(msg: ts.Msg, argument: str) -> str { ts.new_compiler_diagnostic(msg, [argument.clone()]).localize() }
+
+fn no_range_list(mut a: ts.Ast, nodes: [ts.Node]) -> ts.NodeList { a.new_list(nodes, ts.NO_POS, ts.NO_POS) }
+
+/// `const name: ty = initializer`
+fn new_const_statement(mut a: ts.Ast, modifiers: ts.NodeList, name: ts.Node, ty: ts.Node, initializer: ts.Node) -> ts.Node {
+    let declaration = a.new_variable_declaration(name, ts.NIL, ty, initializer)
+    let declarations = no_range_list(mut a, [declaration])
+    let list = a.new_variable_declaration_list(declarations, ts.NodeFlagsConst)
+    a.new_variable_statement(modifiers, list)
+}
+
+fn new_name(mut a: ts.Ast, text: str) -> ts.Node {
+    let atom = a.intern(text)
+    a.new_identifier(atom)
+}
+
+/// A name like `text` that nothing in the file has; `text` itself if that is free and `optimistic`.
+fn new_unique_name(mut c: ts.Checker, text: str, optimistic: bool) -> ts.Node {
+    let options = ts.AutoGenerateOptions { flags: if optimistic { ts.GeneratedIdentifierFlagsOptimistic } else { 0 } }
+    ts.new_generated_identifier(mut c.a, mut c.e, ts.GeneratedIdentifierFlagsUnique, text, ts.NIL, options, false)
+}
+
+// ---- The three ways to fix an error. Each answers what it did, or "" when it can't.
+
+fn AnnotationFixer.add_type_annotation(mut f: AnnotationFixer, p: ts.LoadedProgram, mut c: ts.Checker, pos: u32) -> str {
+    let token = get_token_at_position(mut c.a, source_of(p, f.file), pos)
+    let expando = find_expando_function(mut c, token)
+    if expando.some() {
+        if c.a.is_function_declaration(expando) { return f.create_namespace_for_expando_properties(p, mut c, expando) }
+        return f.fix_isolated_declaration_error(p, mut c, expando)
+    }
+    // `findAncestorWithMissingType`
+    let node = token
+    while node.some() {
+        if can_have_type_annotation(c.a, node) && (!c.a.is_binding_pattern(node) || c.a.is_variable_declaration(c.a.parent(node))) {
+            return f.fix_isolated_declaration_error(p, mut c, node)
+        }
+        node = c.a.parent(node)
+    }
+    ""
+}
+
+fn AnnotationFixer.add_inline_assertion(mut f: AnnotationFixer, p: ts.LoadedProgram, mut c: ts.Checker, pos: u32, end: u32) -> str {
+    let token = get_token_at_position(mut c.a, source_of(p, f.file), pos)
+    // No inline assertions for expando members
+    if find_expando_function(mut c, token).some() { return "" }
+    let target = find_best_fitting_node(c.a, token, end)
+    if target.nil() || is_value_signature_declaration(c.a, target) || is_value_signature_declaration(c.a, c.a.parent(target)) { return "" }
+
+    let is_expression = c.a.is_expression(target)
+    let is_shorthand = c.a.is_shorthand_property_assignment(target)
+    if !is_shorthand && is_named_declaration_kind(c.a, target) { return "" }
+    // No inline assertions on binding patterns and enum members, and no support for typeof in extends clauses
+    let above = target
+    while above.some() {
+        if c.a.is_binding_pattern(above) || c.a.is_enum_member(above) { return "" }
+        if is_expression && (c.a.is_heritage_clause(above) || c.a.is_type_node(above)) { return "" }
+        above = c.a.parent(above)
+    }
+    // Can't inline type spread elements
+    if c.a.is_spread_element(target) { return "" }
+
+    let declaration = c.a.find_ancestor_kind(target, .VariableDeclaration)
+    let variable_type = if declaration.some() { c.get_type_at_location(declaration) } else { ts.NIL_TYPE }
+    // Can't use typeof on unique symbols
+    if variable_type.some() && c.type_flags(variable_type) & ts.TypeFlagsUniqueESSymbol != 0 { return "" }
+    if !is_expression && !is_shorthand { return "" }
+
+    let type_node = f.infer_type(p, mut c, target, variable_type)
+    if type_node.nil() || f.mutated_target { return "" }
+
+    if is_shorthand {
+        // Insert `: expr as Type` after the shorthand property name
+        let name = c.deep_clone_node(c.a.name(target))
+        let assertion = create_as_expression(mut c.a, name, type_node)
+        f.t.insert_node_at(f.file, c.a.end(target), assertion, NodeOptions { prefix: ": " })
+    } else {
+        // Replace expression with `(expression) satisfies Type as Type` or `expression satisfies Type as Type`
+        let copy = c.deep_clone_node(target)
+        if needs_parenthesized_expression_for_assertion(c.a, target) { copy = c.a.new_parenthesized_expression(copy) }
+        let type_copy = c.deep_clone_node(type_node)
+        let satisfies = c.a.new_satisfies_expression(copy, type_copy)
+        let assertion = c.a.new_as_expression(satisfies, type_node)
+        f.t.replace_node(p, c.a, f.file, target, assertion)
+    }
+    describe(.Add_satisfies_and_an_inline_type_assertion_with_0, f.type_to_string_for_diagnostic(mut c, type_node))
+}
+
+fn AnnotationFixer.extract_as_variable(mut f: AnnotationFixer, p: ts.LoadedProgram, mut c: ts.Checker, pos: u32, end: u32) -> str {
+    let token = get_token_at_position(mut c.a, source_of(p, f.file), pos)
+    let target = find_best_fitting_node(c.a, token, end)
+    if target.nil() || is_value_signature_declaration(c.a, target) || is_value_signature_declaration(c.a, c.a.parent(target)) { return "" }
+    if !c.a.is_expression(target) { return "" }
+
+    // Array literals should be marked as const
+    if c.a.is_array_literal_expression(target) {
+        let copy = c.deep_clone_node(target)
+        let assertion = create_const_assertion(mut c.a, copy)
+        f.t.replace_node(p, c.a, f.file, target, assertion)
+        return ts.Msg.Mark_array_literal_as_const.text()
+    }
+
+    let property = c.a.find_ancestor_kind(target, .PropertyAssignment)
+    if property.nil() { return "" }
+    // Identifiers or entity names can already be typeof-ed
+    if property == c.a.parent(target) && c.a.is_entity_name_expression(target) { return "" }
+
+    let base = identifier_name_for_node(c.a, target)
+    let name = new_unique_name(mut c, base, true)
+    let replaced = target
+    let initializer = target
+    // Handle spread elements: walk up to the spread's parent and handle const assertions
+    if c.a.is_spread_element(target) {
+        replaced = c.a.walk_up_parenthesized_expressions(c.a.parent(target))
+        if is_const_assertion(c.a, c.a.parent(replaced)) {
+            replaced = c.a.parent(replaced)
+            initializer = replaced
+        } else {
+            let copy = c.deep_clone_node(replaced)
+            initializer = create_const_assertion(mut c.a, copy)
+        }
+    }
+    if c.a.is_entity_name_expression(replaced) { return "" }
+
+    let copy = c.deep_clone_node(initializer)
+    let statement = new_const_statement(mut c.a, ts.NIL_LIST, name, ts.NIL, copy)
+    let before = c.a.find_ancestor(target, { n => c.a.is_statement(n) })
+    if before.nil() { return "" }
+    f.t.insert_node_before(p, c.a, f.file, before, statement, false)
+
+    let query = c.a.new_type_query_node(name, ts.NIL_LIST)
+    let assertion = c.a.new_as_expression(name, query)
+    f.t.replace_node(p, c.a, f.file, replaced, assertion)
+    describe(.Extract_to_variable_and_replace_with_0_as_typeof_0, f.type_to_string_for_diagnostic(mut c, name))
+}
+
+/// `export declare namespace f { export var property: Type }` after a function that gets properties.
+fn AnnotationFixer.create_namespace_for_expando_properties(mut f: AnnotationFixer, p: ts.LoadedProgram, mut c: ts.Checker, function: ts.Node) -> str {
+    if c.a.name(function).nil() { return "" }
+    let function_type = c.get_type_at_location(function)
+    let elements = c.get_properties_of_type(function_type)
+    let statements: Vec<ts.Node> = []
+    for i in 0..c.len(elements) {
+        let symbol = c.at(elements, i)
+        let name = c.a.sym_name(symbol)
+        if !ts.is_identifier_text(c.a.atoms.bytes(name), false) { continue }
+        // skip symbols that already have a variable declaration
+        if c.a.is_variable_declaration(c.a.sym_value_declaration(symbol)) { continue }
+        let t = c.get_type_of_symbol(symbol)
+        let type_node = f.type_to_minimized_reference_type(mut c, t, function, ANNOTATION_FLAGS)
+        if type_node.nil() { continue }
+        let id = c.a.new_identifier(name)
+        let declaration = c.a.new_variable_declaration(id, ts.NIL, type_node, ts.NIL)
+        let declarations = no_range_list(mut c.a, [declaration])
+        let modifiers = export_modifier(mut c.a)
+        let list = c.a.new_variable_declaration_list(declarations, ts.NodeFlagsNone)
+        statements.push(c.a.new_variable_statement(modifiers, list))
+    }
+    if statements.is_empty() { return "" }
+
+    let modifiers: Vec<ts.Node> = []
+    if c.a.has_syntactic_modifier(function, ts.ModifierFlagsExport) { modifiers.push(c.a.new_token(.ExportKeyword)) }
+    modifiers.push(c.a.new_token(.DeclareKeyword))
+    let modifier_list = no_range_list(mut c.a, modifiers)
+    let name = c.a.new_identifier(c.a.text(c.a.name(function)))
+    let statement_list = no_range_list(mut c.a, statements)
+    let body = c.a.new_module_block(statement_list)
+    let declaration = c.a.new_module_declaration(modifier_list, .NamespaceKeyword, name, ts.NIL, body)
+    c.a.set_flags(declaration, ts.NodeFlagsAmbient | ts.NodeFlagsExportContext | ts.NodeFlagsContextFlags)
+    f.t.insert_node_after(p, mut c.a, f.file, function, declaration)
+    ts.Msg.Annotate_types_of_properties_expando_function_in_a_namespace.text()
+}
+
+fn export_modifier(mut a: ts.Ast) -> ts.NodeList {
+    let token = a.new_token(.ExportKeyword)
+    no_range_list(mut a, [token])
+}
+
+fn is_expando_property_declaration_for_fix(a: ts.Ast, node: ts.Node) -> bool {
+    a.kind(node) is .PropertyAccessExpression | .ElementAccessExpression | .BinaryExpression
+}
+
+/// The function, or the variable with one, that the assignment around `node` gives a property.
+fn find_expando_function(mut c: ts.Checker, node: ts.Node) -> ts.Node {
+    let declaration = node
+    while declaration.some() && !is_expando_property_declaration_for_fix(c.a, declaration) {
+        if c.a.is_statement(declaration) { return ts.NIL }
+        declaration = c.a.parent(declaration)
+    }
+    // Some late bound expando members use the whole expression as the declaration.
+    let target = if c.a.is_binary_expression(declaration) { c.a.left(declaration) } else { declaration }
+    if !(c.a.kind(target) is .PropertyAccessExpression | .ElementAccessExpression) { return ts.NIL }
+
+    let target_type = c.get_type_at_location(c.a.expression(target))
+    if target_type.nil() { return ts.NIL }
+    let properties = c.get_properties_of_type(target_type)
+    let found = false
+    for i in 0..c.len(properties) {
+        let d = c.a.sym_value_declaration(c.at(properties, i))
+        if d == declaration || d == c.a.parent(declaration) { found = true }
+    }
+    if !found { return ts.NIL }
+
+    let symbol = c.type_symbol(target_type)
+    if symbol.nil() { return ts.NIL }
+    let function = c.a.sym_value_declaration(symbol)
+    if c.a.kind(function) is .FunctionExpression | .ArrowFunction && c.a.is_variable_declaration(c.a.parent(function)) { return c.a.parent(function) }
+    if c.a.is_function_declaration(function) { function } else { ts.NIL }
+}
+
+// ---- Annotations by kind of declaration
+
+fn AnnotationFixer.fix_isolated_declaration_error(mut f: AnnotationFixer, p: ts.LoadedProgram, mut c: ts.Checker, node: ts.Node) -> str {
+    // Avoid creating duplicate fixes for the same node
+    if f.fixed_nodes.contains(node) { return "" }
+    f.fixed_nodes.push(node)
+    match c.a.kind(node) {
+        .Parameter | .PropertyDeclaration | .VariableDeclaration => f.add_type_to_variable_like(p, mut c, node),
+        .ArrowFunction | .FunctionExpression | .FunctionDeclaration | .MethodDeclaration | .GetAccessor => f.add_type_to_signature_declaration(p, mut c, node),
+        .ExportAssignment => f.transform_export_assignment(p, mut c, node),
+        .ClassDeclaration => f.transform_extends_clause_with_expression(p, mut c, node),
+        .ObjectBindingPattern | .ArrayBindingPattern => f.transform_destructuring_patterns(p, mut c, node),
+        _ => "",
+    }
+}
+
+fn AnnotationFixer.add_type_to_signature_declaration(mut f: AnnotationFixer, p: ts.LoadedProgram, mut c: ts.Checker, function: ts.Node) -> str {
+    if c.a.ty(function).some() { return "" }
+    let type_node = f.infer_type(p, mut c, function, ts.NIL_TYPE)
+    if type_node.nil() { return "" }
+    let _ = f.t.try_insert_type_annotation(p, mut c.a, f.file, function, type_node)
+    describe(.Add_return_type_0, f.type_to_string_for_diagnostic(mut c, type_node))
+}
+
+fn AnnotationFixer.add_type_to_variable_like(mut f: AnnotationFixer, p: ts.LoadedProgram, mut c: ts.Checker, declaration: ts.Node) -> str {
+    let type_node = f.infer_type(p, mut c, declaration, ts.NIL_TYPE)
+    if type_node.nil() { return "" }
+    let known = c.a.ty(declaration)
+    if known.some() {
+        f.t.replace_node(p, c.a, f.file, known, type_node)
+    } else {
+        let _ = f.t.try_insert_type_annotation(p, mut c.a, f.file, declaration, type_node)
+        // Parenthesize paren-less arrow function parameters (`x => ...`) so the inserted `: T`
+        // produces `(x: T) => ...` instead of the invalid `x: T => ...`. Queued after the type
+        // annotation so that the `)` edit at the parameter's end sorts after the annotation insertion.
+        let parent = c.a.parent(declaration)
+        if c.a.is_parameter_declaration(declaration) && c.a.is_arrow_function(parent) { f.t.parenthesize_arrow_parameters(p, mut c.a, f.file, parent) }
+    }
+    describe(.Add_annotation_of_type_0, f.type_to_string_for_diagnostic(mut c, type_node))
+}
+
+/// `export default x` becomes `const _default: Type = x; export default _default`.
+fn AnnotationFixer.transform_export_assignment(mut f: AnnotationFixer, p: ts.LoadedProgram, mut c: ts.Checker, node: ts.Node) -> str {
+    if c.a.is_export_equals(node) { return "" }
+    let expression = c.a.expression(node)
+    let type_node = f.infer_type(p, mut c, expression, ts.NIL_TYPE)
+    if type_node.nil() { return "" }
+    let name = new_unique_name(mut c, "_default", false)
+    // Deep clone the expression so synthesized nodes don't reference original source positions
+    let copy = c.deep_clone_node(expression)
+    let statement = new_const_statement(mut c.a, ts.NIL_LIST, name, type_node, copy)
+    let assignment = c.a.new_export_assignment(c.a.modifiers(node), false, ts.NIL, name)
+    let changed = c.updated(assignment, node)
+    f.t.replace_node_with_nodes(p, c.a, f.file, node, [statement, changed])
+    ts.Msg.Extract_default_export_to_variable.text()
+}
+
+/// `class C extends f()` becomes `const CBase: Type = f(); class C extends CBase`.
+fn AnnotationFixer.transform_extends_clause_with_expression(mut f: AnnotationFixer, p: ts.LoadedProgram, mut c: ts.Checker, class_node: ts.Node) -> str {
+    let clause = ts.NIL
+    for h in c.a.nodes(c.a.heritage_clauses(class_node)) { if clause.nil() && c.a.token(h) is .ExtendsKeyword { clause = h } }
+    if clause.nil() || c.a.len(c.a.types(clause)) == 0 { return "" }
+    let heritage = c.a.at(c.a.types(clause), 0)
+    let expression = c.a.expression(heritage)
+    let type_node = f.infer_type(p, mut c, expression, ts.NIL_TYPE)
+    if type_node.nil() { return "" }
+
+    let class_name = c.a.name(class_node)
+    let base = if class_name.some() { "${c.a.str(c.a.text(class_name))}Base" } else { "Anonymous" }
+    let name = new_unique_name(mut c, base, true)
+    let copy = c.deep_clone_node(expression)
+    let statement = new_const_statement(mut c.a, ts.NIL_LIST, name, type_node, copy)
+    f.t.insert_node_before(p, c.a, f.file, class_node, statement, false)
+
+    // Replace the heritage expression with the base class name
+    let changed = c.a.new_expression_with_type_arguments(name, ts.NIL_LIST)
+    f.t.replace_node(p, c.a, f.file, heritage, changed)
+    ts.Msg.Extract_base_class_to_variable.text()
+}
+
+// ---- Types
+
+/// The type to write for `node`, or nil. `variable_type` is that of the variable around it.
+fn AnnotationFixer.infer_type(mut f: AnnotationFixer, p: ts.LoadedProgram, mut c: ts.Checker, node: ts.Node, variable_type: ts.Type) -> ts.Node {
+    f.mutated_target = false
+    if f.mode == .Relative { return f.relative_type(p, mut c, node) }
+    let enclosing = c.a.find_ancestor(node, { n => c.a.is_declaration(n) })
+    if enclosing.nil() { enclosing = source_of(p, f.file).node }
+    let t = ts.NIL_TYPE
+    if is_value_signature_declaration(c.a, node) {
+        let signature = c.get_signature_from_declaration(node)
+        if signature.nil() { return ts.NIL }
+        let predicate = c.get_type_predicate_of_signature(signature)
+        if predicate.some() {
+            let predicate_type = c.predicate_ty(predicate)
+            if predicate_type.nil() { return ts.NIL }
+            let is_unique = c.type_flags(predicate_type) & ts.TypeFlagsUniqueESSymbol != 0
+            let flags = ANNOTATION_FLAGS | (if is_unique { ts.NodeBuilderFlagsAllowUniqueESSymbolType } else { 0 })
+            let nb = c.get_node_builder()
+            let out = nb.type_predicate_to_type_predicate_node(mut c, predicate, enclosing, flags, ts.NodeBuilderInternalFlagsNone, .None)
+            c.release_node_builder(move nb)
+            return out
+        }
+        t = c.get_return_type_of_signature(signature)
+    } else {
+        t = c.get_type_at_location(node)
+    }
+    if t.nil() { return ts.NIL }
+
+    if f.mode == .Widened {
+        if variable_type.some() { t = variable_type }
+        let widened = c.get_widened_literal_type(t)
+        // widened type is same, no fix needed
+        if c.is_type_assignable_to(widened, t) { return ts.NIL }
+        t = widened
+    }
+
+    // `getExtraFlags`
+    let flags = ANNOTATION_FLAGS
+    let is_constant = c.a.is_variable_declaration(node)
+        || c.a.is_property_declaration(node) && c.a.has_syntactic_modifier(node, ts.ModifierFlagsStatic | ts.ModifierFlagsReadonly)
+    if is_constant && c.type_flags(t) & ts.TypeFlagsUniqueESSymbol != 0 { flags |= ts.NodeBuilderFlagsAllowUniqueESSymbolType }
+
+    // For parameters that require adding implicit undefined, add it to the type
+    if c.a.is_parameter_declaration(node) {
+        let symbol = c.a.symbol(node)
+        if symbol.some() && c.requires_adding_implicit_undefined(node, symbol, enclosing) {
+            let types = c.list([c.undefined_type, t])
+            t = c.get_union_type_ex(types, ts.UnionReductionNone, ts.NIL_ALIAS, ts.NIL_TYPE)
+        }
+    }
+    f.type_to_minimized_reference_type(mut c, t, enclosing, flags)
+}
+
+/// A type node without the last type arguments when they are the defaults, and with plain names in place of `import("...")`.
+fn AnnotationFixer.type_to_minimized_reference_type(mut f: AnnotationFixer, mut c: ts.Checker, t: ts.Type, enclosing: ts.Node, flags: u32) -> ts.Node {
+    // The import types are replaced by the symbols of their identifiers.
+    c.e.keep_identifier_symbols()
+    let nb = c.get_node_builder()
+    let type_node = nb.type_to_type_node(mut c, t, enclosing, flags, ts.NodeBuilderInternalFlagsWriteComputedProps, .None)
+    c.release_node_builder(move nb)
+    if type_node.nil() {
+        c.e.drop_identifier_symbols()
+        return ts.NIL
+    }
+    if c.a.is_type_reference_node(type_node) && c.type_object_flags(t) & ts.ObjectFlagsReference != 0 {
+        let written = c.a.len(c.a.type_arguments(type_node))
+        let arguments = c.get_type_arguments(t)
+        if c.len(arguments) > 0 && written > 0 {
+            let cutoff = end_of_required_type_parameters(mut c, t)
+            if cutoff < written {
+                // Trim trailing default type arguments
+                let kept: Vec<ts.Node> = []
+                for i in 0..cutoff { kept.push(c.a.at(c.a.type_arguments(type_node), i)) }
+                let shorter = no_range_list(mut c.a, kept)
+                let trimmed = c.a.new_type_reference_node(c.a.type_name(type_node), shorter)
+                type_node = c.updated(trimmed, type_node)
+            }
+        }
+    }
+    let named = try_get_auto_importable_reference_from_type_node(mut c, type_node, mut f.symbols_to_import)
+    c.e.drop_identifier_symbols()
+    named
+}
+
+/// How many type arguments differ from the defaults.
+fn end_of_required_type_parameters(mut c: ts.Checker, t: ts.Type) -> u32 {
+    let arguments = c.get_type_arguments(t)
+    let n = c.len(arguments)
+    let target = c.type_target(t)
+    if n == 0 || target.nil() { return n }
+    let parameters = c.interface_type_parameters(target)
+    let local = c.interface_local_type_parameters(target)
+    let outer = c.len(parameters) - c.len(local)
+    for cutoff in outer..std.num.min(n, outer + c.len(local)) {
+        // Skip cutoff positions where the local type parameter has no default.
+        // This matches TS's check for constraint === undefined on localTypeParameters,
+        // which in practice skips type parameters without defaults (e.g. Set<T>
+        // where T has no default should not have <unknown> elided).
+        if !type_parameter_has_default(c, c.at(local, cutoff - outer)) { continue }
+        let given: Vec<ts.Type> = []
+        for i in 0..cutoff { given.push(c.at(arguments, i)) }
+        let given_list = c.list(given)
+        let filled = c.fill_missing_type_arguments(given_list, parameters, cutoff.to_i32(), false)
+        let all_match = true
+        for i in 0..c.len(filled) { if c.at(filled, i) != c.at(arguments, i) { all_match = false } }
+        if all_match { return cutoff }
+    }
+    n
+}
+
+fn type_parameter_has_default(c: ts.Checker, parameter: ts.Type) -> bool {
+    let symbol = c.type_symbol(parameter)
+    if symbol.nil() { return false }
+    for d in c.a.nodes(c.a.sym_declarations(symbol)) { if c.a.is_type_parameter_declaration(d) && c.a.default_type(d).some() { return true } }
+    false
+}
+
+/// A type on one line for the title of a fix.
+fn AnnotationFixer.type_to_string_for_diagnostic(f: AnnotationFixer, mut c: ts.Checker, type_node: ts.Node) -> str {
+    let flags = c.e.emit_flags(type_node)
+    c.e.set_emit_flags(type_node, flags | ts.EFSingleLine)
+    let w = ts.TextWriter.new_single_line()
+    ts.print_node(ts.PrintContext { a: c.a, e: c.e, p: c.p }, type_node, f.file, ts.PrinterOptions {}, mut w)
+    c.e.set_emit_flags(type_node, flags)
+    let text = w.take()
+    if text.len() > 160 { "${std.text.from_utf8_lossy(text[..157])}..." } else { text }
+}
+
+/// Adds the symbol's name to the import that the file has from its module. Without such an import nothing happens.
+fn AnnotationFixer.add_symbol_to_existing_import(mut f: AnnotationFixer, p: ts.LoadedProgram, mut c: ts.Checker, symbol: ts.Symbol) {
+    if symbol.nil() || c.a.sym_parent(symbol).nil() { return }
+    let module = c.get_merged_symbol(c.a.sym_parent(symbol))
+    for s in c.a.nodes(c.a.statements(source_of(p, f.file).node)) {
+        if !c.a.is_import_declaration(s) || c.a.import_clause(s).nil() { continue }
+        // Check if this import is from the same module
+        let imported = c.get_symbol_at_location(c.a.module_specifier(s), false)
+        if imported.nil() || c.get_merged_symbol(imported) != module { continue }
+
+        let clause = c.a.import_clause(s)
+        let bindings = c.a.named_bindings(clause)
+        if bindings.nil() || !c.a.is_named_imports(bindings) { return }
+        let elements = c.a.nodes(c.a.elements(bindings))
+        let name = c.a.new_identifier(c.a.sym_name(symbol))
+        elements.push(c.a.new_import_specifier(false, ts.NIL, name))
+        let element_list = no_range_list(mut c.a, elements)
+        let new_bindings = c.a.new_named_imports(element_list)
+        let new_clause = c.a.new_import_clause(c.a.phase_modifier(clause), c.a.name(clause), new_bindings)
+        let changed_clause = c.updated(new_clause, clause)
+        let declaration = c.a.new_import_declaration(.ImportDeclaration, c.a.modifiers(s), changed_clause, c.a.module_specifier(s), c.a.attributes(s))
+        let changed = c.updated(declaration, s)
+        f.t.replace_node(p, c.a, f.file, s, changed)
+        return
+    }
+}
+
+// ---- Nodes
+
+/// The node that the error is about: `findBestFittingNode`.
+fn find_best_fitting_node(a: ts.Ast, token: ts.Node, end: u32) -> ts.Node {
+    let node = token
+    while node.some() && a.end(node) < end { node = a.parent(node) }
+    if node.nil() { return ts.NIL }
+    let parent = a.parent(node)
+    while parent.some() && a.pos(parent) == a.pos(node) && a.end(parent) == a.end(node) {
+        node = parent
+        parent = a.parent(node)
+    }
+    if a.is_identifier(node) {
+        if a.has_initializer(parent) { return a.initializer(parent) }
+        if a.is_shorthand_property_assignment(parent) { return parent }
+    }
+    node
+}
+
+/// `isNamedDeclarationKind`
+fn is_named_declaration_kind(a: ts.Ast, node: ts.Node) -> bool {
+    a.kind(node) is .ArrowFunction | .BindingElement | .ClassDeclaration | .ClassExpression | .ClassStaticBlockDeclaration | .Constructor
+        | .EnumDeclaration | .EnumMember | .ExportSpecifier | .FunctionDeclaration | .FunctionExpression | .GetAccessor | .ImportClause
+        | .ImportEqualsDeclaration | .ImportSpecifier | .InterfaceDeclaration | .JsxAttribute | .MethodDeclaration | .MethodSignature
+        | .ModuleDeclaration | .NamespaceExportDeclaration | .NamespaceImport | .NamespaceExport | .Parameter | .PropertyAssignment
+        | .PropertyDeclaration | .PropertySignature | .SetAccessor | .ShorthandPropertyAssignment | .TypeAliasDeclaration | .TypeParameter
+        | .VariableDeclaration | .JSDocTypedefTag | .JSDocCallbackTag | .JSDocPropertyTag | .NamedTupleMember
+}
+
+/// Whether the node is a function-like declaration that produces a value.
+fn is_value_signature_declaration(a: ts.Ast, node: ts.Node) -> bool {
+    a.kind(node) is .FunctionExpression | .ArrowFunction | .MethodDeclaration | .GetAccessor | .SetAccessor | .FunctionDeclaration | .Constructor
+}
+
+/// A name for a variable with the expression: `foo` for `obj.foo`.
+fn identifier_name_for_node(a: ts.Ast, node: ts.Node) -> str {
+    if a.is_property_access_expression(node) {
+        let name = a.name(node)
+        if a.is_identifier(name) && a.identifier_to_keyword_kind(name) is .Unknown { return a.str(a.text(name)).to_owned() }
+    }
+    "newLocal"
+}

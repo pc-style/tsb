@@ -1,0 +1,262 @@
+// Takes expressions apart into variables that can have a type, or whose type is `typeof` the variable: the rest of
+// internal/ls/codeactions_fixmissingtypeannotation.go.
+namespace ts.ls
+
+/// An expression as an operand of `as` or `satisfies` needs parentheses.
+fn needs_parenthesized_expression_for_assertion(a: ts.Ast, node: ts.Node) -> bool {
+    !a.is_entity_name_expression(node) && !(a.kind(node) is .CallExpression | .ObjectLiteralExpression | .ArrayLiteralExpression)
+}
+
+fn create_as_expression(mut a: ts.Ast, node: ts.Node, type_node: ts.Node) -> ts.Node {
+    let operand = if needs_parenthesized_expression_for_assertion(a, node) { a.new_parenthesized_expression(node) } else { node }
+    a.new_as_expression(operand, type_node)
+}
+
+fn new_const_type(mut a: ts.Ast) -> ts.Node {
+    let name = new_name(mut a, "const")
+    a.new_type_reference_node(name, ts.NIL_LIST)
+}
+
+fn create_const_assertion(mut a: ts.Ast, node: ts.Node) -> ts.Node {
+    let type_node = new_const_type(mut a)
+    create_as_expression(mut a, node, type_node)
+}
+
+/// Whether the node is `x as const` or `<const>x`.
+fn is_const_assertion(a: ts.Ast, node: ts.Node) -> bool { a.is_assertion_expression(node) && a.is_const_type_reference(a.ty(node)) }
+
+/// `CreateEntityNameFromExpression`
+fn create_entity_name_from_expression(mut c: ts.Checker, node: ts.Node) -> ts.Node {
+    if c.a.is_identifier(node) {
+        let copy = c.deep_clone_node(node)
+        // A copy of a generated name is the same name.
+        if c.e.has_auto_generate_info(node) { c.e.set_auto_generate_info(copy, c.e.get_auto_generate_info(node)) }
+        return copy
+    }
+    assert c.a.is_property_access_expression(node) && c.a.is_identifier(c.a.name(node))
+    let left = create_entity_name_from_expression(mut c, c.a.expression(node))
+    let right = c.deep_clone_node(c.a.name(node))
+    c.a.new_qualified_name(left, right)
+}
+
+/// `typeof X`
+fn create_type_of_from_entity_name_expression(mut c: ts.Checker, node: ts.Node) -> ts.Node {
+    let name = create_entity_name_from_expression(mut c, node)
+    c.a.new_type_query_node(name, ts.NIL_LIST)
+}
+
+/// `typeof X` for an expression, or nil when that takes more than names. Literals with spreads are taken apart into variables.
+fn AnnotationFixer.relative_type(mut f: AnnotationFixer, p: ts.LoadedProgram, mut c: ts.Checker, node: ts.Node) -> ts.Node {
+    if c.a.is_parameter_declaration(node) { return ts.NIL }
+    if c.a.is_shorthand_property_assignment(node) { return create_type_of_from_entity_name_expression(mut c, c.a.name(node)) }
+    if c.a.is_entity_name_expression(node) { return create_type_of_from_entity_name_expression(mut c, node) }
+    if is_const_assertion(c.a, node) { return f.relative_type(p, mut c, c.a.expression(node)) }
+    match c.a.kind(node) {
+        .ArrayLiteralExpression | .ObjectLiteralExpression => f.type_from_spreads(p, mut c, node),
+        .VariableDeclaration if c.a.initializer(node).some() => f.relative_type(p, mut c, c.a.initializer(node)),
+        .ConditionalExpression => {
+            let true_type = f.relative_type(p, mut c, c.a.when_true(node))
+            if true_type.nil() { return ts.NIL }
+            let true_mutated = f.mutated_target
+            let false_type = f.relative_type(p, mut c, c.a.when_false(node))
+            if false_type.nil() { return ts.NIL }
+            f.mutated_target = true_mutated || f.mutated_target
+            let types = no_range_list(mut c.a, [true_type, false_type])
+            c.a.new_union_type_node(types)
+        }
+        _ => ts.NIL,
+    }
+}
+
+// ---- Spreads
+
+/// A literal on its way into variables.
+struct SpreadParts {
+    is_array: bool
+    is_const: bool
+    /// The variables are called `name_Part1` and so on, and go before the statement.
+    name: str
+    statement: ts.Node
+    /// The elements since the last spread.
+    pending: Vec<ts.Node> = []
+    spreads: Vec<ts.Node> = []
+    types: Vec<ts.Node> = []
+}
+
+/// `typeFromArraySpreadElements`, `typeFromObjectSpreadAssignment` and `typeFromSpreads`: `{ ...a, b: 1, ...c() }` becomes
+/// `{ ...a, ...x_Part2, ...x_Part3 }`, with the type `typeof a & typeof x_Part2 & typeof x_Part3`. Nil for a literal without spreads.
+fn AnnotationFixer.type_from_spreads(mut f: AnnotationFixer, p: ts.LoadedProgram, mut c: ts.Checker, node: ts.Node) -> ts.Node {
+    let is_array = c.a.is_array_literal_expression(node)
+    let is_const = c.a.find_ancestor(node, { n => is_const_assertion(c.a, n) }).some()
+    if is_array && !is_const { return ts.NIL }
+    let variable = c.a.name(c.a.find_ancestor_kind(node, .VariableDeclaration))
+    let name = if c.a.is_identifier(variable) { c.a.str(c.a.text(variable)).to_owned() } else { "" }
+    let x = SpreadParts {
+        is_array, is_const, name: if name == "" { "temp" } else { name }, statement: c.a.find_ancestor(node, { n => c.a.is_statement(n) }),
+    }
+    for child in c.a.nodes(if is_array { c.a.elements(node) } else { c.a.properties(node) }) {
+        if !(c.a.kind(child) is .SpreadElement | .SpreadAssignment) {
+            x.pending.push(child)
+            continue
+        }
+        f.finalize_variable_part(p, mut c, mut x)
+        let expression = c.a.expression(child)
+        if c.a.is_entity_name_expression(expression) {
+            x.types.push(create_type_of_from_entity_name_expression(mut c, expression))
+            x.spreads.push(child)
+        } else {
+            f.make_spread_variable(p, mut c, mut x, expression)
+        }
+    }
+    if x.spreads.is_empty() { return ts.NIL }
+    f.finalize_variable_part(p, mut c, mut x)
+    let literal = new_literal(mut c.a, is_array, x.spreads)
+    f.t.replace_node(p, c.a, f.file, node, literal)
+    f.mutated_target = true
+
+    if !is_array {
+        let types = no_range_list(mut c.a, x.types)
+        return c.a.new_intersection_type_node(types)
+    }
+    let rest: Vec<ts.Node> = []
+    for t in x.types { rest.push(c.a.new_rest_type_node(t)) }
+    let elements = no_range_list(mut c.a, rest)
+    c.a.new_tuple_type_node(elements)
+}
+
+/// An array or object literal on several lines.
+fn new_literal(mut a: ts.Ast, is_array: bool, nodes: [ts.Node]) -> ts.Node {
+    let list = no_range_list(mut a, nodes)
+    if is_array { a.new_array_literal_expression(list, true) } else { a.new_object_literal_expression(list, true) }
+}
+
+/// Puts the elements since the last spread into a variable: `finalizesVariablePart`.
+fn AnnotationFixer.finalize_variable_part(mut f: AnnotationFixer, p: ts.LoadedProgram, mut c: ts.Checker, mut x: SpreadParts) {
+    if x.pending.is_empty() { return }
+    let nodes = std.mem.take(mut x.pending)
+    let literal = new_literal(mut c.a, x.is_array, nodes)
+    f.make_spread_variable(p, mut c, mut x, literal)
+}
+
+fn AnnotationFixer.make_spread_variable(mut f: AnnotationFixer, p: ts.LoadedProgram, mut c: ts.Checker, mut x: SpreadParts, expression: ts.Node) {
+    let name = new_unique_name(mut c, "${x.name}_Part${x.spreads.len() + 1}", true)
+    let initializer = c.deep_clone_node(expression)
+    if x.is_const {
+        // Without parentheses, whatever the expression is.
+        let type_node = new_const_type(mut c.a)
+        initializer = c.a.new_as_expression(initializer, type_node)
+    }
+    let statement = new_const_statement(mut c.a, ts.NIL_LIST, name, ts.NIL, initializer)
+    if x.statement.some() { f.t.insert_node_before(p, c.a, f.file, x.statement, statement, false) }
+    x.types.push(create_type_of_from_entity_name_expression(mut c, name))
+    x.spreads.push(if x.is_array { c.a.new_spread_element(name) } else { c.a.new_spread_assignment(name) })
+}
+
+// ---- Destructuring
+
+/// `const { a, b: [c] } = f()` becomes a variable for `f()` and one with a type for each name.
+fn AnnotationFixer.transform_destructuring_patterns(mut f: AnnotationFixer, p: ts.LoadedProgram, mut c: ts.Checker, pattern: ts.Node) -> str {
+    let variable = c.a.parent(pattern)
+    if !c.a.is_variable_declaration(variable) { return "" }
+    let list = c.a.parent(variable)
+    let statement = c.a.parent(list)
+    if !c.a.is_variable_statement(statement) { return "" }
+    let initializer = c.a.initializer(variable)
+    if initializer.nil() { return "" }
+
+    let nodes: Vec<ts.Node> = []
+    let base = ts.NIL
+    if c.a.is_identifier(initializer) {
+        // Use a new identifier to avoid referencing original source positions
+        base = c.a.new_identifier(c.a.text(initializer))
+    } else {
+        // Create a temporary variable for complex expressions
+        base = new_unique_name(mut c, "dest", true)
+        let copy = c.deep_clone_node(initializer)
+        nodes.push(new_const_statement(mut c.a, ts.NIL_LIST, base, ts.NIL, copy))
+    }
+    f.extract_binding_elements(p, mut c, pattern, base, mut nodes, statement)
+    if nodes.is_empty() { return "" }
+
+    // If the enclosing variable statement has multiple declarations, preserve the non-destructuring ones
+    let remaining = c.a.nodes(c.a.declarations(list))
+    remaining.retain { d => d != variable }
+    if !remaining.is_empty() {
+        let flags = c.a.node_flags(list)
+        let declarations = no_range_list(mut c.a, remaining)
+        let new_list = c.a.new_variable_declaration_list(declarations, flags)
+        let changed_list = c.updated(new_list, list)
+        let new_statement = c.a.new_variable_statement(c.a.modifiers(statement), changed_list)
+        nodes.push(c.updated(new_statement, statement))
+    }
+    f.t.replace_node_with_nodes(p, c.a, f.file, statement, nodes)
+    ts.Msg.Extract_binding_expressions_to_variable.text()
+}
+
+/// Adds a variable for each name in a pattern to `nodes`. `base` is what the pattern takes apart.
+fn AnnotationFixer.extract_binding_elements(
+    mut f: AnnotationFixer, p: ts.LoadedProgram, mut c: ts.Checker, pattern: ts.Node, base: ts.Node, mut nodes: Vec<ts.Node>, statement: ts.Node,
+) {
+    let is_object = c.a.is_object_binding_pattern(pattern)
+    let elements = c.a.nodes(c.a.elements(pattern))
+    for i in 0..elements.len() {
+        let element = elements[i]
+        let name = c.a.name(element)
+        if c.a.is_omitted_expression(element) || name.nil() { continue }
+        let property = c.a.property_name(element)
+        let access = ts.NIL
+        if !is_object {
+            let index = c.a.intern("$i")
+            let literal = c.a.new_numeric_literal(index, ts.TokenFlagsNone)
+            access = c.a.new_element_access_expression(base, ts.NIL, literal, ts.NodeFlagsNone)
+        } else if c.a.is_computed_property_name(property) {
+            // Handle computed property names: create a temp variable for the computed expression
+            let expression = c.a.expression(property)
+            let id = ts.new_generated_identifier(
+                mut c.a, mut c.e, ts.GeneratedIdentifierFlagsNode, "", expression, ts.AutoGenerateOptions {}, false,
+            )
+            nodes.push(new_const_statement(mut c.a, ts.NIL_LIST, id, ts.NIL, expression))
+            access = c.a.new_element_access_expression(base, ts.NIL, id, ts.NodeFlagsNone)
+        } else if property.some() && !c.a.is_identifier(property) && !ts.is_identifier_text(c.a.atoms.bytes(c.a.text(property)), false) {
+            // String and numeric literal names that aren't identifiers need an element access.
+            let literal = c.deep_clone_node(property)
+            access = c.a.new_element_access_expression(base, ts.NIL, literal, ts.NodeFlagsNone)
+        } else if property.some() || c.a.is_identifier(name) {
+            let id = c.a.new_identifier(c.a.text(if property.some() { property } else { name }))
+            access = c.a.new_property_access_expression(base, ts.NIL, id, ts.NodeFlagsNone)
+        } else {
+            continue
+        }
+        if c.a.is_binding_pattern(name) {
+            f.extract_binding_elements(p, mut c, name, access, mut nodes, statement)
+        } else {
+            f.emit_binding_element_variable(p, mut c, name, element, access, mut nodes, statement)
+        }
+    }
+}
+
+/// The variable for one name. A default value becomes `temp === undefined ? default : temp`.
+fn AnnotationFixer.emit_binding_element_variable(
+    mut f: AnnotationFixer, p: ts.LoadedProgram, mut c: ts.Checker, name: ts.Node, element: ts.Node, access: ts.Node, mut nodes: Vec<ts.Node>,
+    statement: ts.Node,
+) {
+    let type_node = f.infer_type(p, mut c, name, ts.NIL_TYPE)
+    let initializer = access
+    let default_value = c.a.initializer(element)
+    if default_value.some() {
+        let property = c.a.property_name(element)
+        let base = if c.a.is_identifier(property) { c.a.str(c.a.text(property)).to_owned() } else { "temp" }
+        let temp = new_unique_name(mut c, base, true)
+        nodes.push(new_const_statement(mut c.a, ts.NIL_LIST, temp, ts.NIL, access))
+        let equals = c.a.new_token(.EqualsEqualsEqualsToken)
+        let undefined = new_name(mut c.a, "undefined")
+        let condition = c.a.new_binary_expression(ts.NIL_LIST, temp, ts.NIL, equals, undefined)
+        let question = c.a.new_token(.QuestionToken)
+        let colon = c.a.new_token(.ColonToken)
+        // The reference repeats the access here, not the variable.
+        initializer = c.a.new_conditional_expression(condition, question, default_value, colon, access)
+    }
+    let modifiers = if c.a.has_syntactic_modifier(statement, ts.ModifierFlagsExport) { export_modifier(mut c.a) } else { ts.NIL_LIST }
+    let id = c.a.new_identifier(c.a.text(name))
+    nodes.push(new_const_statement(mut c.a, modifiers, id, type_node, initializer))
+}
