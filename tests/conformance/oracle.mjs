@@ -334,6 +334,7 @@ function compile(request, response) {
         no_emit: !!options.noEmit,
         no_emit_on_error: !!options.noEmitOnError,
         declaration_dir_apart: !!options.outDir && !!options.declarationDir && options.outDir !== options.declarationDir,
+        declaration_dir_only: !options.outDir && !!options.declarationDir,
         allow_js: !!(options.allowJs ?? options.checkJs),
       };
     }
