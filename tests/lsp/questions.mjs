@@ -122,6 +122,11 @@ function withoutNumbers(items) {
 
 /** "same", "reordered" when only the order of a list of places differs, or "different". */
 export function compareAnswers(kind, got, want) {
+    if (kind === "completion") {
+        // Keywords (14) and the other names in a JavaScript file (1) aren't listed beside an auto-import of the same name.
+        const imported = new Set([got, want].flatMap(answer => answer?.result?.items ?? []).filter(i => i.data?.autoImport).map(i => i.label));
+        [got, want] = [got, want].map(answer => answer?.result?.items ? { result: { ...answer.result, items: answer.result.items.filter(i => ![14, 1].includes(i.kind) || !imported.has(i.label)) } } : answer);
+    }
     const [a, b] = [supported(kind, got), supported(kind, want)];
     if (canonical(a) === canonical(b)) return "same";
     // The reference has no order for what it finds in projects that it only loads for a request, nor for the names of a JavaScript file.

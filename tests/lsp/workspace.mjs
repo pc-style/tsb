@@ -1,7 +1,7 @@
 // A copy of a project that a script edits, on disk and in an editor. Each edit is a step, plain data, and does nothing when its file
 // or line isn't there, so that any part of a list of steps can run without the others.
-//   { do: "open", file }                               opens a file with its text on disk
-//   { do: "new", file, text }                          opens a file that isn't on disk
+//   { do: "open", file, language }                     opens a file with its text on disk, in the language of its name if none is given
+//   { do: "new", file, text, language }                opens a file that isn't on disk
 //   { do: "close", file }                              closes it without saving
 //   { do: "save", file }
 //   { do: "type", file, at, remove, insert, disk }     removes characters and inserts others, in the editor if the file is open there
@@ -144,8 +144,8 @@ export class Workspace {
         return { method: "workspace/didChangeWatchedFiles", params: { changes: events.map(([path, type]) => ({ uri: uriOf(path), type })) } };
     }
 
-    openDocument(path, text) {
-        const document = { text, version: 1, past: [], languageId: languageOf(path) };
+    openDocument(path, text, languageId = languageOf(path)) {
+        const document = { text, version: 1, past: [], languageId };
         this.open.set(path, document);
         return didOpen(path, document);
     }
@@ -170,8 +170,8 @@ export class Workspace {
         const path = this.path(step.file), document = this.open.get(path);
         const replace = text => document && !step.disk ? this.edit(path, text) : this.writeDisk(path, text);
         switch (step.do) {
-            case "open": return document || !isFile(path) ? [] : [this.openDocument(path, readFileSync(path, "utf8"))];
-            case "new": return document || existsSync(path) ? [] : [this.openDocument(path, step.text)];
+            case "open": return document || !isFile(path) ? [] : [this.openDocument(path, readFileSync(path, "utf8"), step.language)];
+            case "new": return document || existsSync(path) ? [] : [this.openDocument(path, step.text, step.language)];
             case "close": return document ? [this.closeDocument(path)] : [];
             case "save": return document ? [{ method: "textDocument/didSave", params: { textDocument: { uri: uriOf(path) } } }, ...this.writeDisk(path, document.text)] : [];
             case "type": {

@@ -145,6 +145,9 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 - Most requests of `--api`, the server that the npm package `typescript` talks to. It opens projects and sends their command lines,
   file names and syntax trees, over both protocols. It refuses all other requests, by name, and the options `--pipe`,
   `--callbacks` and `--runExternalCode`. `ts.api` is a library for Blood programs and doesn't replace it.
+- The language server ignores the language that the editor gives a document, so an unsaved JavaScript file is read as TypeScript. It
+  doesn't hear that a folder was deleted or renamed, or read a `tsconfig.json` or `package.json` again that is opened or closed with
+  unsaved text. `tests/lsp/findings/` has the steps for these and other differences from `tsc --lsp`.
 - `--watch` works on Linux only. Nothing has run on macOS or Windows.
 - `TS_WATCH_DEBUG` and `TS_CONTENT_MAPPER_DEBUG`.
 - `ts.api` never starts a content mapper.
@@ -158,6 +161,7 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   `--options` and `--emit` to compare written files as well.
 - `node tests/lsp/random.mjs --seed N --runs 10 ~/ref/corpora/modules` edits a copy of a project at random, compares the answers of
   `tsb --lsp` with those of `tsc --lsp` and of a new `tsb --lsp`, and shrinks what it finds to a few steps.
+  `node tests/lsp/random.mjs --replay tests/lsp/findings/*.json` runs those steps again for the differences that are still open.
 - `tests/differential/packages.py` compares 371 npm packages, and `tests/differential/repositories.py` the configs of 17 large
   repositories. Both download what they need with `--install`.
 - `python3 -I benchmarks/corpora.py fetch`, then `python3 -I benchmarks/run.py zod --compilers tsc,tsb` compares a real project.

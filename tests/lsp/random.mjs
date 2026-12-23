@@ -2,10 +2,11 @@
 // has just started with the same files, which finds answers that are out of date even when the reference makes the same mistake.
 //   node tests/lsp/random.mjs [--tsb PATH] [--ref PATH] [--seed 1] [--runs 1] [--steps 60] [--out DIR] PROJECT
 //   node tests/lsp/random.mjs [--refs 3] [--full] [--keep] --replay FINDING.json...
-// The seed decides everything, --steps counts edits. --profile text, mixed or disk chooses what kinds of edits a run has, --edits and
-// --ask take lists of kinds from random_steps.mjs and questions.mjs, and --skip has edits and questions to leave out. A run reports the
-// first difference of each kind, shrinks its steps, and writes them to a file in --out that --replay runs again. --full shows whole
-// answers, and --keep leaves the edited copy where it is.
+// PROJECT is a directory with a tsconfig.json, or "solution" for the projects of solution.mjs, which refer to each other.
+// The seed decides everything, and --steps counts edits. --profile text, mixed or disk chooses what kinds of edits a run has. --edits
+// and --ask take lists of kinds from random_steps.mjs and questions.mjs, and --skip has edits and questions to leave out.
+// A run notes the first difference of each kind and shrinks --most of them (3), because one cause often changes many answers. It
+// writes the steps that are left to a file in --out, for --replay. --full shows whole answers, and --keep leaves the edited copy.
 // tsb only hears of changes on disk that it asked the editor to watch, or of all with --all-events. What a difference can be:
 //   wrong        a new tsb answers something else than a new reference, or every tsb something else than every reference
 //   stale        the running tsb answers something else than a new one and than the running reference
@@ -13,15 +14,16 @@
 //                because every one that an earlier question has loaded counts.
 // Not reported: `reference`, when only the running reference differs from a new one; and `undecided`, when several sessions of the
 // reference don't agree, because the order in which it goes through files is random.
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { canonical, capabilities as base, Client, uriOf } from "./client.mjs";
 import { compareAnswers, followUps, questions, supported } from "./questions.mjs";
 import { Steps } from "./random_steps.mjs";
 import { Workspace } from "./workspace.mjs";
 
-const options = { tsb: "build/tsb", ref: `${process.env.HOME}/ref/tsc/node_modules/@typescript/typescript-linux-x64/lib/tsc`, seed: "1", runs: "1", steps: "60", refs: "3", out: join(tmpdir(), "lsp-findings"), profile: "", edits: "", ask: "", skip: "", width: "300", timeout: "60" };
+const options = { tsb: "build/tsb", ref: `${process.env.HOME}/ref/tsc/node_modules/@typescript/typescript-linux-x64/lib/tsc`, seed: "1", runs: "1", steps: "60", most: "3", refs: "3", out: join(tmpdir(), "lsp-findings"), profile: "", edits: "", ask: "", skip: "", width: "300", timeout: "60" };
 const flags = new Set(), names = [];
 for (let i = 2; i < process.argv.length; i++) {
     const a = process.argv[i];
@@ -78,12 +80,13 @@ class Server {
                 return path.startsWith(base + "/") && globPattern(g.pattern ?? g).test(typeof g === "string" ? path : path.slice(base.length + 1));
             });
     }
-    async ask(step) {
+    /** `matters` is false for a question that only leads to a difference. Then nobody waits for what the server publishes. */
+    async ask(step, matters = true) {
         const ws = this.workspace, uri = uriOf(ws.path(step.file)), at = ws.isOpen(step.file) ? ws.position(step.file, step.at) : undefined;
         if (!at) return undefined;
         const follow = followUps[step.kind], [, method, params] = table[follow?.[0] ?? step.kind];
         const first = await this.request(method, { textDocument: { uri }, ...params(at, step.name, ws.text(step.file), uri) });
-        if (step.kind === "published") return this.published();
+        if (step.kind === "published") return matters ? this.published() : undefined;
         if (!follow) return first;
         const next = first.error ? [] : follow[1](first.result, uri);
         return next.length ? this.request(...next[step.pick % next.length].slice(1)) : { result: null };
@@ -102,6 +105,16 @@ class Server {
     stop() { this.client.process.kill("SIGKILL"); }
 }
 
+const SOLUTION = "solution";
+function openProject(project) {
+    if (project !== SOLUTION) return new Workspace(project.replace(/^~/, process.env.HOME));
+    const directory = join(mkdtempSync(join(tmpdir(), "solution-")), SOLUTION);
+    mkdirSync(directory);
+    process.on("exit", () => rmSync(dirname(directory), { recursive: true, force: true }));
+    execFileSync(process.execPath, [join(import.meta.dirname, "solution.mjs"), "--write", directory]);
+    return new Workspace(directory);
+}
+
 const start = (command, workspace) => new Server(command, workspace).start();
 const same = (step, a, b) => compareAnswers(step.kind, a, b) !== "different";
 
@@ -112,7 +125,7 @@ async function judge(workspace, steps, refs = 1) {
     const running = await servers(), all = [...running];
     try {
         for (const step of steps.slice(0, -1)) {
-            if (step.do === "ask") await Promise.all(running.map(s => s.ask(step)));
+            if (step.do === "ask") await Promise.all(running.map(s => s.ask(step, false)));
             else { const messages = workspace.apply(step); for (const s of running) s.tell(messages); }
         }
         all.push(...await servers());
@@ -157,7 +170,7 @@ function describe(s) {
         case "type": return `type ${s.file} ${at} in ${quoted(s.at.text)}${s.remove ? ` remove ${s.remove}` : ""}${s.insert ? ` insert ${quoted(s.insert)}` : ""}${s.disk ? " on disk" : ""}`;
         case "set": return `set ${s.file} ${s.key.join(".")} = ${JSON.stringify(s.value)}`;
         case "rename": return `rename ${s.file} to ${s.to}`;
-        default: return `${s.do} ${s.file}${s.text === undefined ? "" : " " + quoted(s.text)}`;
+        default: return `${s.do} ${s.file}${s.language ? ` as ${s.language}` : ""}${s.text === undefined ? "" : " " + quoted(s.text)}`;
     }
 }
 function show(title, steps, answers, root) {
@@ -215,7 +228,7 @@ async function explore(workspace, seed, times) {
                 steps.push(question);
                 const verdict = !same(question, got, renewed) ? same(question, got, want) ? "stale-both" : "stale" : same(question, got, want) ? undefined : "wrong";
                 // What the servers find in other projects depends on which of them earlier questions have loaded.
-                if (verdict === "stale-both" && /^(references|implementation|rename|fileRename|workspaceSymbol|incomingCalls|codeLensResolve)/.test(question.kind)) continue;
+                if (verdict === "stale-both" && /^(references|groupedReferences|implementation|rename|fileRename|workspaceSymbol|incomingCalls|codeLensResolve)/.test(question.kind)) continue;
                 const key = `${verdict} ${question.kind}`;
                 if (verdict && !found.has(key)) found.set(key, { verdict, steps: [...steps] });
             }
@@ -230,29 +243,33 @@ async function explore(workspace, seed, times) {
 
 if (flags.has("--replay")) {
     for (const name of names) {
-        const finding = JSON.parse(readFileSync(name, "utf8")), workspace = new Workspace(finding.project.replace(/^~/, process.env.HOME));
-        if (finding.allEvents) flags.add("--all-events");
+        const finding = JSON.parse(readFileSync(name, "utf8")), workspace = openProject(finding.project);
+        if (finding.allEvents) flags.add("--all-events"); else flags.delete("--all-events");
         const { verdict, answers } = await judge(workspace, finding.steps, +options.refs);
-        show(`${name}: ${verdict ?? "no difference"}`, finding.steps, answers, workspace.root);
+        show(`${name}: ${verdict ?? "no difference"}${finding.about ? `\n  ${finding.about}` : ""}`, finding.steps, answers, workspace.root);
         if (verdict) process.exitCode = 1;
         if (!flags.has("--keep")) workspace.remove();
     }
 } else {
-    const project = resolve(names[0]), workspace = new Workspace(project), times = [], counts = {}, kinds = {};
+    const project = names[0], workspace = openProject(project), times = [], counts = {}, kinds = {};
     mkdirSync(options.out, { recursive: true });
     for (let seed = +options.seed; seed < +options.seed + +options.runs; seed++) {
         const begun = performance.now(), { found, asked, edits, stderr } = await explore(workspace, seed, times);
         console.log(`seed ${seed}: ${edits} edits, ${Object.values(asked).flat().reduce((a, b) => a + b, 0)} questions, ${found.size} kinds of differences, ${((performance.now() - begun) / 1000).toFixed(0)} s`);
         for (const [kind, all] of Object.entries(asked)) (kinds[kind] ??= [0, 0, 0]).forEach((n, i, total) => { total[i] = n + all[i]; });
         if (stderr) console.log(`  tsb wrote: ${stderr.slice(0, 400)}`);
-        for (const { steps } of found.values()) {
+        for (const { steps } of [...found.values()].slice(0, +options.most)) {
             const kind = steps.at(-1).kind, first = await judge(workspace, steps, +options.refs);
             const count = verdict => { counts[`${verdict} ${kind}`] = (counts[`${verdict} ${kind}`] ?? 0) + 1; };
-            if (!first.verdict || first.verdict === "undecided" || first.verdict === "reference") { count(first.verdict ?? "gone"); continue; }
+            if (!first.verdict || first.verdict === "undecided" || first.verdict === "reference") {
+                count(first.verdict ?? "gone");
+                console.log(`  ${first.verdict ?? "gone"} when repeated: ${describe(steps.at(-1))}`);
+                continue;
+            }
             const small = await shrink(workspace, steps, first.verdict), { verdict, answers } = await judge(workspace, small.steps, +options.refs);
             count(verdict ?? "gone");
             const file = join(options.out, `${basename(project)}-${seed}-${verdict ?? "gone"}-${kind}.json`);
-            writeFileSync(file, JSON.stringify({ project: project.replace(process.env.HOME, "~"), seed, verdict, allEvents: flags.has("--all-events"), steps: small.steps }, undefined, 1) + "\n");
+            writeFileSync(file, JSON.stringify({ project: project === SOLUTION ? project : resolve(project).replace(process.env.HOME, "~"), seed, verdict, allEvents: flags.has("--all-events"), steps: small.steps }, undefined, 1) + "\n");
             show(`${verdict} ${kind}, ${small.steps.length} of ${steps.length} steps after ${small.tries} tries: ${file}`, small.steps, answers, workspace.root);
             if (verdict && verdict !== "undecided") process.exitCode = 1;
         }
