@@ -1,0 +1,363 @@
+// Normalized and simplified types, and object types derived from others (checker.go, `getNormalizedType` to
+// `transformTypeOfMembers`).
+namespace ts
+
+pub fn Checker.get_normalized_type(mut c: Checker, t: Type, writing: bool) -> Type {
+    let t = t
+    loop {
+        let n = NIL_TYPE
+        if c.is_fresh_literal_type(t) {
+            n = c.literal_regular_type(t)
+        } else if c.is_generic_tuple_type(t) {
+            n = c.get_normalized_tuple_type(t, writing)
+        } else if c.type_object_flags(t) & ObjectFlagsReference != 0 {
+            if c.object_node(t).some() {
+                let type_arguments = c.get_type_arguments(t)
+                n = c.create_type_reference(c.type_target(t), type_arguments)
+            } else {
+                n = c.get_single_base_for_non_augmenting_subtype(t)
+                if n.nil() {
+                    n = t
+                }
+            }
+        } else if c.type_flags(t) & TypeFlagsUnionOrIntersection != 0 {
+            n = c.get_normalized_union_or_intersection_type(t, writing)
+        } else if c.type_flags(t) & TypeFlagsSubstitution != 0 {
+            if writing {
+                n = c.substitution_base_type(t)
+            } else {
+                n = c.get_substitution_intersection(t)
+            }
+        } else if c.type_flags(t) & TypeFlagsSimplifiable != 0 {
+            n = c.get_simplified_type(t, writing)
+        } else {
+            return t
+        }
+        if n == t {
+            return n
+        }
+        t = n
+    }
+}
+
+pub fn Checker.get_simplified_type(mut c: Checker, t: Type, writing: bool) -> Type {
+    if c.type_flags(t) & TypeFlagsIndexedAccess != 0 {
+        return c.get_simplified_indexed_access_type(t, writing)
+    } else if c.type_flags(t) & TypeFlagsConditional != 0 {
+        return c.get_simplified_conditional_type(t, writing)
+    } else if c.type_flags(t) & TypeFlagsIndex != 0 {
+        return c.get_simplified_index_type(t)
+    }
+    t
+}
+
+pub fn Checker.get_simplified_index_type(mut c: Checker, t: Type) -> Type {
+    let target = c.index_target(t)
+    if c.is_generic_mapped_type(target) && c.get_name_type_from_mapped_type(target).some() && !c.is_mapped_type_with_keyof_constraint_declaration(target) {
+        return c.get_index_type_for_mapped_type(target, IndexFlagsNone)
+    }
+    t
+}
+
+// Transform an indexed access to a simpler form, if possible. Return the simpler form, or return
+// the type itself if no transformation is possible. The writing flag indicates that the type is
+// the target of an assignment.
+pub fn Checker.get_simplified_indexed_access_type(mut c: Checker, t: Type, writing: bool) -> Type {
+    let key = pair((if writing { CachedTypeKindIndexedAccessForWriting } else { CachedTypeKindIndexedAccessForReading }) + 1, t.i)
+    let cached = Type { i: c.cached_types.get(key) }
+    if cached.some() {
+        return (if cached == c.circular_constraint_type { t } else { cached })
+    }
+    c.cached_types.set(key, t.i)
+    let result = c.get_simplified_indexed_access_type_worker(t, writing)
+    if result != t {
+        // If the simplification is a union type that includes t, remove t from the type.
+        result = c.remove_type(result, t)
+        c.cached_types.set(key, result.i)
+    }
+    result
+}
+
+pub fn Checker.get_simplified_indexed_access_type_worker(mut c: Checker, t: Type, writing: bool) -> Type {
+    // We recursively simplify the object type as it may in turn be an indexed access type. For example, with
+    // '{ [P in T]: { [Q in U]: number } }[T][U]' we want to first simplify the inner indexed access type.
+    let object_type = c.get_simplified_type(c.indexed_access_object_type(t), writing)
+    let index_type = c.get_simplified_type(c.indexed_access_index_type(t), writing)
+    // T[A | B] -> T[A] | T[B] (reading)
+    // T[A | B] -> T[A] & T[B] (writing)
+    let distributed_over_index = c.distribute_object_over_index_type(object_type, index_type, writing)
+    if distributed_over_index.some() {
+        return distributed_over_index
+    }
+    // Only do the inner distributions if the index can no longer be instantiated to cause index distribution again
+    if c.type_flags(index_type) & TypeFlagsInstantiable == 0 {
+        // (T | U)[K] -> T[K] | U[K] (reading)
+        // (T | U)[K] -> T[K] & U[K] (writing)
+        // (T & U)[K] -> T[K] & U[K]
+        let distributed_over_object = c.distribute_index_over_object_type(object_type, index_type, writing)
+        if distributed_over_object.some() {
+            return distributed_over_object
+        }
+    }
+    // So ultimately (reading):
+    // ((A & B) | C)[K1 | K2] -> ((A & B) | C)[K1] | ((A & B) | C)[K2] -> (A & B)[K1] | C[K1] | (A & B)[K2] | C[K2] -> (A[K1] & B[K1]) | C[K1] | (A[K2] & B[K2]) | C[K2]
+    // A generic tuple type indexed by a number exists only when the index type doesn't select a
+    // fixed element. We simplify to either the combined type of all elements (when the index type
+    // the actual number type) or to the combined type of all non-fixed elements.
+    if c.is_generic_tuple_type(object_type) && c.type_flags(index_type) & TypeFlagsNumberLike != 0 {
+        let element_type = c.get_element_type_of_slice_of_tuple_type(object_type, if c.type_flags(index_type) & TypeFlagsNumber != 0 { 0 } else { c.tuple_fixed_length(c.object_target(object_type)).to_i32() }, 0, writing, false)
+        if element_type.some() {
+            return element_type
+        }
+    }
+    // If the object type is a mapped type { [P in K]: E }, where K is generic, or { [P in K as N]: E }, where
+    // K is generic and N is assignable to P, instantiate E using a mapper that substitutes the index type for P.
+    // For example, for an index access { [P in K]: Box<T[P]> }[X], we construct the type Box<T[X]>.
+    if c.is_generic_mapped_type(object_type) {
+        if c.get_mapped_type_name_type_kind(object_type) != MappedTypeNameTypeKindRemapping {
+            let substituted = c.substitute_indexed_mapped_type(object_type, c.indexed_access_index_type(t))
+            return c.map_type_by(substituted, NIL_TYPE, if writing { 1 } else { 0 }, false, { mut c, _, writing, t => c.get_simplified_type(t, writing != 0) })
+        }
+    }
+    t
+}
+
+pub fn Checker.distribute_object_over_index_type(mut c: Checker, object_type: Type, index_type: Type, writing: bool) -> Type {
+    // T[A | B] -> T[A] | T[B] (reading)
+    // T[A | B] -> T[A] & T[B] (writing)
+    if c.type_flags(index_type) & TypeFlagsUnion != 0 {
+        let index_types = c.union_types(index_type)
+        let types: Vec<Type> = []
+        for i in 0..c.len(index_types) {
+            let access = c.get_indexed_access_type(object_type, c.at(index_types, i))
+            types.push(c.get_simplified_type(access, writing))
+        }
+        if writing { return c.intersection_of(types, IntersectionFlagsNone, NIL_ALIAS) }
+        return c.union_of(types, UnionReductionLiteral, NIL_ALIAS, NIL_TYPE)
+    }
+    NIL_TYPE
+}
+
+pub fn Checker.distribute_index_over_object_type(mut c: Checker, object_type: Type, index_type: Type, writing: bool) -> Type {
+    // (T | U)[K] -> T[K] | U[K] (reading)
+    // (T | U)[K] -> T[K] & U[K] (writing)
+    // (T & U)[K] -> T[K] & U[K]
+    if c.type_flags(object_type) & TypeFlagsUnion != 0 || c.type_flags(object_type) & TypeFlagsIntersection != 0 && !c.should_defer_index_type(object_type, IndexFlagsNone) {
+        let object_types = c.union_types(object_type)
+        let types: Vec<Type> = []
+        for i in 0..c.len(object_types) {
+            let access = c.get_indexed_access_type(c.at(object_types, i), index_type)
+            types.push(c.get_simplified_type(access, writing))
+        }
+        if c.type_flags(object_type) & TypeFlagsIntersection != 0 || writing { return c.intersection_of(types, IntersectionFlagsNone, NIL_ALIAS) }
+        return c.union_of(types, UnionReductionLiteral, NIL_ALIAS, NIL_TYPE)
+    }
+    NIL_TYPE
+}
+
+pub fn Checker.get_simplified_conditional_type(mut c: Checker, t: Type, writing: bool) -> Type {
+    let key = pair((if writing { CachedTypeKindSimplifiedConditionalTypeForWriting } else { CachedTypeKindSimplifiedConditionalTypeForReading }) + 1, t.i)
+    let cached = Type { i: c.cached_types.get(key) }
+    if cached.i != 0 {
+        return cached
+    }
+    let result = c.get_simplified_conditional_type_worker(t, writing)
+    c.cached_types.set(key, result.i)
+    result
+}
+
+pub fn Checker.get_simplified_conditional_type_worker(mut c: Checker, t: Type, writing: bool) -> Type {
+    let check_type = c.conditional_check_type(t)
+    let extends_type = c.conditional_extends_type(t)
+    let true_type = c.get_true_type_from_conditional_type(t)
+    let false_type = c.get_false_type_from_conditional_type(t)
+    // Simplifications for types of the form `T extends U ? T : never` and `T extends U ? never : T`.
+    if c.type_flags(false_type) & TypeFlagsNever != 0 && c.get_actual_type_variable(true_type) == c.get_actual_type_variable(check_type) {
+        if c.type_flags(check_type) & TypeFlagsAny != 0 || c.is_type_assignable_to(c.get_restrictive_instantiation(check_type), c.get_restrictive_instantiation(extends_type)) {
+            return c.get_simplified_type(true_type, writing)
+        } else if c.is_intersection_empty(check_type, extends_type) {
+            return c.never_type
+        }
+    } else if c.type_flags(true_type) & TypeFlagsNever != 0 && c.get_actual_type_variable(false_type) == c.get_actual_type_variable(check_type) {
+        if c.type_flags(check_type) & TypeFlagsAny == 0 && c.is_type_assignable_to(c.get_restrictive_instantiation(check_type), c.get_restrictive_instantiation(extends_type)) {
+            return c.never_type
+        } else if c.type_flags(check_type) & TypeFlagsAny != 0 || c.is_intersection_empty(check_type, extends_type) {
+            return c.get_simplified_type(false_type, writing)
+        }
+    }
+    t
+}
+
+// Invokes union simplification logic to determine if an intersection is considered empty as a union constituent
+pub fn Checker.is_intersection_empty(mut c: Checker, type1: Type, type2: Type) -> bool {
+    let intersection = c.intersect_types(type1, type2)
+    let reduced = c.union_of([intersection, c.never_type], UnionReductionLiteral, NIL_ALIAS, NIL_TYPE)
+    c.type_flags(reduced) & TypeFlagsNever != 0
+}
+
+pub fn Checker.get_simplified_type_or_constraint(mut c: Checker, t: Type) -> Type {
+    let simplified = c.get_simplified_type(t, false)
+    if simplified != t {
+        return simplified
+    }
+    c.get_constraint_of_type(t)
+}
+
+pub fn Checker.get_normalized_union_or_intersection_type(mut c: Checker, t: Type, writing: bool) -> Type {
+    let reduced = c.get_reduced_type(t)
+    if reduced != t {
+        return reduced
+    }
+    if c.type_flags(t) & TypeFlagsIntersection != 0 && c.should_normalize_intersection(t) {
+        // Normalization handles cases like
+        // Partial<T>[K] & ({} | null) ==>
+        // Partial<T>[K] & {} | Partial<T>[K} & null ==>
+        // (T[K] | undefined) & {} | (T[K] | undefined) & null ==>
+        // T[K] & {} | undefined & {} | T[K] & null | undefined & null ==>
+        // T[K] & {} | T[K] & null
+        let types = c.union_types(t)
+        let normalized: Vec<Type> = Vec.with_capacity(c.len(types).to_u64())
+        for i in 0..c.len(types) { normalized.push(c.get_normalized_type(c.at(types, i), writing)) }
+        // Equal lists are one handle, so this is `!core.Same(..)`.
+        if c.list(normalized) != types { return c.intersection_of(normalized, IntersectionFlagsNone, NIL_ALIAS) }
+    }
+    t
+}
+
+pub fn Checker.should_normalize_intersection(mut c: Checker, t: Type) -> bool {
+    let has_instantiable = false
+    let has_nullable_or_empty = false
+    let types = c.union_types(t)
+    for i in 0..c.len(types) {
+        let t = c.at(types, i)
+        has_instantiable = has_instantiable || c.type_flags(t) & TypeFlagsInstantiable != 0
+        has_nullable_or_empty = has_nullable_or_empty || c.type_flags(t) & TypeFlagsNullable != 0 || c.is_empty_anonymous_object_type(t)
+        if has_instantiable && has_nullable_or_empty {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Checker.get_normalized_tuple_type(mut c: Checker, t: Type, writing: bool) -> Type {
+    let elements = c.get_element_types(t)
+    let normalized: Vec<Type> = Vec.with_capacity(c.len(elements).to_u64())
+    for i in 0..c.len(elements) {
+        let u = c.at(elements, i)
+        normalized.push(if c.type_flags(u) & TypeFlagsSimplifiable != 0 { c.get_simplified_type(u, writing) } else { u })
+    }
+    let normalized_elements = c.list(normalized)
+    if normalized_elements != elements { return c.create_normalized_tuple_type(c.type_target(t), normalized_elements) }
+    t
+}
+
+pub fn Checker.get_single_base_for_non_augmenting_subtype(mut c: Checker, t: Type) -> Type {
+    if c.type_object_flags(t) & ObjectFlagsReference == 0 || c.type_object_flags(c.type_target(t)) & ObjectFlagsClassOrInterface == 0 {
+        return NIL_TYPE
+    }
+    let key = pair(CachedTypeKindEquivalentBaseType + 1, t.i)
+    if c.type_object_flags(t) & ObjectFlagsIdenticalBaseTypeCalculated != 0 {
+        return Type { i: c.cached_types.get(key) }
+    }
+    c.add_object_flags(t, ObjectFlagsIdenticalBaseTypeCalculated)
+    let target = c.type_target(t)
+    if c.type_object_flags(target) & ObjectFlagsClass != 0 {
+        let base_type_node = c.get_base_type_node_of_class(target)
+        // A base type expression may circularly reference the class itself (e.g. as an argument to function call), so we only
+        // check for base types specified as simple qualified names.
+        if base_type_node.some() && !c.a.is_identifier(c.a.expression(base_type_node)) && !c.a.is_property_access_expression(c.a.expression(base_type_node)) {
+            return NIL_TYPE
+        }
+    }
+    let bases = c.get_base_types(target)
+    if c.len(bases) != 1 {
+        return NIL_TYPE
+    }
+    let members = c.get_members_of_symbol(c.type_symbol(t))
+    if c.a.table_len(members) != 0 {
+        // If the interface has any members, they may subtype members in the base, so we should do a full structural comparison
+        return NIL_TYPE
+    }
+    let instantiated_base = c.at(bases, 0)
+    let type_parameters = c.interface_type_parameters(target)
+    let type_arguments = c.get_type_arguments(t)
+    if c.len(type_parameters) != 0 {
+        let own_arguments = c.slice(type_arguments, 0, c.len(type_parameters))
+        let mapper = c.new_type_mapper(type_parameters, own_arguments)
+        instantiated_base = c.instantiate_type(instantiated_base, mapper)
+    }
+    if c.len(type_arguments) > c.len(type_parameters) {
+        instantiated_base = c.get_type_with_this_argument(instantiated_base, c.last(type_arguments), false)
+    }
+    c.cached_types.set(key, instantiated_base.i)
+    instantiated_base
+}
+
+pub fn Checker.get_modifiers_type_from_mapped_type(mut c: Checker, t: Type) -> Type {
+    if c.mapped_modifiers_type(t).nil() {
+        if c.is_mapped_type_with_keyof_constraint_declaration(t) {
+            // If the constraint declaration is a 'keyof T' node, the modifiers type is T. We check
+            // AST nodes here because, when T is a non-generic type, the logic below eagerly resolves
+            // 'keyof T' to a literal union type and we can't recover T from that type.
+            let operand = c.get_type_from_type_node(c.a.ty(c.get_constraint_declaration_for_mapped_type(t)))
+            let modifiers_type = c.instantiate_type(operand, c.object_mapper(t))
+            c.set_mapped_modifiers_type(t, modifiers_type)
+        } else {
+            // Otherwise, get the declared constraint type, and if the constraint type is a type parameter,
+            // get the constraint of that type parameter. If the resulting type is an indexed type 'keyof T',
+            // the modifiers type is T. Otherwise, the modifiers type is unknown.
+            let declared_type = c.get_type_from_mapped_type_node(c.mapped_declaration(t))
+            let constraint = c.get_constraint_type_from_mapped_type(declared_type)
+            let extended_constraint = constraint
+            if constraint.some() && c.type_flags(constraint) & TypeFlagsTypeParameter != 0 {
+                extended_constraint = c.get_constraint_of_type_parameter(c.get_non_distributed_type_parameter(constraint))
+            }
+            if extended_constraint.some() && c.type_flags(extended_constraint) & TypeFlagsIndex != 0 {
+                let modifiers_type = c.instantiate_type(c.index_target(extended_constraint), c.object_mapper(t))
+                c.set_mapped_modifiers_type(t, modifiers_type)
+            } else {
+                c.set_mapped_modifiers_type(t, c.unknown_type.clone())
+            }
+        }
+    }
+    c.mapped_modifiers_type(t)
+}
+
+pub fn Checker.extract_types_of_kind(mut c: Checker, t: Type, kind: u32) -> Type {
+    c.filter_type_by(t, NIL_TYPE, kind, { mut c, _, kind, t => c.type_flags(t) & kind != 0 })
+}
+
+pub fn Checker.get_regular_type_of_object_literal(mut c: Checker, t: Type) -> Type {
+    if !(c.is_object_literal_type(t) && c.type_object_flags(t) & ObjectFlagsFreshLiteral != 0) {
+        return t
+    }
+    let key = pair(CachedTypeKindRegularObjectLiteral + 1, t.i)
+    let cached = Type { i: c.cached_types.get(key) }
+    if cached.some() {
+        return cached
+    }
+    let resolved = c.resolve_structured_type_members(t)
+    let members = c.transform_type_of_members(t, Checker.get_regular_type_of_object_literal)
+    let call_signatures = c.structured_call_signatures(resolved)
+    let construct_signatures = c.structured_construct_signatures(resolved)
+    let regular = c.new_anonymous_type(c.type_symbol(t), members, call_signatures, construct_signatures, c.structured_index_infos(resolved))
+    c.set_type_flags(regular, c.type_flags(resolved))
+    c.add_object_flags(regular, c.type_object_flags(resolved) & ~ObjectFlagsFreshLiteral)
+    c.cached_types.set(key, regular.i)
+    regular
+}
+
+pub fn Checker.transform_type_of_members(mut c: Checker, t: Type, f: (mut Checker, Type) -> Type) -> SymbolTable {
+    let members = c.a.new_table()
+    let properties = c.get_properties_of_object_type(t)
+    for i in 0..c.len(properties) {
+        let property = c.at(properties, i)
+        let original = c.get_type_of_symbol(property)
+        let updated = f(mut c, original)
+        if updated != original {
+            property = c.create_symbol_with_type(property, updated)
+        }
+        c.a.set(members, c.a.sym_name(property), property)
+    }
+    members
+}
