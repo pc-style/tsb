@@ -139,6 +139,11 @@ pub struct LibResolution {
     pub traces: Vec<ts.module.Trace>
 }
 
+const NO_STORE: u32 = 0xffff_ffff
+
+/// The store of a worker, which parses one file after another into it, and its row in `FilesParser.stores`.
+struct WorkerStore { row: u32, parts: AstParts }
+
 /// Everything loading a file found out. `file` and `parts` are missing when there was nothing to read.
 pub struct LoadedFile {
     /// Nothing is set: the file must be loaded again on the main thread.
@@ -148,7 +153,9 @@ pub struct LoadedFile {
     /// The file's row in `FileLoader.references.files`, or `NO_PROJECT_FILE`.
     pub project_file: u32 = NO_PROJECT_FILE
     pub parts: Option<AstParts> = .None
-    /// Without `parts`, the tree is the one in `FileLoader.libs`.
+    /// The row of `FilesParser.stores` that has the tree, for a file that a worker parsed into its own store.
+    store: u32 = NO_STORE
+    /// Without `parts` and `store`, the tree is the one in `FileLoader.libs`.
     pub file: Option<SourceFile> = .None
     pub meta: SourceFileMetaData = SourceFileMetaData {}
     /// The files that this one needs, and why it needs each of them.
@@ -192,10 +199,10 @@ pub fn FileLoader.to_path(l: FileLoader, file_name: str) -> str { path_key(file_
 /// Loads one file. On a worker thread it stops at a file whose tree is too deep for the thread's stack, and says so in `too_deep`.
 /// `before` is what loading the file for the last program found out, with its tree in `store`, and `holds` how much of it is still true.
 /// `shared` holds the declaration files that other programs of a `--build` have read. It's no field of `l`, because then `blood build`
-/// refuses a loop somewhere (BLOOD_LIMITATIONS.md).
+/// refuses a loop somewhere (BLOOD_LIMITATIONS.md). A file that isn't copied from elsewhere goes into `place`, if there is one.
 fn FileLoader.load(
     l: FileLoader, job: LoadJob, on_worker: bool, store: Ast, before: Option<view Box<LoadedFile>>, holds: Holds,
-    shared: Option<[Mutex<SharedFiles>]>,
+    shared: Option<[Mutex<SharedFiles>]>, mut place: Option<WorkerStore>,
 ) -> LoadedFile needs { ts.vfs.Fs, ts.module.Cache } {
     let out = LoadedFile {}
     if job.is_for_automatic_type_directive {
@@ -241,8 +248,9 @@ fn FileLoader.load(
     }
     let started = std.perf.now_ns()
     out.times = LoadTimes { started, parsed: started, bound: started }
+    let (row, size) = if place is .Some(own) { (own.row, own.parts.size()) } else { (NO_STORE, StoreSize {}) }
     let parsed = if job.mapped is .Some(sources) {
-        l.parse_content_mapped(job, sources, on_worker, mut out)
+        l.parse_content_mapped(job, sources, on_worker, mut place, mut out)
     } else {
         let is_same_text = holds != .Nothing && before is .Some(b) && b.view().is_in_store && b.view().file.is_some()
         let text = ""
@@ -265,11 +273,18 @@ fn FileLoader.load(
             return out
         }
         if is_same_text { text = ts.vfs.Fs.read_file(job.file_name) ?? return out }
-        l.parse(job, move text, script_kind, module_options, shared, on_worker, mut out)
+        l.parse(job, move text, script_kind, module_options, shared, on_worker, mut place, mut out)
     }
+    let is_in_place = row != NO_STORE && place.is_none()
     if out.times.bound == started { out.times = LoadTimes { started, parsed: std.perf.now_ns(), bound: std.perf.now_ns() } }
-    if on_worker && parsed.file.nests_deeply { return LoadedFile { too_deep: true } }
     let ParsedFile { ast, file } = move parsed
+    if on_worker && file.nests_deeply {
+        if is_in_place {
+            ast.cut_back(size)
+            place = .Some(WorkerStore { row, parts: Ast.into_parts(move ast) })
+        }
+        return LoadedFile { too_deep: true }
+    }
     file.implied_node_format = out.meta.implied_node_format.value().to_u32()
     l.resolve_references(file, mut out)
     if !l.follows_only_exports {
@@ -280,14 +295,21 @@ fn FileLoader.load(
     l.resolve_imports_and_module_augmentations(ast, file, mut out)
     out.times.resolved = std.perf.now_ns()
     file.node_hi = ast.kinds.len().to_u32()
-    ast.atoms.pack()
-    out.parts = .Some(Ast.into_parts(move ast))
     out.file = .Some(move file)
+    if is_in_place {
+        out.store = row
+        place = .Some(WorkerStore { row, parts: Ast.into_parts(move ast) })
+    } else {
+        ast.atoms.pack()
+        out.parts = .Some(Ast.into_parts(move ast))
+    }
     out
 }
 
 /// Parses and binds what a content mapper made of a file. The extension that it chose says how, and which module format.
-fn FileLoader.parse_content_mapped(l: FileLoader, job: LoadJob, sources: Vec<MappedSource>, on_worker: bool, mut out: LoadedFile) -> ParsedFile
+fn FileLoader.parse_content_mapped(
+    l: FileLoader, job: LoadJob, sources: Vec<MappedSource>, on_worker: bool, mut place: Option<WorkerStore>, mut out: LoadedFile,
+) -> ParsedFile
     needs { ts.vfs.Fs, ts.module.Cache }
 {
     let source: view MappedSource = sources[0]
@@ -299,7 +321,7 @@ fn FileLoader.parse_content_mapped(l: FileLoader, job: LoadJob, sources: Vec<Map
     let is_stub = info.span_map.is_none()
     if !is_stub && file_extension_is_one_of(info.virtual_file_name, [".mts", ".cts", ".mjs", ".cjs"]) { module_options.force = true }
     let script_kind = if is_stub { ScriptKindTS } else { ensure_script_kind_from_file_name(info.virtual_file_name) }
-    let parsed = l.parse(job, source.text.clone(), script_kind, module_options, .None, on_worker, mut out)
+    let parsed = l.parse(job, source.text.clone(), script_kind, module_options, .None, on_worker, mut place, mut out)
     parsed.file.diagnostics.append_cloned(source.diagnostics)
     out.meta.implied_node_format = get_implied_node_format_for_file(info.virtual_file_name, out.meta.package_json_type)
     parsed.file.content_mapper = [info.to_owned()]
@@ -307,10 +329,11 @@ fn FileLoader.parse_content_mapped(l: FileLoader, job: LoadJob, sources: Vec<Map
     parsed
 }
 
-/// Parses and binds a file, or copies it from the earlier program or from another one of the same build.
+/// Parses and binds a file, or copies it from the earlier program or from another one of the same build. Takes what is in `place`
+/// when the answer has it.
 fn FileLoader.parse(
     l: FileLoader, job: LoadJob, move text: str, script_kind: u32, module_options: ExternalModuleIndicatorOptions,
-    shared: Option<[Mutex<SharedFiles>]>, on_worker: bool, mut out: LoadedFile,
+    shared: Option<[Mutex<SharedFiles>]>, on_worker: bool, mut place: Option<WorkerStore>, mut out: LoadedFile,
 ) -> ParsedFile {
     if shared is .Some(known_files) && is_declaration_file_name(job.file_name) {
         if find_shared_file(known_files, job.path, job.file_name, text) is .Some(known) { return known }
@@ -325,7 +348,10 @@ fn FileLoader.parse(
         return ParsedFile { ast: Ast.from_parts(move parts), file }
     }
     let .Some(earlier) = l.earlier else {
-        let parsed = parse_source_file(job.file_name.clone(), job.path.clone(), move text, script_kind, module_options, false, on_worker)
+        let parts = if std.mem.take(mut place) is .Some(own) { own.parts } else { Ast.into_parts(Ast.new()) }
+        let parsed = parse_source_file(
+            job.file_name.clone(), job.path.clone(), move text, script_kind, module_options, false, on_worker, move parts,
+        )
         out.times.parsed = std.perf.now_ns()
         let bound = bind_source_file(move parsed)
         out.times.bound = std.perf.now_ns()
