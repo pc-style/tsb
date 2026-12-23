@@ -8,39 +8,38 @@ Measured on 23 December 2026 with callgrind, one thread, plain release builds wi
 tsrs publishes profile-guided builds, which by its own notes need 13 to 14% fewer. Both create the same types, within 0.3%, and the same
 instantiations, within 0.02%.
 
-## At 2c61257, in millions of instructions
+## At 8a2c8d8, in millions of instructions
 
-Most of the gap has been closed since: tsb is at 1.16 times tsrs's instructions on zod and at 1.29 times on trpc. The types
+Most of the gap has been closed since: tsb is at 1.15 times tsrs's instructions on zod and at 1.27 times on trpc. The types
 and instantiations equal tsc's. This is one count of each program, sorted by the gap on zod:
 
 | part | zod: tsb | tsrs | gap | trpc: tsb | tsrs | gap |
 |---|---:|---:|---:|---:|---:|---:|
-| symbols, names | 585 | 321 | 264 | 387 | 204 | 183 |
-| relations | 1057 | 889 | 168 | 449 | 360 | 89 |
-| member resolution | 1196 | 1029 | 167 | 694 | 527 | 167 |
-| unions, intersections | 303 | 188 | 115 | 211 | 120 | 91 |
-| parse | 513 | 405 | 108 | 1179 | 912 | 267 |
-| startup, files, output | 144 | 51 | 93 | 572 | 257 | 315 |
-| sorting, comparing | 159 | 79 | 80 | 100 | 47 | 53 |
-| instantiation | 1090 | 1010 | 80 | 596 | 545 | 51 |
-| inference | 229 | 180 | 49 | 110 | 86 | 24 |
-| bind | 299 | 259 | 40 | 540 | 497 | 43 |
-| statements, declarations | 129 | 91 | 38 | 82 | 52 | 30 |
-| signatures | 93 | 85 | 8 | 47 | 40 | 7 |
-| printing, errors, services | 58 | 51 | 7 | 55 | 52 | 3 |
-| contextual types | 133 | 133 | 0 | 77 | 66 | 11 |
-| expressions | 218 | 218 | 0 | 147 | 110 | 37 |
-| control flow | 165 | 175 | -10 | 79 | 95 | -16 |
-| calls, overloads | 184 | 224 | -40 | 83 | 107 | -24 |
-| type nodes, declared types | 166 | 208 | -42 | 102 | 102 | 0 |
-| indexed and property access | 146 | 189 | -43 | 87 | 102 | -15 |
-| conditional types | 95 | 140 | -45 | 60 | 79 | -19 |
-| other checker functions | 40 | 87 | -47 | 40 | 59 | -19 |
-| total | 7003 | 6013 | 990 | 5697 | 4419 | 1278 |
+| symbols, names | 638 | 315 | 323 | 421 | 202 | 219 |
+| unions, intersections | 405 | 192 | 213 | 276 | 122 | 154 |
+| member resolution | 1180 | 1058 | 122 | 658 | 536 | 122 |
+| parse | 515 | 405 | 110 | 1184 | 912 | 272 |
+| startup, files, output | 147 | 51 | 96 | 586 | 257 | 329 |
+| relations | 957 | 884 | 73 | 411 | 361 | 50 |
+| sorting, comparing | 139 | 83 | 56 | 91 | 48 | 43 |
+| instantiation | 1021 | 981 | 40 | 545 | 530 | 15 |
+| expressions | 222 | 207 | 15 | 149 | 104 | 45 |
+| signatures | 99 | 86 | 13 | 50 | 41 | 9 |
+| statements, declarations | 104 | 93 | 11 | 67 | 53 | 14 |
+| inference | 199 | 189 | 10 | 97 | 90 | 7 |
+| printing, errors, services | 60 | 50 | 10 | 56 | 51 | 5 |
+| type nodes, declared types | 199 | 197 | 2 | 117 | 97 | 20 |
+| other checker functions | 79 | 82 | -3 | 65 | 59 | 6 |
+| contextual types | 128 | 139 | -11 | 70 | 69 | 1 |
+| bind | 243 | 259 | -16 | 432 | 497 | -65 |
+| indexed and property access | 165 | 184 | -19 | 99 | 101 | -2 |
+| control flow | 152 | 175 | -23 | 75 | 95 | -20 |
+| conditional types | 117 | 142 | -25 | 73 | 81 | -8 |
+| calls, overloads | 165 | 239 | -74 | 76 | 115 | -39 |
+| total | 6933 | 6013 | 920 | 5598 | 4420 | 1178 |
 
-The totals are exact, but the rows count inlined code differently. `compare.py` gives it back to the function it was written in for tsrs
-only. For tsb it counts for the function it was inlined into, so a row can have work of another row. For indexed and property access that is
-an estimated 28 million on zod.
+Two functions are more than the whole gap in instantiation: `some_property_reduces_to_never` takes 102 million on zod where tsrs takes 26,
+and `get_reduced_apparent_type` 70 where tsrs takes 17.
 
 The rest of this page is about bcf4a34.
 

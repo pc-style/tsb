@@ -23,29 +23,26 @@ BENCHMARKS.md have the measured results.
 This comes before everything below. tsrs is the Rust port of the same compiler, and `tsb` has to beat it in every table of BENCHMARKS.md: checking
 with one thread and with several, building, `--incremental` and `-b`. On December 23 tsrs is ahead in nearly every row, by 1.1 to 3.1 times.
 
-At 2c61257 tsb runs 7.0 billion instructions on zod where tsrs runs 6.0, and 5.7 on trpc where tsrs runs 4.4. No function takes more than
+At 8a2c8d8 tsb runs 6.9 billion instructions on zod where tsrs runs 6.0, and 5.6 on trpc where tsrs runs 4.4. No function takes more than
 3% by itself, so the work is split by the rows of [research/tsrs-gap.md](research/tsrs-gap.md). In millions of instructions, on one
 thread and without a profile:
 
 | Part | Thread | zod: tsb, tsrs | trpc: tsb, tsrs |
 |---|---|---|---|
-| Member resolution | 28; properties of unions and intersections 20 | 1196, 1029 | 694, 527 |
-| Instantiation | 22 | 1090, 1010 | 596, 545 |
-| Symbols, names, sorting | lead | 744, 400 | 487, 251 |
-| Relations; unions and intersections | 27 | 1360, 1077 | 660, 480 |
-| Expressions, statements, contextual types, calls | 23 | 664, 666 | 389, 335 |
-| Control flow; binding | 15b; 10 | 464, 434 | 619, 592 |
-| Parsing and scanning | 08 | 513, 405 | 1179, 912 |
-| Inference, conditional types | 25 | 324, 320 | 170, 165 |
-| Indexed and property access | 26 | 146, 189 | 87, 102 |
-| Start, loading files, output | 07 | 144, 51 | 572, 257 |
+| Member resolution | 28; properties of unions and intersections 20 | 1180, 1058 | 658, 536 |
+| Instantiation | 22 | 1021, 981 | 545, 530 |
+| Symbols, names, sorting | lead | 777, 398 | 512, 250 |
+| Relations; unions and intersections | 27 | 1362, 1076 | 687, 483 |
+| Expressions, statements, contextual types, calls | 23 | 619, 678 | 362, 341 |
+| Control flow; binding | 15b; 10 | 395, 434 | 507, 592 |
+| Parsing and scanning | 08 | 515, 405 | 1184, 912 |
+| Inference, conditional types | 25 | 316, 331 | 170, 171 |
+| Indexed and property access | 26 | 165, 184 | 99, 101 |
+| Start, loading files, output | 07 | 147, 51 | 586, 257 |
 | Four checkers: waiting, repeated work, memory | 31 | | |
 | `-b` | 01 | | |
 | `--incremental` | 17 | | |
 | Writing files | 24 | | |
-
-The totals are exact, but the rows count inlined code differently. In tsrs it counts for the function it was written in, in tsb for the
-function it was inlined into. So a row of tsb can have work of another row, and a small gap in one row says little.
 
 - [ ] A check on one thread needs fewer instructions than tsrs, both without a profile. Check: `tools/profile/count.sh` on zod, trpc and effect.
 - [ ] A check with four checkers takes less time than tsrs, on 4 CPUs and on 16. Check: `benchmarks/`.

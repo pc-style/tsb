@@ -41,7 +41,7 @@ NAMED = {
 }
 NAMED = {name: part for part, names in NAMED.items() for name in names.split()}
 # Helpers whose names say nothing about the part they work for.
-GENERAL = {"add", "clear", "contains", "get", "len", "map", "merge", "name", "set"}
+GENERAL = {"add", "clear", "contains", "get", "len", "map", "merge", "name", "set", "union_types"}
 PATTERNS = [(r"compare_(symbols|nodes|types|type_|object_types|signature)|sort_symbols", "sorting, comparing"),
             (r"new_(object|intersection|conditional|union)|get_type_instantiation_key|is_type_reference_with", "instantiation")]
 
