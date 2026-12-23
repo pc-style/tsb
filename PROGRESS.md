@@ -40,21 +40,20 @@ error and needs a message to go on.
 
 ## Who owns what
 
-A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-23T20:30Z; the others are done:
+A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-23T21:20Z; the others are done:
 
 **The goal since 15:00Z is to be faster than tsrs.** The table under "Speed" in ROADMAP.md says which thread has which part of the work.
 
 - Lead: timings of release builds.
 - 01: starting dependent projects of `-b` from .d.ts files that are printed right after loading, with `isolatedDeclarations`. Then checker.ts, the slowest checker of
   the TypeScript 5.9 solution.
-- 07: the merge of the stores that the loading threads fill, and the memory that loading leaves behind.
-- 08: the memory of the program's columns. Parsing and scanning (a1dd6e2), formatting and organizing imports are done;
+- 07: the memory that huge pages cost, above all in small programs, and with it the first `-b` run. All loading threads fill one store now (064ff6f).
+- 08: the blocks that growing symbol tables leave behind in the checkers, then smaller symbols and lists. Parsing and scanning (a1dd6e2), formatting and organizing imports are done;
   `src/ls/format*.blood` and `src/ls/organize_imports.blood` stay with 08.
 - 10: a comparison of main with tsc on repositories, packages and random edits. Binding is done (1a9f9b4).
 - 15b: starting, finding and reading files, module resolution and printing: their speed. The speed of control flow (79ba6a9) and of symbols and
   names (bf0e2bf) is done, and so are config, command line and `--watch` on Linux.
-- 17: VS Code, which took twice as long as in tsrs at 69256bc. `--incremental` without an edit is done (3d75010).
-- 19: BENCHMARKS.md, all tables again.
+- 17: what one thread does alone between loading and checking: 340 ms on VS Code. `--incremental` without an edit is done (3d75010).
 - 20: listing the properties of unions and intersections. Reducing intersections is done (88f799a).
 - 21: `custom/initializeAPISession`, which lets editor extensions use the API, then the speed of snapshot updates and builds in `--api`, which take up
   to twice as long as in tsc. Then code that nothing calls in `src/ls`.
@@ -63,7 +62,8 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 24: `key_bits` in relater.blood, which makes 4 instantiations too many on n8n, then the wall time of whole builds. Writing files is done (656c3db).
 - 25: working out every remembered answer in `src/check` again, to find memos that change what is made. Inference and conditional types are done
   (22c6cd2).
-- 26: the speed of sorting and comparing, and the tables that compare tsb with tsrs by parts.
+- 26: the editor after today's changes to the checker, with canceled requests, and how long answers take beside `tsc --lsp`. Sorting and comparing
+  is done (41f4610).
 - 27: the speed of relations.
 - 28: smaller hot code, for fewer instruction cache misses. Member resolution (a1cfe43), unions and intersections (7fcfaa1) are done.
 - 29: the memory of the checkers' rows and link tables.

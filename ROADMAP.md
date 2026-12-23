@@ -21,10 +21,12 @@ BENCHMARKS.md have the measured results.
 ## 1. Speed: faster than tsrs
 
 This comes before everything below. tsrs is the Rust port of the same compiler, and `tsb` has to beat it in every table of BENCHMARKS.md: checking
-with one thread and with several, building, `--incremental` and `-b`. On December 23 tsrs is ahead in nearly every row, by 1.1 to 3.1 times.
+with one thread and with several, building, `--incremental` and `-b`. At 976fde0,
+of 119 rows on both machines, tsb is ahead in 13, level in 62 and behind in 44, by at most 1.5 times.
 
-At 7fcfaa1 tsb runs 5.8 billion instructions on zod where tsrs runs 6.0, 4.6 on trpc where tsrs runs 4.4, and 20.0 on effect where
-tsrs runs 20.4. It still takes longer, because it fetches more code and uses more memory. No function takes more than 3% by itself, so the work is split by the rows of
+At 729232e with 41f4610, tsb runs 5.8 billion instructions on zod where tsrs runs 6.0, 4.6 on trpc where tsrs runs 4.4, and 19.8 on effect
+where tsrs runs 20.4. It still takes longer, because it fetches more code and uses more memory. No function takes more than 3% by itself, so
+the work is split by the rows of
 [research/tsrs-gap.md](research/tsrs-gap.md). In millions of instructions, on one thread and without a profile, at 4d115b7 except where a
 row says otherwise:
 
@@ -41,9 +43,9 @@ row says otherwise:
 | Parsing and scanning: done, counted before the last merge of a1dd6e2 | 08 | 381, 405 | 845, 912 | 1320, 1433 |
 | Inference, conditional types | 25 | 315, 314 | 168, 162 | 1750, 1448 |
 | Indexed and property access | 26 | 161, 178 | 97, 96 | 614, 619 |
-| Start, loading files, output | 15b; merging stores 07 | 131, 51 | 508, 257 | 362, 145 |
+| Start, loading files, output | 15b | 131, 51 | 508, 257 | 362, 145 |
 | Instruction fetch: the build; the code | 23; 28 | | | |
-| Memory: `U64Map` and spare capacity; rows; columns | 31; 29; 08 | | | |
+| Memory: huge pages; `U64Map` and spare capacity; rows; columns | 07; 31; 29; 08 | | | |
 | `-b` | 01 | | | |
 | `--incremental` | 17 | | | |
 | Writing files: what building adds to a check, at 57d3222 | 24 | 1611, 2266 | | |
@@ -60,7 +62,8 @@ row says otherwise:
       4 CPUs. The TypeScript 5.9 solution is nearly a chain and gains nothing, on 4 CPUs or on 16.
 - [ ] Less memory and CPU time for `-b`. Check: the TypeScript 5.9 solution on 16 CPUs, 490 MiB and 7.8 s of CPU time at c4c4a78,
       where tsrs takes 168 MiB and 3.9 s.
-- [ ] Less memory with several checkers. Check: effect, 1.1 GB on 16 cores at 69256bc, against 1.0 GB on one thread.
+- [ ] Less memory with several checkers. Check: on 16 CPUs at 976fde0, no project over what `tsc` takes (8 of 17 are, all of them small), and
+      effect at 954 MiB where tsrs takes 622.
 
 ## 2. Editors
 
