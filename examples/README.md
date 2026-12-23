@@ -7,7 +7,7 @@ Run them from the repository's root, after building `tsb` as [README.md](../READ
 | [library](library) | `build/tsb -p examples/library` | A small project: it is checked and its JavaScript and source maps go to `examples/library/dist` |
 | [mistakes](mistakes) | `build/tsb --noEmit examples/mistakes/orders.ts` | Six errors, with the same text and positions as `tsc` |
 | [lint](lint/lint.blood) | `build/lint examples/lint/sample` | A linter in Blood whose two rules need types: promises that nobody waits for, and comparisons that never hold |
-| [rename](rename/rename.blood) | `build/rename examples/library src/catalog.ts:4:3 borrowed` | A codemod in Blood that renames a name in every file. It checks the project with the new name first, and writes only with `--write` |
+| [rename](rename/rename.blood) | `build/rename examples/library src/catalog.ts:3:3 name` | A codemod in Blood that renames a name in every file. It checks the project with the new name first, and writes only with `--write` |
 
 The last two are programs of their own on top of `ts.api`, tsb's library in [src/api](../src/api). Build them with:
 

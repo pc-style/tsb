@@ -1,160 +1,23 @@
-// Finding where a symbol is used.
-//
-// One member can have several symbols: that of a class and of the interface it implements, or of each part of a union. They
-// count as one here when a name in the program stands for both, so the search grows a set of declarations until nothing new joins.
+// Finding where a name is used, and changing it: what editors do, for programs.
 namespace ts.api
 
-/// A place where a symbol's name is written.
-@derive(Copy)
-pub struct Reference {
-    pub node: ts.Node
-    pub form: NameForm
+/// Every place that refers to what the name at `n` stands for, its declarations among them, as an editor lists them. They are in
+/// bytes, without the quotes around a name in a string, and can be in packages and in the compiler's libraries too.
+pub fn Types.references(mut t: Types, n: ts.Node) -> Vec<ts.ls.FileRange> {
+    let file = t.p.file_of(n)
+    let start = t.p.source(file).start(n)
+    ts.ls.get_references(t.p.loaded, mut t.emit.check, file, start, true)
 }
 
-/// How the name stands there, which decides how to write another one in its place.
-@derive(Copy, Eq)
-pub enum NameForm {
-    Plain,
-    /// In quotes, as in `order["total"]`.
-    Quoted,
-    /// `{ total }` in a literal or a pattern, where one word names a property and a variable. This is the property: another name for
-    /// it makes `{ sum: total }`.
-    ShorthandProperty,
-    /// The same, for the variable: `{ total: sum }`.
-    ShorthandVariable,
-}
-
-/// A name in the program and the declarations it stands for.
-struct Candidate { reference: Reference, symbol: ts.Symbol, declarations: Vec<ts.Node>, taken: bool = false }
-
-/// Every place in the project's own files that names the symbol, its declarations among them, in the order of the files. Imports
-/// under another name (`import { a as b }`) are followed, and uses of `b` are included. A member is found together with those it
-/// implements or overrides, and with the properties of literals that are written for it.
-///
-/// Not found: names in strings other than `x["name"]`, nested patterns on the left of an assignment, and values that reach a type
-/// without naming it, such as an object that is built first and assigned later.
-pub fn Types.references(mut t: Types, symbol: ts.Symbol) -> Vec<Reference> {
-    if symbol.nil() { return [] }
-    let files = t.p.files()
-    let names: Set<ts.Atom> = Set.new()
-    names.insert(t.emit.check.a.sym_name(symbol))
-    for n in t.declarations(symbol) {
-        let name = t.emit.check.a.name(n)
-        if name.some() && ts.is_token_kind(t.emit.check.a.kind(name)) { names.insert(t.emit.check.a.text(name)) }
+/// The edits that change the name at `n` in every file, as an editor makes them. Where one word stands for two names, the other
+/// stays: `{ total }` becomes `{ sum: total }`, and `export { total } from` becomes `export { sum as total } from`. Whether the
+/// new name is free isn't checked. Fails with the reason when the name can't change, as with those of a library.
+pub fn Types.rename(mut t: Types, n: ts.Node, new_name: str) -> Edits fails { Error } {
+    let file = t.p.file_of(n)
+    let start = t.p.source(file).start(n)
+    if ts.ls.get_rename_target(t.p.loaded, mut t.emit.check, file, start) is .Err(why) { fail Error { message: why.text() } }
+    let .Some(edits) = ts.ls.get_rename_edits(t.p.loaded, mut t.emit.check, file, start, new_name) else {
+        fail Error { message: ts.Msg.You_cannot_rename_this_element.text() }
     }
-    let aliases = NameFinder { wanted: .None }
-    for file in files { t.p.source(file).walk(t.p.source(file).root(), mut aliases) }
-    for n in aliases.found {
-        let of = t.symbol_at(n)
-        if of == symbol { names.insert(t.emit.check.a.text(n)) }
-    }
-
-    let finder = NameFinder { wanted: .Some(move names) }
-    for file in files { t.p.source(file).walk(t.p.source(file).root(), mut finder) }
-    let candidates: Vec<Candidate> = []
-    for n in finder.found { t.add_candidates(n, mut candidates) }
-
-    let known: Set<ts.Node> = Set.new()
-    for n in t.declarations(symbol) { known.insert(n) }
-    let grew = true
-    while grew {
-        grew = false
-        for i in 0..candidates.len() {
-            // The members of a mapped type may have no declaration.
-            let matches = candidates[i].symbol == symbol || candidates[i].declarations.any({ d => known.contains(d) })
-            if candidates[i].taken || !matches { continue }
-            candidates[i].taken = true
-            for d in candidates[i].declarations { if known.insert(d) { grew = true } }
-        }
-    }
-    [c.reference for c in candidates if c.taken]
-}
-
-/// Collects names: those that are one of `wanted`, or without it the local names of imports and exports.
-struct NameFinder { wanted: Option<Set<ts.Atom>>, found: Vec<ts.Node> = [] }
-
-impl Visitor for NameFinder {
-    fn enter(mut v: Self, s: Source, n: ts.Node) -> bool {
-        // JSDoc comments in JavaScript appear a second time as syntax; the names there have the place of the comment's.
-        if !(s.kind(n) is .Identifier | .PrivateIdentifier | .StringLiteral | .NoSubstitutionTemplateLiteral) { return true }
-        let wanted = match v.wanted {
-            .Some(names) => names.contains(s.a.text(n)),
-            .None => s.kind(s.parent(n)) is .ImportClause | .ImportSpecifier | .ExportSpecifier | .NamespaceImport | .ImportEqualsDeclaration,
-        }
-        if wanted { v.found.push(n) }
-        true
-    }
-}
-
-/// Adds what the name at `n` stands for: one thing, or two in shorthand.
-fn Types.add_candidates(mut t: Types, n: ts.Node, mut out: Vec<Candidate>) {
-    let parent = t.emit.check.a.parent(n)
-    let k = t.emit.check.a.kind(parent)
-    let is_name = t.emit.check.a.name(parent) == n
-    let form: NameForm = if t.emit.check.a.kind(n) is .StringLiteral | .NoSubstitutionTemplateLiteral { .Quoted } else { .Plain }
-    if k is .ShorthandPropertyAssignment && is_name {
-        let variable = t.emit.check.resolve_entity_name(n, ts.SymbolFlagsValue | ts.SymbolFlagsAlias, true, false, ts.NIL)
-        let variable = t.target(variable)
-        out.push(Candidate { reference: Reference { node: n, form: .ShorthandVariable }, symbol: variable, declarations: t.declarations(variable) })
-        form = .ShorthandProperty
-    } else if k is .BindingElement && is_name && t.emit.check.a.property_name(parent).nil()
-        && t.emit.check.a.dot_dot_dot_token(parent).nil() && t.emit.check.a.is_object_binding_pattern(t.emit.check.a.parent(parent)) {
-        let variable = t.symbol_at(n)
-        out.push(Candidate { reference: Reference { node: n, form: .ShorthandVariable }, symbol: variable, declarations: t.declarations(variable) })
-        let pattern = t.type_at(t.emit.check.a.parent(parent))
-        let declarations = t.property_declarations(pattern, t.emit.check.a.text(n))
-        out.push(Candidate { reference: Reference { node: n, form: .ShorthandProperty }, symbol: ts.NIL_SYMBOL, declarations })
-        return
-    }
-    let symbol = t.symbol_at(n)
-    let declarations = t.declarations(symbol)
-    if is_name { t.add_related_members(parent, t.emit.check.a.text(n), mut declarations) }
-    out.push(Candidate { reference: Reference { node: n, form }, symbol, declarations })
-}
-
-/// The declarations that a member's declaration goes with: of the member with its name in the types that its class or interface
-/// extends or implements, or in the type that its object literal is written for.
-fn Types.add_related_members(mut t: Types, member: ts.Node, name: ts.Atom, mut out: Vec<ts.Node>) {
-    let owner = t.emit.check.a.parent(member)
-    // A parameter that is a property as well belongs to the class.
-    if t.emit.check.a.is_parameter_declaration(member) && t.emit.check.a.has_syntactic_modifier(member, ts.ModifierFlagsParameterPropertyModifier) {
-        owner = t.emit.check.a.parent(owner)
-    }
-    if t.emit.check.a.is_class_or_interface_like(owner) {
-        if t.emit.check.a.has_static_modifier(member) { return }
-        let bases = t.emit.check.a.nodes(t.emit.check.a.get_extends_heritage_clause_elements(owner))
-        bases.append_copy(t.emit.check.a.nodes(t.emit.check.a.get_implements_heritage_clause_elements(owner)))
-        for base in bases {
-            let base_type = t.type_at(base)
-            out.append_copy(t.property_declarations(base_type, name))
-        }
-    } else if t.emit.check.a.is_object_literal_expression(owner) || t.emit.check.a.kind(owner) is .JsxAttributes {
-        let wanted = if t.emit.check.a.is_assignment_target(owner) { t.type_of_assigned(owner) }
-            else { t.emit.check.get_contextual_type(owner, ts.ContextFlagsNone) }
-        out.append_copy(t.property_declarations(wanted, name))
-    }
-}
-
-/// The type that an object pattern on the left of `=` takes apart.
-fn Types.type_of_assigned(mut t: Types, pattern: ts.Node) -> ts.Type {
-    let assignment = t.emit.check.a.parent(pattern)
-    if !t.emit.check.a.is_binary_expression(assignment) { return ts.NIL_TYPE }
-    let right = t.emit.check.a.right(assignment)
-    t.type_at(right)
-}
-
-/// Where the property is declared. One of a union is declared by each member that has it.
-fn Types.property_declarations(mut t: Types, of: ts.Type, name: ts.Atom) -> Vec<ts.Node> {
-    if of.nil() { return [] }
-    if t.emit.check.type_flags(of) & ts.TypeFlagsUnion != 0 {
-        let out: Vec<ts.Node> = []
-        let members = t.emit.check.union_types(of)
-        for i in 0..t.emit.check.len(members) {
-            let member = t.emit.check.at(members, i)
-            out.append_copy(t.property_declarations(member, name))
-        }
-        return out
-    }
-    let property = t.emit.check.get_property_of_type(of, name)
-    t.declarations(property)
+    Edits { list: [Edit { file: e.place.file, start: e.place.pos, end: e.place.end, text: e.text.clone() } for e in edits] }
 }
