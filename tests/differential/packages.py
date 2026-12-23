@@ -41,9 +41,12 @@ def read_list():
 def install(folder):
     before, packages = read_list()
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / "package.json").write_text(json.dumps({"private": True, "dependencies": packages}, indent=1))
-    subprocess.run(["npm", "install", "--ignore-scripts", "--legacy-peer-deps", "--omit=optional", "--no-audit", "--no-fund",
-                    f"--before={before}"], cwd=folder, check=True)
+    # All at once, npm needs 6 GB for the publishing dates that --before asks about.
+    for end in range(60, len(packages) + 60, 60):
+        some = dict(list(packages.items())[:end])
+        (folder / "package.json").write_text(json.dumps({"private": True, "dependencies": some}, indent=1))
+        subprocess.run(["npm", "install", "--ignore-scripts", "--legacy-peer-deps", "--omit=optional", "--no-audit", "--no-fund",
+                        f"--before={before}"], cwd=folder, check=True)
 
 
 def entry_points(folder, package):
