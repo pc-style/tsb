@@ -83,6 +83,67 @@ Three have a cause that is easy to see:
 - Sorting symbols takes 618,403 comparisons. tsrs sorts by a key it makes once for each symbol.
 - `resolve_structured_type_members` mostly runs on types that are resolved already. tsrs tests that before some of its calls.
 
+## What makes the same function cost more
+
+Three causes repeat everywhere. **Reading a field through a handle costs tsb about 6 instructions, where tsrs follows a pointer with
+one. A field of a node or a symbol costs 6 or 7 more, to find out which store has it. And tsb makes twice as many calls.** Copying
+records costs nothing measurable, and looking up `Links` at most 2% of the check.
+
+Ten functions that both compilers call about equally often and that do the same work, in instructions of one call. The columns after
+the totals say what tsb's extra instructions are for; a negative number is one that tsrs spends more.
+
+| function | calls, tsb and tsrs | tsb | tsrs | bounds | address | which store | registers, call | read before a loop | asserts | moves, stack | rest |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `get_conditional_flow_type_of_type` | 267,452, 267,098 | 266 | 176 | 29 | 5 | 50 | 0 | 0 | -13 | 13 | 7 |
+| `get_type_arguments` | 878,888, 717,484 | 52 | 31 | 12 | 7 | 0 | 1 | 0 | 4 | 2 | -5 |
+| `get_type_facts_worker` | 540,740, 507,631 | 67 | 46 | 5 | 1 | 0 | 9 | 0 | 0 | 2 | 3 |
+| `get_generic_object_flags` | 733,565, 723,805 | 48 | 35 | 6 | 1 | 0 | 2 | 0 | -1 | 5 | 0 |
+| `compare_signatures_related` | 109,834, 109,834 | 317 | 258 | 27 | 4 | 6 | 3 | -2 | -1 | 4 | 16 |
+| `find_resolution_cycle_start_index` | 266,895, 266,867 | 114 | 47 | 3 | -2 | 0 | 1 | 58 | 0 | 1 | 7 |
+| `is_weak_type` | 308,154, 308,004 | 88 | 36 | 18 | 9 | 3 | 3 | 1 | 3 | 10 | 6 |
+| `get_contextual_type` | 293,110, 293,514 | 84 | 54 | 5 | 2 | 10 | 1 | 0 | -1 | 10 | 4 |
+| `get_actual_type_variable` | 486,368, 441,200 | 47 | 31 | 9 | 3 | 0 | 3 | 0 | 0 | 1 | 0 |
+| `get_assignment_target` | 347,704, 279,210 | 64 | 18 | 7 | 0 | 9 | 15 | 0 | 0 | 11 | 4 |
+| sum | | 1148 | 731 | 119 | 31 | 78 | 39 | 58 | -9 | 59 | 42 |
+
+- "Bounds" is the compare and the branch, and the load of the length.
+- "Address" loads the list's pointer and multiplies the index.
+- "Which store" is the test of `lo` and `up` in `Ast`.
+- "Registers, call" is saving registers, making the stack frame, the call and the return. It is the same in both, about 15.
+- "Read before a loop" is one function's problem: when `c` can't change in a loop, LLVM loads the pointer and length of every list that
+  the loop might read before it starts, and keeps them on the stack. `find_resolution_cycle_start_index` pays 58 for that and
+  uses few of them.
+
+The whole check of zod, sorted the same way, in millions, with tsb after the reuse of layouts:
+
+| what for | tsb | tsrs | gap |
+|---|---:|---:|---:|
+| registers, call | 2602 | 1054 | 1548 |
+| bounds | 1424 | 52 | 1372 |
+| which store | 601 | 0 | 601 |
+| address | 654 | 214 | 440 |
+| moves, stack | 1882 | 1070 | 812 |
+| asserts, overflow checks | 297 | 193 | 104 |
+| read before a loop | 28 | 7 | 21 |
+| rest: comparing, jumping, reading and writing fields, arithmetic | 4310 | 3292 | 1018 |
+| total | 11799 | 5883 | 5916 |
+
+Bounds, address and which store are the price of handles, and 41% of the gap. Registers and calls are 26%.
+
+- **Calls:** 204 million in tsb, 99 in tsrs, for about 11 to 13 instructions each. 875 million of tsb's 2,214 for registers are in
+  functions that usually return without calling anything (tsrs: 272). There a rare long path was inlined into a short one, and
+  `@inline(never)` on the long path removes most of it. `Links.at`, `U64Map.get`, `Ast.table_find` and `structured_row_mut` are helpers
+  where one change helps every caller.
+- **Bounds:** 513 million checks. `types` has 90 million of them, node kinds 51, symbols 33, the list pool 25, `objects` 15. About a
+  quarter check a list that the same call has checked before, because a call or a join of two branches came in between.
+- **Which store:** 91 million tests, 50 for nodes and lists and 41 for symbols and their tables. All of them are in the accessors of
+  `src/ast/ast.blood` and `node_gen.blood`. A checker's store could keep the shared columns itself, without the test of `up`, for
+  about 2 to 3 instructions less each. Blood 0.0.19 refused both forms we tried: with a slice for each column, 35 functions that call
+  a closure with `mut c` no longer check, and a `view Vec` with an empty constant as its default isn't lowered (`invalid_bir`).
+- **`Links`:** 12 million lookups of 13 instructions, and the frames of `Links.at`: 260 million at most, 2% of the check.
+
+These are instructions, not time. A check that never fails is predicted well, so it costs less time than its share here.
+
 ## How to repeat it
 
 `tools/profile/compare.py` reads the counts. It needs `~/ref/ts` and the source of tsrs.
@@ -120,4 +181,10 @@ compare="python3 -I tools/profile/compare.py"
 $compare parts ~/prof/tsb-zod.cg ~/prof/tsrs-zod.cg ~/prof/tsrs-off-zod.cg
 $compare calls ~/prof/tsb-calls-zod.cg ~/prof/tsrs-calls-zod.cg 40
 $compare callers ~/prof/tsb-calls-zod.cg ~/prof/tsrs-calls-zod.cg get_members_of_symbol
+
+# What the instructions are for: of one call of some functions, of everything, and of each instruction of one function
+for b in tsb tsrs; do VALGRIND_OPTS=--dump-instr=yes $count ~/prof/$b zod ~/prof/ins-$b.cg; done
+python3 -I tools/profile/causes.py compare ~/prof/ins-tsb.cg ~/prof/tsb ~/prof/ins-tsrs.cg ~/prof/tsrs get_type_arguments is_weak_type
+python3 -I tools/profile/causes.py all ~/prof/ins-tsb.cg ~/prof/tsb
+python3 -I tools/profile/causes.py show ~/prof/ins-tsb.cg ~/prof/tsb get_type_arguments
 ```
