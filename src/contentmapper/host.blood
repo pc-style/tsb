@@ -22,6 +22,55 @@ pub struct Greeting {
     pub problem: Option<ts.Diagnostic> = .None
 }
 
+/// How long the requests to the tool of one mapper took so far, in nanoseconds. None for those that there weren't any of.
+pub struct MapperTimes {
+    pub identity: str
+    /// Starting it, with `initialize`.
+    pub initialization: Option<u64> = .None
+    pub open_project: Option<u64> = .None
+    pub transform: Option<u64> = .None
+    /// Waiting for its answers.
+    pub waiting: u64 = 0
+}
+
+/// What is known about the tools, whichever way they run. Every layer of `Tools` keeps one.
+@derive(Default)
+pub struct ToolRecords {
+    greetings: Map<str, Greeting> = Map.new()
+    /// The projects that no program is being loaded for, by config file. The tools know them until they are closed.
+    projects: Map<str, Project> = Map.new()
+    project_count: u64 = 0
+}
+
+pub fn ToolRecords.greeting(r: ToolRecords, identity: str) -> Option<Greeting> { r.greetings.get_cloned(identity) }
+
+pub fn ToolRecords.put_greeting(mut r: ToolRecords, identity: str, greeting: Greeting) {
+    r.greetings.insert(identity.clone(), greeting.clone())
+}
+
+pub fn ToolRecords.next_project(mut r: ToolRecords) -> u64 {
+    r.project_count += 1
+    r.project_count - 1
+}
+
+pub fn ToolRecords.take_project(mut r: ToolRecords, config_file_name: str) -> Option<Project> { r.projects.remove(config_file_name) }
+
+pub fn ToolRecords.put_project(mut r: ToolRecords, project: Project) {
+    r.projects.insert(project.config_file_name.clone(), project.clone())
+}
+
+/// Forgets the tools that none of the kept projects needs.
+pub fn ToolRecords.forget_unused(mut r: ToolRecords) {
+    let greetings: Map<str, Greeting> = Map.new()
+    for p in r.projects.values() {
+        for m in p.mappers {
+            let identity = m.identity()
+            if r.greetings.get_cloned(identity) is .Some(known) { greetings.insert(identity, known) }
+        }
+    }
+    r.greetings = greetings
+}
+
 /// The running tools. Only a `Project` makes requests, and there's no `Project` without `--runExternalCode`.
 pub shareable service Tools {
     /// Sends a request to the tool of a mapper, which starts it if it isn't running, and waits for the result. Both are JSON.
@@ -31,6 +80,13 @@ pub shareable service Tools {
     fn put_greeting(identity: str, greeting: Greeting)
     /// A number that no other call gets.
     fn next_project() -> u64
+    /// The project of a config file, if a program has been loaded with it before. Whoever takes it puts it back.
+    fn take_project(config_file_name: str) -> Option<Project>
+    fn put_project(project: Project)
+    /// Ends the tools that no project needs any more. All projects must have been put back.
+    fn end_unused_tools()
+    /// By identity.
+    fn times() -> Vec<MapperTimes>
 }
 
 /// For programs that never run a tool.
@@ -41,6 +97,10 @@ pub layer Tools.None: Tools {
     fn greeting(identity: str) -> Option<Greeting> { .None }
     fn put_greeting(identity: str, greeting: Greeting) {}
     fn next_project() -> u64 { 0 }
+    fn take_project(config_file_name: str) -> Option<Project> { .None }
+    fn put_project(project: Project) {}
+    fn end_unused_tools() {}
+    fn times() -> Vec<MapperTimes> { [] }
 }
 
 /// Why a file wasn't transformed.
@@ -93,29 +153,63 @@ priv struct ProjectEntry {
     opened: bool = false
     config_identity: str = ""
     watched_files: Vec<str> = []
+    option_diagnostics: Vec<OptionDiagnostic> = []
 }
 
-/// The content mappers of one config file, while its program is being loaded.
+/// The content mappers of one config file. The tools hear of it once, however many programs are loaded with it.
 pub struct Project {
     config_file_name: str
     mappers: Vec<Mapper>
     options: ts.CompilerOptions
     entries: Vec<ProjectEntry>
-    /// What the tools have against their options in the config file.
-    pub option_diagnostics: Vec<OptionDiagnostic> = []
 }
 
+/// The project to load a program with, which goes back to the tools' records with `release`.
+///
 /// `None` unless `--runExternalCode` allows to run the mappers. Nothing else may start a tool. A config file can't set that
 /// option.
-pub fn Project.new(config_file_name: str, mappers: Vec<Mapper>, options: ts.CompilerOptions) -> Option<Project> needs { Tools } {
+pub fn Project.acquire(config_file_name: str, mappers: Vec<Mapper>, options: ts.CompilerOptions) -> Option<Project> needs { Tools } {
     if options.run_external_code != .True || mappers.is_empty() { return .None }
+    let known = Tools.take_project(config_file_name)
+    if move known is .Some(p) {
+        if p.is_for(mappers, options) { return .Some(p) }
+        p.close()
+    }
     let entries: Vec<ProjectEntry> = []
     for m in mappers { entries.push(ProjectEntry { handle: "${m.identity()}:${Tools.next_project()}" }) }
     .Some(Project { config_file_name: config_file_name.clone(), mappers: mappers.clone(), options: options.clone(), entries })
 }
 
-/// Tells the tools that the program is loaded. An error here changes nothing any more.
-pub fn Project.close(mut p: Project) needs { Tools } {
+/// Whether the tools would be told the same about a project with these mappers and options.
+priv fn Project.is_for(p: Project, mappers: Vec<Mapper>, options: ts.CompilerOptions) -> bool {
+    if p.mappers.len() != mappers.len() { return false }
+    for i in 0..mappers.len() {
+        let (known, asked): (view Mapper, view Mapper) = (p.mappers[i], mappers[i])
+        if known.exec != asked.exec || known.package_directory != asked.package_directory || known.dynamic_config != asked.dynamic_config
+            || known.transform_identity(p.options) != asked.transform_identity(options) { return false }
+    }
+    json_of(options_object(p.options, ts.COMPILER_OPTION_FIELDS)) == json_of(options_object(options, ts.COMPILER_OPTION_FIELDS))
+}
+
+pub fn Project.release(p: Project) needs { Tools } { Tools.put_project(p) }
+
+/// Tells the tools that there will be no more programs of this config file.
+pub fn close_project(config_file_name: str) needs { Tools } {
+    let known = Tools.take_project(config_file_name)
+    if move known is .Some(p) { p.close() }
+}
+
+/// Lets the tools look at a project again, because a file changed that one of them reads: `Refresh`.
+pub fn refresh_project(config_file_name: str) needs { Tools } {
+    let known = Tools.take_project(config_file_name)
+    if move known is .Some(p) {
+        p.close()
+        p.release()
+    }
+}
+
+/// An error here changes nothing any more.
+priv fn Project.close(mut p: Project) needs { Tools } {
     for i in 0..p.entries.len() {
         if !p.entries[i].opened { continue }
         p.entries[i].opened = false
@@ -202,6 +296,13 @@ pub fn Project.identities(mut p: Project) -> std.Result<Vec<str>, ts.Diagnostic>
         }
     }
     .Ok(out)
+}
+
+/// What the tools have against their options in the config file.
+pub fn Project.option_diagnostics(p: Project) -> Vec<OptionDiagnostic> {
+    let out: Vec<OptionDiagnostic> = []
+    for e in p.entries { if e.opened { out.append_cloned(e.option_diagnostics) } }
+    out
 }
 
 /// The files that the tools read besides those they transform. Known once a project is open.
@@ -338,7 +439,7 @@ priv fn Project.read_project(mut p: Project, index: u64, answer: str, source: st
     }
     p.entries[index].config_identity = config_identity
     p.entries[index].watched_files = watched_files
-    p.option_diagnostics.append_move(move diagnostics)
+    p.entries[index].option_diagnostics = diagnostics
     .None
 }
 

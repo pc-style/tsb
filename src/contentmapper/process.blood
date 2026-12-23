@@ -4,10 +4,14 @@ namespace ts.contentmapper
 
 /// One tool that was started.
 priv struct RunningTool {
+    identity: str
     child: std.sys.IoChild
     /// What it wrote that isn't read yet.
     input: std.bytes.Bytes = std.bytes.Bytes.new()
     requests: u64 = 0
+    /// With `TS_CONTENT_MAPPER_DEBUG`, the name to log what it says under, and the start of a line that it wrote to stderr.
+    log_name: Option<str>
+    log_line: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Why it can't be used any more.
     failure: Option<ToolFailure> = .None
 }
@@ -16,63 +20,147 @@ priv struct RunningTools {
     /// The rows of `tools` by the identity of the mapper.
     rows: Map<str, u64> = Map.new()
     tools: Vec<RunningTool> = []
-    greetings: Map<str, Greeting> = Map.new()
-    projects: u64 = 0
+    records: ToolRecords = ToolRecords {}
+    /// By identity.
+    times: Map<str, MapperTimes> = Map.new()
 }
 
-/// Starts a tool at the first request to it. The tools end with the layer.
-pub layer Tools.Live: Tools needs { std.sys.Process, std.sys.Clock } {
+/// Starts a tool at the first request to it. The tools end with the layer. With `logs`, all that they are told and say goes to
+/// stderr.
+pub layer Tools.Live(logs: bool): Tools needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let state: Mutex<RunningTools> = Mutex.new(RunningTools {});
     defer end_tools(move state);
 
     fn request(mapper: Mapper, method: str, params: str) -> std.Result<str, ToolFailure> {
-        state.with { mut s => s.request(mapper, method, params) }
+        state.with { mut s => s.request(mapper, method, params, logs) }
     }
-    fn greeting(identity: str) -> Option<Greeting> { state.with { mut s => s.greetings.get_cloned(identity) } }
-    fn put_greeting(identity: str, greeting: Greeting) {
-        state.with { mut s => s.greetings.insert(identity.clone(), greeting.clone()) }
-    }
-    fn next_project() -> u64 {
-        state.with { mut s =>
-            s.projects += 1
-            s.projects
-        }
+    fn greeting(identity: str) -> Option<Greeting> { state.with { mut s => s.records.greeting(identity) } }
+    fn put_greeting(identity: str, greeting: Greeting) { state.with { mut s => s.records.put_greeting(identity, greeting) } }
+    fn next_project() -> u64 { state.with { mut s => s.records.next_project() } }
+    fn take_project(config_file_name: str) -> Option<Project> { state.with { mut s => s.records.take_project(config_file_name) } }
+    fn put_project(project: Project) { state.with { mut s => s.records.put_project(project) } }
+    fn end_unused_tools() { state.with { mut s => s.end_unused_tools() } }
+    fn times() -> Vec<MapperTimes> {
+        let out: Vec<MapperTimes> = state.with { mut s => s.times.values() }
+        out.sort_by { a, b => a.identity.cmp(b.identity) }
+        out
     }
 }
 
-priv fn end_tools(move state: Mutex<RunningTools>) needs { std.sys.Process } {
+priv fn end_tools(move state: Mutex<RunningTools>) needs { std.sys.Process, std.sys.Stdio } {
     let RunningTools { tools, .. } = Mutex.into_inner(move state)
+    for tool in move tools { end_tool(move tool) }
+}
+
+priv fn end_tool(move tool: RunningTool) needs { std.sys.Process, std.sys.Stdio } {
+    tool.log_stderr()
+    if !tool.log_line.is_empty() { tool.log_stderr_line(tool.log_line.view_of()) }
+    let RunningTool { child, .. } = move tool
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn RunningTools.end_unused_tools(mut s: RunningTools) needs { std.sys.Process, std.sys.Stdio } {
+    s.records.forget_unused()
+    let tools = std.mem.take(mut s.tools)
+    s.rows.clear()
     for tool in move tools {
-        let RunningTool { child, .. } = move tool
-        std.sys.IoChild.abort(move child)
+        if s.records.greeting(tool.identity).is_some() {
+            s.rows.insert(tool.identity.clone(), s.tools.len())
+            s.tools.push(move tool)
+        } else { end_tool(move tool) }
     }
 }
 
-priv fn RunningTools.request(mut s: RunningTools, mapper: Mapper, method: str, params: str) -> std.Result<str, ToolFailure>
-    needs { std.sys.Process, std.sys.Clock }
+priv fn RunningTools.request(mut s: RunningTools, mapper: Mapper, method: str, params: str, logs: bool) -> std.Result<str, ToolFailure>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio }
 {
     let identity = mapper.identity()
+    let times = s.times.get_cloned(identity) ?? MapperTimes { identity: identity.clone() }
+    let called = std.sys.Clock.now()
     let row = s.tools.len()
-    if s.rows.lookup(identity) is .Some(known) { row = known } else {
-        let child = start(mapper) catch { e => return .Err(.NotStarted { detail: start_error(mapper, e) }) }
-        s.tools.push(RunningTool { child: move child })
-        s.rows.insert(identity, row)
+    let failure: Option<ToolFailure> = .None
+    if s.rows.lookup(identity) is .Some(known) {
+        row = known
+        failure = s.tools[row].failure.clone()
+    } else {
+        try {
+            let child = start(mapper, logs)?
+            s.tools.push(RunningTool {
+                identity: identity.clone(), child: move child, log_name: if logs { .Some(mapper.diagnostic_name()) } else { .None },
+            })
+            s.rows.insert(identity.clone(), row)
+        } catch { e => failure = .Some(.NotStarted { detail: start_error(mapper, e) }) }
     }
-    if s.tools[row].failure is .Some(failure) { return .Err(failure.clone()) }
-    // Only the greeting has a time limit: a file may take as long as it takes.
-    let deadline: Option<u64> = .None
-    if method == "initialize" { deadline = .Some(std.sys.Clock.now() + INITIALIZE_TIMEOUT_SECONDS * 1_000_000_000) }
-    s.tools[row].call(method, params, deadline)
+    let asked = std.sys.Clock.now()
+    let answered = asked
+    let answer: std.Result<str, ToolFailure> = if move failure is .Some(f) { .Err(f) } else {
+        // Only the greeting has a time limit: a file may take as long as it takes.
+        let deadline: Option<u64> = .None
+        if method == "initialize" { deadline = .Some(asked + INITIALIZE_TIMEOUT_SECONDS * 1_000_000_000) }
+        let answer = s.tools[row].call(method, params, deadline)
+        answered = std.sys.Clock.now()
+        answer
+    }
+    times.waiting += answered - asked
+    match method {
+        "initialize" => times.initialization = .Some(answered - called),
+        "openProject" => times.open_project = .Some((times.open_project ?? 0) + (answered - asked)),
+        "transform" => times.transform = .Some((times.transform ?? 0) + (answered - asked)),
+        _ => {}
+    }
+    s.times.insert(identity, times)
+    answer
 }
 
-priv fn start(mapper: Mapper) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+priv fn start(mapper: Mapper, logs: bool) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     let command = std.sys.command(mapper.exec[0])
     command.args = mapper.exec.view_of()[1..].to_vec()
     command.cwd = mapper.package_directory.clone()
-    command.stderr = .Null
+    command.stderr = if logs { .Capture } else { .Null }
     std.sys.spawn_io(command, std.sys.SpawnOptions {
-        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true,
+        stdin: .Pipe, stdout: .Capture, stderr: if logs { .Capture } else { .Null }, own_group: false, reset_sigpipe: true,
     })?
+}
+
+// ---- The log
+
+priv fn RunningTool.log(t: RunningTool, what: str, text: str) needs { std.sys.Stdio } {
+    if t.log_name is .Some(name) { std.sys.Stdio.eprintln("[content mapper: $name] $what: $text") }
+}
+
+/// The parts of a message that JSON-RPC knows, in the reference's order.
+priv fn RunningTool.log_received(t: RunningTool, message: std.json.Value) needs { std.sys.Stdio } {
+    if t.log_name.is_none() { return }
+    let members: Vec<str> = []
+    for name in ["jsonrpc", "id", "method", "params", "result", "error"] {
+        if message.get_view(name) is .Some(v) { members.push("\"$name\":${std.json.encode(v)}") }
+    }
+    t.log("receive", "{${std.text.join(members, ",")}}")
+}
+
+/// Logs the lines that the tool wrote to stderr since the last call.
+priv fn RunningTool.log_stderr(mut t: RunningTool) needs { std.sys.Stdio } {
+    if t.log_name.is_none() { return }
+    loop {
+        let count = t.child.read_stderr_within(mut t.log_line, 0) catch { _ => 0 }
+        if count == 0 { break }
+    }
+    let bytes = t.log_line.view_of()
+    let at: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        if end == bytes.len() { break }
+        t.log_stderr_line(bytes[at..end])
+        at = end + 1
+    }
+    let rest = bytes[at..].to_vec()
+    t.log_line.clear()
+    t.log_line.push_bytes(rest)
+}
+
+priv fn RunningTool.log_stderr_line(t: RunningTool, line: [u8]) needs { std.sys.Stdio } {
+    let end = if line.len() > 0 && line[line.len() - 1] == '\r' { line.len() - 1 } else { line.len() }
+    t.log("stderr", std.text.from_utf8_lossy(line[..end]))
 }
 
 /// Go's text of the error.
@@ -88,7 +176,7 @@ priv fn start_error(mapper: Mapper, e: std.sys.IoError) -> str {
 
 /// Sends a request and waits for its result.
 priv fn RunningTool.call(mut t: RunningTool, method: str, params: str, deadline: Option<u64>) -> std.Result<str, ToolFailure>
-    needs { std.sys.Clock }
+    needs { std.sys.Clock, std.sys.Stdio }
 {
     t.requests += 1
     let id = "api${t.requests}"
@@ -100,6 +188,7 @@ priv fn RunningTool.call(mut t: RunningTool, method: str, params: str, deadline:
             t.failure = .Some(.Refused { message: "ipc: connection closed\njsonrpc: invalid message" })
             continue
         } }
+        t.log_received(message)
         if message.get_view("method") is .Some(asked) {
             // Tools have nothing to ask for, and what they announce doesn't matter.
             if message.get_view("id") is .Some(their_id) {
@@ -120,7 +209,8 @@ priv fn RunningTool.call(mut t: RunningTool, method: str, params: str, deadline:
     }
 }
 
-priv fn RunningTool.send(mut t: RunningTool, message: str) {
+priv fn RunningTool.send(mut t: RunningTool, message: str) needs { std.sys.Stdio } {
+    t.log("send", message)
     let bytes: [u8] = message
     try {
         t.child.write_all("Content-Length: ${bytes.len()}\r\n\r\n")?
@@ -129,8 +219,9 @@ priv fn RunningTool.send(mut t: RunningTool, message: str) {
 }
 
 /// The next message, or `.None` when there won't be one: then `failure` is set.
-priv fn RunningTool.read_message(mut t: RunningTool, deadline: Option<u64>) -> Option<str> needs { std.sys.Clock } {
+priv fn RunningTool.read_message(mut t: RunningTool, deadline: Option<u64>) -> Option<str> needs { std.sys.Clock, std.sys.Stdio } {
     loop {
+        t.log_stderr()
         match t.take_message() {
             .Whole(text) => return .Some(text.clone()),
             .Malformed(problem) => {
