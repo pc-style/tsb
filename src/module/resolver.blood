@@ -13,11 +13,15 @@ pub struct ResolverProject {
     /// Which files they handle. Without it, they handle every file with those extensions.
     pub file_matcher: Option<FileMatcher> = .None
     priv path_patterns: ParsedPatterns = ParsedPatterns {}
+    /// The conditions for an `import` and for a `require`.
+    priv import_conditions: Vec<str> = []
+    priv require_conditions: Vec<str> = []
 }
 
 pub fn ResolverProject.new(move options: ts.CompilerOptions, move config_name: str) -> ResolverProject {
     let path_patterns = if options.paths is .Some(paths) { try_parse_patterns(paths) } else { ParsedPatterns {} }
-    ResolverProject { options, config_name, path_patterns }
+    let (import_conditions, require_conditions) = (get_conditions(options, .ESNext), get_conditions(options, .CommonJS))
+    ResolverProject { options, config_name, path_patterns, import_conditions, require_conditions }
 }
 
 /// Resolves names for the files of one program. What it finds goes to `Cache`, so tasks can share it.
@@ -73,7 +77,7 @@ struct State {
     is_config_lookup: bool = false
     features: u32 = 0
     esm_mode: bool = false
-    conditions: Vec<str> = []
+    conditions: view Vec<str>
     extensions: u32
     resolve_package_directory_only: bool = false
     /// Whether the extension being looked up came from a config file or package.json and not from the module name.
@@ -83,8 +87,9 @@ struct State {
     /// The first file passed over because its content mapper's `include` leaves it out.
     unclaimed_candidate: str = ""
     looked_outside_packages: bool = false
-    /// The last directory that turned out to exist. The candidates for one name share theirs.
+    /// The last directory that turned out to exist, and whether it's in a package. The candidates for one name share theirs.
     known_directory: str = ""
+    known_directory_is_in_package: bool = false
 }
 
 priv fn new_state(
@@ -106,7 +111,7 @@ priv fn new_state(
         name: name.clone(), containing_directory: containing_directory.clone(), extensions,
         features: get_node_resolution_features(options, kind),
         esm_mode: kind is .Node16 | .NodeNext && mode == .ESNext,
-        conditions: get_conditions(options, mode),
+        conditions: if mode == .ESNext || mode == .None && kind == .Bundler { project.import_conditions } else { project.require_conditions },
     }
 }
 
@@ -163,6 +168,15 @@ fn Resolver.resolve_module_name_from(
     if !tracing && Cache.module(key) is .Some(found) { return (found, []) }
 
     let state = new_state(r, project, name, directory, false, mode, tracing)
+    let shared_key = if state.is_same_in_other_directories() {
+        // No path begins like this.
+        let nearest = r.node_modules_above(directory)
+        cache_key(name, ts.concat("\0", if nearest.is_empty() { "" } else { nearest[0] }), mode, project)
+    } else { "" }
+    if !shared_key.is_empty() && Cache.module(shared_key) is .Some(found) {
+        Cache.put_module(move key, found.clone())
+        return (found, [])
+    }
     let kind = project.options.get_module_resolution_kind()
     if tracing {
         state.trace.write(.Resolving_module_0_from_1, [name.clone(), containing_file.clone()])
@@ -190,8 +204,19 @@ fn Resolver.resolve_module_name_from(
     let trace = std.mem.take(mut state.trace.lines)
     r.try_resolve_from_typings_location(name, directory, mut result, mut trace, tracing)
     result.looked_outside_packages = state.looked_outside_packages
+    if !shared_key.is_empty() { Cache.put_module(move shared_key, result.clone()) }
     Cache.put_module(move key, result.clone())
     (result, trace)
+}
+
+/// Whether the name leads to the same file from every directory with the same `node_modules` above it. That's so for the name of a
+/// package, but for a package's own name in its own files. A trace shows each lookup, and what a referenced project will write
+/// isn't there for other projects.
+fn State.is_same_in_other_directories(mut r: State) -> bool needs { ts.vfs.Fs, Cache } {
+    if r.trace.on || !r.resolver.outputs.directories.is_empty() || !r.resolver.typings_location.is_empty()
+        || ts.is_external_module_name_relative(r.name) || r.name.starts_with("#") { return false }
+    let directory = r.containing_directory.clone()
+    r.features & NodeResolutionFeaturesSelfName == 0 || path_in_own_package(r.find_package_scope(directory).own_name, r.name).is_none()
 }
 
 fn State.trace_redirect(mut r: State, redirect: Option<view ResolverProject>) {
@@ -251,6 +276,12 @@ pub fn resolve_config(name: str, containing_file: str) -> ResolvedModule from {}
     state.is_config_lookup = true
     state.extensions = extensionsJson
     state.resolve_node_like()
+}
+
+/// What the package.json that applies to files in `directory` says about them.
+pub fn Resolver.find_package_scope(r: Resolver, directory: str) -> PackageScope from {} needs { ts.vfs.Fs, Cache } {
+    let state = new_state(r, r.project, "", directory, false, .None, false)
+    state.find_package_scope(directory)
 }
 
 /// The package.json that applies to files in `directory`, with the directory it's in.
@@ -388,6 +419,10 @@ fn State.mangle_scoped_package_name(mut r: State) -> str from {} {
 fn State.with_package_id_of_its_root(mut r: State, move found: Resolved) -> Resolved from {} needs { ts.vfs.Fs, Cache } {
     let package_directory = node_module_package_root_for_file(found.path)
     if !package_directory.is_empty() {
+        if r.find_known_package_id(found.path, package_directory) is .Some(known) {
+            found.package_id = known
+            return found
+        }
         let info = r.get_package_json_info(package_directory)
         found.package_id = r.get_package_id(found.path, info)
     }

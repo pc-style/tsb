@@ -2,13 +2,36 @@
 // `node_modules`.
 namespace ts.module
 
-/// The nearest package.json at or above `directory`. The walk ends at the editor's cache of types.
+/// Whether `Cache` remembers the package.json above `directory`. A trace shows each lookup, and otherwise two names with the same key
+/// could differ in length.
+fn State.keeps_package_scope(r: State, directory: str) -> bool {
+    !r.trace.on && r.case_sensitive && r.resolver.typings_location.is_empty() && !ts.is_encoded_dynamic_file_name(directory)
+}
+
+/// The nearest package.json at or above `directory`.
 fn State.get_package_scope_for_path(mut r: State, directory: str) -> Option<PackageInfo> from {} needs { ts.vfs.Fs, Cache } {
-    // A trace shows each lookup, and otherwise two names with the same key could differ in length.
-    let is_kept = !r.trace.on && r.case_sensitive && r.resolver.typings_location.is_empty() && !ts.is_encoded_dynamic_file_name(directory)
-    if is_kept && Cache.package_scope(directory) is .Some(length) {
-        return if length == 0 { .None } else { r.get_package_json_info(owned(directory[..length])) }
+    if r.keeps_package_scope(directory) && Cache.package_scope(directory) is .Some(scope) {
+        return if scope.length == 0 { .None } else { r.get_package_json_info(owned(directory[..scope.length])) }
     }
+    r.look_up_package_scope(directory)
+}
+
+/// What is asked most of the nearest package.json. It's a small part of the file.
+fn State.find_package_scope(mut r: State, directory: str) -> PackageScope from {} needs { ts.vfs.Fs, Cache } {
+    if r.keeps_package_scope(directory) && Cache.package_scope(directory) is .Some(scope) { return scope }
+    if r.look_up_package_scope(directory) is .Some(info) { info.scope() } else { PackageScope {} }
+}
+
+fn PackageInfo.scope(info: PackageInfo) -> PackageScope from {} {
+    let p: view PackageJson = info.contents
+    let scope = PackageScope { length: info.directory.len() }
+    if p.string_field(.Type) is .Some(value) { scope.module_type = .Some(value.to_owned()) }
+    if !p.is_falsy(p.field(.Exports)) { scope.own_name = (p.string_field(.Name) ?? "").to_owned() }
+    scope
+}
+
+/// Goes up from `directory` until there's a package.json. The walk ends at the editor's cache of types.
+fn State.look_up_package_scope(mut r: State, directory: str) -> Option<PackageInfo> from {} needs { ts.vfs.Fs, Cache } {
     let at = directory.clone()
     let info: Option<PackageInfo> = .None
     loop {
@@ -18,22 +41,20 @@ fn State.get_package_scope_for_path(mut r: State, directory: str) -> Option<Pack
         if parent == at { break }
         at = parent
     }
-    if is_kept { Cache.put_package_scope(directory.clone(), if info.is_some() { at.len() } else { 0 }) }
+    if r.keeps_package_scope(directory) {
+        Cache.put_package_scope(directory.clone(), if info is .Some(found) { found.scope() } else { PackageScope {} })
+    }
     info
 }
 
 fn State.load_module_from_self_name_reference(mut r: State) -> Option<Resolved> from {} needs { ts.vfs.Fs, Cache } {
     let directory = r.containing_directory.clone()
+    let known: Option<PackageScope> = if r.trace.on { .None } else { .Some(r.find_package_scope(directory)) }
+    if known is .Some(k) && path_in_own_package(k.own_name, r.name).is_none() { return .None }
     let .Some(scope) = r.get_package_scope_for_path(directory) else { return .None }
     if scope.contents.is_falsy(scope.contents.field(.Exports)) { return .None }
     let .Some(own_name) = scope.contents.string_field(.Name) else { return .None }
-    let parts = ts.get_path_components(r.name)
-    let name_parts = ts.get_path_components(own_name)
-    if parts.len() < name_parts.len() { return .None }
-    for i in 0..name_parts.len() {
-        if parts[i] != name_parts[i] { return .None }
-    }
-    let subpath = ts.combine_all_paths(".", parts[name_parts.len()..])
+    let .Some(subpath) = path_in_own_package(own_name.to_owned(), r.name) else { return .None }
     // Types win over implementations, as in `node_modules`. But when a package's own JavaScript is an input, its source
     // has to win over the declarations it's emitted to, which takes a single pass.
     if r.project.options.get_allow_js() && !directory.contains(IN_NODE_MODULES) {
@@ -42,6 +63,18 @@ fn State.load_module_from_self_name_reference(mut r: State) -> Option<Resolved> 
     let found = r.load_module_from_exports(scope, r.extensions & TYPED_EXTENSIONS, subpath)
     if found.is_some() { return found }
     r.load_module_from_exports(scope, r.extensions & (extensionsJavaScript | extensionsJson), subpath)
+}
+
+/// What comes after the package's own name in the module name `name`, as a path like `./a`.
+priv fn path_in_own_package(own_name: str, name: str) -> Option<str> from {} {
+    if own_name.is_empty() { return .None }
+    let parts = ts.get_path_components(name)
+    let name_parts = ts.get_path_components(own_name)
+    if parts.len() < name_parts.len() { return .None }
+    for i in 0..name_parts.len() {
+        if parts[i] != name_parts[i] { return .None }
+    }
+    .Some(ts.combine_all_paths(".", parts[name_parts.len()..]))
 }
 
 fn State.load_module_from_imports(mut r: State) -> Option<Resolved> from {} needs { ts.vfs.Fs, Cache } {
@@ -633,16 +666,26 @@ fn State.get_package_id(mut r: State, file: str, info: Option<PackageInfo>) -> P
 fn State.get_package_id_of(mut r: State, file: str, package: PackageInfo) -> PackageId from {} needs { ts.vfs.Fs, Cache } {
     let .Some(name) = package.contents.string_field(.Name) else { return PackageId {} }
     let .Some(version) = package.contents.string_field(.Version) else { return PackageId {} }
-    let sub_module_name = (ts.relative_path_within_directory(package.directory, file, true) ?? "").to_owned()
-    let key = ts.path_key(package.directory, r.case_sensitive)
+    if r.find_known_package_id(file, package.directory) is .Some(known) { return known }
+    let id = PackageId { name: name.to_owned(), version: version.to_owned(), peer_dependencies: r.read_package_json_peer_dependencies(package) }
+    Cache.put_package_id(ts.path_key(package.directory, r.case_sensitive), id.clone())
+    id.sub_module_name = path_in_package(package.directory, file)
+    id
+}
+
+/// The id of a package whose package.json was read before.
+fn State.find_known_package_id(r: State, file: str, package_directory: str) -> Option<PackageId> from {} needs { Cache } {
     // A trace shows each lookup.
-    let known: Option<str> = if r.trace.on { .None } else { Cache.peer_dependencies(key) }
-    let peer_dependencies = if known is .Some(names) { names } else {
-        let names = r.read_package_json_peer_dependencies(package)
-        Cache.put_peer_dependencies(key, names.clone())
-        names
-    }
-    PackageId { name: name.to_owned(), version: version.to_owned(), sub_module_name, peer_dependencies }
+    if r.trace.on { return .None }
+    let id = Cache.package_id(ts.path_key(package_directory, r.case_sensitive))?
+    id.sub_module_name = path_in_package(package_directory, file)
+    .Some(id)
+}
+
+priv fn path_in_package(directory: str, file: str) -> str from {} {
+    let n = directory.len()
+    if file.len() > n + 1 && file.byte(n) == '/' && file.byte(n + 1) != '/' && file.starts_with(directory) { return owned(file[n + 1..]) }
+    (ts.relative_path_within_directory(directory, file, true) ?? "").to_owned()
 }
 
 /// The versions of the peer dependencies next to the package. Copies of a package that see different ones are different

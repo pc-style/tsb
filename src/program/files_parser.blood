@@ -246,7 +246,16 @@ fn process_all_program_files(
     // The checker can't read files, and it needs these to name modules.
     provide { ts.module.Cache.Aside } {
         r.program.directory_links = ts.module.find_directory_links(r.program, l.resolver)
-        ts.module.read_package_jsons_of_names(r.program, l.resolver)
+        // It takes a while to release the thousands of requests, too.
+        let unused: std.sync.Channel<FilesParser> = std.sync.Channel.unbounded()
+        let _ = unused.send(move w)
+        let (_, directories, _) = all {
+            ts.module.read_package_jsons_of_names(r.program, l.resolver),
+            ts.module.find_directories_beside_files(r.program),
+            release_next(unused),
+        }
+        std.sync.Channel.release(move unused)
+        r.program.directories_beside_files = move directories
         for (directory, exists) in ts.module.Cache.package_json_entries() {
             if !exists { continue }
             let .Some(found) = ts.module.Cache.package_json(directory) else { continue }
@@ -254,9 +263,10 @@ fn process_all_program_files(
             r.program.package_jsons.insert(directory.clone(), json)
         }
     }
-    r.program.directories_beside_files = ts.module.find_directories_beside_files(r.program)
     .Some(move r)
 }
+
+fn release_next(unused: view std.sync.Channel<FilesParser>) { let _ = unused.try_recv() }
 
 // ---- Root files
 
@@ -423,11 +433,17 @@ fn ParseTask.load_job(t: ParseTask) -> LoadJob {
 
 /// What a file is loaded as. Tasks with the same key load the same.
 fn load_key(path: view str, file_name: view str, is_lib_file: bool, is_for_automatic_type_directive: bool) -> str {
-    // Most files. The other keys don't look like a path from the root.
-    if path == file_name && !is_lib_file && !is_for_automatic_type_directive { return path.to_owned() }
+    if is_path_key(path, file_name, is_lib_file, is_for_automatic_type_directive) { return path.to_owned() }
     let kind = if is_lib_file { "lib" } else if is_for_automatic_type_directive { "types" } else { "file" }
     if path == file_name { concat(kind, " ", path) } else { concat(kind, " ", path, "\n", file_name) }
 }
+
+/// Whether the path alone is the key, as for most files. The other keys don't look like a path from the root.
+fn is_path_key(path: view str, file_name: view str, is_lib_file: bool, is_for_automatic_type_directive: bool) -> bool {
+    path == file_name && !is_lib_file && !is_for_automatic_type_directive
+}
+
+fn ParseTask.has_path_as_key(t: ParseTask) -> bool { is_path_key(t.path, t.file_name, t.is_lib_file, t.is_for_automatic_type_directive) }
 
 fn ParseTask.key(t: ParseTask) -> str { load_key(t.path, t.file_name, t.is_lib_file, t.is_for_automatic_type_directive) }
 fn LoadJob.key(job: LoadJob) -> str { load_key(job.path, job.file_name, job.is_lib_file, job.is_for_automatic_type_directive) }
@@ -492,16 +508,19 @@ struct LoadQueue {
     unfinished: u64 = 0
 }
 
-/// The row of the file that a task asks for, which waits in the queue if it's new. `key` is the task's.
-fn LoadQueue.ask(mut q: LoadQueue, task: ParseTask, move key: str) -> u32 {
-    if q.rows.lookup(key) is .Some(row) { return row }
+/// The row of the file that a task asks for, which waits in the queue if it's new. `key` is the task's, or "" when that is its path.
+/// The names of a new file move from the task to the queue.
+fn LoadQueue.ask(mut q: LoadQueue, mut task: ParseTask, move key: str) -> u32 {
+    let known = if key.is_empty() { q.rows.lookup(task.path) } else { q.rows.lookup(key) }
+    if known is .Some(row) { return row }
     let row = q.rows.len().to_u32()
-    q.rows.insert(move key, row)
+    q.rows.insert(if key.is_empty() { task.path.clone() } else { key }, row)
     q.unfinished += 1
-    let job = task.load_job()
-    job.row = row
-    if job.is_lib_file { q.libs.push(row) } else { q.files.push(row) }
-    q.jobs.push(move job)
+    if task.is_lib_file { q.libs.push(row) } else { q.files.push(row) }
+    q.jobs.push(LoadJob {
+        row, file_name: std.mem.take(mut task.file_name), path: std.mem.take(mut task.path), is_lib_file: task.is_lib_file,
+        is_for_automatic_type_directive: task.is_for_automatic_type_directive,
+    })
     row
 }
 
@@ -521,7 +540,9 @@ fn FilesParser.load_ahead(mut w: FilesParser, l: FileLoader, store: Ast, shared:
 {
     let q = LoadQueue {}
     for t in 0..w.root_tasks {
-        if !w.tasks[t].failed_lookup { w.tasks[t].row = q.ask(w.tasks[t], w.tasks[t].key()) }
+        if w.tasks[t].failed_lookup { continue }
+        let key = w.tasks[t].key()
+        w.tasks[t].row = q.ask(mut w.tasks[t], move key)
     }
     let ready = q.unfinished
     if ready == 0 { return }
@@ -577,11 +598,12 @@ fn FileLoader.load_from_queue(
         let holds = known.holds_of(key)
         if holds == .Everything && before is .Some(kept) {
             // `load_rest` takes it from there.
-            let _ = finish_job(queue, waiting, workers, job, kept.view())
+            let refs = kept.view().refs.clone()
+            let _ = finish_job(queue, waiting, workers, job, kept.view().redirect.clone(), mut refs)
             continue
         }
         let loaded = l.load(job, true, store, before, holds, shared, mut own)
-        let rows = finish_job(queue, waiting, workers, job, loaded)
+        let rows = finish_job(queue, waiting, workers, job, loaded.redirect.clone(), mut loaded.refs)
         for i in 0..rows.len() {
             if rows[i] == NO_TASK { continue }
             loaded.refs[i].row = rows[i]
@@ -619,22 +641,24 @@ fn add_to_shared_store(together: SharedStore, mut own: Option<WorkerStore>, mut 
     own = .Some(WorkerStore { row, parts })
 }
 
-/// Lets the workers have the files that `loaded` asks for, or lets them end after the last one. Answers the row of each request, or
-/// `NO_TASK` for those that depend on how deep in packages the file is.
+/// Lets the workers have the files that a file asks for in `refs`, or its `redirect`, or lets them end after the last one. Answers the
+/// row of each request, or `NO_TASK` for those that depend on how deep in packages the file is.
 fn finish_job(
-    queue: view std.sync.Mutex<LoadQueue>, waiting: view std.sync.Semaphore, workers: u64, job: LoadJob, loaded: LoadedFile,
+    queue: view std.sync.Mutex<LoadQueue>, waiting: view std.sync.Semaphore, workers: u64, job: LoadJob,
+    move redirect: Option<(str, str)>, mut refs: Vec<ParseTask>,
 ) -> Vec<u32> {
     // The other workers wait for the queue, so the keys are ready before.
-    let keys: Vec<str> = []
-    for r in loaded.refs { keys.push(if r.elide_on_depth { "" } else { r.key() }) }
-    let output: Option<ParseTask> = if loaded.redirect is .Some((file_name, path)) {
-        .Some(ParseTask { file_name: file_name.clone(), path: path.clone(), is_lib_file: job.is_lib_file })
-    } else { .None }
-    let rows: Vec<u32> = Vec.filled(keys.len(), NO_TASK)
+    let keys: Vec<str> = Vec.with_capacity(refs.len())
+    for r in refs { keys.push(if r.has_path_as_key() { "" } else { r.key() }) }
+    let rows: Vec<u32> = Vec.filled(refs.len(), NO_TASK)
     let (new, all_done) = queue.with { mut q =>
         let before = q.unfinished
-        if output is .Some(task) { let _ = q.ask(task, task.key()) }
-        for i in 0..keys.len() { if keys[i] != "" { rows[i] = q.ask(loaded.refs[i], std.mem.take(mut keys[i])) } }
+        if redirect is .Some((file_name, path)) {
+            let output = ParseTask { file_name: file_name.clone(), path: path.clone(), is_lib_file: job.is_lib_file }
+            let key = output.key()
+            let _ = q.ask(mut output, move key)
+        }
+        for i in 0..refs.len() { if !refs[i].elide_on_depth { rows[i] = q.ask(mut refs[i], std.mem.take(mut keys[i])) } }
         let new = q.unfinished - before
         q.unfinished -= 1
         (new, q.unfinished == 0)
@@ -692,12 +716,15 @@ fn FilesParser.visit(mut w: FilesParser, t: u32, depth: u32, mut found: Vec<u32>
         start_sub_tasks = true
     }
     if w.tasks[t].elide_on_depth && current_depth > w.max_depth { return }
+    let is_new = false
     for other in w.data[d].tasks {
         if w.tasks[other].loaded { continue }
         w.tasks[other].loaded = true
+        is_new = true
         if !w.tasks[other].failed_lookup { found.push(other) }
     }
-    visits.push(Visited { data: d, start_sub_tasks, lowered })
+    // Most visits find nothing that others didn't find before.
+    if start_sub_tasks || is_new { visits.push(Visited { data: d, start_sub_tasks, lowered }) }
 }
 
 /// Takes in what was loaded for a task, and the tasks for the files that it asks for.

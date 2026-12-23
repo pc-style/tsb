@@ -567,3 +567,12 @@ Finish the work that needs the layer inside the `provide`, return its result, an
 `Session.mark_dirty` and `Session.note_changes` do in `src/apiserver/snapshot_changes.blood`. For the same reason, don't write a
 `provide` in one branch and the same call without it in the other when the call reaches much code: both are compiled. Give the layer a
 state in which it passes everything on, as `ClientFiles` has.
+
+## `std.bytes.of_str` copies the text
+
+```blood
+fn has_colon(path: str) -> bool { for b in std.bytes.of_str(path) { if b == ':' { return true } }; false }
+```
+
+The name suggests a view, but `of_str` answers a `Vec<u8>`, so each call allocates and copies. A search of one byte in a short path
+then costs more for the copy than for the search. `text.byte(i)` and `std.text.find_byte_in(text, from, to, byte)` read the text in place.
