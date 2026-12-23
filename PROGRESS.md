@@ -56,7 +56,8 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 17: VS Code, which took twice as long as in tsrs at 69256bc. `--incremental` without an edit is done (3d75010).
 - 19: BENCHMARKS.md, all tables again.
 - 20: listing the properties of unions and intersections. Reducing intersections is done (88f799a).
-- 21: code that nothing calls in `src/ls`, once the editor threads are done.
+- 21: `custom/initializeAPISession`, which lets editor extensions use the API, then the speed of snapshot updates and builds in `--api`, which take up
+  to twice as long as in tsc. Then code that nothing calls in `src/ls`.
 - 22: effect by parts, against tsrs.
 - 23: what the profile of a release build gains in tsb and in tsrs. Expressions, statements, contextual types and calls are done (672bd86).
 - 24: `key_bits` in relater.blood, which makes 4 instantiations too many on n8n, then the wall time of whole builds. Writing files is done (656c3db).
