@@ -1,0 +1,397 @@
+// Conditional types, and which types are generic (checker.go).
+namespace ts
+
+pub fn Checker.get_type_from_conditional_type_node(mut c: Checker, node: Node) -> Type {
+    let links = c.type_node_links.at(node.i)
+    let resolved = c.type_node_links.rows[links].resolved_type
+    if resolved.some() { return resolved }
+    let check_type = c.get_type_from_type_node(c.a.check_type(node))
+    let alias = c.get_alias_for_type_node(node)
+    let outer_type_parameters = c.get_outer_type_parameters(node, true)
+    if alias.nil() || c.len(c.alias_type_arguments(alias)) == 0 {
+        let referenced: Vec<Type> = []
+        for i in 0..c.len(outer_type_parameters) {
+            let tp = c.at(outer_type_parameters, i)
+            if c.is_type_parameter_possibly_referenced(tp, node) { referenced.push(tp) }
+        }
+        outer_type_parameters = c.list(referenced)
+    }
+    let extends_type = c.get_type_from_type_node(c.a.extends_type(node))
+    let infer_type_parameters = c.get_infer_type_parameters(node)
+    let is_distributive = c.type_flags(check_type) & TypeFlagsTypeParameter != 0
+    let root = c.new_conditional_root(ConditionalRootData { node, check_type, extends_type, is_distributive, infer_type_parameters, outer_type_parameters, alias })
+    let result = c.get_conditional_type(root, NIL_MAPPER, false, NIL_ALIAS)
+    c.type_node_links.rows[links].resolved_type = result
+    // The identity instantiation isn't the declared type itself when the type is declared in a
+    // distributive context, as instantiation maps distributed type parameters back to their
+    // non-distributed form.
+    if c.len(outer_type_parameters) != 0 && !c.is_in_distributive_context(node, NIL_SYMBOL) {
+        c.conditional_instantiations.set(pair(root.i, c.get_conditional_type_key(outer_type_parameters, NIL_ALIAS, false)), result.i)
+    }
+    result
+}
+
+pub fn Checker.get_conditional_type(mut c: Checker, root: ConditionalRoot, mapper: TypeMapper, for_constraint: bool, alias: TypeAlias) -> Type {
+    let root = root
+    let mapper = mapper
+    let alias = alias
+    let result: Type = NIL_TYPE
+    let extra_types: Vec<Type> = []
+    let tail_count: u32 = 0
+    // We loop here for an immediately nested conditional type in the false position, effectively treating
+    // types of the form 'A extends B ? X : C extends D ? Y : E extends F ? Z : ...' as a single construct for
+    // purposes of resolution. We also loop here when resolution of a conditional type ends in resolution of
+    // another (or, through recursion, possibly the same) conditional type. In the potentially tail-recursive
+    // cases we increment the tail recursion counter and stop after 1000 iterations.
+    while true {
+        if tail_count == 1000 {
+            c.error(c.current_node.clone(), .Type_instantiation_is_excessively_deep_and_possibly_infinite, [])
+            return c.error_type
+        }
+        let check_type = c.instantiate_type(c.get_actual_type_variable(c.root_check_type(root)), mapper)
+        let extends_type = c.instantiate_type(c.root_extends_type(root), mapper)
+        if check_type == c.error_type || extends_type == c.error_type {
+            return c.error_type
+        }
+        if check_type == c.wildcard_type || extends_type == c.wildcard_type {
+            return c.wildcard_type
+        }
+        let check_type_node = c.a.skip_type_parentheses(c.a.check_type(c.root_node(root)))
+        let extends_type_node = c.a.skip_type_parentheses(c.a.extends_type(c.root_node(root)))
+        // When the check and extends types are simple tuple types of the same arity, we defer resolution of the
+        // conditional type when any tuple elements are generic. This is such that non-distributable conditional
+        // types can be written `[X] extends [Y] ? ...` and be deferred similarly to `X extends Y ? ...`.
+        let check_tuples = c.is_simple_tuple_type(check_type_node) && c.is_simple_tuple_type(extends_type_node) && c.a.len(c.a.elements(check_type_node)) == c.a.len(c.a.elements(extends_type_node))
+        let check_type_deferred = c.is_deferred_type(check_type, check_tuples)
+        let combined_mapper: TypeMapper = NIL_MAPPER
+        if c.len(c.root_infer_type_parameters(root)) != 0 {
+            // When we're looking at making an inference for an infer type, when we get its constraint, it'll automagically be
+            // instantiated with the context, so it doesn't need the mapper for the inference context - however the constraint
+            // may refer to another _root_, _uncloned_ `infer` type parameter [1], or to something mapped by `mapper` [2].
+            // [1] Eg, if we have `Foo<T, U extends T>` and `Foo<number, infer B>` - `B` is constrained to `T`, which, in turn, has been instantiated
+            // as `number`
+            // Conversely, if we have `Foo<infer A, infer B>`, `B` is still constrained to `T` and `T` is instantiated as `A`
+            // [2] Eg, if we have `Foo<T, U extends T>` and `Foo<Q, infer B>` where `Q` is mapped by `mapper` into `number` - `B` is constrained to `T`
+            // which is in turn instantiated as `Q`, which is in turn instantiated as `number`.
+            // So we need to:
+            //    * combine `context.nonFixingMapper` with `mapper` so their constraints can be instantiated in the context of `mapper` (otherwise they'd only get inference context information)
+            //    * incorporate all of the component mappers into the combined mapper for the true and false members
+            // This means we have two mappers that need applying:
+            //    * The original `mapper` used to create this conditional
+            //    * The mapper that maps the infer type parameter to its inference result (`context.mapper`)
+            let context = c.new_inference_context(c.root_infer_type_parameters(root), NIL_SIGNATURE, InferenceFlagsNone, .Assignable)
+            if mapper.some() {
+                c.set_context_non_fixing_mapper(context, c.combine_type_mappers(c.context_non_fixing_mapper(context), mapper))
+            }
+            if !check_type_deferred {
+                // We don't want inferences from constraints as they may cause us to eagerly resolve the
+                // conditional type instead of deferring resolution. Also, we always want strict function
+                // types rules (i.e. proper contravariance) for inferences.
+                c.infer_types(c.context_inferences(context), check_type, extends_type, InferencePriorityNoConstraints | InferencePriorityAlwaysStrict, false)
+            }
+            // It's possible for 'infer T' type parameters to be given uninstantiated constraints when the
+            // those type parameters are used in type references (see getInferredTypeParameterConstraint). For
+            // that reason we need context.mapper to be first in the combined mapper. See #42636 for examples.
+            if mapper.some() {
+                combined_mapper = c.combine_type_mappers(c.context_mapper(context), mapper)
+            } else {
+                combined_mapper = c.context_mapper(context)
+            }
+        }
+        // Instantiate the extends type including inferences for 'infer T' type parameters
+        let inferred_extends_type: Type = NIL_TYPE
+        if combined_mapper.some() {
+            inferred_extends_type = c.instantiate_type(c.root_extends_type(root), combined_mapper)
+        } else {
+            inferred_extends_type = extends_type
+        }
+        // We attempt to resolve the conditional type only when the check and extends types are non-generic
+        if !check_type_deferred && !c.is_deferred_type(inferred_extends_type, check_tuples) {
+            // Return falseType for a definitely false extends check. We check an instantiations of the two
+            // types with type parameters mapped to the wildcard type, the most permissive instantiations
+            // possible (the wildcard type is assignable to and from all types). If those are not related,
+            // then no instantiations will be and we can just return the false branch type.
+            if c.type_flags(inferred_extends_type) & TypeFlagsAnyOrUnknown == 0 && (c.type_flags(check_type) & TypeFlagsAny != 0 || !c.is_type_assignable_to(c.get_permissive_instantiation(check_type), c.get_permissive_instantiation(inferred_extends_type))) {
+                // Return union of trueType and falseType for 'any' since it matches anything. Furthermore, for a
+                // distributive conditional type applied to the constraint of a type variable, include trueType if
+                // there are possible values of the check type that are also possible values of the extends type.
+                // We use a reverse assignability check as it is less expensive than the comparable relationship
+                // and avoids false positives of a non-empty intersection check.
+                if c.type_flags(check_type) & TypeFlagsAny != 0 || for_constraint && c.type_flags(inferred_extends_type) & TypeFlagsNever == 0 && c.some_type_by(c.get_permissive_instantiation(inferred_extends_type), check_type, 0, Checker.is_assignable_to_permissive_check_type) {
+                    extra_types.push(c.instantiate_type(c.get_type_from_type_node(c.a.true_type(c.root_node(root))), (if combined_mapper.some() { combined_mapper } else { mapper })))
+                }
+                // If falseType is an immediately nested conditional type that isn't distributive or has an
+                // identical checkType, switch to that type and loop.
+                let false_type = c.get_type_from_type_node(c.a.false_type(c.root_node(root)))
+                if c.type_flags(false_type) & TypeFlagsConditional != 0 {
+                    let new_root = c.conditional_root(false_type)
+                    if c.a.parent(c.root_node(new_root)) == c.root_node(root) && (!c.root_is_distributive(new_root) || c.root_check_type(new_root) == c.root_check_type(root)) {
+                        root = new_root
+                        continue
+                    }
+                    let (new_root, new_root_mapper) = c.get_tail_recursion_root(false_type, mapper)
+                    if new_root.some() {
+                        root = new_root
+                        mapper = new_root_mapper
+                        alias = NIL_ALIAS
+                        if c.root_alias(new_root).some() {
+                            tail_count += 1
+                        }
+                        continue
+                    }
+                }
+                result = c.instantiate_type(false_type, mapper)
+                break
+            }
+            // Return trueType for a definitely true extends check. We check instantiations of the two
+            // types with type parameters mapped to their restrictive form, i.e. a form of the type parameter
+            // that has no constraint. This ensures that, for example, the type
+            //   type Foo<T extends { x: any }> = T extends { x: string } ? string : number
+            // doesn't immediately resolve to 'string' instead of being deferred.
+            if c.type_flags(inferred_extends_type) & TypeFlagsAnyOrUnknown != 0 || c.is_type_assignable_to(c.get_restrictive_instantiation(check_type), c.get_restrictive_instantiation(inferred_extends_type)) {
+                let true_type = c.get_type_from_type_node(c.a.true_type(c.root_node(root)))
+                let true_mapper = if combined_mapper.some() { combined_mapper } else { mapper }
+                let (new_root, new_root_mapper) = c.get_tail_recursion_root(true_type, true_mapper)
+                if new_root.some() {
+                    root = new_root
+                    mapper = new_root_mapper
+                    alias = NIL_ALIAS
+                    if c.root_alias(new_root).some() {
+                        tail_count += 1
+                    }
+                    continue
+                }
+                result = c.instantiate_type(true_type, true_mapper)
+                break
+            }
+        }
+        // Return a deferred type for a check that is neither definitely true nor definitely false
+        result = c.new_conditional_type(root, mapper, combined_mapper)
+        if alias.some() {
+            c.set_type_alias(result, alias)
+        } else {
+            let instantiated = c.instantiate_type_alias(c.root_alias(root), mapper)
+            c.set_type_alias(result, instantiated)
+        }
+        break
+    }
+    if !extra_types.is_empty() {
+        extra_types.push(result)
+        return c.get_union_type(c.list(extra_types))
+    }
+    result
+}
+
+/// We tail-recurse for generic conditional types that (a) have not already been evaluated and cached, and
+/// (b) are non distributive, have a check type that is unaffected by instantiation, or have a non-union check
+/// type. Note that recursion is possible only through aliased conditional types, so we only increment the tail
+/// recursion counter for those.
+pub fn Checker.get_tail_recursion_root(mut c: Checker, new_type: Type, new_mapper: TypeMapper) -> (ConditionalRoot, TypeMapper) {
+    if c.type_flags(new_type) & TypeFlagsConditional != 0 && new_mapper.some() {
+        let new_root = c.conditional_root(new_type)
+        if c.len(c.root_outer_type_parameters(new_root)) != 0 {
+            let type_param_mapper = c.combine_type_mappers(c.conditional_mapper(new_type), new_mapper)
+            let outer = c.root_outer_type_parameters(new_root)
+            let type_arguments: Vec<Type> = []
+            for i in 0..c.len(outer) { type_arguments.push(c.map_type_with(type_param_mapper, c.at(outer, i))) }
+            let new_root_mapper = c.new_type_mapper(outer, c.list(type_arguments))
+            let new_check_type: Type = NIL_TYPE
+            if c.root_is_distributive(new_root) {
+                new_check_type = c.get_mapped_type(c.root_check_type(new_root), new_root_mapper)
+            }
+            if new_check_type.nil() || new_check_type == c.root_check_type(new_root) || c.type_flags(new_check_type) & (TypeFlagsUnion | TypeFlagsNever) == 0 {
+                return (new_root, new_root_mapper)
+            }
+        }
+    }
+    (ConditionalRoot { i: 0 }, NIL_MAPPER)
+}
+
+priv fn Checker.is_assignable_to_permissive_check_type(mut c: Checker, check_type: Type, _n: u32, t: Type) -> bool {
+    c.is_type_assignable_to(t, c.get_permissive_instantiation(check_type))
+}
+
+pub fn Checker.is_simple_tuple_type(c: Checker, node: Node) -> bool {
+    if !c.a.is_tuple_type_node(node) { return false }
+    let elements = c.a.elements(node)
+    let n = c.a.len(elements)
+    for i in 0..n {
+        let e = c.a.at(elements, i)
+        if c.a.is_optional_type_node(e) || c.a.is_rest_type_node(e) { return false }
+        if c.a.is_named_tuple_member(e) && (c.a.question_token(e).some() || c.a.dot_dot_dot_token(e).some()) { return false }
+    }
+    n > 0
+}
+
+pub fn Checker.is_deferred_type(mut c: Checker, t: Type, check_tuples: bool) -> bool {
+    if c.is_generic_type(t) { return true }
+    if !check_tuples || !c.is_tuple_type(t) { return false }
+    let types = c.get_element_types(t)
+    for i in 0..c.len(types) { if c.is_generic_type(c.at(types, i)) { return true } }
+    false
+}
+
+pub fn Checker.get_true_type_from_conditional_type(mut c: Checker, t: Type) -> Type {
+    if c.conditional_resolved_true_type(t).nil() {
+        let true_type = c.get_type_from_type_node(c.a.true_type(c.root_node(c.conditional_root(t))))
+        let resolved = c.instantiate_type(true_type, c.conditional_mapper(t))
+        c.set_conditional_resolved_true_type(t, resolved)
+    }
+    c.conditional_resolved_true_type(t)
+}
+
+pub fn Checker.get_false_type_from_conditional_type(mut c: Checker, t: Type) -> Type {
+    if c.conditional_resolved_false_type(t).nil() {
+        let false_type = c.get_type_from_type_node(c.a.false_type(c.root_node(c.conditional_root(t))))
+        let resolved = c.instantiate_type(false_type, c.conditional_mapper(t))
+        c.set_conditional_resolved_false_type(t, resolved)
+    }
+    c.conditional_resolved_false_type(t)
+}
+
+pub fn Checker.get_inferred_true_type_from_conditional_type(mut c: Checker, t: Type) -> Type {
+    if c.conditional_resolved_inferred_true_type(t).nil() {
+        let resolved = if c.conditional_combined_mapper(t).some() {
+            let true_type = c.get_type_from_type_node(c.a.true_type(c.root_node(c.conditional_root(t))))
+            c.instantiate_type(true_type, c.conditional_combined_mapper(t))
+        } else {
+            c.get_true_type_from_conditional_type(t)
+        }
+        c.set_conditional_resolved_inferred_true_type(t, resolved)
+    }
+    c.conditional_resolved_inferred_true_type(t)
+}
+
+pub fn Checker.is_generic_type(mut c: Checker, t: Type) -> bool {
+    c.get_generic_object_flags(t) != 0
+}
+
+pub fn Checker.is_generic_object_type(mut c: Checker, t: Type) -> bool {
+    c.get_generic_object_flags(t) & ObjectFlagsIsGenericObjectType != 0
+}
+
+pub fn Checker.is_generic_index_type(mut c: Checker, t: Type) -> bool {
+    c.get_generic_object_flags(t) & ObjectFlagsIsGenericIndexType != 0
+}
+
+pub fn Checker.get_generic_object_flags(mut c: Checker, t: Type) -> u32 {
+    let combined_flags: u32 = 0
+    if c.type_flags(t) & (TypeFlagsUnionOrIntersection | TypeFlagsSubstitution) != 0 {
+        if c.type_object_flags(t) & ObjectFlagsIsGenericTypeComputed == 0 {
+            if c.type_flags(t) & TypeFlagsUnionOrIntersection != 0 {
+                let items = c.type_types(t)
+                for i in 0..c.len(items) {
+                    let u = c.at(items, i)
+                    combined_flags |= c.get_generic_object_flags(u)
+                }
+            } else {
+                combined_flags = c.get_generic_object_flags(c.substitution_base_type(t))
+                combined_flags |= c.get_generic_object_flags(c.substitution_constraint(t))
+            }
+            c.add_object_flags(t, ObjectFlagsIsGenericTypeComputed | combined_flags)
+        }
+        return c.type_object_flags(t) & ObjectFlagsIsGenericType
+    }
+    if c.type_flags(t) & TypeFlagsInstantiableNonPrimitive != 0 || c.is_generic_mapped_type(t) || c.is_generic_tuple_type(t) {
+        combined_flags |= ObjectFlagsIsGenericObjectType
+    }
+    if c.type_flags(t) & (TypeFlagsInstantiableNonPrimitive | TypeFlagsIndex) != 0 || c.is_generic_string_like_type(t) {
+        combined_flags |= ObjectFlagsIsGenericIndexType
+    }
+    combined_flags
+}
+
+pub fn Checker.is_generic_mapped_type(mut c: Checker, t: Type) -> bool {
+    if c.type_object_flags(t) & ObjectFlagsMapped != 0 {
+        let constraint = c.get_constraint_type_from_mapped_type(t)
+        if c.is_generic_index_type(constraint) {
+            return true
+        }
+        // A mapped type is generic if the 'as' clause references generic types other than the iteration type.
+        // To determine this, we substitute the constraint type (that we now know isn't generic) for the iteration
+        // type and check whether the resulting type is generic.
+        let name_type = c.get_name_type_from_mapped_type(t)
+        if name_type.some() && c.is_generic_index_type(c.instantiate_type(name_type, c.new_simple_type_mapper(c.get_type_parameter_from_mapped_type(t), constraint))) {
+            return true
+        }
+    }
+    false
+}
+
+/// A union type which is reducible upon instantiation (meaning some members are removed under certain instantiations)
+/// must be kept generic, as that instantiation information needs to flow through the type system. By replacing all
+/// type parameters in the union with a special never type that is treated as a literal in `getReducedType`, we can cause
+/// the `getReducedType` logic to reduce the resulting type if possible (since only intersections with conflicting
+/// literal-typed properties are reducible).
+pub fn Checker.is_generic_reducible_type(mut c: Checker, t: Type) -> bool {
+    if c.type_flags(t) & TypeFlagsUnion != 0 && c.type_object_flags(t) & ObjectFlagsContainsIntersections != 0 {
+        let types = c.type_types(t)
+        for i in 0..c.len(types) { if c.is_generic_reducible_type(c.at(types, i)) { return true } }
+    }
+    c.type_flags(t) & TypeFlagsIntersection != 0 && c.is_reducible_intersection(t)
+}
+
+pub fn Checker.is_reducible_intersection(mut c: Checker, t: Type) -> bool {
+    let filled = c.union_unique_literal_filled_instantiation(t)
+    if filled.nil() {
+        let mapper = c.unique_literal_mapper
+        filled = c.instantiate_type(t, mapper)
+        c.set_union_unique_literal_filled_instantiation(t, filled)
+    }
+    c.get_reduced_type(filled) != filled
+}
+
+pub fn Checker.get_unique_literal_type_for_type_parameter(mut c: Checker, t: Type) -> Type {
+    if c.type_flags(t) & TypeFlagsTypeParameter != 0 {
+        return c.unique_literal_type
+    }
+    t
+}
+
+pub fn Checker.get_conditional_flow_type_of_type(mut c: Checker, t: Type, node: Node) -> Type {
+    let node = node
+    let constraints: Vec<Type> = []
+    let covariant = true
+    while node.some() && !c.a.is_statement(node) && !(c.a.kind(node) is .JSDoc) {
+        let parent = c.a.parent(node)
+        // only consider variance flipped by parameter locations - `keyof` types would usually be considered variance inverting, but
+        // often get used in indexed accesses where they behave sortof invariantly, but our checking is lax
+        if c.a.is_parameter_declaration(parent) {
+            covariant = !covariant
+        }
+        // Always substitute on type parameters, regardless of variance, since even
+        // in contravariant positions, they may rely on substituted constraints to be valid
+        if (covariant || c.type_flags(t) & TypeFlagsTypeVariable != 0) && c.a.is_conditional_type_node(parent) && node == c.a.true_type(parent) {
+            let constraint = c.get_implied_constraint(t, c.a.check_type(parent), c.a.extends_type(parent))
+            if constraint.some() {
+                constraints.push(constraint)
+            }
+        } else if c.type_flags(t) & TypeFlagsTypeParameter != 0 && c.a.is_mapped_type_node(parent) && c.a.name_type(parent).nil() && node == c.a.ty(parent) {
+            let mapped_type = c.get_type_from_type_node(parent)
+            if c.get_type_parameter_from_mapped_type(mapped_type) == c.get_actual_type_variable(t) {
+                let type_parameter = c.get_homomorphic_type_variable(mapped_type)
+                if type_parameter.some() {
+                    let constraint = c.get_constraint_of_type_parameter(type_parameter)
+                    if constraint.some() && c.every_type(constraint, { mut c, t => c.is_array_or_tuple_type(t) }) {
+                        constraints.push(c.get_union_type(c.list([c.number_type, c.numeric_string_type])))
+                    }
+                }
+            }
+        }
+        node = parent
+    }
+    if !constraints.is_empty() {
+        return c.get_substitution_type(t, c.get_intersection_type(c.list(constraints)))
+    }
+    t
+}
+
+pub fn Checker.get_implied_constraint(mut c: Checker, t: Type, check_node: Node, extends_node: Node) -> Type {
+    if c.is_unary_tuple_type_node(check_node) && c.is_unary_tuple_type_node(extends_node) {
+        return c.get_implied_constraint(t, c.a.at(c.a.elements(check_node), 0), c.a.at(c.a.elements(extends_node), 0))
+    } else if c.get_actual_type_variable(c.get_type_from_type_node(check_node)) == c.get_actual_type_variable(t) {
+        return c.get_type_from_type_node(extends_node)
+    }
+    NIL_TYPE
+}
+
