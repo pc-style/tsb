@@ -242,7 +242,7 @@ func tyName(t types.Type, param bool) string {
 		return "Kind"
 	}
 	if n, ok := t.(*types.Named); ok {
-		_, name := pkgOf(n)
+		pkg, name := pkgOf(n)
 		if r, ok := typeNames[name]; ok {
 			return r
 		}
@@ -254,7 +254,7 @@ func tyName(t types.Type, param bool) string {
 			return typeIdent(name) + "<" + strings.Join(xs, ", ") + ">"
 		}
 		if b, ok := n.Underlying().(*types.Basic); ok && enumTypes[name] == "" && b.Info()&types.IsInteger != 0 {
-			if b.Info()&types.IsUnsigned == 0 && isFlagType(name) {
+			if b.Info()&types.IsUnsigned == 0 && (isFlagType(name) || pkg == "checker" && name != "InferencePriority" && name != "Ternary") {
 				return "u32"
 			}
 			return tyName(b, param)
