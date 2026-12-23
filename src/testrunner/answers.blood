@@ -1,0 +1,117 @@
+// Two kinds that the reference has no baseline for. tests/conformance/syntax.txt and load.txt hold the real compiler's answers;
+// `tsb-test write-answers` writes them.
+//
+// `syntax` is what the parser alone reports about every TypeScript and JavaScript file of a case, whatever its options and
+// whether or not the program would reach the file. Files are modules only when they have `import` or `export`.
+//
+// `load` is everything reported before types are checked: errors of the config file, the options, finding files, syntax and
+// binding. An error in a JSON file has no position in it, because the binary's API doesn't know the ones of a config file.
+namespace ts.testrunner
+
+/// The expected lines of each case that has some, by case name.
+pub struct StoredAnswers {
+    syntax: Map<str, str>
+    load: Map<str, str>
+}
+
+fn answer_line<F: ts.DiagFiles>(files: F, d: ts.Diagnostic, with_position: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    if d.has_file() && with_position {
+        let at = ts.diag_line_and_character(files, d.file, d.pos)
+        out.push_str("${files.diag_file_name(d.file)}(${at.line + 1},${at.character + 1}) ${d.pos}..${d.end}: ")
+    }
+    out.push_str("${d.category.name()} TS${d.code()}: ")
+    d.push_message(mut out)
+    out.push_str("\n")
+    out.into_str_lossy()
+}
+
+/// `/.src/a.ts(2,7) 27..28: error TS1005: ')' expected.`, one line each. Offsets are UTF-8.
+pub fn syntax_text<F: ts.DiagFiles>(files: F, diagnostics: Vec<ts.Diagnostic>) -> str {
+    let out = ""
+    for d in diagnostics { out.push(answer_line(files, d, true)) }
+    out
+}
+
+/// The same for `load`. Errors without a position come first, by code, since their order depends on the position left out.
+pub fn load_text<F: ts.DiagFiles>(files: F, diagnostics: Vec<ts.Diagnostic>) -> str {
+    let general: Vec<str> = []
+    let out = ""
+    for d in diagnostics {
+        if d.has_file() && !files.diag_file_name(d.file).ends_with(".json") { out.push(answer_line(files, d, true)) }
+        else { general.push(answer_line(files, d, false)) }
+    }
+    general.sort()
+    "${std.text.join(general, "")}$out"
+}
+
+/// What stands in place of a case's errors when the oracle can't say, followed by why.
+pub const UNKNOWN: str = "unknown: "
+
+/// Lines starting with `@ ` name a case; its errors follow.
+fn parse_answers(text: str) -> Map<str, str> {
+    let by_case: Map<str, str> = Map.new()
+    let id = ""
+    let lines = ""
+    for line in text.lines() {
+        if line.starts_with("# ") { continue }
+        if line.starts_with("@ ") {
+            if !id.is_empty() { by_case.insert(id.clone(), lines.clone()) }
+            id = line[2..line.len()].clone()
+            lines = ""
+        } else { lines.push("$line\n") }
+    }
+    if !id.is_empty() { by_case.insert(id, lines) }
+    by_case
+}
+
+pub fn answers_path(o: RunOptions, kind: Kind) -> str { "${o.home}/${kind.name()}.txt" }
+
+/// Fails when a file isn't there: without it every error would look like an extra one.
+pub fn read_answers(o: RunOptions) -> StoredAnswers needs { std.sys.Fs } fails { std.sys.IoError } {
+    let answers = StoredAnswers { syntax: Map.new(), load: Map.new() }
+    if o.reducing { return answers }
+    if o.kinds.contains(Kind.Syntax) { answers.syntax = parse_answers(std.text.from_utf8_lossy(std.sys.Fs.read(answers_path(o, .Syntax))?)) }
+    if o.kinds.contains(Kind.Load) { answers.load = parse_answers(std.text.from_utf8_lossy(std.sys.Fs.read(answers_path(o, .Load))?)) }
+    answers
+}
+
+pub fn StoredAnswers.expected(a: StoredAnswers, kind: Kind, id: str) -> str {
+    let by_case: view Map<str, str> = if kind == .Syntax { a.syntax } else { a.load }
+    if by_case.get_view(id) is .Some(text) { text.to_owned() } else { "" }
+}
+
+/// What the oracle says about a batch, as `answers_path` keeps it.
+fn answers_of(b: Batch, kind: Kind, o: RunOptions) -> str needs { std.sys.Fs, std.sys.Process } fails { OracleFailure } {
+    let scratch = "${o.scratch}/${b.index}"
+    std.sys.Fs.make_dir_all(scratch) ?? ()
+    let text = ""
+    try {
+        let answers = run_oracle(b.cases, o, scratch)?
+        for i in 0..b.cases.len() {
+            let id = b.cases[i].id()
+            if answers[i].stopped is .Some(_) { fail OracleFailure { reason: "$id: ${answers[i].note}" } }
+            // A case the reference skips once its config file is read isn't scored.
+            if answers[i].others == .Skipped && answers[i].text_of(kind).is_none() { continue }
+            let lines = answers[i].text_of(kind) ?? "$UNKNOWN${answers[i].note}\n"
+            if !lines.is_empty() { text.push("@ $id\n$lines") }
+        }
+    } catch {
+        std.sys.IoError { path, .. } => fail OracleFailure { reason: "cannot use $path" },
+        OracleFailure { reason } => fail OracleFailure { reason },
+    }
+    text
+}
+
+/// Writes the answers file of the one kind in `o`: every case for which the oracle has something. `cases` must be in order of name.
+pub fn write_answers(cases: Vec<TestCase>, o: RunOptions) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, OracleFailure } {
+    let kind = o.kinds[0]
+    let runnable: Vec<TestCase> = []
+    for c in cases { if c.skip.is_empty() { runnable.push(c.clone()) } }
+    let batches = batches_of(move runnable, 100)
+    let done = std.tasks.par_map_dynamic(batches, 1) { b => try answers_of(b, kind, o) }
+    let what = if kind == .Syntax { "syntax errors TypeScript 7.1.2 reports" } else { "errors TypeScript 7.1.2 reports before it checks types," }
+    let out = "# The $what for each case that has some. Written by `tsb-test write-answers --kind ${kind.name()}`.\n"
+    for text in move done { out.push(text?) }
+    std.sys.Fs.write(answers_path(o, kind), std.bytes.of_str(out))?
+}

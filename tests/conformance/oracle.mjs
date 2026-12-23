@@ -231,7 +231,7 @@ function syntaxErrors(request) {
 function run(request) {
   const response = { id: request.id };
   if (request.syntax) response.syntactic = syntaxErrors(request);
-  if (request.errors || request.emit) compile(request, response);
+  if (request.load || request.errors || request.emit) compile(request, response);
   return response;
 }
 
@@ -292,10 +292,16 @@ function compile(request, response) {
   response.compiled = request.units.map(u => configNames.has(u.name));
   response.pretty = options.pretty === true;
   if (request.units.some(u => u.text.includes('"contentMappers"'))) response.unsupported = "content mappers, which the binary's API doesn't take";
-  if (request.check_order === "typesfirst" || request.check_order === "editorfirst") {
+  else if (request.check_order === "typesfirst" || request.check_order === "editorfirst") {
     response.unsupported = `@checkOrder: ${request.check_order}, which queries the checker in ways the binary's API can't`;
   }
-  if (!response.unsupported) withProgram(program => {
+  if (request.load && !response.unsupported?.startsWith("content mappers")) withProgram(program => {
+    response.loading = [
+      ...program.getConfigFileParsingDiagnostics(), ...program.getProgramDiagnostics(), ...program.getSyntacticDiagnostics(),
+      ...program.getBindDiagnostics(),
+    ].map(plain);
+  });
+  if (!response.unsupported && (request.errors || request.emit)) withProgram(program => {
     if (request.errors) {
       const all = [
         ...program.getConfigFileParsingDiagnostics(), ...program.getProgramDiagnostics(), ...program.getSyntacticDiagnostics(),
@@ -317,6 +323,7 @@ function compile(request, response) {
         no_check: !!options.noCheck,
         no_emit: !!options.noEmit,
         no_emit_on_error: !!options.noEmitOnError,
+        declaration_dir_apart: !!options.outDir && !!options.declarationDir && options.outDir !== options.declarationDir,
         allow_js: !!(options.allowJs ?? options.checkJs),
       };
     }

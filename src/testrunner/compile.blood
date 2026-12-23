@@ -1,0 +1,128 @@
+// Compiling a plan with the compiler in this repository: the config file part of `makeUnitsFromTest` in
+// tsc/internal/testrunner/test_case_parser.go, and `CompileFiles` in tsc/internal/testutil/harnessutil/harnessutil.go.
+namespace ts.testrunner
+
+/// What a plan asks the compiler for, once its config file and options are read.
+pub struct Setup {
+    line: ts.ParsedCommandLine
+    /// The files outside the program that its errors point into: the config files.
+    others: ts.DiagFileList
+    /// Which units the program is asked to compile; the rest are only there to be found.
+    compiled: Vec<bool>
+}
+
+/// The test's files without its config file, which the reference's harness doesn't give to the program.
+fn files_of_plan(plan: CompilePlan, case_sensitive: bool, with_config: bool) -> ts.vfs.MemoryFiles fails { BadTest } {
+    let m = ts.vfs.MemoryFiles.new(case_sensitive)
+    try {
+        for i in 0..plan.units.len() {
+            if i.to_i64() == plan.config && !with_config { continue }
+            m.add(plan.units[i].name, plan.units[i].text)?
+        }
+        for s in plan.symlinks { m.add_symlink(s.link, s.target)? }
+    } catch { ts.vfs.Error { message } => fail BadTest { reason: message } }
+    m
+}
+
+fn set_text_option(mut options: ts.CompilerOptions, s: Setting) fails { BadTest } {
+    let wrong = BadTest { reason: "unknown value '${s.value}' for option '${s.name}'" }
+    // Two options that no command line takes.
+    if s.name == "allownontsextensions" || s.name == "suppressoutputpathcheck" {
+        let name = if s.name == "allownontsextensions" { "allowNonTsExtensions" } else { "suppressOutputPathCheck" }
+        let _ = options.set_option(name, .Bool(lower_text(s.value) == "true"))
+        return
+    }
+    let .Some(id) = ts.OptionSet.Compiler.get(s.name) else { fail BadTest { reason: "unknown compiler option '${s.name}'" } }
+    let option = id.decl()
+    let errors: Vec<ts.Diagnostic> = []
+    let value: ts.ConfigValue = match option.kind {
+        .String => .Text(s.value.clone()),
+        .Number => {
+            let n = std.num.parse_i64(s.value) ?? fail wrong
+            .Number(n.to_f64())
+        },
+        .Boolean => match lower_text(s.value) { "true" => .Bool(true), "false" => .Bool(false), _ => fail wrong },
+        .Enum => option.enum_value(lower_text(s.value)) ?? fail wrong,
+        .List | .ListOrElement => ts.parse_list_type_option(option, s.value, mut errors),
+        .Object => fail wrong,
+    }
+    if !errors.is_empty() { fail wrong }
+    let _ = options.set_option(option.name, value)
+}
+
+/// Reads the config file and the test's options: what `newCompilerTest` and `CompileFiles` do before there is a program.
+pub fn set_up(plan: CompilePlan) -> Setup fails { BadTest } {
+    let others = ts.DiagFileList {}
+    let line = ts.ParsedCommandLine.new(ts.CompilerOptions {}, [], plan.cwd)
+    if plan.config >= 0 {
+        let config = plan.units[plan.config.to_u64()]
+        let existing = ts.CompilerOptions {}
+        // It decides whether the config's content mappers count.
+        for s in plan.options { if s.name == "runexternalcode" { set_text_option(mut existing, s)? } }
+        let files = files_of_plan(plan, true, true)?
+        line = provide { ts.vfs.Fs.Memory(move files) } {
+            let source = ts.new_tsconfig_source_file(config.name, config.text, mut others)
+            ts.parse_json_source_file_config_file_content(source, ts.get_directory_path(config.name), existing, ts.ConfigObject.new(), mut others)
+        }
+    }
+    let compiled: Vec<bool> = []
+    let roots: Vec<str> = []
+    for i in 0..plan.units.len() {
+        let name = plan.units[i].name
+        let wanted = i.to_i64() != plan.config && if plan.roots is .Some(chosen) { chosen.contains(name) }
+            else if plan.config >= 0 { line.file_names.contains(name) }
+            else { !plan.only_last || i + 1 == plan.units.len() }
+        compiled.push(wanted)
+        if wanted && !name.ends_with(".json") && !name.ends_with(".tsbuildinfo") { roots.push(name.clone()) }
+    }
+    if plan.roots.is_some() {
+        // Files that an earlier compilation wrote: only the options and positions of the config count.
+        line.errors = []
+        line.project_references = .None
+    }
+    if line.options.new_line == .None { line.options.new_line = .CRLF }
+    if line.options.skip_default_lib_check.is_unknown() { line.options.skip_default_lib_check = .True }
+    line.options.no_error_truncation = .True
+    for s in plan.options { set_text_option(mut line.options, s)? }
+    for lib in plan.lib_files {
+        if lib == "lib.d.ts" && !line.options.no_lib.is_true() { continue }
+        roots.push("$TEST_LIB_FOLDER/$lib")
+    }
+    line.file_names = roots
+    line.root_file_names_for_diagnostics = []
+    line.case_sensitive = plan.case_sensitive
+    Setup { line, others, compiled }
+}
+
+/// Where tests find the corpus's own `tests/lib`.
+const TEST_LIB_FOLDER: str = "/.lib"
+
+/// The file system of the program itself.
+pub fn program_files(plan: CompilePlan, setup: Setup, corpus: Corpus) -> ts.vfs.MemoryFiles
+    needs { std.sys.Fs } fails { BadTest, std.sys.IoError }
+{
+    let m = files_of_plan(plan, plan.case_sensitive, false)?
+    let with_test_lib = false
+    for root in setup.line.file_names { if root.starts_with("$TEST_LIB_FOLDER/") { with_test_lib = true } }
+    for i in 0..plan.units.len() {
+        if setup.compiled[i] && plan.units[i].text.contains("$TEST_LIB_FOLDER/") { with_test_lib = true }
+    }
+    if !with_test_lib { return m }
+    let texts: Vec<(str, str)> = []
+    for name in corpus.test_lib_files()? { texts.push(("$TEST_LIB_FOLDER/$name", corpus.read_test_lib(name)?)) }
+    try { for t in texts { m.add(t.0, t.1)? } } catch { ts.vfs.Error { message } => fail BadTest { reason: message } }
+    m
+}
+
+/// `SkipUnsupportedCompilerOptions`, on the options that a config file and the test add up to.
+pub fn unsupported_options(o: ts.CompilerOptions) -> str {
+    if o.module is .AMD | .UMD | .System { return "unsupported module" }
+    if o.module_resolution is .Node10 | .Classic { return "unsupported moduleResolution" }
+    if o.es_module_interop.is_false() { return "unsupported esModuleInterop=false" }
+    if o.allow_synthetic_default_imports.is_false() { return "unsupported allowSyntheticDefaultImports=false" }
+    if o.always_strict.is_false() { return "unsupported alwaysStrict=false" }
+    if !o.base_url.is_empty() { return "unsupported baseUrl" }
+    if !o.out_file.is_empty() { return "unsupported outFile" }
+    if o.target == .ES5 { return "unsupported target ES5" }
+    ""
+}

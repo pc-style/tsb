@@ -19,6 +19,8 @@ pub struct RunOptions {
     timeout_ms: u64
     /// Write a diff of each failure under `<scratch>/diff`.
     keep: bool = false
+    /// Compare with the files that the reducer wrote, not with the baselines.
+    reducing: bool = false
 }
 
 pub fn result_for_all(id: str, kinds: Vec<Kind>, status: Status, note: str) -> CaseResult {
@@ -27,33 +29,52 @@ pub fn result_for_all(id: str, kinds: Vec<Kind>, status: Status, note: str) -> C
     CaseResult { id: id.clone(), results, note: note.clone() }
 }
 
-/// Scores one answer.
-pub fn score(c: TestCase, answer: Answer, syntax: SyntaxAnswers, o: RunOptions) -> CaseResult needs { std.sys.Fs } {
-    if answer.stopped is .Some(status) { return result_for_all(c.id(), o.kinds, status, answer.note) }
-    let r = CaseResult { id: c.id(), results: [] }
-    for kind in o.kinds {
-        let .Some(actual) = answer.text_of(kind) else {
-            r.results.push(KindResult { kind, status: answer.others })
-            r.note = answer.note.clone()
-            continue
-        }
-        let expected = if kind == .Syntax { syntax.expected(c.id()) } else { expected_text(c, kind, o) }
-        let status: Status = if expected == actual { .Pass } else { .Fail }
-        if o.keep && status == .Fail { keep_diff(c, kind, expected, actual, o) }
-        if kind is .Errors | .Syntax && status == .Fail {
-            let d = code_difference(expected, actual)
-            r.missing = move d.missing
-            r.extra = move d.extra
-        }
-        r.results.push(KindResult { kind, status })
+/// Scores the text an engine gives for one kind.
+pub fn CaseResult.add(mut r: CaseResult, c: TestCase, kind: Kind, actual: str, stored: StoredAnswers, o: RunOptions) needs { std.sys.Fs } {
+    let expected = if kind.is_stored() && !o.reducing { stored.expected(kind, c.id()) } else { expected_text(c, kind, o) }
+    if expected.starts_with(UNKNOWN) {
+        r.results.push(KindResult { kind, status: .Unsupported })
+        r.note = expected[UNKNOWN.len()..expected.len()].trim()
+        return
     }
+    let status: Status = if expected == actual { .Pass } else { .Fail }
+    if o.keep && status == .Fail { keep_diff(c, kind, expected, actual, o) }
+    if kind is .Errors | .Syntax | .Load && status == .Fail {
+        let d = code_difference(expected, actual)
+        r.missing = move d.missing
+        r.extra = move d.extra
+    }
+    r.results.push(KindResult { kind, status })
+}
+
+/// Gives the kinds of `kinds` that have no result yet the same one, and says why.
+pub fn CaseResult.add_rest(mut r: CaseResult, kinds: Vec<Kind>, status: Status, note: str) {
+    let missing = false
+    for kind in kinds {
+        if r.status_of(kind).is_some() { continue }
+        r.results.push(KindResult { kind, status })
+        missing = true
+    }
+    if missing { r.note = note.clone() }
+}
+
+/// Scores one answer.
+pub fn score(c: TestCase, answer: Answer, stored: StoredAnswers, o: RunOptions) -> CaseResult needs { std.sys.Fs } {
+    let r = CaseResult { id: c.id(), results: [] }
+    if answer.stopped is .Some(status) {
+        r.add_rest(o.kinds, status, answer.note)
+        return r
+    }
+    for t in answer.texts { if o.kinds.contains(t.kind) { r.add(c, t.kind, t.text, stored, o) } }
+    r.add_rest(o.kinds, answer.others, answer.note)
     r
 }
 
 /// What the reference's baseline has for a kind, or `NO_CONTENT` or nothing.
 fn expected_text(c: TestCase, kind: Kind, o: RunOptions) -> str needs { std.sys.Fs } {
+    if o.reducing { return std.text.from_utf8_lossy(std.sys.Fs.read(reduced_answer_path(o, c.id(), kind)) ?? []) }
     match kind {
-        .Syntax => "",
+        .Syntax | .Load => "",
         .Errors => read_baseline(c.baseline_path(o.corpus, ".errors.txt")),
         .Types => read_baseline(c.baseline_path(o.corpus, ".types")),
         .Symbols => read_baseline(c.baseline_path(o.corpus, ".symbols")),
@@ -67,12 +88,17 @@ fn expected_text(c: TestCase, kind: Kind, o: RunOptions) -> str needs { std.sys.
     }
 }
 
-/// Drops the kinds that say nothing about a case because the reference has no baseline for them and the engine wrote
-/// nothing either; counting them would hand out free passes. No syntax error and no error are results, so those two stay.
+/// Marks what the reference skips, and drops the kinds that say nothing about a case because the reference has no baseline for them and the engine wrote
+/// nothing either; counting them would hand out free passes. Having no errors is a result, so those kinds stay.
 pub fn drop_kinds_without_baseline(mut r: CaseResult, c: TestCase, o: RunOptions) needs { std.sys.Fs } {
+    if o.reducing { return }
     let kept: Vec<KindResult> = []
     for k in r.results {
-        if !(k.kind is .Syntax | .Errors) && k.status != .Fail {
+        if k.kind is .Js | .Dts && c.skips_emit() {
+            kept.push(KindResult { kind: k.kind, status: .Skipped })
+            continue
+        }
+        if !(k.kind is .Syntax | .Load | .Errors) && k.status != .Fail {
             let expected = expected_text(c, k.kind, o)
             if expected.is_empty() || expected == NO_CONTENT { continue }
         }
@@ -88,6 +114,9 @@ fn keep_diff(c: TestCase, kind: Kind, expected: str, actual: str, o: RunOptions)
     std.sys.Fs.write(path, std.bytes.of_str(unified_diff(expected, actual))) ?? ()
 }
 
+/// Where the reducer keeps what the oracle says about a version of the test.
+pub fn reduced_answer_path(o: RunOptions, id: str, kind: Kind) -> str { "${o.home}/expected/$id.${kind.name()}" }
+
 pub fn diff_path(scratch: str, id: str, kind: Kind) -> str { "$scratch/diff/$id.${kind.name()}.diff" }
 
 /// The plan that asks for what scoring `kinds` takes.
@@ -96,11 +125,13 @@ pub fn plan_for(c: TestCase, text: str, kinds: Vec<Kind>) -> CompilePlan {
     for kind in kinds {
         match kind {
             .Syntax => { plan.syntax = true },
+            .Load => { plan.load = true },
             .Errors => { plan.errors = true },
             // Whether there were errors decides what these baselines have.
             .Js | .Dts | .Map => { plan.emit = true; plan.errors = true },
+            .Trace => { plan.trace = true },
             // Neither engine is asked for these yet.
-            .Types | .Symbols | .Trace => (),
+            .Types | .Symbols => (),
         }
     }
     plan
@@ -112,9 +143,9 @@ pub fn run_oracle_batch(cases: Vec<TestCase>, o: RunOptions, scratch: str) -> Ve
     let out: Vec<CaseResult> = []
     let failure = ""
     try {
-        let syntax = read_syntax_answers(o)?
+        let stored = read_answers(o)?
         let answers = run_oracle(cases, o, scratch)?
-        for i in 0..cases.len() { out.push(score(cases[i], answers[i], syntax, o)) }
+        for i in 0..cases.len() { out.push(score(cases[i], answers[i], stored, o)) }
     } catch {
         OracleFailure { reason } => { failure = reason },
         std.sys.IoError { path, .. } => { failure = "cannot use $path" },

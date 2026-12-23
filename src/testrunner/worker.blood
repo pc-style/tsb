@@ -23,24 +23,41 @@ pub fn run_worker(cases: Vec<TestCase>, out_path: str, o: RunOptions)
 }
 
 fn run_all(cases: Vec<TestCase>, out: std.os.Fd, started: std.sync.Atomic<u64>, o: RunOptions)
-    needs { std.sys.Fs } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError }
 {
-    let syntax = read_syntax_answers(o)?
+    let stored = read_answers(o)?
     for c in cases {
         std.sys.Fs.write_all(out, ">${c.id()}\n")?
         let from = std.perf.now_ns()
         started.store(from, .Release)
-        let r = run_one(c, syntax, o)
+        let text = o.corpus.read_test(c.path) ?? ""
+        let progress = Progress { c, stored, o, out, result: CaseResult { id: c.id(), results: [] } }
+        tsb_answer(plan_for(c, text, o.kinds), mut progress)?
+        let r = progress.result.clone()
         started.store(0, .Release)
         r.micros = (std.perf.now_ns() - from) / 1000
         std.sys.Fs.write_all(out, "${std.json.encode(r)}\n")?
     }
 }
 
-fn run_one(c: TestCase, syntax: SyntaxAnswers, o: RunOptions) -> CaseResult needs { std.sys.Fs } {
-    let text = o.corpus.read_test(c.path) ?? ""
-    score(c, tsb_answer(plan_for(c, text, o.kinds)), syntax, o)
+/// The case being run. Each kind is recorded as soon as there is a text for it, so that a trap later in the case costs only
+/// the kinds that come after.
+pub struct Progress {
+    c: view TestCase
+    stored: view StoredAnswers
+    o: view RunOptions
+    out: view std.os.Fd
+    result: CaseResult
 }
+
+pub fn Progress.say(mut p: Progress, kind: Kind, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !p.o.kinds.contains(kind) { return }
+    p.result.add(p.c, kind, text, p.stored, p.o)
+    std.sys.Fs.write_all(p.out, "+${std.json.encode(p.result)}\n")?
+}
+
+/// Ends the case: the kinds that have no text yet count as `status`.
+pub fn Progress.stop(mut p: Progress, status: Status, note: str) { p.result.add_rest(p.o.kinds, status, note) }
 
 /// Ends the process when one case runs too long; nothing else can stop a loop that never waits.
 fn watch_for_hangs(started: std.sync.Atomic<u64>, done: std.sync.WaitFlag, timeout_ms: u64) needs { std.sys.Process } {
@@ -67,6 +84,7 @@ fn run_in_workers(cases: Vec<TestCase>, scratch: str, o: RunOptions) -> Vec<Case
         command.args = ["--worker", job_path, out_path.clone(), "--scratch", o.scratch.clone(), "--home", o.home.clone(),
             "--testdata", o.corpus.root.clone(), "--timeout", "${o.timeout_ms}", "--kind", kind_names(o.kinds)]
         if o.keep { command.args.push("--diff") }
+        if o.reducing { command.args.push("--reducing") }
         command.stdout = .Null
         // The per-case limit is the worker's own; this one covers a worker that cannot even watch itself.
         command.timeout_ns = (o.timeout_ms * (cases.len() - next) + 60_000) * 1_000_000
@@ -84,21 +102,29 @@ fn run_in_workers(cases: Vec<TestCase>, scratch: str, o: RunOptions) -> Vec<Case
         } catch { std.sys.IoError { path, .. } => { note = "cannot run $path" } }
         let text = std.sys.Fs.read_text(out_path) ?? ""
         let before = next
-        let running = ""
+        let running = false
+        let so_far = CaseResult { id: "", results: [] }
         for line in text.lines() {
             if line.starts_with(">") {
-                running = line[1..line.len()].clone()
+                running = true
+                so_far = CaseResult { id: line[1..line.len()].clone(), results: [] }
+                continue
+            }
+            if line.starts_with("+") {
+                so_far = std.json.decode<CaseResult>(line[1..line.len()]) ?? continue
                 continue
             }
             if (try std.json.decode<CaseResult>(line)) is .Ok(r) {
                 results.push(r.clone())
                 next += 1
-                running = ""
+                running = false
             }
         }
-        if !running.is_empty() || next == before {
+        if running || next == before {
             if note.is_empty() { note = "the worker stopped without a result" }
-            results.push(result_for_all(cases[next].id(), o.kinds, status, note))
+            let r = if running { move so_far } else { CaseResult { id: cases[next].id(), results: [] } }
+            r.add_rest(o.kinds, status, note)
+            results.push(move r)
             next += 1
         }
     }
