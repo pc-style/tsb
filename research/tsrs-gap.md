@@ -8,7 +8,43 @@ Measured on 23 December 2026 with callgrind, one thread, plain release builds wi
 tsrs publishes profile-guided builds, which by its own notes need 13 to 14% fewer. Both create the same types, within 0.3%, and the same
 instantiations, within 0.02%.
 
-## zod, in millions of instructions
+## At 2c61257, in millions of instructions
+
+Most of the gap has been closed since: tsb is at 1.16 times tsrs's instructions on zod and at 1.29 times on trpc. The types
+and instantiations equal tsc's. This is one count of each program, sorted by the gap on zod:
+
+| part | zod: tsb | tsrs | gap | trpc: tsb | tsrs | gap |
+|---|---:|---:|---:|---:|---:|---:|
+| symbols, names | 585 | 321 | 264 | 387 | 204 | 183 |
+| relations | 1057 | 889 | 168 | 449 | 360 | 89 |
+| member resolution | 1196 | 1029 | 167 | 694 | 527 | 167 |
+| unions, intersections | 303 | 188 | 115 | 211 | 120 | 91 |
+| parse | 513 | 405 | 108 | 1179 | 912 | 267 |
+| startup, files, output | 144 | 51 | 93 | 572 | 257 | 315 |
+| sorting, comparing | 159 | 79 | 80 | 100 | 47 | 53 |
+| instantiation | 1090 | 1010 | 80 | 596 | 545 | 51 |
+| inference | 229 | 180 | 49 | 110 | 86 | 24 |
+| bind | 299 | 259 | 40 | 540 | 497 | 43 |
+| statements, declarations | 129 | 91 | 38 | 82 | 52 | 30 |
+| signatures | 93 | 85 | 8 | 47 | 40 | 7 |
+| printing, errors, services | 58 | 51 | 7 | 55 | 52 | 3 |
+| contextual types | 133 | 133 | 0 | 77 | 66 | 11 |
+| expressions | 218 | 218 | 0 | 147 | 110 | 37 |
+| control flow | 165 | 175 | -10 | 79 | 95 | -16 |
+| calls, overloads | 184 | 224 | -40 | 83 | 107 | -24 |
+| type nodes, declared types | 166 | 208 | -42 | 102 | 102 | 0 |
+| indexed and property access | 146 | 189 | -43 | 87 | 102 | -15 |
+| conditional types | 95 | 140 | -45 | 60 | 79 | -19 |
+| other checker functions | 40 | 87 | -47 | 40 | 59 | -19 |
+| total | 7003 | 6013 | 990 | 5697 | 4419 | 1278 |
+
+The totals are exact, but the rows count inlined code differently. `compare.py` gives it back to the function it was written in for tsrs
+only. For tsb it counts for the function it was inlined into, so a row can have work of another row. For indexed and property access that is
+an estimated 28 million on zod.
+
+The rest of this page is about bcf4a34.
+
+## zod at bcf4a34, in millions of instructions
 
 "Skipped" is what tsrs needs more when its shortcuts are off. "Price" is the rest of the gap: what the same work costs tsb extra.
 
