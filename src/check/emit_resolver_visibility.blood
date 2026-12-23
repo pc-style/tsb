@@ -1,0 +1,215 @@
+// Which declarations a declaration file can name, and where it has to add `undefined` (emitsupport.go).
+namespace ts
+
+/// Values of `Checker.declaration_visibility`; 0 means it isn't known yet.
+priv const DECLARATION_VISIBLE: u32 = 1
+priv const DECLARATION_HIDDEN: u32 = 2
+
+pub fn Checker.is_declaration_visible(mut c: Checker, node: Node) -> bool {
+    if node.nil() || !c.a.is_parse_tree_node(node) { return false }
+    let known = c.declaration_visibility.get(node.i)
+    if known != 0 { return known == DECLARATION_VISIBLE }
+    let visible = c.determine_if_declaration_is_visible(node)
+    c.declaration_visibility.set(node.i, if visible { DECLARATION_VISIBLE } else { DECLARATION_HIDDEN })
+    visible
+}
+
+/// Makes the declaration visible because an exported one depends on it.
+pub fn Checker.mark_declaration_visible(mut c: Checker, node: Node) { c.declaration_visibility.set(node.i, DECLARATION_VISIBLE) }
+
+pub fn Checker.determine_if_declaration_is_visible(mut c: Checker, node: Node) -> bool {
+    match c.a.kind(node) {
+        // Top-level jsdoc type aliases are considered exported
+        // First parent is comment node, second is hosting declaration or token; we only care about those tokens or declarations whose parent is a source file
+        .JSDocCallbackTag | .JSDocTypedefTag => c.a.is_source_file(c.a.parent(c.a.parent(c.a.parent(node)))),
+        .BindingElement => c.is_declaration_visible(c.a.parent(c.a.parent(node))),
+        .VariableDeclaration | .ModuleDeclaration | .ClassDeclaration | .InterfaceDeclaration | .TypeAliasDeclaration
+            | .JSTypeAliasDeclaration | .FunctionDeclaration | .EnumDeclaration | .ImportEqualsDeclaration => {
+            // If the binding pattern is empty, this variable declaration is not visible
+            if c.a.is_variable_declaration(node) && c.a.is_binding_pattern(c.a.name(node)) && c.a.len(c.a.elements(c.a.name(node))) == 0 {
+                return false
+            }
+            // External module augmentation is always visible
+            // A @typedef at top-level in an external module is always visible
+            if c.a.is_external_module_augmentation(node) || c.a.is_implicitly_exported_jsdoc_declaration(node) { return true }
+            let parent = c.a.get_declaration_container(node)
+            // If the node is not exported or it is not ambient module element (except import declaration)
+            let is_ambient_module_element = !c.a.is_import_equals_declaration(node) && !c.a.is_source_file(parent)
+                && c.a.node_flags(parent) & NodeFlagsAmbient != 0
+            if c.get_combined_modifier_flags_cached(node) & ModifierFlagsExport == 0 && !is_ambient_module_element {
+                return c.a.is_global_source_file(parent)
+            }
+            // Exported members/ambient module elements (exception import declaration) are visible if parent is visible
+            c.is_declaration_visible(parent)
+        }
+        .PropertyDeclaration | .PropertySignature | .GetAccessor | .SetAccessor | .MethodDeclaration | .MethodSignature => {
+            // Private/protected properties/methods are not visible
+            if c.get_effective_declaration_flags(node, ModifierFlagsPrivate | ModifierFlagsProtected) != 0 { return false }
+            // Public properties/methods are visible if its parents are visible, so:
+            c.is_declaration_visible(c.a.parent(node))
+        }
+        .Constructor | .ConstructSignature | .CallSignature | .IndexSignature | .Parameter | .ModuleBlock | .FunctionType
+            | .ConstructorType | .TypeLiteral | .TypeReference | .ArrayType | .TupleType | .UnionType | .IntersectionType
+            | .ParenthesizedType | .NamedTupleMember => c.is_declaration_visible(c.a.parent(node)),
+        // Default binding, import specifier and namespace import is visible
+        // only on demand so by default it is not visible
+        .ImportClause | .NamespaceImport | .ImportSpecifier => false,
+        // Type parameters, source file and namespace export are always visible
+        .TypeParameter | .SourceFile | .NamespaceExportDeclaration => true,
+        // Export assignments do not create name bindings outside the module
+        .ExportAssignment => false,
+        // An `export {X}` (without a module specifier) is itself a visible re-export of
+        // the named binding; it contributes to the symbol's external visibility.
+        .ExportSpecifier => {
+            let export_decl = c.a.parent(c.a.parent(node))
+            if !c.a.is_export_declaration(export_decl) || c.a.module_specifier(export_decl).some() { return false }
+            c.is_declaration_visible(c.a.parent(export_decl))
+        }
+        _ => false,
+    }
+}
+
+/// What the first identifier of the entity name is looked up as.
+pub fn Checker.get_meaning_of_entity_name_reference(c: Checker, entity_name: Node) -> u32 {
+    let parent = c.a.parent(entity_name)
+    let is_value = match c.a.kind(parent) {
+        .TypeQuery | .ComputedPropertyName | .BinaryExpression => true,
+        .ExpressionWithTypeArguments => !c.a.is_part_of_type_node(parent),
+        .TypePredicate => c.a.parameter_name(parent) == entity_name,
+        _ => false,
+    }
+    // Typeof value
+    if is_value { return SymbolFlagsValue | SymbolFlagsExportValue }
+    // Left identifier from type reference or TypeAlias
+    // Entity name of the import declaration
+    let is_namespace = c.a.is_qualified_name(entity_name) || c.a.is_property_access_expression(entity_name) || match c.a.kind(parent) {
+        .ImportEqualsDeclaration => true,
+        .QualifiedName => c.a.left(parent) == entity_name,
+        .PropertyAccessExpression | .ElementAccessExpression => c.a.expression(parent) == entity_name,
+        _ => false,
+    }
+    // Type Reference or TypeAlias entity = Identifier
+    if is_namespace { SymbolFlagsNamespace } else { SymbolFlagsType }
+}
+
+/// Declaration emit passes true for `should_compute_alias_to_make_visible`: `EmitResolver.IsEntityNameVisible`.
+pub fn Checker.is_entity_name_visible(
+    mut c: Checker, entity_name: Node, enclosing_declaration: Node, should_compute_alias_to_make_visible: bool,
+) -> SymbolAccessibilityResult {
+    if entity_name.nil() || !c.a.is_parse_tree_node(entity_name) {
+        return SymbolAccessibilityResult { accessibility: SymbolAccessibilityNotAccessible }
+    }
+    let meaning = c.get_meaning_of_entity_name_reference(entity_name)
+    let first_identifier = c.a.get_first_identifier(entity_name)
+    let symbol = c.resolve_name(enclosing_declaration, c.a.text(first_identifier), meaning, .None, false, false)
+    if symbol.some() && c.a.sym_flags(symbol) & SymbolFlagsTypeParameter != 0 && meaning & SymbolFlagsType != 0 {
+        return SymbolAccessibilityResult { accessibility: SymbolAccessibilityAccessible }
+    }
+    if symbol.nil() && c.a.is_this_identifier(first_identifier) {
+        let sym = c.get_symbol_of_declaration(c.get_this_container(first_identifier, false, false))
+        if c.is_symbol_accessible(sym, enclosing_declaration, meaning, false).accessibility == SymbolAccessibilityAccessible {
+            return SymbolAccessibilityResult { accessibility: SymbolAccessibilityAccessible }
+        }
+    }
+    let error_symbol_name = c.str(c.a.text(first_identifier))
+    if symbol.nil() {
+        return SymbolAccessibilityResult { accessibility: SymbolAccessibilityNotResolved, error_symbol_name, error_node: first_identifier }
+    }
+    let visible = c.has_visible_declarations(symbol, should_compute_alias_to_make_visible)
+    if visible is .Some(found) { return found }
+    SymbolAccessibilityResult { accessibility: SymbolAccessibilityNotAccessible, error_symbol_name, error_node: first_identifier }
+}
+
+/// `.None` when a declaration of the symbol isn't visible and can't be made so. The aliases to make visible are in the order
+/// of the declarations; the reference takes them from a map, in no order.
+pub fn Checker.has_visible_declarations(mut c: Checker, symbol: Symbol, should_compute_alias_to_make_visible: bool) -> Option<SymbolAccessibilityResult> {
+    let aliases: Vec<Node> = []
+    let declarations = c.a.sym_declarations(symbol)
+    for i in 0..c.a.len(declarations) {
+        let declaration = c.a.at(declarations, i)
+        if c.a.is_identifier(declaration) || c.is_declaration_visible(declaration) { continue }
+        let .Some(statement) = c.get_statement_to_make_visible(symbol, declaration) else { return .None }
+        if statement.some() && should_compute_alias_to_make_visible {
+            c.mark_declaration_visible(declaration)
+            aliases.push(statement)
+        }
+    }
+    let aliases_to_make_visible: List<Node> = if aliases.is_empty() { List { i: 0 } } else { c.list(aliases) }
+    .Some(SymbolAccessibilityResult { accessibility: SymbolAccessibilityAccessible, aliases_to_make_visible })
+}
+
+/// The statement that makes a hidden declaration visible when declaration emit keeps it: nil when it's exported already, and
+/// `.None` when there is none.
+priv fn Checker.get_statement_to_make_visible(mut c: Checker, symbol: Symbol, declaration: Node) -> Option<Node> {
+    // Mark the unexported alias as visible if its parent is visible
+    // because these kind of aliases can be used to name types in declaration file
+    let any_import_syntax = c.get_any_import_syntax(declaration)
+    if any_import_syntax.some() && c.is_unexported_in_visible_parent(any_import_syntax) { return .Some(any_import_syntax) }
+    let grandparent = c.a.parent(c.a.parent(declaration))
+    if c.a.is_variable_declaration(declaration) && c.a.is_variable_statement(grandparent) && c.is_unexported_in_visible_parent(grandparent) {
+        return .Some(grandparent)
+    }
+    if c.a.is_late_visibility_painted_statement(declaration) && c.is_unexported_in_visible_parent(declaration) { return .Some(declaration) }
+    if !c.a.is_binding_element(declaration) { return .None }
+    if c.a.sym_flags(symbol) & SymbolFlagsAlias != 0 && c.a.is_in_js_file(declaration) && c.a.is_variable_declaration(grandparent) {
+        // exported import-like top-level JS require statement
+        let statement = c.a.parent(c.a.parent(grandparent))
+        if c.a.is_variable_statement(statement) && c.is_unexported_in_visible_parent(statement) { return .Some(statement) }
+    }
+    if c.a.sym_flags(symbol) & SymbolFlagsBlockScopedVariable == 0 { return .None }
+    let root_declaration = c.a.walk_up_binding_elements_and_patterns(declaration)
+    if c.a.is_parameter_declaration(root_declaration) { return .None }
+    let variable_statement = c.a.parent(c.a.parent(root_declaration))
+    if !c.a.is_variable_statement(variable_statement) { return .None }
+    // no alias to add, already exported
+    if c.a.has_syntactic_modifier(variable_statement, ModifierFlagsExport) { return .Some(NIL) }
+    if c.is_declaration_visible(c.a.parent(variable_statement)) { .Some(variable_statement) } else { .None }
+}
+
+priv fn Checker.is_unexported_in_visible_parent(mut c: Checker, statement: Node) -> bool {
+    !c.a.has_syntactic_modifier(statement, ModifierFlagsExport) && c.is_declaration_visible(c.a.parent(statement))
+}
+
+pub fn Checker.requires_adding_implicit_undefined(mut c: Checker, declaration: Node, symbol: Symbol, enclosing_declaration: Node) -> bool {
+    if declaration.nil() || !c.a.is_parse_tree_node(declaration) { return false }
+    match c.a.kind(declaration) {
+        .PropertyDeclaration | .PropertySignature | .JSDocPropertyTag => {
+            let s = if symbol.nil() { c.get_symbol_of_declaration(declaration) } else { symbol }
+            let t = c.get_type_of_symbol(s)
+            let is_optional_property = c.a.sym_flags(s) & SymbolFlagsProperty != 0 && c.a.sym_flags(s) & SymbolFlagsOptional != 0
+            if !is_optional_property || !c.is_optional_declaration(declaration) { return false }
+            let links = c.reverse_mapped_symbol_links.peek(s.i)
+            links != 0 && c.reverse_mapped_symbol_links.rows[links].mapped_type.some() && c.contains_non_missing_undefined_type(t)
+        }
+        .Parameter | .JSDocParameterTag => c.requires_adding_implicit_undefined_worker(declaration, enclosing_declaration),
+        _ => unreachable("Node cannot possibly require adding undefined"),
+    }
+}
+
+pub fn Checker.requires_adding_implicit_undefined_worker(mut c: Checker, parameter: Node, enclosing_declaration: Node) -> bool {
+    (c.is_required_initialized_parameter(parameter, enclosing_declaration) || c.is_optional_uninitialized_parameter_property(parameter))
+        && !c.declared_parameter_type_contains_undefined(parameter)
+}
+
+pub fn Checker.declared_parameter_type_contains_undefined(mut c: Checker, parameter: Node) -> bool {
+    let type_node = c.a.ty(parameter)
+    if type_node.nil() { return false }
+    let t = c.get_type_from_type_node(type_node)
+    // allow error type here to avoid confusing errors that the annotation has to contain undefined when it does in cases like this:
+    //
+    // export function fn(x?: Unresolved | undefined): void {}
+    c.is_error_type(t) || c.contains_undefined_type(t)
+}
+
+pub fn Checker.is_optional_uninitialized_parameter_property(mut c: Checker, parameter: Node) -> bool {
+    c.strict_null_checks && c.is_optional_parameter(parameter) && c.a.initializer(parameter).nil()
+        && c.a.has_syntactic_modifier(parameter, ModifierFlagsParameterPropertyModifier)
+}
+
+pub fn Checker.is_required_initialized_parameter(mut c: Checker, parameter: Node, enclosing_declaration: Node) -> bool {
+    if !c.strict_null_checks || c.is_optional_parameter(parameter) || c.a.initializer(parameter).nil() { return false }
+    if c.a.has_syntactic_modifier(parameter, ModifierFlagsParameterPropertyModifier) {
+        return enclosing_declaration.some() && c.a.is_function_like_declaration(enclosing_declaration)
+    }
+    true
+}

@@ -1,0 +1,206 @@
+// What the declaration transform asks about the declarations of a file (emitresolver.go), apart from the types it has the
+// checker build. It passes nodes of the program, or nil for a node it made; nil gets the reference's answer for a node
+// outside the parse tree.
+namespace ts
+
+pub fn Checker.is_late_bound(mut c: Checker, node: Node) -> bool {
+    if node.nil() || !c.a.is_parse_tree_node(node) { return false }
+    let symbol = c.get_symbol_of_declaration(node)
+    symbol.some() && c.a.sym_check_flags(symbol) & CheckFlagsLate != 0
+}
+
+/// Marks what the exports of the file name as visible.
+pub fn Checker.precalculate_declaration_emit_visibility(mut c: Checker, file: Node) {
+    if c.aliases_marked.get(file.i) != 0 { return }
+    c.aliases_marked.set(file.i, 1)
+    // TODO: Does this even *have* to be an upfront walk? If it's not possible for a
+    // import a = a.b.c statement to chain into exposing a statement in a sibling scope,
+    // it could at least be pushed into scope entry -  then it wouldn't need to be recursive.
+    let names: Vec<Node> = []
+    c.push_exported_names(file, mut names)
+    for name in names { c.mark_linked_aliases(name) }
+}
+
+/// The names that `export =`, `export default`, `export { }` and `module.exports =` export from inside the node.
+priv fn Checker.push_exported_names(c: Checker, node: Node, mut out: Vec<Node>) {
+    let _ = c.a.for_each_child(node, { child =>
+        match c.a.kind(child) {
+            .BinaryExpression => {
+                if c.is_commonjs_module_exports(child) && c.a.is_identifier(c.a.right(child)) { out.push(c.a.right(child)) }
+            }
+            .ExportAssignment => {
+                if c.a.is_identifier(c.a.expression(child)) { out.push(c.a.expression(child)) }
+            }
+            .ExportSpecifier => { out.push(c.a.property_name_or_name(child)) }
+            _ => {}
+        }
+        c.push_exported_names(child, mut out)
+        false
+    })
+}
+
+/// Marks the statements visible that the identifier or export name points at, following chains of `import d = a.b.c`.
+pub fn Checker.mark_linked_aliases(mut c: Checker, node: Node) {
+    let meaning = SymbolFlagsValue | SymbolFlagsType | SymbolFlagsNamespace | SymbolFlagsAlias
+    let parent = c.a.parent(node)
+    let export_symbol = NIL_SYMBOL
+    if !c.a.is_string_literal(node) && (c.a.is_export_assignment(parent) || c.is_commonjs_module_exports(parent)) {
+        export_symbol = c.resolve_name(node, c.a.text(node), meaning, .None, false, false)
+    } else if c.a.is_export_specifier(parent) {
+        export_symbol = c.get_target_of_export_specifier(parent, meaning, false)
+    }
+    let visited: Vec<Symbol> = [] // guard against circular imports
+    while export_symbol.some() && !visited.contains(export_symbol) {
+        visited.push(export_symbol)
+        let next_symbol = NIL_SYMBOL
+        let declarations = c.a.sym_declarations(export_symbol)
+        for i in 0..c.a.len(declarations) {
+            let declaration = c.a.at(declarations, i)
+            c.mark_declaration_visible(declaration)
+            if c.a.is_internal_module_import_equals_declaration(declaration) {
+                // Add the referenced top container visible
+                let first_identifier = c.a.get_first_identifier(c.a.module_reference(declaration))
+                next_symbol = c.resolve_name(declaration, c.a.text(first_identifier), meaning, .None, false, false)
+            }
+        }
+        export_symbol = next_symbol
+    }
+}
+
+pub fn Checker.is_implementation_of_overload(mut c: Checker, node: Node) -> bool {
+    if node.nil() || !c.a.is_parse_tree_node(node) || !c.a.node_is_present(c.a.body(node)) { return false }
+    // Get or set accessors can never be overload implementations, but can have up to 2 signatures
+    if c.a.is_get_accessor_declaration(node) || c.a.is_set_accessor_declaration(node) { return false }
+    let symbol = c.get_symbol_of_declaration(node)
+    let signatures = c.get_signatures_of_symbol(symbol)
+    // If this function body corresponds to function with multiple signature, it is implementation of overload
+    // e.g.: function foo(a: string): string;
+    //       function foo(a: number): number;
+    //       function foo(a: any) { // This is implementation of the overloads
+    //           return a;
+    //       }
+    if c.len(signatures) != 1 { return c.len(signatures) > 1 }
+    // If there is single signature for the symbol, it is overload if that signature isn't coming from the node
+    // e.g.: function foo(a: string): string;
+    //       function foo(a: any) { // This is implementation of the overloads
+    //           return a;
+    //       }
+    let signature = c.at(signatures, 0)
+    if signature == c.get_signature_of_full_signature_type(node) { return false }
+    let declaration = c.signature_declaration(signature)
+    declaration != node && c.a.node_flags(declaration) & NodeFlagsJSDoc == 0
+}
+
+/// Whether the file augments something that the import's module declares.
+pub fn Checker.is_import_required_by_augmentation(mut c: Checker, decl: Node) -> bool {
+    if decl.nil() || !c.a.is_parse_tree_node(decl) { return false }
+    let file = c.a.get_source_file_of_node(decl)
+    // script file
+    if c.a.symbol(file).nil() { return false }
+    let import_target = c.get_external_module_file_from_declaration(decl)
+    if import_target.nil() || import_target == file { return false }
+    let exports = c.get_exports_of_module(c.a.symbol(file))
+    for i in 0..c.a.table_len(exports) {
+        let s = c.a.table_symbol_at(exports, i)
+        let merged = c.get_merged_symbol(s)
+        if merged == s { continue }
+        let declarations = c.a.sym_declarations(merged)
+        for k in 0..c.a.len(declarations) {
+            if c.a.get_source_file_of_node(c.a.at(declarations, k)) == import_target { return true }
+        }
+    }
+    false
+}
+
+pub fn Checker.is_definitely_reference_to_global_symbol_object(mut c: Checker, node: Node) -> bool {
+    if !c.a.is_property_access_expression(node) || !c.a.is_identifier(c.a.name(node)) { return false }
+    let left = c.a.expression(node)
+    if c.a.is_identifier(left) {
+        if c.a.text(left) != Atom.G_SYMBOL { return false }
+        // Exactly `Symbol.something` and `Symbol` either does not resolve or definitely resolves to the global Symbol
+        let resolved = c.get_resolved_symbol(left)
+        return resolved == c.get_global_symbol(Atom.G_SYMBOL, SymbolFlagsValue | SymbolFlagsExportValue, .None)
+    }
+    if !c.a.is_property_access_expression(left) { return false }
+    let root = c.a.expression(left)
+    if !c.a.is_identifier(root) || c.a.str(c.a.text(root)) != "globalThis" || c.a.text(c.a.name(left)) != Atom.G_SYMBOL { return false }
+    // Exactly `globalThis.Symbol.something` and `globalThis` resolves to the global `globalThis`
+    c.get_resolved_symbol(root) == c.global_this_symbol
+}
+
+pub fn Checker.is_literal_const_declaration(mut c: Checker, node: Node) -> bool {
+    if node.nil() || !c.a.is_parse_tree_node(node) { return false }
+    if !c.is_declaration_readonly(node) && !(c.a.is_variable_declaration(node) && c.a.is_var_const(node)) { return false }
+    let s = c.get_symbol_of_declaration(node)
+    if s.nil() { return false }
+    let t = c.get_type_of_symbol(s)
+    c.is_fresh_literal_type(t)
+}
+
+pub fn Checker.get_properties_of_container_function(mut c: Checker, node: Node) -> List<Symbol> {
+    if node.nil() { return List { i: 0 } }
+    let s = c.get_symbol_of_declaration(node)
+    if s.nil() { return List { i: 0 } }
+    let t = c.get_type_of_symbol(s)
+    c.get_properties_of_type(t)
+}
+
+pub fn Checker.is_expando_function_declaration(mut c: Checker, node: Node) -> bool {
+    if node.nil() || !c.a.is_parse_tree_node(node) { return false }
+    // this is substantially different from strada, but so is expando property checking
+    let props = c.get_properties_of_container_function(node)
+    for i in 0..c.len(props) {
+        if c.a.is_expando_property_declaration(c.a.sym_value_declaration(c.at(props, i))) { return true }
+    }
+    false
+}
+
+/// Whether `name` resolves to any symbol at `location`.
+pub fn Checker.is_name_resolvable(mut c: Checker, location: Node, name: str) -> bool {
+    let atom = c.a.intern(name)
+    c.resolve_name(location, atom, SymbolFlagsValue | SymbolFlagsType | SymbolFlagsNamespace, .None, false, false).some()
+}
+
+/// The name in `x["name"]`, or "" when the checker can't tell it.
+pub fn Checker.get_element_access_expression_name(mut c: Checker, expression: Node) -> str {
+    if expression.nil() || !c.a.is_parse_tree_node(expression) { return "" }
+    let (name, ok) = c.try_get_element_access_expression_name(expression)
+    if ok { c.str(name) } else { "" }
+}
+
+pub fn Checker.get_referenced_member_value_declaration(mut c: Checker, node: Node) -> Node {
+    if node.nil() || !c.a.is_parse_tree_node(node) { return NIL }
+    // member references are `this.something` or `this[something]`, so should always simply have a resolved symbol
+    let s = c.get_resolved_symbol_or_nil(node)
+    if s.nil() && c.a.symbol(node).some() {
+        // might be a declaration instead of a ref, get the merged declaration symbol
+        s = c.get_merged_symbol(c.a.symbol(node))
+    }
+    if s.nil() { return NIL }
+    let exported = c.get_export_symbol_of_value_symbol_if_exported(s)
+    c.a.sym_value_declaration(exported)
+}
+
+/// Whether a base class already declares the property that a `this.x = ...` declares, so that the class needn't repeat it.
+/// Members from `implements` clauses aren't inherited, so they don't count.
+pub fn Checker.is_this_property_assignment_declaration_redundant(mut c: Checker, node: Node) -> bool {
+    if node.nil() { return false }
+    let s = c.get_symbol_of_declaration(node)
+    if s.nil() || c.a.sym_parent(s).nil() { return false }
+    let parent_type = c.get_declared_type_of_symbol(c.a.sym_parent(s))
+    if parent_type.nil() { return false }
+    let bases = c.get_base_types(parent_type)
+    for i in 0..c.len(bases) {
+        let base_prop = c.get_property_of_type(c.at(bases, i), c.a.sym_name(s))
+        if base_prop.nil() { continue }
+        if c.a.sym_flags(base_prop) & (SymbolFlagsAccessor | SymbolFlagsMethod | SymbolFlagsFunction) != 0 { return true }
+        let is_readonly = c.is_readonly_symbol(base_prop)
+        if is_readonly != c.is_readonly_symbol(s) || c.a.sym_flags(s) & SymbolFlagsOptional != c.a.sym_flags(base_prop) & SymbolFlagsOptional {
+            continue
+        }
+        let t = c.get_type_of_symbol(s)
+        let base_type = c.get_type_of_symbol(base_prop)
+        if c.is_type_identical_to(t, base_type) { return true }
+    }
+    false
+}
