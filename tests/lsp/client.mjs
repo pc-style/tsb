@@ -72,10 +72,10 @@ export class Client {
         return answer.then(({ result, error }) => error ? { error } : { result });
     }
 
-    async initialize(root, { capabilities = {}, initializationOptions } = {}) {
+    async initialize(root, { capabilities = {}, initializationOptions, locale } = {}) {
         const uri = root && uriOf(root);
         const answer = await this.request("initialize", {
-            processId: null, rootUri: uri ?? null, capabilities, initializationOptions,
+            processId: null, rootUri: uri ?? null, capabilities, initializationOptions, locale,
             workspaceFolders: uri ? [{ uri, name: "root" }] : null,
         });
         this.notify("initialized", {});

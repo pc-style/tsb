@@ -3,6 +3,7 @@
 // --settings '{"js/ts": {...}}' has the user's settings by section, for servers that ask with workspace/configuration.
 // --format '{"tabSize": 2, "insertSpaces": false}' has the options of the requests that format.
 // Every file is opened in a directory of its own with a tsconfig.json, unless --root names a project that has it.
+// --locale is the client's language, which the setting "locale" overrides.
 // --vs asks as Visual Studio does, which gets colored text besides the plain one.
 // The reference answers questions side by side, and an answer can depend on what a checker was asked before. --serial waits for
 // each answer before it asks again.
@@ -11,7 +12,7 @@ import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { canonical, capabilities as clientCapabilities, Client, uriOf } from "./client.mjs";
 
-const options = { format: '{"tabSize": 4, "insertSpaces": true}', tsb: "build/tsb", ref: `${process.env.HOME}/ref/tsc/node_modules/.bin/tsc`, only: "", root: "", options: "{}", settings: "", width: "600" };
+const options = { format: '{"tabSize": 4, "insertSpaces": true}', tsb: "build/tsb", ref: `${process.env.HOME}/ref/tsc/node_modules/.bin/tsc`, only: "", root: "", options: "{}", settings: "", locale: undefined, width: "600" };
 const files = [];
 let showDiff = false, serial = false, vs = false;
 for (let i = 2; i < process.argv.length; i++) {
@@ -122,7 +123,8 @@ async function ask(server, root, file, text) {
     const client = server === "tsb" ? new Client(resolve(options.tsb), ["--lsp", "--stdio"], root) : new Client(options.ref, ["--lsp", "--stdio"], root);
     if (options.settings) client.settings = JSON.parse(options.settings);
     await client.initialize(root, options.settings
-        ? { capabilities: { ...capabilities, workspace: { ...capabilities.workspace, configuration: true } } } : { capabilities, initializationOptions });
+        ? { capabilities: { ...capabilities, workspace: { ...capabilities.workspace, configuration: true } }, locale: options.locale }
+        : { capabilities, initializationOptions, locale: options.locale });
     client.open(file, text);
     const uri = uriOf(file);
     const answers = new Map();
