@@ -24,7 +24,7 @@ struct ProjectExports {
     /// The one file that changed since, if it's only one. Requests in that file don't need its own exports.
     dirty_file: str = ""
     has_several_dirty_files: bool = false
-    /// The program was loaded again, and if so, whether files came or went.
+    /// Since the last look at the program it was loaded again, and files came or went.
     has_new_program: bool = false
     has_other_files: bool = false
 }
@@ -36,8 +36,14 @@ struct PackageDirectory {
     names: Set<str> = Set.new()
     /// The packages that were looked for, by name.
     known: Set<str> = Set.new()
-    /// The rows of `AutoImportRegistry.packages`.
+    /// The packages that the open files may import from it, or `.None` for all of them.
+    wanted: Option<Set<str>> = .None
+    /// The rows of `AutoImportRegistry.packages`. They stay when the package isn't wanted any more.
     packages: Vec<u64> = []
+}
+
+fn PackageDirectory.offers(d: PackageDirectory, package: PackageExports) -> bool {
+    if d.wanted is .Some(names) { names.contains(package.name) } else { true }
 }
 
 /// What the specifiers for a file depend on.
@@ -63,18 +69,28 @@ pub struct AutoImportRegistry {
     program_files: Set<str> = Set.new()
     /// The directory whose files can be served as things are, or "".
     ready_for: str = ""
+    /// The names of the files that are open in the editor.
+    open_files: Vec<str> = []
 }
 
 /// Whether a request has needed what modules export.
 pub fn AutoImportRegistry.is_ready(r: AutoImportRegistry) -> bool { r.project.is_built }
+
+/// Notes which files are open in the editor. The package.json files above all of them decide which packages are looked at.
+pub fn AutoImportRegistry.files_are_open(mut r: AutoImportRegistry, move names: Vec<str>) {
+    if r.open_files == names { return }
+    r.open_files = move names
+    r.ready_for = ""
+}
 
 /// A directory above the file that is being edited.
 pub struct Ancestor {
     pub path: str
     pub name: str
     pub has_node_modules: bool
-    /// The names in `dependencies` and `peerDependencies` of its package.json, if it has a valid one.
+    /// The names in `dependencies` and `peerDependencies` of its package.json, if it has one. Without valid JSON there are none.
     pub dependencies: Option<Set<str>>
+    pub has_valid_package_json: bool
 }
 
 /// The directories above a file, from its own to the root.
@@ -84,6 +100,7 @@ pub fn find_ancestors(p: ts.Program, resolver: ts.module.Resolver, file_name: st
     let name = ts.get_directory_path(file_name)
     loop {
         let dependencies: Option<Set<str>> = .None
+        let has_valid_package_json = false
         if resolver.get_package_scope_for_path(name) is .Some((directory, json)) && directory == name {
             let names: Set<str> = Set.new()
             for field in [ts.module.Field.Dependencies, ts.module.Field.PeerDependencies] {
@@ -93,10 +110,11 @@ pub fn find_ancestors(p: ts.Program, resolver: ts.module.Resolver, file_name: st
                 }
             }
             dependencies = .Some(names)
+            has_valid_package_json = json.parseable
         }
         out.push(Ancestor {
             path: ts.path_key(name, p.case_sensitive), name: name.clone(),
-            has_node_modules: ts.vfs.Fs.directory_exists(ts.combine_paths(name, "node_modules")), dependencies,
+            has_node_modules: ts.vfs.Fs.directory_exists(ts.combine_paths(name, "node_modules")), dependencies, has_valid_package_json,
         })
         let parent = ts.get_directory_path(name)
         if parent == name { break }
@@ -106,21 +124,39 @@ pub fn find_ancestors(p: ts.Program, resolver: ts.module.Resolver, file_name: st
 }
 
 /// Notes that a file changed on disk or in the editor. For a file of a package, everything in that node_modules directory may be wrong
-/// now, because other packages may export from it.
+/// now, because other packages may export from it. Any other package.json may be that of a linked package, or decide what kind of
+/// modules the files of one are.
 pub fn AutoImportRegistry.file_changed(mut r: AutoImportRegistry, path: str) {
-    if r.project.paths.contains(path) && r.project.dirty_file != path {
+    let at = "$path/".find("/node_modules/") catch { NotFound { .. } => path.len() }
+    let directory = if at < path.len() { "${path[..at]}" } else { "" }
+    // The project's files may export from those of a linked package, which aren't in `paths`.
+    let is_of_project = r.project.paths.contains(path) || directory.is_empty() && r.program_files.contains(path)
+    if is_of_project && r.project.dirty_file != path {
         r.ready_for = ""
         if r.project.dirty_file.is_empty() { r.project.dirty_file = path.clone() } else { r.project.has_several_dirty_files = true }
     }
-    let at = path.find("/node_modules/") catch { NotFound { .. } => path.len() }
-    let directory = if at < path.len() { "${path[..at]}" } else { "" }
+    let is_package_json = directory.is_empty() && path.ends_with("/package.json")
     let stale: Set<str> = Set.new()
-    for d in r.directories {
-        if directory.is_empty() || d.path != directory { continue }
-        for row in d.packages { let _ = stale.insert(r.packages[row].real_path.clone()) }
+    if !directory.is_empty() {
+        for d in r.directories { if d.path == directory { for row in d.packages { let _ = stale.insert(r.packages[row].real_path.clone()) } } }
+        r.add_packages_that_need_others(directory, mut stale)
     }
-    for package in r.packages { if package.is_local && package.files.contains(path) { let _ = stale.insert(package.real_path.clone()) } }
+    for package in r.packages {
+        if package.is_local && (is_package_json || package.files.contains(path)) { let _ = stale.insert(package.real_path.clone()) }
+    }
+    if is_package_json {
+        r.ready_for = ""
+        for d in mut r.directories { d.known = Set.new() }
+    }
     if !directory.is_empty() || !stale.is_empty() { r.forget(stale, directory) }
+}
+
+/// Adds the packages in `directory` and below it that may export something else once others are looked at, by their real path.
+fn AutoImportRegistry.add_packages_that_need_others(r: AutoImportRegistry, directory: str, mut out: Set<str>) {
+    for d in r.directories {
+        if !ts.contains_rooted_path(directory, d.path, true) { continue }
+        for row in d.packages { if r.packages[row].needs_others { let _ = out.insert(r.packages[row].real_path.clone()) } }
+    }
 }
 
 /// Drops packages, and what is known of the packages in a directory.
@@ -143,10 +179,7 @@ fn AutoImportRegistry.forget(mut r: AutoImportRegistry, stale: Set<str>, directo
         for row in d.packages { if rows[row] is .Some(now) { left.push(now) } }
         // Which names led to the packages that are gone isn't noted, so all names are looked up again. That finds the packages which
         // are still there without looking into them.
-        if d.path == directory || left.len() != d.packages.len() {
-            d.known = Set.new()
-            left = []
-        }
+        if d.path == directory || left.len() != d.packages.len() { d.known = Set.new() }
         d.packages = left
     }
 }
@@ -154,8 +187,9 @@ fn AutoImportRegistry.forget(mut r: AutoImportRegistry, stale: Set<str>, directo
 /// Notes that the program was loaded again.
 pub fn AutoImportRegistry.program_changed(mut r: AutoImportRegistry, p: ts.Program) {
     r.project.has_new_program = true
-    r.project.has_other_files = p.files.len() != r.program_files.len() || p.files.any({ f => !r.program_files.contains(f.path) })
-    if r.project.has_other_files {
+    if p.files.len() != r.program_files.len() || p.files.any({ f => !r.program_files.contains(f.path) }) {
+        // It stays so when the program is loaded once more before anything is asked.
+        r.project.has_other_files = true
         r.program_files = Set.new()
         for f in p.files { let _ = r.program_files.insert(f.path.clone()) }
     }
@@ -191,21 +225,21 @@ pub fn AutoImportRegistry.prepare(
     preferences: IndexingPreferences,
 ) needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks } {
     if r.preferences != preferences {
-        r = AutoImportRegistry { preferences: preferences.clone(), program_files: std.mem.take(mut r.program_files) }
+        r = AutoImportRegistry {
+            preferences: preferences.clone(), program_files: std.mem.take(mut r.program_files), open_files: std.mem.take(mut r.open_files),
+        }
     }
     let path = p.files[file.i].path.clone()
     let directory = ts.get_directory_path(path)
     let rebuilds = !r.project.is_built || r.project.is_dirty_besides(path)
     if !rebuilds && r.ready_for == directory { return }
-    r.ready_for = directory
     let resolver = ts.module.Resolver.new(ts.CompilerOptions {}, p.base_directory.clone())
     let excluded = ts.SpecMatcher.new(preferences.file_exclude_patterns, "", .Exclude, p.case_sensitive)
     if !r.project.is_built || r.project.has_new_program {
         let packages = find_imported_packages(p, mut c, resolver)
-        if !same_names(r.project.packages.imported, packages.imported) || r.project.has_other_files && r.project.misses_files_of(p) { rebuilds = true }
+        if !same_names(r.project.packages.imported, packages.imported) || r.project.has_other_files && r.project.has_other_files_than(p) { rebuilds = true }
         r.project.packages = move packages
-        // A checker that was told to stop doesn't know all of them.
-        r.project.has_new_program = c.was_canceled
+        r.project.has_other_files = false
     }
     if rebuilds {
         let packages = std.mem.take(mut r.project.packages)
@@ -213,11 +247,62 @@ pub fn AutoImportRegistry.prepare(
         r.project.packages = move packages
     }
 
+    r.find_wanted_packages(p, resolver, ancestors)
     // The outermost directory comes first, because packages find ambient modules in the directories around them.
     for i in 0..ancestors.len() {
         let at = ancestors.len() - 1 - i
-        if ancestors[at].has_node_modules { r.update_directory(p, resolver, ancestors, at, excluded) }
+        if ancestors[at].has_node_modules { r.update_directory(p, resolver, ancestors[at], excluded) }
     }
+    // A checker that was told to stop doesn't know all packages that the project imports.
+    r.project.has_new_program = c.was_canceled
+    r.ready_for = if c.was_canceled { "" } else { directory }
+}
+
+/// Notes which packages count in each node_modules directory above a file.
+fn AutoImportRegistry.find_wanted_packages(mut r: AutoImportRegistry, p: ts.Program, resolver: ts.module.Resolver, ancestors: [Ancestor])
+    needs { ts.vfs.Fs, ts.module.Cache }
+{
+    let around: Vec<Vec<Ancestor>> = []
+    let seen: Set<str> = Set.new()
+    for name in r.open_files { if seen.insert(ts.get_directory_path(name)) { around.push(find_ancestors(p, resolver, name)) } }
+    let stale: Set<str> = Set.new()
+    for a in ancestors {
+        if !a.has_node_modules { continue }
+        let wanted = r.wanted_packages(a.path, ancestors, around)
+        let row = r.directories.len()
+        for i in 0..r.directories.len() { if r.directories[i].path == a.path { row = i } }
+        if row == r.directories.len() { r.directories.push(PackageDirectory { path: a.path.clone() }) }
+        if !are_same_wanted(r.directories[row].wanted, wanted) { r.add_packages_that_need_others(a.path, mut stale) }
+        r.directories[row].wanted = move wanted
+    }
+    if !stale.is_empty() { r.forget(stale, "") }
+}
+
+/// The packages that files may import from a node_modules directory, or `.None` for all: `computeDependenciesForNodeModulesDirectory`.
+/// `around` has the directories above each open file. All packages count when one of these files has no package.json above it.
+fn AutoImportRegistry.wanted_packages(
+    r: AutoImportRegistry, directory: str, ancestors: [Ancestor], around: Vec<Vec<Ancestor>>,
+) -> Option<Set<str>> from {} {
+    let out = r.project.packages.imported.clone()
+    add_dependencies(mut out, ancestors, directory)
+    for above in around {
+        if !above.any({ a => a.path == directory }) { continue }
+        if !above.any({ a => a.dependencies.is_some() }) { return .None }
+        add_dependencies(mut out, above, directory)
+    }
+    .Some(out)
+}
+
+/// Adds what the package.json files in `directory`, and in those below it on the way to a file, depend on.
+fn add_dependencies(mut out: Set<str>, ancestors: [Ancestor], directory: str) {
+    for a in ancestors {
+        if !ts.contains_rooted_path(directory, a.path, true) { return }
+        if a.dependencies is .Some(names) { names.for_each { name => let _ = out.insert(name.clone()) } }
+    }
+}
+
+fn are_same_wanted(a: Option<Set<str>>, b: Option<Set<str>>) -> bool {
+    if a is .Some(before) && b is .Some(now) { same_names(before, now) } else { a.is_none() && b.is_none() }
 }
 
 fn same_names(a: Set<str>, b: Set<str>) -> bool {
@@ -226,48 +311,36 @@ fn same_names(a: Set<str>, b: Set<str>) -> bool {
     same
 }
 
-/// Looks at the packages of a node_modules directory that a file under it may import and that aren't known yet.
+/// Looks at the wanted packages of a node_modules directory that aren't known yet.
 fn AutoImportRegistry.update_directory(
-    mut r: AutoImportRegistry, p: ts.Program, resolver: ts.module.Resolver, ancestors: [Ancestor], at: u64,
-    excluded: Option<ts.SpecMatcher>,
+    mut r: AutoImportRegistry, p: ts.Program, resolver: ts.module.Resolver, directory: Ancestor, excluded: Option<ts.SpecMatcher>,
 ) needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks } {
-    let node_modules = ts.combine_paths(ancestors[at].name, "node_modules")
-    let row = r.directories.len()
-    for i in 0..r.directories.len() { if r.directories[i].path == ancestors[at].path { row = i } }
-    if row == r.directories.len() { r.directories.push(PackageDirectory { path: ancestors[at].path.clone() }) }
+    let node_modules = ts.combine_paths(directory.name, "node_modules")
+    let row: u64 = 0
+    for i in 0..r.directories.len() { if r.directories[i].path == directory.path { row = i } }
     if r.directories[row].known.is_empty() { r.directories[row].names = list_packages(node_modules) }
 
-    // Without any package.json above the file, all packages count.
-    let wanted: Vec<str> = []
-    let has_package_json = false
-    for i in 0..ancestors.len() {
-        let .Some(dependencies) = ancestors[i].dependencies else { continue }
-        has_package_json = true
-        if i <= at { dependencies.for_each { name => wanted.push(name.clone()) } }
-    }
-    if has_package_json {
-        r.project.packages.imported.for_each { name => wanted.push(name.clone()) }
-    } else {
-        r.directories[row].names.for_each { name => wanted.push(name.clone()) }
-    }
-    wanted.sort()
+    let names: Vec<str> = []
+    if r.directories[row].wanted is .Some(some) { some.for_each { name => names.push(name.clone()) } }
+    else { r.directories[row].names.for_each { name => names.push(name.clone()) } }
+    names.sort()
 
     let jobs: Vec<PackageJob> = []
-    for name in wanted {
+    for name in names {
         let searches = r.preferences.searches_directories || r.project.packages.deeply_imported.contains(name) || is_recursively_searched(name)
         // A package that is known by its main file alone may now be imported by other files as well.
         if r.directories[row].known.contains(name) && !(searches && r.is_unsearched(row, name)) { continue }
         let _ = r.directories[row].known.insert(name.clone())
         let of_types = "$node_modules/${ts.module.get_types_package_name(name)}"
-        for (directory, is_types) in [("$node_modules/$name", false), (of_types, true)] {
-            if !ts.vfs.Fs.directory_exists(directory) { continue }
-            let real = ts.vfs.Fs.realpath(directory)
+        for (place, is_types) in [("$node_modules/$name", false), (of_types, true)] {
+            if !ts.vfs.Fs.directory_exists(place) { continue }
+            let real = ts.vfs.Fs.realpath(place)
             let real_path = ts.path_key(real, p.case_sensitive)
             let is_searched = is_types || searches
             if r.add_known_package(row, real_path, is_searched) { break }
             if jobs.any({ j => j.real_path == real_path }) { break }
-            let is_local = real != directory && !real.contains("/node_modules/")
-            let job = PackageJob { name: name.clone(), directory: directory.clone(), real_path, is_searched, is_local }
+            let is_local = real != place && !real.contains("/node_modules/")
+            let job = PackageJob { name: name.clone(), directory: place.clone(), real_path, is_searched, is_local }
             job.find_entrypoints(resolver, excluded)
             // The types in `@types` are for packages that bring none.
             if job.entrypoints.is_empty() { continue }
@@ -278,8 +351,9 @@ fn AutoImportRegistry.update_directory(
     if jobs.is_empty() { return }
     let outer_modules: Vec<(str, str)> = []
     for d in r.directories {
-        if !ts.contains_rooted_path(d.path, ancestors[at].path, true) { continue }
+        if !ts.contains_rooted_path(d.path, directory.path, true) { continue }
         for known in d.packages {
+            if !d.offers(r.packages[known]) { continue }
             for (name, file_name) in r.packages[known].ambient_modules { outer_modules.push((name.clone(), file_name.clone())) }
         }
     }
@@ -317,13 +391,16 @@ fn is_ignored_file(p: ts.Program, file: u64) -> bool {
     p.files[file].is_content_mapper_supplemental() || p.facts[file].is_default_library
 }
 
-/// Whether the program has files that weren't looked at.
-fn ProjectExports.misses_files_of(e: ProjectExports, p: ts.Program) -> bool {
+/// Whether the program has files that weren't looked at, or lacks some that were. The reference doesn't notice the latter, and goes on
+/// offering what they export.
+fn ProjectExports.has_other_files_than(e: ProjectExports, p: ts.Program) -> bool {
     for i in 0..p.files.len() {
         if is_ignored_file(p, i) || p.files[i].file_name.contains("/node_modules/") { continue }
         if !e.paths.contains(p.files[i].path) { return true }
     }
-    false
+    let is_one_gone = false
+    e.paths.for_each { path => if p.get_source_file_by_path(path).is_none() { is_one_gone = true } }
+    is_one_gone
 }
 
 /// Whether the file belongs to a package that node_modules has a link to.

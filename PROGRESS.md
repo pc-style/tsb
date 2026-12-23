@@ -51,7 +51,7 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 08: nothing at the moment. The program's columns (4aa61d7, dc5ff99, 0392999), parsing and scanning (a1dd6e2), formatting and organizing
   imports are done; `src/ls/format*.blood` and `src/ls/organize_imports.blood` stay with 08.
 - 10: a comparison of main with tsc on repositories, packages and random edits. Binding is done (1a9f9b4).
-- 15: two bugs in completions that import: a `package.json` that doesn't parse, and a stale answer after an edit to one.
+- 15: nothing at the moment.
 - 15b: nothing at the moment. Finding, reading and resolving files takes 7 to 9% fewer instructions than before (81b2c62), but still 1.2 to
   1.6 times those of tsrs. What is left is spread over copies of short paths and lookups by path. The loading time hardly changed. The
   speed of control flow (79ba6a9) and of symbols and names (bf0e2bf) is done, and so are config, command line and `--watch` on Linux.
@@ -181,6 +181,11 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 - When a file has a `declare module` for another file of the project, `tsc --lsp` can offer the exports of the one from the other:
   `asNoContent` of effect from `effect/Schema`, which doesn't have it, in 2 of 8 runs. `tsb --lsp` always names the right module. For
   names that a package exports from several files, such as `Service` of `protobufjs`, `tsc` also changes from run to run.
+- `tsc --lsp` goes on offering imports from a file that has left the program, and from a linked package as it was before an edit to its
+  `package.json`. It can miss a file that came just before another change, and an edit to a linked package's file that the project
+  exports from. `tsb --lsp` offers what a freshly started `tsc` does. Both keep old names from a linked package when a file of it that
+  isn't an entry point changes, when an entry point is added, or when a file first imports the package while its `package.json` doesn't
+  parse.
 - The error TS4118 can name a property such as `__@hasInstance@281474976713156`. `tsc` prints another number in each run.
 - References, implementations, renames, callers and workspace symbols come from the projects that are loaded. An earlier request can load
   more, so the same question can get another answer later, in both compilers. When many requests arrive at once, `tsb` answers them all

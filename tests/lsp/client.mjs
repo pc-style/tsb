@@ -67,6 +67,7 @@ export class Client {
 
     /** Answers `{ result }` or `{ error }`. */
     request(method, params, id = this.next++) {
+        if (this.exit) return Promise.resolve({ error: { code: "exit", message: `exited: ${this.exit.code ?? this.exit.signal}` } });
         const answer = new Promise(resolve => this.waiting.set(id, { resolve }));
         this.send({ id, method, params });
         return answer.then(({ result, error }) => error ? { error } : { result });
