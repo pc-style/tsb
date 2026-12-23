@@ -1,0 +1,377 @@
+namespace ts
+
+/// Writes `using` and `await using` with `__addDisposableResource` and a `try`, for targets before ESNext
+/// (estransforms/using.go).
+///
+/// Imports, exports and functions can't be in a `try`. So when a file has `using` at its top level, its other declarations
+/// leave the `try` and only their initializers stay in it. Statements before the first `using` stay as they are:
+///
+///     import { w } from "mod";    // stays
+///     const x = expr1;            // stays
+///     export function f() { }     // moves out
+///     var y, z;                   // move out
+///     const env_1 = { stack: [], error: void 0, hasError: false };
+///     try {
+///         y = __addDisposableResource(env_1, expr2, false);
+///         z = expr3;
+///     }
+///     catch (e_1) {
+///         env_1.error = e_1;
+///         env_1.hasError = true;
+///     }
+///     finally {
+///         __disposeResources(env_1);
+///     }
+pub struct UsingDeclarationTransformer {
+    /// What the file exports with `export { ... }`, the last specifier for each name.
+    export_bindings: Vec<ExportBinding> = []
+    /// What the file exports with `export var`.
+    export_vars: Vec<Node> = []
+    default_export_binding: Node = NIL
+    export_equals_binding: Node = NIL
+}
+
+@derive(Copy)
+priv struct ExportBinding { name: Atom, specifier: Node }
+
+@derive(Copy, Eq)
+priv enum UsingKind { None, Sync, Async }
+
+priv fn Ast.get_using_kind_of_list(a: Ast, list: Node) -> UsingKind {
+    let flags = a.node_flags(list) & NodeFlagsBlockScoped
+    if flags == NodeFlagsAwaitUsing { .Async } else if flags == NodeFlagsUsing { .Sync } else { .None }
+}
+
+priv fn Ast.get_using_kind(a: Ast, statement: Node) -> UsingKind {
+    if a.is_variable_statement(statement) { a.get_using_kind_of_list(a.declaration_list(statement)) } else { .None }
+}
+
+/// `.Async` when one of the statements is `await using`.
+priv fn Ast.get_using_kind_of_statements(a: Ast, statements: [Node]) -> UsingKind {
+    let out: UsingKind = .None
+    for s in statements {
+        let kind = a.get_using_kind(s)
+        if kind == .Async { return kind }
+        if kind == .Sync { out = kind }
+    }
+    out
+}
+
+priv fn Ast.is_using_variable_declaration_list(a: Ast, n: Node) -> bool {
+    a.is_variable_declaration_list(n) && a.get_using_kind_of_list(n) != .None
+}
+
+impl Visitor for UsingDeclarationTransformer {
+    fn visit_as(mut tx: Self, mut c: EmitContext, how: VisitorKind, n: Node) -> Node {
+        if c.subtree_facts(n) & SubtreeContainsUsing == 0 { return n }
+        match c.a.kind(n) {
+            .SourceFile => tx.visit_source_file(mut c, n),
+            .Block => tx.visit_block(mut c, n),
+            .ForStatement => tx.visit_for_statement(mut c, n),
+            .ForOfStatement => tx.visit_for_of_statement(mut c, n),
+            _ => visit_each_child(mut tx, mut c, .Visit, n),
+        }
+    }
+}
+
+priv fn UsingDeclarationTransformer.visit_source_file(mut tx: UsingDeclarationTransformer, mut c: EmitContext, n: Node) -> Node {
+    let statements = c.a.nodes(c.a.statements(n))
+    let kind = c.a.get_using_kind_of_statements(statements)
+    let visited = if kind == .None { visit_each_child(mut tx, mut c, .Visit, n) } else {
+        c.start_variable_environment()
+        let first: u64 = 0
+        while c.a.get_using_kind(statements[first]) == .None { first += 1 }
+        let top_level = visit_slice(mut tx, mut c, .Visit, statements[..first])
+        let env_binding = c.new_unique_name("env")
+        let body = tx.transform_using_declarations(mut c, statements[first..], env_binding, mut top_level, true)
+        if !tx.export_bindings.is_empty() {
+            let specifiers: Vec<Node> = []
+            for b in tx.export_bindings { specifiers.push(b.specifier) }
+            let names = c.a.new_named_exports(c.new_node_list(specifiers))
+            top_level.push(c.a.new_export_declaration(NIL_LIST, false, names, NIL, NIL))
+        }
+        push_nodes(mut top_level, c.end_variable_environment())
+        if !tx.export_vars.is_empty() {
+            let modifiers = c.new_node_list([c.a.new_token(.ExportKeyword)])
+            let list = c.a.new_variable_declaration_list(c.new_node_list(tx.export_vars), NodeFlagsLet)
+            top_level.push(c.a.new_variable_statement(modifiers, list))
+        }
+        push_nodes(mut top_level, c.create_downlevel_using_statements(body, env_binding, kind == .Async))
+        if tx.export_equals_binding.some() {
+            top_level.push(c.a.new_export_assignment(NIL_LIST, true, NIL, tx.export_equals_binding))
+        }
+        c.update(n, c.a.new_source_file(c.new_node_list(top_level), c.a.end_of_file_token(n)))
+    }
+    let helpers = c.read_emit_helpers()
+    c.e.add_emit_helper(visited, helpers)
+    visited
+}
+
+priv fn UsingDeclarationTransformer.visit_block(mut tx: UsingDeclarationTransformer, mut c: EmitContext, n: Node) -> Node {
+    let list = c.a.statements(n)
+    let old = c.a.nodes(list)
+    let kind = c.a.get_using_kind_of_statements(old)
+    if kind == .None { return visit_each_child(mut tx, mut c, .Visit, n) }
+    let start = c.standard_prologue_len(old)
+    let env_binding = c.new_unique_name("env")
+    let statements = visit_slice(mut tx, mut c, .Visit, old[..start])
+    let no_top_level: Vec<Node> = []
+    let body = tx.transform_using_declarations(mut c, old[start..], env_binding, mut no_top_level, false)
+    push_nodes(mut statements, c.create_downlevel_using_statements(body, env_binding, kind == .Async))
+    let new_list = c.new_node_list_like(statements, list)
+    c.update(n, c.a.new_block(new_list, c.a.multi_line(n)))
+}
+
+/// `for (using x = a; b; c) { ... }` becomes `{ using x = a; for (; b; c) { ... } }`, which is then visited.
+priv fn UsingDeclarationTransformer.visit_for_statement(mut tx: UsingDeclarationTransformer, mut c: EmitContext, n: Node) -> Node {
+    let initializer = c.a.initializer(n)
+    if initializer.nil() || !c.a.is_using_variable_declaration_list(initializer) { return visit_each_child(mut tx, mut c, .Visit, n) }
+    let variables = c.a.new_variable_statement(NIL_LIST, initializer)
+    let loop_statement = c.update(n, c.a.new_for_statement(NIL, c.a.condition(n), c.a.incrementor(n), c.a.statement(n)))
+    let block = c.a.new_block(c.new_node_list([variables, loop_statement]), false)
+    visit_node(mut tx, mut c, .Visit, block)
+}
+
+/// `for (using x of y) { ... }` becomes `for (const x_1 of y) { using x = x_1; ... }`, which is then visited.
+priv fn UsingDeclarationTransformer.visit_for_of_statement(mut tx: UsingDeclarationTransformer, mut c: EmitContext, n: Node) -> Node {
+    let initializer = c.a.initializer(n)
+    if !c.a.is_using_variable_declaration_list(initializer) { return visit_each_child(mut tx, mut c, .Visit, n) }
+    let declarations = c.a.declarations(initializer)
+    let declaration = if c.a.len(declarations) > 0 { c.a.at(declarations, 0) } else { c.a.new_variable_declaration(c.new_temp_variable(), NIL, NIL, NIL) }
+    let is_await_using = c.a.get_using_kind_of_list(initializer) == .Async
+    let name = c.a.name(declaration)
+    let temp = c.new_generated_name_for_node(name)
+    let using_variable = c.update(declaration, c.a.new_variable_declaration(name, NIL, NIL, temp))
+    let using_statement = c.new_variables([using_variable], if is_await_using { NodeFlagsAwaitUsing } else { NodeFlagsUsing })
+    let body = c.a.statement(n)
+    let statement = if c.a.is_block(body) {
+        let statements: Vec<Node> = [using_statement]
+        push_nodes(mut statements, c.a.nodes(c.a.statements(body)))
+        c.update(body, c.a.new_block(c.new_node_list(statements), c.a.multi_line(body)))
+    } else { c.a.new_block(c.new_node_list([using_statement, body]), true) }
+    let variable = c.a.new_variable_declaration(temp, NIL, NIL, NIL)
+    let list = c.a.new_variable_declaration_list(c.new_node_list([variable]), NodeFlagsConst)
+    let loop_statement = c.update(n, c.a.new_for_in_or_of_statement(.ForOfStatement, c.a.await_modifier(n), list, c.a.expression(n), statement))
+    visit_node(mut tx, mut c, .Visit, loop_statement)
+}
+
+/// What goes in the `try`. For the statements of a file, declarations that can't go there move to `top_level`.
+priv fn UsingDeclarationTransformer.transform_using_declarations(
+    mut tx: UsingDeclarationTransformer, mut c: EmitContext, statements: [Node], env_binding: Node, mut top_level: Vec<Node>, is_top_level: bool,
+) -> Vec<Node> {
+    let out: Vec<Node> = []
+    for statement in statements {
+        let replaced = tx.transform_using_statement(mut c, statement, env_binding)
+        let visited = if replaced.some() { replaced } else { tx.visit_as(mut c, .Visit, statement) }
+        for v in c.a.visited_nodes(visited) {
+            let kept = if is_top_level { tx.hoist(mut c, v, mut top_level) } else { v }
+            if kept.some() { out.push(kept) }
+        }
+    }
+    out
+}
+
+/// `using x = y` as `const x = __addDisposableResource(env, y, false)`; nil for other statements, and for patterns, which are
+/// a grammar error.
+priv fn UsingDeclarationTransformer.transform_using_statement(
+    mut tx: UsingDeclarationTransformer, mut c: EmitContext, statement: Node, env_binding: Node,
+) -> Node {
+    let kind = c.a.get_using_kind(statement)
+    if kind == .None { return NIL }
+    let old_list = c.a.declaration_list(statement)
+    let declarations: Vec<Node> = []
+    for declaration in c.a.nodes(c.a.declarations(old_list)) {
+        if !c.a.is_identifier(c.a.name(declaration)) { return NIL }
+        let named = if c.named_evaluation_value(declaration).some() { c.transform_named_evaluation(declaration, false, "") } else { declaration }
+        let initializer = visit_node(mut tx, mut c, .Visit, c.a.initializer(named))
+        if initializer.nil() { initializer = c.new_void_zero_expression() }
+        let is_async = c.a.new_keyword_expression(if kind == .Async { .TrueKeyword } else { .FalseKeyword })
+        let resource = c.new_helper_call(.AddDisposableResource, [env_binding, initializer, is_async])
+        declarations.push(c.update(named, c.a.new_variable_declaration(c.a.name(named), NIL, NIL, resource)))
+    }
+    if declarations.is_empty() { return NIL }
+    let list = c.a.new_variable_declaration_list(c.new_node_list(declarations), NodeFlagsConst)
+    c.set_original(list, old_list)
+    c.set_loc(list, c.loc(old_list))
+    c.update(statement, c.a.new_variable_statement(NIL_LIST, list))
+}
+
+// ---- Moving declarations to the top level. The nodes have been visited.
+
+/// What is left of the statement for the `try`, or nil.
+priv fn UsingDeclarationTransformer.hoist(mut tx: UsingDeclarationTransformer, mut c: EmitContext, n: Node, mut top_level: Vec<Node>) -> Node {
+    match c.a.kind(n) {
+        .ImportDeclaration | .ImportEqualsDeclaration | .ExportDeclaration | .FunctionDeclaration => {
+            top_level.push(n)
+            NIL
+        }
+        .ExportAssignment => if c.a.is_export_equals(n) { tx.hoist_export_equals(mut c, n) } else { tx.hoist_export_default(mut c, n) },
+        .ClassDeclaration => tx.hoist_class_declaration(mut c, n),
+        .VariableStatement => tx.hoist_variable_statement(mut c, n),
+        _ => n,
+    }
+}
+
+priv fn EmitContext.new_default_binding(mut c: EmitContext) -> Node {
+    c.new_unique_name_ex("_default", AutoGenerateOptions {
+        flags: GeneratedIdentifierFlagsReservedInNestedScopes | GeneratedIdentifierFlagsFileLevel | GeneratedIdentifierFlagsOptimistic,
+    })
+}
+
+/// `export default x` as `_default = x`, with `var _default; export { _default as default };` at the top level.
+priv fn UsingDeclarationTransformer.hoist_export_default(mut tx: UsingDeclarationTransformer, mut c: EmitContext, n: Node) -> Node {
+    // A second `export default` is an error; it stays as it is.
+    if tx.default_export_binding.some() { return n }
+    tx.default_export_binding = c.new_default_binding()
+    let binding = tx.default_export_binding
+    let alias = c.new_identifier("default")
+    tx.hoist_binding_identifier(mut c, binding, true, alias, n)
+    c.new_binding_assignment_statement(binding, c.a.expression(n))
+}
+
+/// `export = x` as `_default = x`, with `var _default;` before the `try` and `export = _default;` after it.
+priv fn UsingDeclarationTransformer.hoist_export_equals(mut tx: UsingDeclarationTransformer, mut c: EmitContext, n: Node) -> Node {
+    if tx.export_equals_binding.some() { return n }
+    tx.export_equals_binding = c.new_default_binding()
+    let binding = tx.export_equals_binding
+    c.add_variable_declaration(binding)
+    c.new_binding_assignment_statement(binding, c.a.expression(n))
+}
+
+priv fn EmitContext.new_binding_assignment_statement(mut c: EmitContext, binding: Node, value: Node) -> Node {
+    c.a.new_expression_statement(c.new_assignment_expression(binding, value))
+}
+
+/// The class as an expression without `export` and `default`, so that its name can be declared elsewhere.
+fn EmitContext.convert_class_declaration_to_class_expression(mut c: EmitContext, n: Node) -> Node {
+    let modifiers = c.extract_modifiers(c.a.modifiers(n), ~ModifierFlagsExportDefault)
+    let out = c.a.new_class_expression(modifiers, c.a.name(n), NIL_LIST, c.a.heritage_clauses(n), c.a.members(n))
+    c.set_original(out, n)
+    c.set_loc(out, c.loc(n))
+    out
+}
+
+/// `class C {}` as `C = class {}`, and `export default class C {}` as `_default = C = class {}`.
+priv fn UsingDeclarationTransformer.hoist_class_declaration(mut tx: UsingDeclarationTransformer, mut c: EmitContext, n: Node) -> Node {
+    let has_name = c.a.name(n).some()
+    if !has_name && tx.default_export_binding.some() { return n }
+    let is_exported = c.a.has_syntactic_modifier(n, ModifierFlagsExport)
+    let is_default = c.a.has_syntactic_modifier(n, ModifierFlagsDefault)
+    let expression = c.convert_class_declaration_to_class_expression(n)
+    if has_name {
+        let local_name = c.get_local_name(n)
+        tx.hoist_binding_identifier(mut c, local_name, is_exported && !is_default, NIL, n)
+        expression = c.new_assignment_expression(c.get_declaration_name(n), expression)
+        c.set_original(expression, n)
+        c.set_source_map_range(expression, c.loc(n))
+        c.set_comment_range(expression, c.loc(n))
+        if c.named_evaluation_value(expression).some() { expression = c.transform_named_evaluation(expression, false, "") }
+    }
+    if is_default && tx.default_export_binding.nil() {
+        // `_default` never changes afterwards, but this is closest to what the specification says happens at runtime.
+        tx.default_export_binding = c.new_default_binding()
+        let binding = tx.default_export_binding
+        let alias = c.new_identifier("default")
+        tx.hoist_binding_identifier(mut c, binding, true, alias, n)
+        expression = c.new_assignment_expression(binding, expression)
+        c.set_original(expression, n)
+        if c.named_evaluation_value(expression).some() { expression = c.transform_named_evaluation(expression, false, "default") }
+    }
+    c.a.new_expression_statement(expression)
+}
+
+/// `const a = 1, b = 2` as `a = 1, b = 2`; nil when nothing has an initializer.
+priv fn UsingDeclarationTransformer.hoist_variable_statement(mut tx: UsingDeclarationTransformer, mut c: EmitContext, n: Node) -> Node {
+    let is_exported = c.a.has_syntactic_modifier(n, ModifierFlagsExport)
+    let expressions: Vec<Node> = []
+    for variable in c.a.nodes(c.a.declarations(c.a.declaration_list(n))) {
+        tx.hoist_binding_element(mut c, variable, is_exported, variable)
+        if c.a.initializer(variable).some() { expressions.push(c.hoist_initialized_variable(variable)) }
+    }
+    if expressions.is_empty() { return NIL }
+    let statement = c.a.new_expression_statement(c.inline_expressions(expressions))
+    c.set_original(statement, n)
+    c.set_comment_range(statement, c.loc(n))
+    c.set_source_map_range(statement, c.loc(n))
+    statement
+}
+
+priv fn EmitContext.hoist_initialized_variable(mut c: EmitContext, n: Node) -> Node {
+    let name = c.a.name(n)
+    let target = if c.a.is_identifier(name) {
+        let copy = c.clone_node(name)
+        c.set_emit_flags(copy, c.emit_flags(copy) & ~(EFLocalName | EFExportName))
+        copy
+    } else { c.convert_binding_pattern_to_assignment_pattern(name) }
+    let assignment = c.new_assignment_expression(target, c.a.initializer(n))
+    c.set_original(assignment, n)
+    c.set_comment_range(assignment, c.loc(n))
+    c.set_source_map_range(assignment, c.loc(n))
+    assignment
+}
+
+/// Declares each name of a variable or of an element of a pattern.
+priv fn UsingDeclarationTransformer.hoist_binding_element(
+    mut tx: UsingDeclarationTransformer, mut c: EmitContext, n: Node, is_exported: bool, original: Node,
+) {
+    let name = c.a.name(n)
+    if !c.a.is_binding_pattern(name) {
+        tx.hoist_binding_identifier(mut c, name, is_exported, NIL, original)
+        return
+    }
+    for element in c.a.nodes(c.a.elements(name)) {
+        if c.a.name(element).some() { tx.hoist_binding_element(mut c, element, is_exported, original) }
+    }
+}
+
+priv fn UsingDeclarationTransformer.hoist_binding_identifier(
+    mut tx: UsingDeclarationTransformer, mut c: EmitContext, n: Node, is_export: bool, export_alias: Node, original: Node,
+) {
+    let name = if c.is_generated_identifier(n) { n } else { c.clone_node(n) }
+    if is_export && export_alias.nil() && !c.is_local_name(name) {
+        let declaration = c.a.new_variable_declaration(name, NIL, NIL, NIL)
+        c.set_original(declaration, original)
+        tx.export_vars.push(declaration)
+        return
+    }
+    if is_export {
+        let specifier = if export_alias.some() { c.a.new_export_specifier(false, name, export_alias) } else { c.a.new_export_specifier(false, NIL, name) }
+        c.set_original(specifier, original)
+        let binding = ExportBinding { name: c.a.text(name), specifier }
+        let at: u64 = 0
+        while at < tx.export_bindings.len() && tx.export_bindings[at].name != binding.name { at += 1 }
+        if at < tx.export_bindings.len() { tx.export_bindings[at] = binding } else { tx.export_bindings.push(binding) }
+    }
+    c.add_variable_declaration(name)
+}
+
+// ---- The `try`
+
+priv fn EmitContext.create_downlevel_using_statements(mut c: EmitContext, body: [Node], env_binding: Node, is_async: bool) -> Vec<Node> {
+    let stack = c.new_property("stack", c.a.new_array_literal_expression(c.new_node_list([]), false))
+    let error = c.new_property("error", c.new_void_zero_expression())
+    let has_error = c.new_property("hasError", c.new_false_expression())
+    let env_object = c.a.new_object_literal_expression(c.new_node_list([stack, error, has_error]), false)
+    let env = c.new_variables([c.a.new_variable_declaration(env_binding, NIL, NIL, env_object)], NodeFlagsConst)
+
+    // Two properties tell of an error, because `throw undefined` is legal.
+    let try_block = c.a.new_block(c.new_node_list(body), true)
+    let caught = c.new_unique_name("e")
+    let set_error = c.new_binding_assignment_statement(c.new_property_access(env_binding, c.new_identifier("error")), caught)
+    let set_has_error = c.new_binding_assignment_statement(c.new_property_access(env_binding, c.new_identifier("hasError")), c.new_true_expression())
+    let catch_block = c.a.new_block(c.new_node_list([set_error, set_has_error]), true)
+    let catch_clause = c.a.new_catch_clause(c.a.new_variable_declaration(caught, NIL, NIL, NIL), catch_block)
+
+    let finally_statements: Vec<Node> = []
+    if is_async {
+        let result = c.new_unique_name("result")
+        let dispose = c.new_helper_call(.DisposeResources, [env_binding])
+        finally_statements.push(c.new_variables([c.a.new_variable_declaration(result, NIL, NIL, dispose)], NodeFlagsConst))
+        let wait = c.a.new_expression_statement(c.a.new_await_expression(result))
+        finally_statements.push(c.a.new_if_statement(result, wait, NIL))
+    } else {
+        finally_statements.push(c.a.new_expression_statement(c.new_helper_call(.DisposeResources, [env_binding])))
+    }
+    let finally_block = c.a.new_block(c.new_node_list(finally_statements), true)
+    [env, c.a.new_try_statement(try_block, catch_clause, finally_block)]
+}
