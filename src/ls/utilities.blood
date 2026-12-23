@@ -1,58 +1,951 @@
-// Questions about nodes and positions that several features ask: internal/ls/utilities.go, and children.go and
-// completednode.go of internal/ls/lsutil.
+// Questions about nodes, symbols and positions that several features ask: internal/ls/utilities.go, children.go and
+// completednode.go of internal/ls/lsutil, and getRangeOfEnclosingComment and getSwitchedType.
+//
+// Like the functions of tokens.blood, these take the store first and then the file; `mut` where they may make tokens.
 namespace ts.ls
 
+// ---- Strings and comments
+
 /// Whether `position` is inside the text of `previous_token`, a string or a piece of a template.
-pub fn is_in_string(a: ts.Ast, file: ts.SourceFile, position: u32, previous_token: ts.Node) -> bool { ts.todo("is_in_string") }
+pub fn is_in_string(a: ts.Ast, file: ts.SourceFile, position: u32, previous_token: ts.Node) -> bool {
+    if !a.is_string_text_containing_node(previous_token) { return false }
+    // To be "in" one of these literals, the position has to be:
+    //   1. entirely within the token text.
+    //   2. at the end position of an unterminated token.
+    let end = a.end(previous_token)
+    if get_start_of_node(a, file, previous_token, false) < position && position < end { return true }
+    position == end && a.is_unterminated_literal(previous_token)
+}
 
 /// The comment around `position`, where `token_at_position` is `get_token_at_position` of it.
-pub fn is_in_comment(mut a: ts.Ast, file: ts.SourceFile, position: u32, token_at_position: ts.Node) -> Option<ts.CommentRange> { ts.todo("is_in_comment") }
+pub fn is_in_comment(mut a: ts.Ast, file: ts.SourceFile, position: u32, token_at_position: ts.Node) -> Option<ts.CommentRange> {
+    let preceding_token = find_preceding_token(mut a, file, position)
+    get_range_of_enclosing_comment(a, file, position, preceding_token, token_at_position)
+}
+
+pub fn get_range_of_enclosing_comment(
+    a: ts.Ast, file: ts.SourceFile, position: u32, preceding_token: ts.Node, token_at_position: ts.Node,
+) -> Option<ts.CommentRange> {
+    let jsdoc = a.find_ancestor_kind(token_at_position, .JSDoc)
+    let token = if jsdoc.some() { a.parent(jsdoc) } else { token_at_position }
+    if get_start_of_node(a, file, token, false) <= position && position < a.end(token) { return .None }
+    // Between two consecutive tokens, all comments are either trailing on the former
+    // or leading on the latter (and none are in both lists).
+    if preceding_token.some() {
+        let found = comment_with(file, ts.get_trailing_comment_ranges(file.text, a.end(preceding_token)), position)
+        if found.is_some() { return found }
+    }
+    comment_with(file, get_leading_comment_ranges_of_node(a, file, token), position)
+}
+
+/// The comment that has `position`. Its end counts for a comment to the end of the line, and for one that isn't closed, which
+/// ends with the file.
+fn comment_with(file: ts.SourceFile, comments: [ts.CommentRange], position: u32) -> Option<ts.CommentRange> {
+    for comment in comments {
+        let at_end = position == comment.end && (comment.kind == ts.Kind.SingleLineCommentTrivia || position.to_u64() == file.text.len())
+        if comment.pos < position && position < comment.end || at_end { return .Some(comment) }
+    }
+    .None
+}
+
+pub fn get_leading_comment_ranges_of_node(a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> Vec<ts.CommentRange> {
+    if a.is_jsx_text(node) { [] } else { ts.get_leading_comment_ranges(file.text, a.pos(node)) }
+}
+
+pub fn is_inside_template_literal(a: ts.Ast, file: ts.SourceFile, node: ts.Node, position: u32) -> bool {
+    ts.is_template_literal_kind(a.kind(node))
+        && (get_start_of_node(a, file, node, false) < position && position < a.end(node) || a.is_unterminated_literal(node) && position == a.end(node))
+}
+
+// ---- Children, tokens and lists
+
+/// Whether `outer` holds all of `inner`; both are a start and an end.
+pub fn range_contains_range(outer: (u32, u32), inner: (u32, u32)) -> bool { outer.0 <= inner.0 && outer.1 >= inner.1 }
+
+/// The tokens of `node` in `from..to`, which has no node of the tree.
+fn add_tokens(mut out: Vec<ts.Node>, mut a: ts.Ast, file: ts.SourceFile, node: ts.Node, from: u32, to: u32) {
+    let at = from
+    while at < to {
+        let t = scan_token(file, at, false)
+        out.push(token_of(mut a, file, t, node))
+        at = t.end
+    }
+}
+
+/// The children of a node outside JSDoc with the tokens between them, as the original compiler's `getChildren`; none for a
+/// node without children in the tree.
+pub fn get_children_from_non_jsdoc_node(mut a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> Vec<ts.Node> {
+    let children: Vec<ts.Node> = []
+    let at = a.pos(node)
+    let it = a.child_cursor(node)
+    loop {
+        let child = a.next_child(mut it)
+        if child.nil() { break }
+        add_tokens(mut children, mut a, file, node, at, a.pos(child))
+        children.push(child)
+        at = a.end(child)
+    }
+    if !children.is_empty() { add_tokens(mut children, mut a, file, node, at, a.end(node)) }
+    children
+}
+
+/// The list of `node`'s parent that `node`, an element or a comma, is in, or nil.
+pub fn find_containing_list(a: ts.Ast, node: ts.Node) -> ts.NodeList {
+    let list = ts.NIL_LIST
+    let it = visit_children(a, a.parent(node))
+    loop {
+        let v = it.next(a)
+        if v.done() { return list }
+        if v.list.some() && range_contains_range((a.list_pos(v.list), a.list_end(v.list)), (a.pos(node), a.end(node))) { list = v.list }
+    }
+}
+
+/// The last child that the tree holds, or nil.
+pub fn get_last_visited_child(a: ts.Ast, node: ts.Node) -> ts.Node {
+    let last = ts.NIL
+    let it = visit_children(a, node)
+    loop {
+        let v = it.next(a)
+        if v.done() { return last }
+        let child = if v.list.some() { a.find_last_visible_node(v.list) } else if is_reparsed(a, v.node) { ts.NIL } else { v.node }
+        if child.some() { last = child }
+    }
+}
+
+/// The last child, whether the tree holds it or not, or nil.
+pub fn get_last_child(mut a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> ts.Node {
+    let last = get_last_visited_child(a, node)
+    if last.nil() && a.is_jsdoc_single_comment_node(node) { return ts.NIL }
+    let tokens: Vec<ts.Node> = []
+    add_tokens(mut tokens, mut a, file, node, if last.some() { a.end(last) } else { a.pos(node) }, a.end(node))
+    if tokens.is_empty() { last } else { tokens[tokens.len() - 1] }
+}
+
+/// The last token inside `node`; nil for a token.
+pub fn get_last_token(mut a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> ts.Node {
+    let n = node
+    while n.some() && !ts.is_token_kind(a.kind(n)) && !a.is_identifier(n) {
+        assert_has_real_position(a, n)
+        n = get_last_child(mut a, file, n)
+        if n.some() && a.kind(n).ix() < ts.KindFirstNode { return n }
+    }
+    ts.NIL
+}
+
+/// The first token inside `node`; nil for a token.
+pub fn get_first_token(mut a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> ts.Node {
+    let n = node
+    while !a.is_identifier(n) && !ts.is_token_kind(a.kind(n)) {
+        assert_has_real_position(a, n)
+        let it = a.child_cursor(n)
+        let child = if is_reparsed(a, n) { ts.NIL } else { a.next_child(mut it) }
+        if a.pos(n) < (if child.some() { a.pos(child) } else { a.end(n) }) { return token_of(mut a, file, scan_token(file, a.pos(n), false), n) }
+        if child.nil() || a.kind(child).ix() < ts.KindFirstNode { return child }
+        n = child
+    }
+    ts.NIL
+}
+
+fn assert_has_real_position(a: ts.Ast, node: ts.Node) { assert a.pos(node) != ts.NO_POS && a.end(node) != ts.NO_POS }
+
+/// The token of `matching_token_kind`, an opening bracket, that `token`, a closing one, belongs to, or nil.
+pub fn find_preceding_matching_token(mut a: ts.Ast, file: ts.SourceFile, token: ts.Node, matching_token_kind: ts.Kind) -> ts.Node {
+    let close_kind = a.kind(token)
+    let text: [u8] = file.text
+    // Text-scan based fast path - can be bamboozled by comments and other trivia, but often provides
+    // a good, fast approximation without too much extra work in the cases where it fails.
+    let guess = last_index_of(text, a.pos(token), ts.token_to_string(matching_token_kind))
+    let .Some(open) = guess else { return ts.NIL }
+    // we can only use the textual result directly if we didn't have to count any close tokens within the range
+    let close = last_index_of(text, a.pos(token), ts.token_to_string(close_kind))
+    if close.is_none() || close is .Some(at) && at < open {
+        let node_at_guess = find_preceding_token(mut a, file, open + 1)
+        if node_at_guess.some() && a.kind(node_at_guess) == matching_token_kind { return node_at_guess }
+    }
+    let remaining_matching_tokens: u32 = 0
+    let at = token
+    loop {
+        at = find_preceding_token(mut a, file, a.pos(at))
+        if at.nil() { return at }
+        if a.kind(at) == matching_token_kind {
+            if remaining_matching_tokens == 0 { return at }
+            remaining_matching_tokens -= 1
+        } else if a.kind(at) == close_kind {
+            remaining_matching_tokens += 1
+        }
+    }
+}
+
+/// Where the last `wanted`, a single character, in `text[..end]` is.
+fn last_index_of(text: [u8], end: u32, wanted: [u8]) -> Option<u32> {
+    let at = end
+    while at > 0 {
+        at -= 1
+        if text[at.to_u64()] == wanted[0] { return .Some(at) }
+    }
+    .None
+}
+
+// ---- Unfinished code
 
 /// Whether something typed at `position` would go on with `candidate`: it is before its end, or `candidate` is unfinished.
-pub fn position_belongs_to_node(mut a: ts.Ast, file: ts.SourceFile, candidate: ts.Node, position: u32) -> bool { ts.todo("position_belongs_to_node") }
+pub fn position_belongs_to_node(mut a: ts.Ast, file: ts.SourceFile, candidate: ts.Node, position: u32) -> bool {
+    assert a.pos(candidate) <= position
+    position < a.end(candidate) || !is_completed_node(mut a, file, candidate)
+}
+
+pub fn is_completed_node(mut a: ts.Ast, file: ts.SourceFile, n: ts.Node) -> bool {
+    if n.nil() || a.node_is_missing(n) { return false }
+    match a.kind(n) {
+        .ClassDeclaration | .InterfaceDeclaration | .EnumDeclaration | .ObjectLiteralExpression | .ObjectBindingPattern | .TypeLiteral
+            | .Block | .ModuleBlock | .CaseBlock | .NamedImports | .NamedExports => node_ends_with(mut a, file, n, .CloseBraceToken),
+        .CatchClause => is_completed_node(mut a, file, a.block(n)),
+        .NewExpression => a.arguments(n).nil() || node_ends_with(mut a, file, n, .CloseParenToken),
+        .CallExpression | .ParenthesizedExpression | .ParenthesizedType => node_ends_with(mut a, file, n, .CloseParenToken),
+        .FunctionType | .ConstructorType => is_completed_node(mut a, file, a.ty(n)),
+        .Constructor | .GetAccessor | .SetAccessor | .FunctionDeclaration | .FunctionExpression | .MethodDeclaration | .MethodSignature
+            | .ConstructSignature | .CallSignature | .ArrowFunction => {
+            if a.body(n).some() { return is_completed_node(mut a, file, a.body(n)) }
+            if a.ty(n).some() { return is_completed_node(mut a, file, a.ty(n)) }
+            // Even though type parameters can be unclosed, we can get away with
+            // having at least a closing paren.
+            find_child_of_kind(mut a, file, n, .CloseParenToken).some()
+        }
+        .ModuleDeclaration => is_completed_node(mut a, file, a.body(n)),
+        .IfStatement => is_completed_node(mut a, file, if a.else_statement(n).some() { a.else_statement(n) } else { a.then_statement(n) }),
+        .ExpressionStatement => is_completed_node(mut a, file, a.expression(n)) || find_child_of_kind(mut a, file, n, .SemicolonToken).some(),
+        .ArrayLiteralExpression | .ArrayBindingPattern | .ElementAccessExpression | .ComputedPropertyName | .TupleType =>
+            node_ends_with(mut a, file, n, .CloseBracketToken),
+        .IndexSignature => if a.ty(n).some() { is_completed_node(mut a, file, a.ty(n)) } else { find_child_of_kind(mut a, file, n, .CloseBracketToken).some() },
+        // there is no such thing as terminator token for CaseClause/DefaultClause so for simplicity always consider them non-completed
+        .CaseClause | .DefaultClause => false,
+        .ForStatement | .ForInStatement | .ForOfStatement | .WhileStatement => is_completed_node(mut a, file, a.statement(n)),
+        // rough approximation: if DoStatement has While keyword - then if node is completed is checking the presence of ')';
+        .DoStatement => {
+            if find_child_of_kind(mut a, file, n, .WhileKeyword).some() { return node_ends_with(mut a, file, n, .CloseParenToken) }
+            is_completed_node(mut a, file, a.statement(n))
+        }
+        .TypeQuery => is_completed_node(mut a, file, a.expr_name(n)),
+        .TypeOfExpression | .DeleteExpression | .VoidExpression | .YieldExpression | .SpreadElement => is_completed_node(mut a, file, a.expression(n)),
+        .TaggedTemplateExpression => is_completed_node(mut a, file, a.template(n)),
+        .TemplateExpression => is_completed_node(mut a, file, a.last(a.template_spans(n))),
+        .TemplateSpan => a.node_is_present(a.literal(n)),
+        .ExportDeclaration | .ImportDeclaration => a.node_is_present(a.module_specifier(n)),
+        .PrefixUnaryExpression => is_completed_node(mut a, file, a.operand(n)),
+        .BinaryExpression => is_completed_node(mut a, file, a.right(n)),
+        .ConditionalExpression => is_completed_node(mut a, file, a.when_false(n)),
+        _ => true,
+    }
+}
+
+/// Whether the last child is of that kind, or the one before a semicolon at the end.
+fn node_ends_with(mut a: ts.Ast, file: ts.SourceFile, n: ts.Node, expected_last_token: ts.Kind) -> bool {
+    let last = get_last_visited_child(a, n)
+    let children: Vec<ts.Node> = []
+    if last.some() { children.push(last) }
+    add_tokens(mut children, mut a, file, n, if last.some() { a.end(last) } else { a.pos(n) }, a.end(n))
+    let count = children.len()
+    if count == 0 { return false }
+    let kind = a.kind(children[count - 1])
+    kind == expected_last_token || kind == ts.Kind.SemicolonToken && count > 1 && a.kind(children[count - 2]) == expected_last_token
+}
 
 @derive(Copy)
 pub struct PossibleTypeArgumentInfo { pub called: ts.Node, pub n_type_arguments: u32 }
 
 /// What an expression like `f <` calls when it may be the start of type arguments, and how many are written before `token`.
 pub fn get_possible_type_arguments_info(mut a: ts.Ast, file: ts.SourceFile, token: ts.Node) -> Option<PossibleTypeArgumentInfo> {
-    ts.todo("get_possible_type_arguments_info")
+    // This is a rare case, but one that saves on a _lot_ of work if true - if the source file has _no_ `<` character,
+    // then there obviously can't be any type arguments - no expensive brace-matching backwards scanning required
+    let text: [u8] = file.text
+    let .Some(_) = std.bytes.find_byte_opt(text, '<') else { return .None }
+    // This function determines if the node could be a type argument position
+    // When editing, it is common to have an incomplete type argument list (e.g. missing ">"),
+    // so the tree can have any shape depending on the tokens before the current node.
+    // Instead, scanning for an identifier followed by a "<" before current node
+    // will typically give us better results than inspecting the tree.
+    // Note that we also balance out the already provided type arguments, arrays, object literals while doing so.
+    let token = token
+    let remaining_less_than_tokens: u32 = 0
+    let n_type_arguments: u32 = 0
+    while token.some() {
+        match a.kind(token) {
+            .LessThanToken => {
+                // Found the beginning of the generic argument expression
+                token = find_preceding_token(mut a, file, a.pos(token))
+                if token.some() && a.kind(token) is .QuestionDotToken { token = find_preceding_token(mut a, file, a.pos(token)) }
+                if token.nil() || !a.is_identifier(token) { return .None }
+                if remaining_less_than_tokens == 0 {
+                    return if a.is_declaration_name(token) { .None } else { .Some(PossibleTypeArgumentInfo { called: token, n_type_arguments }) }
+                }
+                remaining_less_than_tokens -= 1
+            }
+            .GreaterThanGreaterThanGreaterThanToken => { remaining_less_than_tokens += 3 }
+            .GreaterThanGreaterThanToken => { remaining_less_than_tokens += 2 }
+            .GreaterThanToken => { remaining_less_than_tokens += 1 }
+            // This can be object type, skip until we find the matching open brace token
+            .CloseBraceToken | .CloseParenToken | .CloseBracketToken => {
+                let open: ts.Kind = match a.kind(token) { .CloseBraceToken => .OpenBraceToken, .CloseParenToken => .OpenParenToken, _ => .OpenBracketToken }
+                token = find_preceding_matching_token(mut a, file, token, open)
+                if token.nil() { return .None }
+            }
+            // Valid tokens in a type name. Skip.
+            .CommaToken => { n_type_arguments += 1 }
+            .EqualsGreaterThanToken | .Identifier | .StringLiteral | .NumericLiteral | .BigIntLiteral | .TrueKeyword | .FalseKeyword
+                | .TypeOfKeyword | .ExtendsKeyword | .KeyOfKeyword | .DotToken | .BarToken | .QuestionToken | .ColonToken => {}
+            // Invalid token in type
+            _ => { if !a.is_type_node(token) { return .None } }
+        }
+        token = find_preceding_token(mut a, file, a.pos(token))
+    }
+    .None
 }
 
 pub fn get_possible_generic_signatures(mut c: ts.Checker, called: ts.Node, type_argument_count: u32) -> Vec<ts.Signature> {
-    ts.todo("get_possible_generic_signatures")
+    let parent = c.a.parent(called)
+    let t = c.get_type_at_location(called)
+    if c.a.is_optional_chain(parent) { t = remove_optionality(mut c, t, c.a.is_optional_chain_root(parent), true) }
+    let signatures = c.get_signatures_of_type(t, if c.a.is_new_expression(parent) { ts.SignatureKindConstruct } else { ts.SignatureKindCall })
+    let generic: Vec<ts.Signature> = []
+    for i in 0..c.len(signatures) {
+        let s = c.at(signatures, i)
+        let count = c.len(c.signature_type_parameters(s))
+        if count != 0 && count >= type_argument_count { generic.push(s) }
+    }
+    generic
 }
 
-pub fn get_contextual_type_from_parent(mut c: ts.Checker, node: ts.Node, context_flags: u32) -> ts.Type { ts.todo("get_contextual_type_from_parent") }
+pub fn remove_optionality(mut c: ts.Checker, t: ts.Type, is_optional_expression: bool, is_optional_chain: bool) -> ts.Type {
+    if is_optional_expression { c.get_non_nullable_type(t) } else if is_optional_chain { c.remove_optional_type_marker(t) } else { t }
+}
+
+// ---- What a node is
 
 /// Whether the keyword can start or be a type.
-pub fn is_type_keyword(kind: ts.Kind) -> bool { ts.todo("is_type_keyword") }
+pub fn is_type_keyword(kind: ts.Kind) -> bool {
+    kind is .AnyKeyword | .AssertsKeyword | .BigIntKeyword | .BooleanKeyword | .FalseKeyword | .InferKeyword | .KeyOfKeyword
+        | .NeverKeyword | .NullKeyword | .NumberKeyword | .ObjectKeyword | .ReadonlyKeyword | .StringKeyword | .SymbolKeyword
+        | .TypeOfKeyword | .TrueKeyword | .VoidKeyword | .UndefinedKeyword | .UniqueKeyword | .UnknownKeyword
+}
+
+/// Whether the string names a module in an import, a `require` or an `import()`.
+pub fn is_module_specifier_like(a: ts.Ast, node: ts.Node) -> bool {
+    if !a.is_string_literal_like(node) { return false }
+    let parent = a.parent(node)
+    if a.is_require_call(parent, false) || a.is_import_call(parent) { return a.at(a.arguments(parent), 0) == node }
+    a.kind(parent) is .ExternalModuleReference | .ImportDeclaration | .JSImportDeclaration
+}
+
+pub fn is_name_of_module_declaration(a: ts.Ast, node: ts.Node) -> bool {
+    a.is_module_declaration(a.parent(node)) && a.name(a.parent(node)) == node
+}
+
+pub fn is_expression_of_external_module_import_equals_declaration(a: ts.Ast, node: ts.Node) -> bool {
+    let declaration = a.parent(a.parent(node))
+    a.is_external_module_import_equals_declaration(declaration) && a.get_external_module_import_equals_declaration_expression(declaration) == node
+}
+
+pub fn is_namespace_reference(a: ts.Ast, node: ts.Node) -> bool {
+    is_qualified_name_namespace_reference(a, node) || is_property_access_namespace_reference(a, node)
+}
+
+fn is_qualified_name_namespace_reference(a: ts.Ast, node: ts.Node) -> bool {
+    let root = node
+    while a.is_qualified_name(a.parent(root)) { root = a.parent(root) }
+    root != node && a.right(root) != node && a.kind(a.parent(root)) is .TypeReference
+}
+
+fn is_property_access_namespace_reference(a: ts.Ast, node: ts.Node) -> bool {
+    let root = node
+    while a.is_property_access_expression(a.parent(root)) { root = a.parent(root) }
+    let clause = a.parent(a.parent(root))
+    if root == node || a.name(root) == node || !(a.kind(a.parent(root)) is .ExpressionWithTypeArguments) || !a.is_heritage_clause(clause) { return false }
+    match a.kind(a.parent(clause)) {
+        .ClassDeclaration => a.token(clause) is .ImplementsKeyword,
+        .InterfaceDeclaration => a.token(clause) is .ExtendsKeyword,
+        _ => false,
+    }
+}
+
+pub fn is_this(a: ts.Ast, node: ts.Node) -> bool {
+    // 'this' as a parameter
+    a.kind(node) is .ThisKeyword || a.is_identifier(node) && a.str(a.text(node)) == "this" && a.is_parameter_declaration(a.parent(node))
+}
+
+pub fn is_type_reference(a: ts.Ast, node: ts.Node) -> bool {
+    let node = if a.is_right_side_of_qualified_name_or_property_access(node) { a.parent(node) } else { node }
+    if a.kind(node) is .ThisKeyword { return !a.is_expression_node(node) }
+    if a.kind(node) is .ThisType { return true }
+    let parent = a.parent(node)
+    match a.kind(parent) {
+        .TypeReference => true,
+        .ImportType => !a.is_type_of(parent),
+        .ExpressionWithTypeArguments => a.is_part_of_type_node(parent),
+        _ => false,
+    }
+}
 
 pub fn is_in_right_side_of_internal_import_equals_declaration(a: ts.Ast, node: ts.Node) -> bool {
-    ts.todo("is_in_right_side_of_internal_import_equals_declaration")
+    let node = node
+    while a.is_qualified_name(a.parent(node)) { node = a.parent(node) }
+    a.is_internal_module_import_equals_declaration(a.parent(node)) && a.module_reference(a.parent(node)) == node
+}
+
+pub fn is_separator(a: ts.Ast, node: ts.Node, candidate: ts.Node) -> bool {
+    candidate.some() && a.parent(node).some()
+        && (a.kind(candidate) is .CommaToken || a.kind(candidate) is .SemicolonToken && a.is_object_literal_expression(a.parent(node)))
+}
+
+pub fn is_literal_name_of_property_declaration_or_index_access(a: ts.Ast, node: ts.Node) -> bool {
+    let parent = a.parent(node)
+    match a.kind(parent) {
+        .PropertyDeclaration | .PropertySignature | .PropertyAssignment | .EnumMember | .MethodDeclaration | .MethodSignature | .GetAccessor
+            | .SetAccessor | .ModuleDeclaration => a.get_name_of_declaration(parent) == node,
+        .ElementAccessExpression => a.argument_expression(parent) == node,
+        .ComputedPropertyName => true,
+        .LiteralType => a.kind(a.parent(parent)) is .IndexedAccessType,
+        _ => false,
+    }
+}
+
+pub fn is_object_binding_element_without_property_name(a: ts.Ast, binding_element: ts.Node) -> bool {
+    a.is_binding_element(binding_element) && a.is_object_binding_pattern(a.parent(binding_element))
+        && a.is_identifier(a.name(binding_element)) && a.property_name(binding_element).nil()
+}
+
+pub fn is_right_side_of_property_access(a: ts.Ast, node: ts.Node) -> bool {
+    a.is_property_access_expression(a.parent(node)) && a.name(a.parent(node)) == node
+}
+
+pub fn is_static_symbol(a: ts.Ast, symbol: ts.Symbol) -> bool {
+    let declaration = a.sym_value_declaration(symbol)
+    declaration.some() && a.modifier_flags(declaration) & ts.ModifierFlagsStatic != 0
+}
+
+/// Whether the declaration has a body or a value. An ambient one counts unless it only makes a type.
+pub fn is_implementation(a: ts.Ast, node: ts.Node) -> bool {
+    if a.node_flags(node) & ts.NodeFlagsAmbient != 0 { return !(a.kind(node) is .InterfaceDeclaration | .TypeAliasDeclaration) }
+    if a.is_variable_like(node) { return a.has_initializer(node) }
+    if a.is_function_like_declaration(node) { return a.body(node).some() }
+    a.is_class_like(node) || a.is_module_or_enum_declaration(node)
+}
+
+pub fn is_implementation_expression(a: ts.Ast, node: ts.Node) -> bool {
+    match a.kind(node) {
+        .ParenthesizedExpression => is_implementation_expression(a, a.expression(node)),
+        .ArrowFunction | .FunctionExpression | .ObjectLiteralExpression | .ClassExpression | .ArrayLiteralExpression => true,
+        _ => false,
+    }
+}
+
+pub fn is_readonly_type_operator(a: ts.Ast, node: ts.Node) -> bool {
+    let parent = a.parent(node)
+    a.kind(node) is .ReadonlyKeyword && a.kind(parent) is .TypeOperator && a.operator(parent) is .ReadonlyKeyword
+}
+
+pub fn is_jump_statement_target(a: ts.Ast, node: ts.Node) -> bool {
+    a.is_identifier(node) && a.is_break_or_continue_statement(a.parent(node)) && a.label(a.parent(node)) == node
+}
+
+pub fn is_label_of_labeled_statement(a: ts.Ast, node: ts.Node) -> bool {
+    a.is_identifier(node) && a.kind(a.parent(node)) is .LabeledStatement && a.label(a.parent(node)) == node
+}
+
+/// The label named `label_name` of a statement around `reference_node`, or nil.
+pub fn get_target_label(a: ts.Ast, reference_node: ts.Node, label_name: ts.Atom) -> ts.Node {
+    let n = reference_node
+    while n.some() {
+        if a.kind(n) is .LabeledStatement && a.text(a.label(n)) == label_name { return a.label(n) }
+        n = a.parent(n)
+    }
+    ts.NIL
+}
+
+pub fn is_source_file_with_global_exports(a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> bool {
+    a.is_source_file(node) && file.node == node && file.global_exports.some()
+}
+
+/// The `/// <reference>` comment whose file name has `position`.
+pub fn find_reference_in_position(references: [ts.FileReference], position: u32) -> Option<u64> {
+    for i in 0..references.len() { if references[i].pos <= position && position <= references[i].end { return .Some(i) } }
+    .None
+}
+
+// ---- What is around a node
+
+/// The class or interface that extends or implements `node`, or nil.
+pub fn get_containing_node_if_in_heritage_clause(a: ts.Ast, node: ts.Node) -> ts.Node {
+    let node = node
+    while a.kind(node) is .Identifier | .QualifiedName | .PropertyAccessExpression { node = a.parent(node) }
+    let container = a.parent(a.parent(node))
+    if a.kind(node) is .ExpressionWithTypeArguments | .TypeReference && a.is_heritage_clause(a.parent(node))
+        && (a.is_class_like(container) || a.is_interface_declaration(container)) { container } else { ts.NIL }
+}
+
+pub fn get_container_node(a: ts.Ast, node: ts.Node) -> ts.Node {
+    let parent = a.parent(node)
+    while parent.some() {
+        if a.kind(parent) is .SourceFile | .MethodDeclaration | .MethodSignature | .FunctionDeclaration | .FunctionExpression | .GetAccessor
+            | .SetAccessor | .ClassDeclaration | .InterfaceDeclaration | .EnumDeclaration | .ModuleDeclaration { return parent }
+        parent = a.parent(parent)
+    }
+    ts.NIL
+}
+
+/// The property of an object literal or the JSX attribute that `node` names, or nil.
+pub fn get_containing_object_literal_element(a: ts.Ast, node: ts.Node) -> ts.Node {
+    let element = get_containing_object_literal_element_worker(a, node)
+    if a.kind(a.parent(element)) is .ObjectLiteralExpression | .JsxAttributes { element } else { ts.NIL }
+}
+
+fn get_containing_object_literal_element_worker(a: ts.Ast, node: ts.Node) -> ts.Node {
+    let parent = a.parent(node)
+    if a.kind(node) is .StringLiteral | .NoSubstitutionTemplateLiteral | .NumericLiteral && a.is_computed_property_name(parent) {
+        return if is_object_literal_or_jsx_element(a, a.parent(parent)) { a.parent(parent) } else { ts.NIL }
+    }
+    if !(a.kind(node) is .StringLiteral | .NoSubstitutionTemplateLiteral | .NumericLiteral | .Identifier | .JsxNamespacedName) { return ts.NIL }
+    if is_object_literal_or_jsx_element(a, parent) && a.kind(a.parent(parent)) is .ObjectLiteralExpression | .JsxAttributes && a.name(parent) == node { parent } else { ts.NIL }
+}
+
+fn is_object_literal_or_jsx_element(a: ts.Ast, node: ts.Node) -> bool {
+    a.is_object_literal_element(node) || a.kind(node) is .JsxAttribute | .JsxSpreadAttribute
 }
 
 /// What a class or an interface extends and implements.
-pub fn get_all_super_type_nodes(a: ts.Ast, node: ts.Node) -> Vec<ts.Node> { ts.todo("get_all_super_type_nodes") }
-
-pub fn is_inside_template_literal(a: ts.Ast, file: ts.SourceFile, node: ts.Node, position: u32) -> bool { ts.todo("is_inside_template_literal") }
-
-/// Whether `outer` holds all of `inner`; both are a start and an end.
-pub fn range_contains_range(outer: (u32, u32), inner: (u32, u32)) -> bool { outer.0 <= inner.0 && outer.1 >= inner.1 }
-
-/// The list of `node`'s parent that `node`, an element or a comma, is in, or nil.
-pub fn find_containing_list(a: ts.Ast, node: ts.Node) -> ts.NodeList { ts.todo("find_containing_list") }
-
-pub fn get_leading_comment_ranges_of_node(a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> Vec<ts.CommentRange> {
-    if a.is_jsx_text(node) { [] } else { ts.get_leading_comment_ranges(file.text, a.pos(node)) }
+pub fn get_all_super_type_nodes(a: ts.Ast, node: ts.Node) -> Vec<ts.Node> {
+    let nodes: Vec<ts.Node> = []
+    let rest = ts.NIL_LIST
+    if a.is_interface_declaration(node) { rest = a.get_extends_heritage_clause_elements(node) }
+    if a.is_class_like(node) {
+        let base = a.get_class_extends_heritage_element(node)
+        if base.some() { nodes.push(base) }
+        rest = a.get_implements_heritage_clause_elements(node)
+    }
+    for i in 0..a.len(rest) { nodes.push(a.at(rest, i)) }
+    nodes
 }
 
-/// The children of a node outside JSDoc with the tokens between them, as the original compiler's `getChildren`; none for a
-/// node without children in the tree.
-pub fn get_children_from_non_jsdoc_node(mut a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> Vec<ts.Node> { ts.todo("get_children_from_non_jsdoc_node") }
+/// Where the node is as a place to show, without the quotes of a string: `getRangeOfNode` without an end node.
+pub fn get_range_of_node(a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> (u32, u32) {
+    let start = get_start_of_node(a, file, node, false)
+    let end = a.end(node)
+    if a.is_string_literal_like(node) && end > start + 2 { (start + 1, end - 1) } else { (start, end) }
+}
 
-pub fn get_first_token(mut a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> ts.Node { ts.todo("get_first_token") }
+/// The range of `context` when it is another than `range`: `toContextRange`.
+pub fn to_context_range(a: ts.Ast, file: ts.SourceFile, range: (u32, u32), context: ts.Node) -> Option<(u32, u32)> {
+    if context.nil() { return .Some(range) }
+    let context_range = get_range_of_node(a, file, context)
+    if context_range != range { .Some(context_range) } else { .None }
+}
 
-pub fn get_last_token(mut a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> ts.Node { ts.todo("get_last_token") }
+// ---- The name that a keyword stands for
 
-pub fn get_last_child(mut a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> ts.Node { ts.todo("get_last_child") }
+/// The node that a request on `node` is about: the name when `node` is a keyword of its declaration, its import and so on.
+pub fn get_adjusted_location(mut a: ts.Ast, file: ts.SourceFile, node: ts.Node, for_rename: bool) -> ts.Node {
+    let kind = a.kind(node)
+    let parent = a.parent(node)
+    // /**/<modifier> [|name|] ...
+    // /**/<modifier> <class|interface|type|enum|module|namespace|function|get|set> [|name|] ...
+    // /**/<class|interface|type|enum|module|namespace|function|get|set> [|name|] ...
+    // /**/import [|name|] = ...
+    if is_modifier_of_declaration(a, node, for_rename) {
+        let location = get_adjusted_location_for_declaration(mut a, file, parent, for_rename)
+        if location.some() { return location }
+    }
+    // /**/<var|let|const> [|name|] ...
+    if kind is .VarKeyword | .ConstKeyword | .LetKeyword && a.is_variable_declaration_list(parent) && a.len(a.declarations(parent)) == 1 {
+        let name = a.name(a.at(a.declarations(parent), 0))
+        if a.is_identifier(name) { return name }
+    }
+    if kind is .TypeKeyword {
+        // import /**/type [|name|] from ...;
+        // import /**/type { [|name|] } from ...;
+        // import /**/type { propertyName as [|name|] } from ...;
+        // import /**/type ... from "[|module|]";
+        if a.is_import_clause(parent) && a.is_type_only(parent) {
+            let location = get_adjusted_location_for_import_declaration(a, a.parent(parent), for_rename)
+            if location.some() { return location }
+        }
+        // export /**/type { [|name|] } from ...;
+        // export /**/type { propertyName as [|name|] } from ...;
+        // export /**/type * from "[|module|]";
+        // export /**/type * as ... from "[|module|]";
+        if a.is_export_declaration(parent) && a.is_type_only(parent) {
+            let location = get_adjusted_location_for_export_declaration(a, parent, for_rename)
+            if location.some() { return location }
+        }
+    }
+    // import { propertyName /**/as [|name|] } ...
+    // import * /**/as [|name|] ...
+    // export { propertyName /**/as [|name|] } ...
+    // export * /**/as [|name|] ...
+    if kind is .AsKeyword {
+        if a.kind(parent) is .ImportSpecifier | .ExportSpecifier && a.property_name(parent).some() || a.kind(parent) is .NamespaceImport | .NamespaceExport {
+            return a.name(parent)
+        }
+        if a.is_export_declaration(parent) && a.kind(a.export_clause(parent)) is .NamespaceExport { return a.name(a.export_clause(parent)) }
+    }
+    // /**/import [|name|] from ...;
+    // /**/import { [|name|] } from ...;
+    // /**/import { propertyName as [|name|] } from ...;
+    // /**/import ... from "[|module|]";
+    // /**/import "[|module|]";
+    if kind is .ImportKeyword && a.is_import_declaration(parent) {
+        let location = get_adjusted_location_for_import_declaration(a, parent, for_rename)
+        if location.some() { return location }
+    }
+    if kind is .ExportKeyword {
+        // /**/export { [|name|] } ...;
+        // /**/export { propertyName as [|name|] } ...;
+        // /**/export * from "[|module|]";
+        // /**/export * as ... from "[|module|]";
+        if a.is_export_declaration(parent) {
+            let location = get_adjusted_location_for_export_declaration(a, parent, for_rename)
+            if location.some() { return location }
+        }
+        // NOTE: We don't adjust the location of the `default` keyword as that is handled specially by `getSymbolAtLocation`.
+        // /**/export default [|name|];
+        // /**/export = [|name|];
+        if a.is_export_assignment(parent) { return a.skip_outer_expressions(a.expression(parent), ts.OEKAll) }
+    }
+    // import name = /**/require("[|module|]");
+    if kind is .RequireKeyword && a.kind(parent) is .ExternalModuleReference { return a.expression(parent) }
+    // import ... /**/from "[|module|]";
+    // export ... /**/from "[|module|]";
+    if kind is .FromKeyword && a.kind(parent) is .ImportDeclaration | .ExportDeclaration && a.module_specifier(parent).some() { return a.module_specifier(parent) }
+    // class ... /**/extends [|name|] ...
+    // class ... /**/implements [|name|] ...
+    // interface ... /**/extends [|name|] ...
+    if kind is .ExtendsKeyword | .ImplementsKeyword && a.is_heritage_clause(parent) && a.token(parent) == kind && a.len(a.types(parent)) == 1 {
+        let location = a.get_heritage_clause_element_name(a.at(a.types(parent), 0))
+        if location.some() { return location }
+    }
+    if kind is .ExtendsKeyword {
+        // ... <T /**/extends [|U|]> ...
+        if a.kind(parent) is .TypeParameter && a.kind(a.constraint(parent)) is .TypeReference { return a.type_name(a.constraint(parent)) }
+        // ... T /**/extends [|U|] ? ...
+        if a.kind(parent) is .ConditionalType && a.kind(a.extends_type(parent)) is .TypeReference { return a.type_name(a.extends_type(parent)) }
+    }
+    // ... T extends /**/infer [|U|] ? ...
+    if kind is .InferKeyword && a.kind(parent) is .InferType { return a.name(a.type_parameter(parent)) }
+    // { [ [|K|] /**/in keyof T]: ... }
+    if kind is .InKeyword && a.kind(parent) is .TypeParameter && a.kind(a.parent(parent)) is .MappedType { return a.name(parent) }
+    // /**/keyof [|T|]
+    if kind is .KeyOfKeyword && a.kind(parent) is .TypeOperator && a.operator(parent) is .KeyOfKeyword && a.kind(a.ty(parent)) is .TypeReference {
+        return a.type_name(a.ty(parent))
+    }
+    // /**/readonly [|name|][]
+    if is_readonly_type_operator(a, node) && a.kind(a.ty(parent)) is .ArrayType && a.kind(a.element_type(a.ty(parent))) is .TypeReference {
+        return a.type_name(a.element_type(a.ty(parent)))
+    }
+    if for_rename { return node }
+
+    // /**/new [|name|]
+    // /**/void [|name|]
+    // /**/typeof obj.[|name|]
+    // /**/await [|name|]
+    // /**/yield [|name|]
+    // /**/delete obj.[|name|]
+    let is_operator = match kind {
+        .NewKeyword => a.kind(parent) is .NewExpression,
+        .VoidKeyword => a.kind(parent) is .VoidExpression,
+        .TypeOfKeyword => a.kind(parent) is .TypeOfExpression,
+        .AwaitKeyword => a.kind(parent) is .AwaitExpression,
+        .YieldKeyword => a.kind(parent) is .YieldExpression,
+        .DeleteKeyword => a.kind(parent) is .DeleteExpression,
+        _ => false,
+    }
+    if is_operator && a.expression(parent).some() { return a.skip_outer_expressions(a.expression(parent), ts.OEKAll) }
+    // left /**/in [|name|]
+    // left /**/instanceof [|name|]
+    if kind is .InKeyword | .InstanceOfKeyword && a.is_binary_expression(parent) && a.operator_token(parent) == node {
+        return a.skip_outer_expressions(a.right(parent), ts.OEKAll)
+    }
+    // left /**/as [|name|]
+    if kind is .AsKeyword && a.kind(parent) is .AsExpression && a.kind(a.ty(parent)) is .TypeReference { return a.type_name(a.ty(parent)) }
+    // for (... /**/in [|name|])
+    // for (... /**/of [|name|])
+    if kind is .InKeyword && a.kind(parent) is .ForInStatement || kind is .OfKeyword && a.kind(parent) is .ForOfStatement {
+        return a.skip_outer_expressions(a.expression(parent), ts.OEKAll)
+    }
+    node
+}
+
+/// Whether `node` is a modifier or the keyword of the declaration around it. `default` is neither unless renaming, because
+/// `get_symbol_at_location` knows it.
+fn is_modifier_of_declaration(a: ts.Ast, node: ts.Node, for_rename: bool) -> bool {
+    let parent = a.parent(node)
+    if a.is_modifier(node) && (for_rename || !(a.kind(node) is .DefaultKeyword)) {
+        let modifiers = a.modifiers(parent)
+        if !a.can_have_modifiers(parent) { return false }
+        for i in 0..a.len(modifiers) { if a.at(modifiers, i) == node { return true } }
+        return false
+    }
+    match a.kind(node) {
+        .ClassKeyword => a.is_class_declaration(parent),
+        .FunctionKeyword => a.is_function_declaration(parent),
+        .InterfaceKeyword => a.is_interface_declaration(parent),
+        .EnumKeyword => a.is_enum_declaration(parent),
+        .TypeKeyword => a.is_type_alias_declaration(parent),
+        .NamespaceKeyword | .ModuleKeyword => a.is_module_declaration(parent),
+        .ImportKeyword => a.is_import_equals_declaration(parent),
+        .GetKeyword => a.is_get_accessor_declaration(parent),
+        .SetKeyword => a.is_set_accessor_declaration(parent),
+        _ => false,
+    }
+}
+
+fn get_adjusted_location_for_declaration(mut a: ts.Ast, file: ts.SourceFile, node: ts.Node, for_rename: bool) -> ts.Node {
+    if a.name(node).some() { return a.name(node) }
+    if for_rename { return ts.NIL }
+    match a.kind(node) {
+        // for class and function declarations, use the `default` modifier
+        // when the declaration is unnamed.
+        .ClassDeclaration | .FunctionDeclaration => {
+            let modifiers = a.modifiers(node)
+            for i in 0..a.len(modifiers) { if a.kind(a.at(modifiers, i)) is .DefaultKeyword { return a.at(modifiers, i) } }
+            ts.NIL
+        }
+        // for class and function expressions, use the keyword when they are unnamed
+        .ClassExpression => find_child_of_kind(mut a, file, node, .ClassKeyword),
+        .FunctionExpression => find_child_of_kind(mut a, file, node, .FunctionKeyword),
+        .Constructor => node,
+        _ => ts.NIL,
+    }
+}
+
+fn get_adjusted_location_for_import_declaration(a: ts.Ast, node: ts.Node, for_rename: bool) -> ts.Node {
+    let clause = a.import_clause(node)
+    let bindings = a.named_bindings(clause)
+    // do not adjust if we have both a name and named bindings
+    if a.name(clause).some() { return if bindings.some() { ts.NIL } else { a.name(clause) } }
+    // do nothing if there is more than one binding
+    if a.kind(bindings) is .NamedImports { return if a.len(a.elements(bindings)) == 1 { a.name(a.at(a.elements(bindings), 0)) } else { ts.NIL } }
+    if a.kind(bindings) is .NamespaceImport { return a.name(bindings) }
+    if for_rename { ts.NIL } else { a.module_specifier(node) }
+}
+
+fn get_adjusted_location_for_export_declaration(a: ts.Ast, node: ts.Node, for_rename: bool) -> ts.Node {
+    let clause = a.export_clause(node)
+    // do nothing if there is more than one binding
+    if a.kind(clause) is .NamedExports { return if a.len(a.elements(clause)) == 1 { a.name(a.at(a.elements(clause), 0)) } else { ts.NIL } }
+    if a.kind(clause) is .NamespaceExport { return a.name(clause) }
+    if for_rename { ts.NIL } else { a.module_specifier(node) }
+}
+
+// ---- Values, types and namespaces: `SemanticMeaning`
+
+pub fn symbol_flags_have_meaning(flags: u32, meaning: u32) -> bool {
+    if meaning == ts.SemanticMeaningAll { return true }
+    if meaning & ts.SemanticMeaningValue != 0 { return flags & ts.SymbolFlagsValue != 0 }
+    if meaning & ts.SemanticMeaningType != 0 { return flags & ts.SymbolFlagsType != 0 }
+    meaning & ts.SemanticMeaningNamespace != 0 && flags & ts.SymbolFlagsNamespace != 0
+}
+
+/// What the name at `node` can mean: `SemanticMeaning` flags.
+pub fn get_meaning_from_location(mut c: ts.Checker, file: ts.SourceFile, node: ts.Node) -> u32 {
+    let reparsed = c.get_reparsed_node_for_node(node)
+    get_meaning_from_parsed_location(mut c.a, file, reparsed)
+}
+
+/// `get_meaning_from_location` of a node that has no copy outside JSDoc.
+pub fn get_meaning_from_parsed_location(mut a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> u32 {
+    let node = get_adjusted_location(mut a, file, node, false)
+    let parent = a.parent(node)
+    if a.is_source_file(node) { return ts.SemanticMeaningValue }
+    if a.kind(parent) is .ExportAssignment | .ExportSpecifier | .ExternalModuleReference | .ImportSpecifier | .ImportClause
+        || a.is_import_equals_declaration(parent) && node == a.name(parent) { return ts.SemanticMeaningAll }
+    if is_in_right_side_of_internal_import_equals_declaration(a, node) {
+        //     import a = |b|; // Namespace
+        //     import a = |b.c|; // Value, type, namespace
+        //     import a = |b.c|.d; // Namespace
+        let name = if a.is_qualified_name(node) { node } else if a.is_qualified_name(parent) && a.right(parent) == node { parent } else { ts.NIL }
+        return if a.is_import_equals_declaration(a.parent(name)) { ts.SemanticMeaningAll } else { ts.SemanticMeaningNamespace }
+    }
+    if a.is_declaration_name(node) { return get_meaning_from_declaration(a, parent) }
+    if a.is_entity_name(node) && a.is_jsdoc_name_reference_context(node) { return ts.SemanticMeaningAll }
+    if is_type_reference(a, node) { return ts.SemanticMeaningType }
+    if is_namespace_reference(a, node) { return ts.SemanticMeaningNamespace }
+    if a.kind(parent) is .TypeParameter { return ts.SemanticMeaningType }
+    // This might be T["name"], which is actually referencing a property and not a type. So allow both meanings.
+    if a.is_literal_type_node(parent) { return ts.SemanticMeaningType | ts.SemanticMeaningValue }
+    ts.SemanticMeaningValue
+}
+
+pub fn get_meaning_from_declaration(a: ts.Ast, node: ts.Node) -> u32 {
+    match a.kind(node) {
+        .VariableDeclaration | .Parameter | .BindingElement | .PropertyDeclaration | .PropertySignature | .PropertyAssignment
+            | .ShorthandPropertyAssignment | .MethodDeclaration | .MethodSignature | .Constructor | .GetAccessor | .SetAccessor
+            | .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .CatchClause | .JsxAttribute => ts.SemanticMeaningValue,
+        .TypeParameter | .InterfaceDeclaration | .TypeAliasDeclaration | .JSTypeAliasDeclaration | .TypeLiteral => ts.SemanticMeaningType,
+        .EnumMember | .ClassDeclaration => ts.SemanticMeaningValue | ts.SemanticMeaningType,
+        .ModuleDeclaration => {
+            if a.is_ambient_module(node) || a.get_module_instance_state(node) == ts.ModuleInstanceStateInstantiated {
+                return ts.SemanticMeaningNamespace | ts.SemanticMeaningValue
+            }
+            ts.SemanticMeaningNamespace
+        }
+        // An external module can be a Value
+        .SourceFile => ts.SemanticMeaningNamespace | ts.SemanticMeaningValue,
+        _ => ts.SemanticMeaningAll,
+    }
+}
+
+/// The meaning of `node`, and those of `symbol`'s declarations that share one with it.
+pub fn get_intersecting_meaning_from_declarations(
+    mut c: ts.Checker, file: ts.SourceFile, node: ts.Node, symbol: ts.Symbol, default_meaning: u32,
+) -> u32 {
+    if node.nil() { return default_meaning }
+    let meaning = get_meaning_from_location(mut c, file, node)
+    let declarations = c.a.sym_declarations(symbol)
+    // The result is order-sensitive, for instance if initialMeaning == Namespace, and declarations = [class, instantiated module]
+    // we need to consider both as the initialMeaning intersects with the module in the namespace space, and the module
+    // intersects with the class in the value space.
+    // To achieve that we will keep iterating until the result stabilizes.
+    loop {
+        let before = meaning
+        for i in 0..c.a.len(declarations) {
+            let declaration_meaning = get_meaning_from_declaration(c.a, c.a.at(declarations, i))
+            if declaration_meaning & meaning != 0 { meaning |= declaration_meaning }
+        }
+        if meaning == before { return meaning }
+    }
+}
+
+// ---- Symbols and types
+
+/// The symbol of the first declaration that is no module, for a symbol that a module was merged into, or nil.
+pub fn get_non_module_symbol_of_merged_module_symbol(a: ts.Ast, symbol: ts.Symbol) -> ts.Symbol {
+    if a.sym_flags(symbol) & (ts.SymbolFlagsModule | ts.SymbolFlagsTransient) == 0 { return ts.NIL_SYMBOL }
+    let declarations = a.sym_declarations(symbol)
+    for i in 0..a.len(declarations) {
+        let d = a.at(declarations, i)
+        if !(a.kind(d) is .SourceFile | .ModuleDeclaration) { return a.symbol(d) }
+    }
+    ts.NIL_SYMBOL
+}
+
+pub fn get_local_symbol_for_export_specifier(
+    mut c: ts.Checker, reference_location: ts.Node, reference_symbol: ts.Symbol, export_specifier: ts.Node,
+) -> ts.Symbol {
+    if is_export_specifier_alias(c.a, reference_location, export_specifier) {
+        let symbol = c.get_export_specifier_local_target_symbol(export_specifier)
+        if symbol.some() { return symbol }
+    }
+    reference_symbol
+}
+
+pub fn is_export_specifier_alias(a: ts.Ast, reference_location: ts.Node, export_specifier: ts.Node) -> bool {
+    let property_name = a.property_name(export_specifier)
+    assert property_name == reference_location || a.name(export_specifier) == reference_location
+    // Given `export { foo as bar } [from "someModule"]`: It's an alias at `foo`, but at `bar` it's a new symbol.
+    if property_name.some() { return property_name == reference_location }
+    // `export { foo } from "foo"` is a re-export.
+    // `export { foo };` is not a re-export, it creates an alias for the local variable `foo`.
+    a.module_specifier(a.parent(a.parent(export_specifier))).nil()
+}
+
+/// The classes and interfaces that `location`, the name in a property access, may take `symbol` from.
+pub fn get_parent_symbols_of_property_access(mut c: ts.Checker, location: ts.Node, symbol: ts.Symbol) -> Vec<ts.Symbol> {
+    let symbols: Vec<ts.Symbol> = []
+    if !is_right_side_of_property_access(c.a, location) { return symbols }
+    let left = c.get_type_at_location(c.a.expression(c.a.parent(location)))
+    if left.nil() { return symbols }
+    let is_combined = c.type_flags(left) & ts.TypeFlagsUnionOrIntersection != 0
+    if !is_combined && c.type_symbol(left) == c.a.sym_parent(symbol) { return symbols }
+    let types = if is_combined { c.type_types(left) } else { c.list([left]) }
+    for i in 0..c.len(types) {
+        let s = c.type_symbol(c.at(types, i))
+        if c.a.sym_flags(s) & (ts.SymbolFlagsClass | ts.SymbolFlagsInterface) != 0 { symbols.push(s) }
+    }
+    symbols
+}
+
+/// The properties named `property_name` of everything that the class or interface `symbol` inherits from, nearest first. The
+/// reference calls a function on each until it returns something; loop over them instead.
+pub fn get_property_symbols_from_base_types(mut c: ts.Checker, symbol: ts.Symbol, property_name: ts.Atom) -> Vec<ts.Symbol> {
+    let found: Vec<ts.Symbol> = []
+    let seen: Set<ts.Symbol> = Set.new()
+    add_property_symbols_from_base_types(mut found, mut seen, mut c, symbol, property_name)
+    found
+}
+
+fn add_property_symbols_from_base_types(
+    mut found: Vec<ts.Symbol>, mut seen: Set<ts.Symbol>, mut c: ts.Checker, symbol: ts.Symbol, property_name: ts.Atom,
+) {
+    // The set keeps this from going on forever here:
+    //      interface C extends C {
+    //          /*findRef*/propName: string;
+    //      }
+    if c.a.sym_flags(symbol) & (ts.SymbolFlagsClass | ts.SymbolFlagsInterface) == 0 || !seen.insert(symbol) { return }
+    let declarations = c.a.sym_declarations(symbol)
+    for i in 0..c.a.len(declarations) {
+        for type_reference in get_all_super_type_nodes(c.a, c.a.at(declarations, i)) {
+            let t = c.get_type_at_location(type_reference)
+            if t.nil() || c.type_symbol(t).nil() { continue }
+            // Visit the typeReference as well to see if it directly or indirectly uses that property
+            let property = c.get_property_of_type(t, property_name)
+            if property.some() {
+                let roots = c.get_root_symbols(property)
+                for j in 0..c.len(roots) { found.push(c.at(roots, j)) }
+            }
+            add_property_symbols_from_base_types(mut found, mut seen, mut c, c.type_symbol(t), property_name)
+        }
+    }
+}
+
+pub fn get_property_symbol_from_binding_element(mut c: ts.Checker, binding_element: ts.Node) -> ts.Symbol {
+    let type_of_pattern = c.get_type_at_location(c.a.parent(binding_element))
+    if type_of_pattern.nil() { return ts.NIL_SYMBOL }
+    c.get_property_of_type(type_of_pattern, c.a.text(c.a.name(binding_element)))
+}
+
+pub fn get_property_symbol_of_object_binding_pattern_without_property_name(mut c: ts.Checker, symbol: ts.Symbol) -> ts.Symbol {
+    let binding_element = c.a.get_declaration_of_kind(symbol, .BindingElement)
+    if !is_object_binding_element_without_property_name(c.a, binding_element) { return ts.NIL_SYMBOL }
+    get_property_symbol_from_binding_element(mut c, binding_element)
+}
+
+pub fn get_contextual_type_from_parent(mut c: ts.Checker, node: ts.Node, context_flags: u32) -> ts.Type {
+    let parent = c.a.walk_up_parenthesized_expressions(c.a.parent(node))
+    match c.a.kind(parent) {
+        .NewExpression => c.get_contextual_type_for_services(parent, context_flags),
+        .BinaryExpression if c.a.kind(c.a.operator_token(parent)) is .EqualsEqualsEqualsToken | .EqualsEqualsToken
+            | .ExclamationEqualsEqualsToken | .ExclamationEqualsToken => {
+            let other = if node == c.a.right(parent) { c.a.left(parent) } else { c.a.right(parent) }
+            c.get_type_at_location(other)
+        }
+        // The type that the `switch` is on.
+        .CaseClause => {
+            let switched = c.a.expression(c.a.parent(c.a.parent(parent)))
+            c.get_type_at_location(switched)
+        }
+        _ => c.get_contextual_type_for_services(node, context_flags),
+    }
+}
+
+pub fn get_contextual_type_from_parent_or_ancestor_type_node(mut c: ts.Checker, node: ts.Node) -> ts.Type {
+    if c.a.node_flags(node) & ts.NodeFlagsJSDoc != 0 && c.a.node_flags(node) & ts.NodeFlagsJavaScriptFile == 0 { return ts.NIL_TYPE }
+    let contextual_type = get_contextual_type_from_parent(mut c, node, ts.ContextFlagsNone)
+    if contextual_type.some() { return contextual_type }
+    let ancestor = get_ancestor_type_node(c.a, node)
+    if ancestor.some() { c.get_type_at_location(ancestor) } else { ts.NIL_TYPE }
+}
+
+/// The outermost type that `node` is part of, or nil.
+fn get_ancestor_type_node(a: ts.Ast, node: ts.Node) -> ts.Node {
+    let last = ts.NIL
+    let n = node
+    while n.some() {
+        if is_type_node_or_heritage_element(a, n) { last = n }
+        let parent = a.parent(n)
+        if !a.is_qualified_name(parent) && !is_type_node_or_heritage_element(a, parent) && !a.is_type_element(parent) { return last }
+        n = parent
+    }
+    last
+}
+
+/// A heritage clause element such as Base<T> is an ExpressionWithTypeArguments,
+/// and its type arguments are written in a type position.
+fn is_type_node_or_heritage_element(a: ts.Ast, n: ts.Node) -> bool { a.is_type_node(n) || a.kind(n) is .ExpressionWithTypeArguments }
