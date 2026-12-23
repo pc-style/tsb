@@ -130,6 +130,7 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   `tsb --watch` reports what a fresh run of either compiler reports.
 - `tsc --watch` can keep its old answer when `tsconfig.json` is saved during a build, or twice at once. `tsb --watch` reports what a
   fresh run reports.
+- `TS_WATCH_DEBUG` has one line for the events of all directories, where `tsc` has one for each, and doesn't say which files are read again.
 - `--explainFiles` can list the importers of a referenced project's source in another order, and `--traceResolution` can say "Found" at
   another lookup of a `package.json`. `tsc`'s threads decide both, so they vary between runs. With `--singleThreaded` both are equal.
 - `changeFileSet` in a `.tsbuildinfo` had another order after one edit sequence with `--incremental --noEmit`. We don't know why, or
@@ -156,7 +157,6 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   doesn't hear that a folder was deleted or renamed, or read a `tsconfig.json` or `package.json` again that is opened or closed with
   unsaved text. `tests/lsp/findings/` has the steps for these and other differences from `tsc --lsp`.
 - `--watch` works on Linux only. Nothing has run on macOS or Windows.
-- `TS_WATCH_DEBUG` and `TS_CONTENT_MAPPER_DEBUG`.
 - `ts.api` never starts a content mapper.
 - Limits that stop `tsb` with a message: a program with 2^28 syntax nodes, about 100 times effect. Files over 4 GiB are untested.
 
