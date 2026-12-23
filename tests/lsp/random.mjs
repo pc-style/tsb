@@ -144,10 +144,10 @@ async function judge(workspace, steps, refs = 1) {
         const answers = { tsb: ours, "new tsb": newOurs, reference: theirs[0], "new reference": newTheirs[0] };
         const agree = (a, list) => list.some(b => same(last, a, b)), areSure = list => list.every(a => same(last, a, list[0]));
         if (ours === undefined) return { answers };
-        if (all.some((s, i) => s.isOurs && s.client.stderr.includes("todo.blood", written[i]))) return { verdict: "left out", answers };
         const verdict = same(last, ours, newOurs)
             ? agree(ours, theirs) ? undefined : agree(ours, newTheirs) ? "reference" : areSure([...theirs, ...newTheirs]) ? "wrong" : "undecided"
             : !agree(newOurs, newTheirs) ? areSure(newTheirs) ? "wrong" : "undecided" : agree(ours, theirs) ? "stale-both" : "stale";
+        if (verdict && all.some((s, i) => s.isOurs && s.client.stderr.includes("todo.blood", written[i]))) return { verdict: "left out", answers };
         if (throughProjects.test(last.kind) && (verdict === "wrong" || verdict === "stale")) {
             // The reference picks the projects to search by programs that it may not have updated since the last edit. This updates them.
             await Promise.all(all.map(s => s.ask({ ...last, kind: "workspaceSymbol", name: "zzNothing" })));
