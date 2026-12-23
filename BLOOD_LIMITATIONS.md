@@ -240,3 +240,15 @@ fn fast(text: [u8]) -> Vec<u8> {
 
 For 4 MB, the best of 50 runs is 1.24 ms for `slow` and 0.25 ms for `fast`. Use `push_bytes` for whole files; for short
 slices it doesn't matter.
+
+## Moving a string out of a loop's tuple passes `blood check` and fails to build
+
+```blood
+struct S { a: str }
+fn main() {
+    let v: Vec<S> = []
+    for r in [("x", 1), ("y", 2)] { v.push(S { a: r.0 }) }
+}
+```
+
+`blood build` answers `BIR ownership rule BorrowedWrite: mutating or dropping a borrowed or lending slot`. Write `r.0.clone()`.
