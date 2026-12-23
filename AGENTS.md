@@ -38,7 +38,6 @@ fast, honest about what fails. `ARCHITECTURE.md` holds the contracts and `PORTIN
   is finished, when you're blocked, or when you found something that changes another thread's work. Say what landed
   (commit), what you measured, and what is missing or unverified, in under 200 words. Then end your turn; the
   next assignment arrives as a message.
-- `DEADLINE` holds the session's end. Everything worth keeping must be on `main` before then.
 
 ## Commands
 

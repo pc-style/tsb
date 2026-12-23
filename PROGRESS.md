@@ -1,9 +1,9 @@
 # Progress
 
-This page lets a new lead take over. It covers the deadline, what works, who owns what, and the decisions that bind everyone.
+This page lets a new lead take over. It covers what works, who owns what, and the decisions that bind everyone.
 ROADMAP.md has the order of the remaining work, and COMPATIBILITY.md has the measured results.
 
-- Started 2026-12-22T23:22:37Z. **Deadline 2026-12-23T06:22:37Z**, also in `DEADLINE`. It doesn't move.
+- The first session ran from 2026-12-22T23:22:37Z to 2026-12-23T06:22:37Z. Work went on at 11:27Z, without a deadline.
 - `tsb` does what the `tsc` command does: it checks types with several checkers at once, writes JavaScript, declarations and
   source maps, and runs `-b`, `--incremental`, `--watch`, `--generateTrace` and content mappers. `--lsp` serves editors, and
   `ts.api` is a library for linters and codemods. "Missing" below has what isn't there.
@@ -40,7 +40,19 @@ error and needs a message to go on.
 
 ## Who owns what
 
-All of them have finished their work. A finished thread keeps its context, so ask the one that wrote the code.
+A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-23T11:30Z; the others are done:
+
+- Lead: the speed of comparing types against tsrs, in `src/check`.
+- 01: `-b` building several projects at once, then memory with several checkers.
+- 07: what loading keeps in memory, and loading speed.
+- 18: running TypeScript's own editor tests (`fourslash`, `lsp`, `api`, `astnav`, `project`).
+- 20: edits that change imports. 26: referenced projects through their sources, stopping requests, `locale`.
+- 29: `missingPackageJsons`, then completions that import a name. 22: `switch` and snippet completions.
+- 25: content mappers in the language server, and their other gaps.
+- 21: removing code that nothing calls.
+- 32: a model of what an edit makes stale, and a review of `--watch` and content mappers.
+
+macOS and Windows wait: testing on a Mac needs a machine that costs money.
 
 | Thread | Area |
 |---|---|
