@@ -200,7 +200,13 @@ function checkerDiagnostics(program, order, createProgram) {
   if (order === "isolated") {
     return checked.flatMap(f => createProgram(p => [...p.getSemanticDiagnostics(f), ...p.getGlobalDiagnostics()]));
   }
-  return [...program.getSemanticDiagnostics(), ...program.getGlobalDiagnostics()];
+  // One file at a time, so that errors which land in whichever file is checked first are the same in every run. The whole
+  // program adds the library's own; it must not repeat the others, since merging repeats sorts their related information.
+  const asked = new Set(checked);
+  return [
+    ...checked.flatMap(f => program.getSemanticDiagnostics(f)),
+    ...program.getSemanticDiagnostics().filter(d => !asked.has(d.fileName)), ...program.getGlobalDiagnostics(),
+  ];
 }
 
 /**
@@ -243,6 +249,7 @@ function compile(request, response) {
     const parsed = apiFor("config", request.cwd, request.case_sensitive).parseConfigFile(config.name);
     options = parsed.options ?? parsed.compilerOptions ?? {};
     configErrors = parsed.errors ?? [];
+    options.configFilePath = config.name;
     references = parsed.projectReferences;
     configNames = new Set(parsed.fileNames);
   }

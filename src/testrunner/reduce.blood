@@ -1,0 +1,227 @@
+// `tsb-test reduce`: shrinks a failing test while tsb and the real binary keep disagreeing about it in the same way.
+namespace ts.testrunner
+
+/// How many shorter versions are tried at once. The oracle compiles a batch in one process.
+const CANDIDATES: u64 = 48
+
+struct Reducer {
+    o: RunOptions
+    kind: Kind
+    /// `.ts` or `.tsx`.
+    extension: str
+    /// The disagreement to keep, as `mismatch_of` describes it.
+    want: str
+    /// Only this code matters, or 0.
+    code: i64
+    tried: u64 = 0
+}
+
+/// A piece of the test that is kept or dropped as a whole.
+struct Piece { text: str }
+
+/// The shortest version found. It is a test file with one configuration.
+pub fn reduce_case(c: TestCase, kind: Kind, code: i64, o: RunOptions) -> str
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, OracleFailure, Usage }
+{
+    let r = Reducer { o: reducer_options(o, kind), kind, extension: extension_of(c.path), want: "", code }
+    std.sys.Fs.remove_tree(r.o.corpus.root) ?? ()
+    std.sys.Fs.make_dir_all("${r.o.corpus.root}/tests/cases/compiler")?
+    std.sys.Fs.make_dir_all("${r.o.corpus.root}/baselines/reference/compiler")?
+    std.sys.Fs.symlink("${o.corpus.root}/tests/lib", "${r.o.corpus.root}/tests/lib")?
+    std.sys.Fs.make_dir_all(r.o.home)?
+    std.sys.Fs.make_dir_all(r.o.scratch)?
+    std.sys.Fs.write("${r.o.home}/oracle.mjs", std.sys.Fs.read("${o.home}/oracle.mjs")?)?
+
+    let text = one_configuration(o.corpus.read_test(c.path)?, c.settings)
+    let first = r.mismatches([text.clone()])?
+    r.want = first[0].clone()
+    if r.want.is_empty() { fail Usage { reason: "tsb and the oracle agree about ${c.id()} (${kind.name()})" } }
+    std.sys.Stdio.eprintln("keeping: ${r.want}")
+    // Lines first, then the words of what is left; words can make more lines removable.
+    loop {
+        let before = text.len()
+        text = r.shrink(lines_of(text))?
+        text = r.shrink(words_of(text))?
+        std.sys.Stdio.eprintln("${text.len()} bytes after ${r.tried} versions")
+        if text.len() == before { break }
+    }
+    text
+}
+
+/// The same runner over a corpus of its own, in the scratch folder.
+fn reducer_options(o: RunOptions, kind: Kind) -> RunOptions {
+    let root = "${o.scratch}/reduce"
+    RunOptions {
+        engine: .Tsb, kinds: [kind], corpus: Corpus { root: root.clone() }, home: "$root/home", scratch: "$root/run", timeout_ms: o.timeout_ms,
+    }
+}
+
+fn extension_of(path: str) -> str { if path.ends_with(".tsx") { ".tsx" } else { ".ts" } }
+
+/// Rewrites the option lines to the values of one configuration.
+fn one_configuration(content: str, settings: Vec<Setting>) -> str {
+    let out = ""
+    for line in lines_of(content) {
+        let d: [u8] = line.text
+        let pinned = ""
+        if match_option_line(d, 0) is .Some(m) {
+            let name = lower_text(d[m.name_from..m.name_to])
+            if !is_file_directive(name) && setting_of(settings, name) is .Some(value) { pinned = "// @$name: $value\n" }
+        }
+        out.push(if pinned.is_empty() { line.text } else { pinned })
+    }
+    out
+}
+
+/// Option lines that say something about the file they stand in, and so may repeat.
+fn is_file_directive(name: str) -> bool { name == "filename" || name == "symlink" || name == "link" }
+
+fn lines_of(text: str) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let end = std.num.min(std.bytes.find_byte(text, from, text.len(), '\n') + 1, text.len())
+        out.push(Piece { text: text[from..end].clone() })
+        from = end
+    }
+    out
+}
+
+/// Words, runs of blanks, and single characters of anything else. An option line is one piece.
+fn words_of(text: str) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for line in lines_of(text) {
+        let d: [u8] = line.text
+        if match_option_line(d, 0).is_some() {
+            out.push(Piece { text: line.text.clone() })
+            continue
+        }
+        let from: u64 = 0
+        while from < d.len() {
+            let end = from + 1
+            if is_word_or_beyond_ascii(d[from]) { while end < d.len() && is_word_or_beyond_ascii(d[end]) { end += 1 } }
+            else if d[from] == ' ' || d[from] == '\t' { while end < d.len() && (d[end] == ' ' || d[end] == '\t') { end += 1 } }
+            out.push(Piece { text: std.text.from_utf8_lossy(d[from..end]) })
+            from = end
+        }
+    }
+    out
+}
+
+fn is_word_or_beyond_ascii(c: u8) -> bool { is_word(c) || c >= 0x80 }
+
+fn none_of(pieces: Vec<Piece>) -> Vec<bool> { [false for _ in pieces] }
+
+fn text_without(pieces: Vec<Piece>, dropped: Vec<bool>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..pieces.len() { if !dropped[i] { out.push_str(pieces[i].text) } }
+    out.into_str_lossy()
+}
+
+/// Drops as many pieces as it can: half of them at a time, then a quarter, down to single ones.
+fn Reducer.shrink(mut r: Reducer, move pieces: Vec<Piece>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, OracleFailure }
+{
+    let size = pieces.len() / 2
+    while size > 0 {
+        let from: u64 = 0
+        while from < pieces.len() {
+            // Which of the next chunks can go on its own?
+            let starts: Vec<u64> = []
+            let texts: Vec<str> = []
+            while from < pieces.len() && starts.len() < CANDIDATES {
+                let dropped = none_of(pieces)
+                for i in from..std.num.min(from + size, pieces.len()) { dropped[i] = true }
+                starts.push(from)
+                texts.push(text_without(pieces, dropped))
+                from += size
+            }
+            let found = r.mismatches(texts)?
+            let good: Vec<u64> = []
+            for i in 0..starts.len() { if found[i] == r.want { good.push(starts[i]) } }
+            // All of them together, or as many of the first ones as still work; one alone always does.
+            while !good.is_empty() {
+                let dropped = none_of(pieces)
+                let count: u64 = 0
+                for start in good {
+                    for i in start..std.num.min(start + size, pieces.len()) {
+                        dropped[i] = true
+                        if i < from { count += 1 }
+                    }
+                }
+                if good.len() > 1 && r.mismatches([text_without(pieces, dropped)])?[0] != r.want {
+                    good.truncate((good.len() + 1) / 2)
+                    continue
+                }
+                let kept: Vec<Piece> = []
+                for i in 0..pieces.len() { if !dropped[i] { kept.push(Piece { text: pieces[i].text.clone() }) } }
+                pieces = kept
+                from -= count
+                break
+            }
+        }
+        size /= 2
+    }
+    text_without(pieces, none_of(pieces))
+}
+
+/// How tsb and the oracle disagree about each version; empty where they agree or the oracle has no answer.
+fn Reducer.mismatches(mut r: Reducer, texts: Vec<str>) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, OracleFailure }
+{
+    r.tried += texts.len()
+    let out: Vec<str> = ["" for _ in texts]
+    let cases: Vec<TestCase> = []
+    let index: Vec<u64> = []
+    for i in 0..texts.len() {
+        let path = "compiler/r$i${r.extension}"
+        std.sys.Fs.write("${r.o.corpus.root}/tests/cases/$path", std.bytes.of_str(texts[i]))?
+        let expanded = cases_of(path, texts[i])
+        if expanded.len() != 1 || !expanded[0].skip.is_empty() || !expanded[0].configuration.is_empty() { continue }
+        cases.push(expanded[0].clone())
+        index.push(i)
+    }
+    if cases.is_empty() { return out }
+    let answers = run_oracle(cases, r.o, r.o.scratch)?
+    let judged: Vec<TestCase> = []
+    let judged_index: Vec<u64> = []
+    let syntax = ""
+    for i in 0..cases.len() {
+        let .Some(expected) = answers[i].text_of(r.kind) else { continue }
+        if r.kind == .Syntax { syntax.push("@ ${cases[i].id()}\n$expected") }
+        else { std.sys.Fs.write(cases[i].baseline_path(r.o.corpus, ".errors.txt"), std.bytes.of_str(expected))? }
+        judged.push(cases[i].clone())
+        judged_index.push(index[i])
+    }
+    std.sys.Fs.write(syntax_answers_path(r.o), std.bytes.of_str(syntax))?
+    let results = run_cases(judged.clone(), r.o)
+    for i in 0..judged.len() {
+        for result in results { if result.id == judged[i].id() { out[judged_index[i]] = mismatch_of(result, r.code) } }
+    }
+    out
+}
+
+/// Which codes only one side reports, or what stopped tsb. Positions and names don't count: shrinking changes them.
+fn mismatch_of(r: CaseResult, code: i64) -> str {
+    let status = r.results[0].status
+    match status {
+        .Pass | .Skipped | .Unsupported => "",
+        .Crash | .Timeout => "${status.name()}: ${without_trap_values(r.note)}",
+        .Fail => {
+            let missing = codes_text(r.missing, code)
+            let extra = codes_text(r.extra, code)
+            if missing.is_empty() && extra.is_empty() { return if code == 0 { "same codes, different text" } else { "" } }
+            "missing [$missing] extra [$extra]"
+        },
+    }
+}
+
+/// Each code once, or only `code` when it isn't 0.
+fn codes_text(codes: Vec<i64>, code: i64) -> str {
+    let out: Vec<str> = []
+    for i in 0..codes.len() {
+        if (i > 0 && codes[i - 1] == codes[i]) || (code != 0 && codes[i] != code) { continue }
+        out.push("TS${codes[i]}")
+    }
+    std.text.join(out, " ")
+}

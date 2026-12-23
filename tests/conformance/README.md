@@ -1,0 +1,43 @@
+# Conformance tests
+
+`tsb-test` runs the reference's own compiler and conformance tests (13,213 files, 15,896 cases once option variations are
+expanded) and compares tsb's output with the reference's baselines. The runner is in `src/testrunner/`.
+
+```sh
+blood build tsb_test.main -o build/tsb-test --dev --opt 2   # --dev keeps the names that todo("...") prints
+build/tsb-test run --kind syntax                            # the parser alone, on every file
+build/tsb-test run conformance/jsx --diff                   # cases whose name contains the text; - expected, + actual
+build/tsb-test run --failed --diff                          # what did not pass in the last run
+build/tsb-test check                                        # exit 1 when a case in passing.txt stopped passing
+build/tsb-test accept                                       # rewrite passing.txt; says how many it dropped
+build/tsb-test report                                       # rewrite COMPATIBILITY.md
+build/tsb-test reduce 'compiler/foo(strict=true).ts' --kind errors --code 2322
+```
+
+Every run lists the codes most often missing and extra, and what stopped the cases without an answer. Cases run in worker
+processes: a trap, a stack overflow or a case over `--timeout` costs that case only.
+
+- `passing.txt`: the kinds each case passes. Written by `accept`.
+- `syntax.txt`: what the 7.1.2 binary's parser reports for each file. The reference has no such baseline. Written by
+  `write-syntax`. Options don't count here, and only `import` and `export` make a file a module.
+- `oracle.mjs`: compiles cases with the 7.1.2 binary, for `--engine oracle`, `write-syntax` and `reduce`.
+
+## The harness against the real compiler
+
+`tsb-test run --engine oracle` checks the harness: if expansion, options, file layout and rendering are right, the real
+compiler's errors give the reference's baselines. Of 15,896 cases, 13,946 match, 26 differ, 161 need something the binary's
+API can't do, and the reference skips 1,763. It takes under 5 minutes on 4 cores.
+
+The 26 come from how the API differs from the reference's harness:
+
+| Cases | Why | How we know |
+|--:|---|---|
+| 18 | The API's program has no config file, so errors about `tsconfig.json` lose their position and "matched by include pattern" becomes "root file". `commonSourceDirectory_dts`, `declarationEmitToDeclarationDirWithoutCompositeAndDeclarationOptions`, `defaultRootDirExternalFiles`, `defaultRootDirInheritedInclude`, `deprecatedCompilerOptions1` to `6`, `inheritedOutputDirectoryRoot`, `networkPathReferences`, `pathMappingBasedModuleResolution1_node`, `pathsValidation5`, `tsconfigRootdirInclude`, `bundlerOptionsCompat`, `typingsLookup1`, `typingsLookup3` | The differences are these texts and positions only |
+| 6 | The baseline has the errors found after emitting, and the API emits on another checker. `checkOrderCircularConstraint` (default, reverse), `checkOrderEmitBeforeCheck` (default), `incorrectRecursiveMappedTypeConstraint`, `typeParameterWithInvalidConstraintType`, `recursiveMappedTypes` | The reference's harness, changed to report the errors from before emitting, fails the same 6 |
+| 2 | Replacements for `lib` files are looked up from the config's folder, but the API uses the current directory. `libTypeScriptOverrideSimpleConfig`, `libTypeScriptSubfileResolvingConfig` | Both pass when the API starts in the config's folder |
+
+The 161 are 108 cases with `@checkOrder: typesfirst` or `editorfirst`, which query the checker before checking, and 53 with
+content mappers, which run inside the reference's harness.
+
+tsb is compared with the baselines themselves, so none of these is an excuse for tsb. **To get the `errors` baselines right,
+tsb must emit first and then check with the same checkers.**
