@@ -77,7 +77,7 @@ export class Client {
         return answer;
     }
 
-    open(file, text, languageId = file.endsWith("x") ? "typescriptreact" : "typescript") {
+    open(file, text, languageId = (/\.[cm]?jsx?$/.test(file) ? "javascript" : "typescript") + (file.endsWith("x") ? "react" : "")) {
         this.notify("textDocument/didOpen", { textDocument: { uri: pathToFileURL(file).href, languageId, version: 1, text } });
     }
 

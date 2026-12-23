@@ -1,6 +1,8 @@
 // Asks tsb and the reference the same questions about real files, and prints where the answers differ.
-//   node tests/lsp/compare.mjs [--tsb PATH] [--ref PATH] [--only diagnostic,hover] [--diff] FILE...
+//   node tests/lsp/compare.mjs [--tsb PATH] [--ref PATH] [--only diagnostic,hover] [--diff] [--serial] FILE...
 // Every file is opened in a directory of its own with a tsconfig.json, unless --root names a project that has it.
+// The reference answers questions side by side, and an answer can depend on what a checker was asked before. --serial waits for
+// each answer before it asks again.
 import { cpSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
@@ -9,10 +11,11 @@ import { Client } from "./client.mjs";
 
 const options = { tsb: "build/tsb", ref: `${process.env.HOME}/ref/tsc/node_modules/.bin/tsc`, only: "", root: "", options: "{}" };
 const files = [];
-let showDiff = false;
+let showDiff = false, serial = false;
 for (let i = 2; i < process.argv.length; i++) {
     const a = process.argv[i];
     if (a === "--diff") showDiff = true;
+    else if (a === "--serial") serial = true;
     else if (a.startsWith("--")) options[a.slice(2)] = process.argv[++i];
     else files.push(a);
 }
@@ -31,12 +34,17 @@ const atIdentifiers = {
     completion: ["textDocument/completion", position],
     selectionRange: ["textDocument/selectionRange", p => ({ positions: [p] })],
 };
+/** What to ask where an argument may start or end: after each `(`, `,` and `<`, and at each `)`. */
+const atArguments = {
+    signatureHelp: ["textDocument/signatureHelp", position],
+};
 /** What to ask once per file. */
 const atFiles = {
-    diagnostic: "textDocument/diagnostic",
-    documentSymbol: "textDocument/documentSymbol",
-    foldingRange: "textDocument/foldingRange",
-    semanticTokens: "textDocument/semanticTokens/full",
+    diagnostic: ["textDocument/diagnostic", () => ({})],
+    documentSymbol: ["textDocument/documentSymbol", () => ({})],
+    inlayHint: ["textDocument/inlayHint", text => ({ range: { start: { line: 0, character: 0 }, end: { line: text.split(/\r\n|\r|\n/).length, character: 0 } } })],
+    foldingRange: ["textDocument/foldingRange", () => ({})],
+    semanticTokens: ["textDocument/semanticTokens/full", () => ({})],
 };
 const wanted = name => options.only === "" || options.only.split(",").includes(name);
 
@@ -69,6 +77,16 @@ function names(text) {
     return out;
 }
 
+const argumentEdges = text => text.split(/\r\n|\r|\n/).flatMap((line, i) => [...line.matchAll(/[(,<)]/g)]
+    .map(m => ({ at: { line: i, character: m.index + (m[0] === ")" ? 0 : 1) }, name: m[0] })));
+
+const initializationOptions = {
+    userPreferences: {
+        includeInlayParameterNameHints: "all", includeInlayFunctionParameterTypeHints: true, includeInlayVariableTypeHints: true,
+        includeInlayPropertyDeclarationTypeHints: true, includeInlayFunctionLikeReturnTypeHints: true, includeInlayEnumMemberValueHints: true,
+    },
+};
+
 /** JSON with sorted keys, so that only contents count. Each compiler has its lib files somewhere else. */
 const canonical = value => JSON.stringify(value, (_, v) => v && typeof v === "object" && !Array.isArray(v)
     ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a < b ? -1 : 1)) : v)
@@ -83,16 +101,21 @@ function supported(kind, answer) {
 
 async function ask(server, root, file, text) {
     const client = server === "tsb" ? new Client(resolve(options.tsb), ["--lsp", "--stdio"], root) : new Client(options.ref, ["--lsp", "--stdio"], root);
-    await client.initialize(root, { capabilities });
+    await client.initialize(root, { capabilities, initializationOptions });
     client.open(file, text);
     const uri = pathToFileURL(file).href;
     const answers = new Map();
     const pending = [];
-    const add = (key, method, params) => pending.push(client.request(method, { textDocument: { uri }, ...params }).then(a => answers.set(key, a)));
-    for (const [name, method] of Object.entries(atFiles)) if (wanted(name)) add(name, method, {});
-    for (const { at, name } of names(text)) {
-        for (const [kind, [method, params]] of Object.entries(atIdentifiers)) {
-            if (wanted(kind)) add(`${kind} ${at.line + 1}:${at.character + 1} ${name}`, method, params(at));
+    const add = (key, method, params) => {
+        const request = () => client.request(method, { textDocument: { uri }, ...params }).then(a => answers.set(key, a));
+        pending.push(serial && pending.length ? pending.at(-1).then(request) : request());
+    };
+    for (const [name, [method, params]] of Object.entries(atFiles)) if (wanted(name)) add(name, method, params(text));
+    for (const [places, questions] of [[names(text), atIdentifiers], [argumentEdges(text), atArguments]]) {
+        for (const { at, name } of places) {
+            for (const [kind, [method, params]] of Object.entries(questions)) {
+                if (wanted(kind)) add(`${kind} ${at.line + 1}:${at.character + 1} ${name}`, method, params(at));
+            }
         }
     }
     await Promise.all(pending);
