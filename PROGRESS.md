@@ -9,7 +9,7 @@ ROADMAP.md has the order of the remaining work, and COMPATIBILITY.md has the mea
   `ts.api` is a library for linters and codemods. "Missing" below has what isn't there.
 - COMPATIBILITY.md has the results of TypeScript's own tests for the compiler and the command line: no case fails. 53 have no answer
   for one kind of output, because `tsc`'s binary can't tell us the right one. The tests for editors aren't run; see "Missing". BENCHMARKS.md has the times: faster than `tsc` on every project, slower than tsrs on most.
-- The binaries that were timed are from 69256bc. Later commits add `--generateTrace` and fix three rare differences in output.
+- The binaries that were timed are from 69256bc. Later commits add `--generateTrace` and fix two rare differences in output.
 - What else we compared with `tsc` 7.1.2, all on December 23:
 
 | Compared | Result |
@@ -17,7 +17,7 @@ ROADMAP.md has the order of the remaining work, and COMPATIBILITY.md has the mea
 | Errors and exit codes of the 15 projects in benchmarks/, with one checker and with several | all equal |
 | Declaration files and their maps on 13 of these projects (3,920 files) | all equal |
 | VS Code's `src` (12,834 files): errors, and 46,921 written files | all equal |
-| 252 configs of 8 large repositories, among them storybook, MUI, prisma and vite, with 44,727 errors (69256bc) | all equal |
+| 777 configs of 16 large repositories, among them storybook, MUI, prisma, nest and vite, with 240,547 errors (final commit, `tests/differential/repositories.py`) | all equal |
 | 371 npm packages, each with two kinds of module resolution (tsb 24) | 742 of 742 equal, with the same numbers of types and instantiations |
 | 8,535 projects of DefinitelyTyped (tsb 24, a build of 04:11Z) | all equal |
 | 1,215 configs of 101 repositories (tsb 24, builds of 03:23Z and 04:11Z) | errors equal; 7 with syntax errors differ in the counts of `--extendedDiagnostics` |

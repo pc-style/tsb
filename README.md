@@ -5,11 +5,12 @@ errors and the same output.
 
 It checks types, writes JavaScript, declaration files and source maps, builds projects with `-b` and `--incremental`, watches
 files, runs content mappers, and serves editors with `--lsp`. The errors it reports equal those of `tsc` 7.1.2, byte for byte, on
-the 15 projects in our benchmarks, on VS Code (12,834 files), and on 371 npm packages. Every file it writes for VS Code is the
+the 15 projects in our benchmarks, on VS Code (12,834 files), on 777 configs of 16 other repositories, and on 371 npm packages. Every file it writes for VS Code is the
 same as well. [COMPATIBILITY.md](COMPATIBILITY.md) has the results of TypeScript's own test suite, with every test in the total,
 and [PROGRESS.md](PROGRESS.md) lists what is missing or different.
 
-On 15 projects and VS Code it checks 1.3 to 2.8 times as fast as `tsc`, which is Microsoft's compiler in Go. tsrs, a port of the same
+On 15 projects and VS Code, the binary that `tools/release.sh` builds checks 1.3 to 2.8 times as fast as `tsc`, Microsoft's compiler
+in Go. The plain build below is slower; on TypeScript 5.9 it was 1.13 to 1.55 times as fast as `tsc`. tsrs, a port of the same
 compiler to Rust, is faster still: up to 2.1 times as fast as `tsb` when checking. [BENCHMARKS.md](BENCHMARKS.md) has every
 measurement and how to repeat it.
 
