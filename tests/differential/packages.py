@@ -3,6 +3,8 @@
   python3 -I tests/differential/packages.py --install          downloads the packages into --folder, without running their scripts
   python3 -I tests/differential/packages.py [--filter mui] [--modes nodenext] [--again]
   python3 -I tests/differential/packages.py --projects ~/DefinitelyTyped/types     checks each folder there that has a tsconfig.json
+  python3 -I tests/differential/packages.py --projects tests/differential/cases --again
+                                                               small cases of the differences found so far that no baseline covers
 
 For each package, a file that imports each of its entry points is checked with --strict --skipLibCheck false, once for each of
 --modes. Output and exit codes must be equal, and so must the numbers of files, symbols, types and instantiations: a
@@ -102,7 +104,7 @@ def main():
     options.out.mkdir(parents=True, exist_ok=True)
 
     def check(name, mode, folder, arguments):
-        key = re.sub(r"\W+", "_", name).strip("_") + (f".{mode}" if mode else "")
+        key = name.replace("/", "+") + (f".{mode}" if mode else "")
         saved = options.out / f"{key}.tsc.json"
         if options.again or not saved.exists():
             saved.write_text(json.dumps(run(TSC, folder, arguments, options.timeout)))
@@ -118,7 +120,7 @@ def main():
 
     def check_package(package, mode):
         entries = entry_points(options.folder, package)
-        file = f"check_{re.sub(r'\W+', '_', package).strip('_')}.ts"
+        file = f"check_{package.replace('/', '+')}.ts"
         (options.folder / file).write_text("".join(f"import * as m{i} from {json.dumps(e)};\n" for i, e in enumerate(entries))
                                            + f"export default {{ {', '.join(f'm{i}' for i in range(len(entries)))} }};\n")
         flags = ["--strict", "--skipLibCheck", "false", "--target", "esnext", "--types", "node", *MODES[mode]]
