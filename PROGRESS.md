@@ -186,10 +186,9 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 - The language server doesn't download type packages for JavaScript files (`js/ts.tsserver.automaticTypeAcquisition.enabled`, on by
   default). `tsc` runs `npm` for them, so names of an untyped package get types there and stay `any` in `tsb`.
 - `--api`, the server that the npm package `typescript` talks to, refuses three requests by name: `startCPUProfile`,
-  `stopCPUProfile` and `saveHeapProfile`. `tsb --lsp` doesn't open a connection for them with `custom/initializeAPISession`. A snapshot
-  can't be made with `openFiles`, `closeFiles`, `userPreferences`, `prepareAutoImports`, a file system of kind `snapshot`, or, in
-  `createPrograms`, `moduleResolver` and `configFileParsingDiagnostics`. The options `--pipe`, `--callbacks` and `--runExternalCode` are
-  refused too. `ts.api` is a library for Blood programs and doesn't replace the server.
+  `stopCPUProfile` and `saveHeapProfile`. `tsb --lsp` doesn't open a connection for them with `custom/initializeAPISession`. A module
+  resolver can't ask the client (`resolveModuleNameCallback`, `inProgressSnapshot`). The options `--pipe`, `--callbacks` and
+  `--runExternalCode` are refused too. `ts.api` is a library for Blood programs and doesn't replace the server.
 - After a change of settings in the editor, inlay hints and code lenses stay old until the editor asks again. `tsb` doesn't notice a
   package that is installed outside the workspace, where it looked for a name before and didn't find it. `tests/lsp/findings/` has the
   steps for other differences from `tsc --lsp`.

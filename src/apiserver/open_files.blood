@@ -1,0 +1,363 @@
+// Which projects the files need that a client opens: the parts of `HandleAPIRequest`, `cleanupConfiguredProjects`,
+// `findDefaultConfiguredProject` and `findOrCreateDefaultConfiguredProjectWorker` in internal/project/projectcollectionbuilder.go.
+namespace ts.apiserver
+
+/// The projects of a snapshot in the making.
+struct Gathering {
+    projects: Vec<SnapshotProject>
+    files: Option<ts.vfs.RequestFiles>
+    /// The processes that started for this snapshot, and those of them that haven't said yet that their program is loaded.
+    started: Vec<u64> = []
+    loading: Vec<u64> = []
+    /// The config files that a search has read, by name.
+    configs: Map<str, ConfigFacts> = Map.new()
+}
+
+/// What the search for a file's project needs to know of a config file.
+struct ConfigFacts {
+    /// Path keys.
+    roots: Set<str> = Set.new()
+    is_composite: bool = false
+    references: Vec<str> = []
+    disable_solution_searching: bool = false
+    disable_referenced_project_load: bool = false
+}
+
+/// How a project has a file: "1" stands for a source of a project that it refers to.
+const NOT_IN: u8 = '0'
+const DIRECTLY_IN: u8 = '2'
+
+fn Gathering.row(g: Gathering, id: str) -> Option<u64> {
+    for i in 0..g.projects.len() { if g.projects[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn Gathering.start(mut g: Gathering, worker: u64) {
+    g.started.push(worker)
+    g.loading.push(worker)
+}
+
+/// Waits until all programs are loaded.
+fn Session.finish_loading(mut s: Session, mut g: Gathering) needs { std.os.Libc } fails { RequestError } {
+    let problem: Option<RequestError> = .None
+    for worker in std.mem.take(mut g.loading) {
+        let heard = try s.hear(worker)
+        if heard is .Err(e) { problem = .Some(e) }
+    }
+    if problem is .Some(e) { fail e }
+}
+
+/// Runs a search for config files on the files of the snapshot.
+fn Gathering.config_above(g: Gathering, name: str, of_config: bool) -> str needs { ts.vfs.Fs } {
+    match g.files {
+        .Some(f) => provide { ts.vfs.Fs.Requested(f.clone()) } { ts.lsp.compute_config_file_name(name, of_config) }
+        .None => ts.lsp.compute_config_file_name(name, of_config)
+    }
+}
+
+fn Session.config_facts(s: Session, mut g: Gathering, name: str) -> view ConfigFacts from { g } needs { ts.vfs.Fs } {
+    if !g.configs.contains(name) {
+        let read = ts.DiagFileList {}
+        let config = match g.files {
+            .Some(f) => provide { ts.vfs.Fs.Requested(f.clone()) } { read_config(name, mut read) }
+            .None => read_config(name, mut read)
+        }
+        let facts = ConfigFacts {}
+        if config is .Some(c) {
+            for root in c.file_names { facts.roots.insert(ts.path_key(root, s.case_sensitive)) }
+            facts.is_composite = c.options.composite.is_true()
+            for r in c.project_references ?? [] { facts.references.push(ts.resolve_project_reference_path(r)) }
+            facts.disable_solution_searching = c.options.disable_solution_searching.is_true()
+            facts.disable_referenced_project_load = c.options.disable_referenced_project_load.is_true()
+        }
+        g.configs.insert(name.clone(), move facts)
+    }
+    g.configs.get_view(name) ?? ts.unreachable("a config file that was just added")
+}
+
+/// Asks the process of a project how the program has a file.
+fn Session.inclusion(mut s: Session, worker: u64, path: str) -> u8 needs { std.os.Libc } fails { RequestError } {
+    if !s.workers[worker].alive { return NOT_IN }
+    let w = ts.lsp.JsonWriter.new()
+    w.open('{')
+    w.string_field("path", path)
+    w.close('}')
+    let _ = s.workers[worker].connection.write_request("inclusion", w.out)
+    let answer = s.hear(worker)?
+    answer.byte(0)
+}
+
+/// The project of a file among those that are loaded, or nothing. When several have the file itself, the nearest config file decides
+/// for one that is about to be opened, and the first project in order for others.
+fn Session.find_project(mut s: Session, mut g: Gathering, name: str, searches: bool) -> Option<SnapshotProject> from {}
+    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
+    let path = ts.path_key(name, s.case_sensitive)
+    let first: Option<SnapshotProject> = .None
+    let direct: Vec<SnapshotProject> = []
+    let inferred: Option<SnapshotProject> = .None
+    for p in g.projects.clone() {
+        if is_synthetic_id(p.id) { continue }
+        let how = s.inclusion(p.worker, path)?
+        if how == NOT_IN { continue }
+        if p.id == INFERRED_PROJECT {
+            inferred = .Some(p.clone())
+            continue
+        }
+        if first.is_none() { first = .Some(p.clone()) }
+        if how == DIRECTLY_IN { direct.push(p.clone()) }
+    }
+    if direct.len() == 1 { return .Some(direct[0].clone()) }
+    if direct.len() > 1 && searches {
+        let retained: Set<str> = Set.new()
+        if s.search_upwards(mut g, name, path, true, mut retained)? is .Some(id) && g.row(id) is .Some(row) { return .Some(g.projects[row].clone()) }
+    }
+    if first.is_some() { first } else { inferred }
+}
+
+/// Loads the project of a config file unless it is loaded, and returns its process. Nothing if the config file can't be read.
+fn Session.load_for_search(mut s: Session, mut g: Gathering, name: str) -> Option<u64>
+    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
+    let id = ts.path_key(name, s.case_sensitive)
+    if g.row(id) is .Some(row) {
+        if !g.projects[row].is_dirty { return .Some(g.projects[row].worker) }
+        let .Some(worker) = s.load_again(g.projects[row], g.files) else { return .None }
+        g.projects[row].worker = worker
+        g.projects[row].is_dirty = false
+        g.start(worker)
+        s.finish_loading(mut g)?
+        return .Some(worker)
+    }
+    s.last_project += 1
+    let handle = s.last_project
+    let .Some(worker) = s.open_config(handle, name, g.files) else { return .None }
+    g.projects.push(SnapshotProject { id, handle, worker })
+    g.projects.sort_by_key({ p => p.sort_key() })
+    g.start(worker)
+    s.finish_loading(mut g)?
+    .Some(worker)
+}
+
+/// One step of `search_projects`: a config file, the step that led to it, and whether only a loaded project counts.
+struct SearchStep { name: str, from: u64, must_be_loaded: bool }
+
+/// Looks in a project, then in those it refers to, level by level. The first that has the file directly wins, or else the first that has
+/// it at all. Returns its config file, how it has the file, and the projects on the way to it.
+fn Session.search_projects(
+    mut s: Session, mut g: Gathering, config_name: str, path: str, only_loaded: bool, mut visited: Set<str>,
+) -> (str, u8, Vec<str>)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
+    let steps: Vec<SearchStep> = [SearchStep { name: config_name.clone(), from: 0, must_be_loaded: only_loaded }]
+    let at: u64 = 0
+    let found: Option<u64> = .None
+    let how = NOT_IN
+    while at < steps.len() && how != DIRECTLY_IN {
+        let name = steps[at].name.clone()
+        let must_be_loaded = steps[at].must_be_loaded
+        let this = at
+        at += 1
+        if !visited.insert(if must_be_loaded { "loaded $name" } else { name.clone() }) { continue }
+        let id = ts.path_key(name, s.case_sensitive)
+        if must_be_loaded && g.row(id).is_none() && !g.configs.contains(name) { continue }
+        let facts = s.config_facts(mut g, name)
+        let may_have = !facts.roots.is_empty() && (!facts.is_composite || facts.roots.contains(path))
+        for r in facts.references {
+            steps.push(SearchStep { name: r.clone(), from: this, must_be_loaded: must_be_loaded || facts.disable_referenced_project_load })
+        }
+        if !may_have { continue }
+        let worker: Option<u64> = .None
+        if !must_be_loaded { worker = s.load_for_search(mut g, name)? } else if g.row(id) is .Some(row) { worker = .Some(g.projects[row].worker) }
+        let .Some(worker) = worker else { continue }
+        let inclusion = s.inclusion(worker, path)?
+        if inclusion == DIRECTLY_IN || inclusion != NOT_IN && found.is_none() {
+            found = .Some(this)
+            how = inclusion
+        }
+    }
+    let way: Vec<str> = []
+    let .Some(step) = found else { return ("", NOT_IN, way) }
+    let home = steps[step].name.clone()
+    loop {
+        way.push(ts.path_key(steps[step].name, s.case_sensitive))
+        if step == 0 { break }
+        step = steps[step].from
+    }
+    (home, how, way)
+}
+
+/// Searches from the nearest config file, and then from those above it, which a workspace may have for all its projects. `retained` gets
+/// the ids of the projects that this needed. Returns the id of the project.
+fn Session.search_upwards(mut s: Session, mut g: Gathering, name: str, path: str, only_loaded: bool, mut retained: Set<str>) -> Option<str>
+    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
+    let visited: Set<str> = Set.new()
+    let found = ""
+    let needed: Vec<str> = []
+    let config_name = if name.starts_with("^/") { "" } else { g.config_above(name, false) }
+    while config_name != "" {
+        let (home, how, way) = s.search_projects(mut g, config_name, path, only_loaded, mut visited)?
+        if how != NOT_IN {
+            found = home
+            needed = move way
+        }
+        if how == DIRECTLY_IN || found != "" && s.config_facts(mut g, config_name).disable_solution_searching { break }
+        config_name = g.config_above(config_name, true)
+    }
+    if found == "" {
+        for name in visited.items_view() { retained.insert(ts.path_key(name, s.case_sensitive)) }
+        return .None
+    }
+    for id in move needed { retained.insert(id) }
+    .Some(ts.path_key(found, s.case_sensitive))
+}
+
+/// Whether the project was asked for with the same roots.
+fn SnapshotProject.has_roots_of(a: SnapshotProject, b: SnapshotProject) -> bool {
+    let of_a: Option<Vec<str>> = if a.config is .Some(c) { .Some(c.file_names.clone()) } else { .None }
+    let of_b: Option<Vec<str>> = if b.config is .Some(c) { .Some(c.file_names.clone()) } else { .None }
+    of_a == of_b
+}
+
+/// Whether the project of files without a config file takes a file: `isSupportedInInferredProject`.
+fn needs_no_config(name: str) -> bool { name.starts_with("^/") || ts.get_script_kind_from_file_name(name) != ts.ScriptKindUnknown }
+
+/// Drops the projects that no open file needs, that the client didn't open, and that aren't in `retained`.
+fn Session.clean_up(mut s: Session, mut g: Gathering, next: Snapshot, move retained: Set<str>)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
+    let roots: Vec<str> = []
+    for name in next.open_files.values() {
+        let home = s.find_project(mut g, name, true)?
+        let .Some(p) = home else {
+            roots.push(name.clone())
+            continue
+        }
+        if p.id == INFERRED_PROJECT {
+            roots.push(name.clone())
+            continue
+        }
+        // With all projects that it refers to.
+        let queue: Vec<str> = [s.config_name_of(p)]
+        loop {
+            let config_name = queue.pop() ?? break
+            if !retained.insert("needed $config_name") { continue }
+            retained.insert(ts.path_key(config_name, s.case_sensitive))
+            for r in s.config_facts(mut g, config_name).references { queue.push(r.clone()) }
+        }
+    }
+    g.projects.retain({ p => is_synthetic_id(p.id) || p.id == INFERRED_PROJECT || next.open_projects.contains(p.id) || retained.contains(p.id) })
+    s.set_inferred_roots(mut g, move roots)
+}
+
+fn Session.config_name_of(s: Session, p: SnapshotProject) -> str {
+    if s.workers[p.worker].project is .Some(origin) { origin.config_name.clone() } else { "" }
+}
+
+/// Gives the project of files without a config file its roots. It's dropped when there are none.
+fn Session.set_inferred_roots(mut s: Session, mut g: Gathering, move roots: Vec<str>)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    roots.retain({ name => needs_no_config(name) })
+    roots.sort()
+    let known = g.row(INFERRED_PROJECT)
+    if roots.is_empty() {
+        g.projects.retain({ p => p.id != INFERRED_PROJECT })
+        return
+    }
+    let config = ts.ParsedCommandLine.new(ts.lsp.inferred_options(), move roots, s.current_directory)
+    config.case_sensitive = s.case_sensitive
+    if known is .Some(row) {
+        let has = if g.projects[row].config is .Some(c) { c.file_names == config.file_names } else { s.has_config(g.projects[row].worker, config, .None) }
+        if !has {
+            g.projects[row].config = .Some(move config)
+            g.projects[row].is_dirty = true
+        }
+        return
+    }
+    s.last_project += 1
+    let handle = s.last_project
+    let worker = s.start_project(handle, move config, ts.DiagFileList {}, g.files)
+    g.projects.push(SnapshotProject { id: INFERRED_PROJECT.clone(), handle, worker })
+    g.start(worker)
+}
+
+/// Loads the program of project `row` again if files or its roots have changed. False if its config file is gone, and the project with it.
+fn Session.update_project(mut s: Session, mut g: Gathering, row: u64) -> bool
+    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    if !g.projects[row].is_dirty { return true }
+    let .Some(worker) = s.load_again(g.projects[row], g.files) else {
+        let _ = g.projects.remove(row) ?? return false
+        return false
+    }
+    g.projects[row].worker = worker
+    g.projects[row].is_dirty = false
+    g.projects[row].config = .None
+    g.start(worker)
+    true
+}
+
+/// Sees to it that a project has the file: `DidRequestFile`.
+fn Session.request_file(mut s: Session, mut g: Gathering, next: Snapshot, name: str)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
+    let retained: Set<str> = Set.new()
+    if s.search_upwards(mut g, name, ts.path_key(name, s.case_sensitive), false, mut retained)?.is_some() { return }
+    // The reference names an open file twice here.
+    let roots: Vec<str> = [name.clone()]
+    for open in next.open_files.values() {
+        let home = s.find_project(mut g, open, true)?
+        let is_configured = if home is .Some(p) { p.id != INFERRED_PROJECT } else { false }
+        if !is_configured { roots.push(open.clone()) }
+    }
+    s.set_inferred_roots(mut g, move roots)
+    if g.row(INFERRED_PROJECT) is .Some(row) { let _ = s.update_project(mut g, row) }
+    s.finish_loading(mut g)?
+}
+
+/// Has the project of a file find out what the file can import.
+fn Session.prepare_imports(mut s: Session, mut g: Gathering, next: Snapshot, name: str)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
+    s.request_file(mut g, next, name)?
+    let path = ts.path_key(name, s.case_sensitive)
+    if s.find_project(mut g, name, true)? is .Some(p) && g.row(p.id) is .Some(row) {
+        s.tell_preferences(p.worker, next.preferences.clone())?
+        let w = ts.lsp.JsonWriter.new()
+        w.open('{')
+        w.string_field("path", path)
+        w.close('}')
+        let _ = s.workers[p.worker].connection.write_request("prepareAutoImports", w.out)
+        if s.hear(p.worker)? == b"true" {
+            g.projects[row].is_prepared = true
+            return
+        }
+    }
+    fail client_error("could not prepare auto-imports for $name")
+}
+
+/// Finds the projects of the files that the client opened or closed. `closing` has the projects that it closes: those that an open file
+/// needs stay.
+fn Session.gather_for_files(
+    mut s: Session, mut g: Gathering, next: Snapshot, request: SnapshotRequest, new_files: [str], move closing: Set<str>, verb: str,
+)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
+    if !closing.is_empty() {
+        if !next.open_files.is_empty() { s.finish_loading(mut g)? }
+        for name in next.open_files.values() {
+            if s.find_project(mut g, name, true)? is .Some(p) { let _ = closing.remove(p.id) }
+        }
+        g.projects.retain({ p => !closing.contains(p.id) })
+    }
+    if request.opens_files.is_empty() && request.closes_files.is_empty() { return }
+    s.finish_loading(mut g)?
+    let retained: Set<str> = Set.new()
+    for name in new_files {
+        let home = s.search_upwards(mut g, name, ts.path_key(name, s.case_sensitive), false, mut retained)?
+        if home.is_none() && !needs_no_config(name) { fail client_error("failed to $verb snapshot: no project found for opened file: $name") }
+    }
+    s.clean_up(mut g, next, move retained)?
+}

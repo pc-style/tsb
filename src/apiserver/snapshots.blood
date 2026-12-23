@@ -5,12 +5,17 @@ namespace ts.apiserver
 struct Snapshot {
     /// How often the client has to release it.
     holds: u32 = 1
-    /// Those with config files come first, in the order of their ids, then the ones that the client described.
+    /// Those with config files come first, in the order of their ids, then the ones that the client described, and the one of files without
+    /// a config file last.
     projects: Vec<SnapshotProject> = []
     /// The ids of the projects that the client opened.
     open_projects: Set<str> = Set.new()
+    /// The files that the client opened, by path key.
+    open_files: Map<str, str> = Map.new()
     /// The files that the client supplied.
     files: Option<ts.vfs.RequestFiles> = .None
+    /// The `userPreferences` that the client gave, or "" for the defaults.
+    preferences: str = ""
 }
 
 struct SnapshotProject {
@@ -22,6 +27,14 @@ struct SnapshotProject {
     worker: u64
     /// Whether files have changed since the process loaded the program.
     is_dirty: bool = false
+    /// Whether the client had this snapshot made with the names that a file of the project can import. Later snapshots don't have them.
+    is_prepared: bool = false
+    /// The new roots of the project of files without a config file, until its process has them.
+    config: Option<ts.ParsedCommandLine> = .None
+}
+
+fn SnapshotProject.sort_key(p: SnapshotProject) -> (u32, str) {
+    (if p.id == INFERRED_PROJECT { 2 } else if is_synthetic_id(p.id) { 1 } else { 0 }, p.id.clone())
 }
 
 /// A process that answers for a project or a build, or the helper.
@@ -31,6 +44,8 @@ struct Worker {
     alive: bool = true
     /// How many snapshots have the project. None have the helper.
     snapshots: u32
+    /// The `Snapshot.preferences` that it knows.
+    preferences: str = ""
     /// What the project was made from. The helper has nothing.
     project: Option<ProjectOrigin>
 }
@@ -42,7 +57,11 @@ struct ProjectOrigin {
     config: ts.ParsedCommandLine
     /// The config file and those that it extends.
     config_files: ts.DiagFileList
+    resolver: Option<ClientResolver>
 }
+
+/// A resolver that the client made, and its number. A project keeps it after the client has released it.
+struct ClientResolver { id: u64, resolver: ts.module.Resolver }
 
 /// What a new process does.
 enum WorkerTask { Project(ProjectSetup, Option<ts.vfs.RequestFiles>), Build(BuildSetup), Help }
@@ -56,7 +75,9 @@ fn Session.start_worker(mut s: Session, move task: WorkerTask) -> u64
     std.test.TrapChild.pipe(mut down) ?? 0
     std.test.TrapChild.pipe(mut up) ?? 0
     let project: Option<ProjectOrigin> = if task is .Project(setup, _) {
-        .Some(ProjectOrigin { config_name: setup.config.config_name(), config: setup.config.clone(), config_files: setup.config_files.clone() })
+        .Some(ProjectOrigin {
+            config_name: setup.config.config_name(), config: setup.config.clone(), config_files: setup.config_files.clone(), resolver: setup.resolver.clone(),
+        })
     } else {
         .None
     }
@@ -102,10 +123,25 @@ fn Session.hear(mut s: Session, i: u64) -> std.bytes.Bytes needs { std.os.Libc }
 
 /// Has the project that `params` names answer a request.
 fn Session.ask_project(mut s: Session, method: str, params: [u8]) -> std.bytes.Bytes needs { std.os.Libc } fails { RequestError } {
-    let i = s.worker_of(params)?
-    if !s.workers[i].alive { fail RequestError { message: STOPPED } }
-    let _ = s.workers[i].connection.write_request(method, params)
-    s.hear(i)?
+    let p = s.project_of(params)?
+    if !s.workers[p.worker].alive { fail RequestError { message: STOPPED } }
+    if method == "getCompletionsAtPosition" || is_service_method(method) { s.tell_preferences(p.worker, s.preferences_of(params))? }
+    let wants_symbols = method == "getCompletionsAtPosition" && ts.lsp.true_at(params, "includeSymbol")
+    let question = if wants_symbols && p.is_prepared { "getPreparedCompletions" } else { method.clone() }
+    let _ = s.workers[p.worker].connection.write_request(question, params)
+    s.hear(p.worker)?
+}
+
+fn Session.preferences_of(s: Session, params: [u8]) -> str {
+    if s.snapshots.get_view((ts.lsp.number_at(params, "snapshot") ?? 0).to_u64()) is .Some(snapshot) { snapshot.preferences.clone() } else { "" }
+}
+
+/// One process can answer for several snapshots, and each has preferences of its own.
+fn Session.tell_preferences(mut s: Session, worker: u64, move preferences: str) needs { std.os.Libc } fails { RequestError } {
+    if s.workers[worker].preferences == preferences { return }
+    let _ = s.workers[worker].connection.write_request("setPreferences", if preferences == "" { "{}" } else { preferences.clone() })
+    let _ = s.hear(worker)?
+    s.workers[worker].preferences = move preferences
 }
 
 /// Has the first project that has a file answer a question about it.
@@ -118,37 +154,25 @@ fn Session.ask_owner(mut s: Session, question: str, params: [u8]) -> std.bytes.B
     fail client_error("source file is not available")
 }
 
-/// The project of a file: `ProjectCollection.GetDefaultProject`, for files that aren't open.
-fn Session.default_project(mut s: Session, params: [u8]) -> std.bytes.Bytes needs { std.os.Libc } fails { RequestError } {
+fn Session.answer_default_project(mut s: Session, params: [u8]) -> std.bytes.Bytes
+    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
     let number = (ts.lsp.number_at(params, "snapshot") ?? 0).to_u64()
     let .Some(snapshot) = s.snapshots.get_view(number) else { fail client_error("snapshot $number not found") }
-    let projects = snapshot.projects.clone()
-    let path = ts.path_key(document_name(ts.lsp.field(params, "file") ?? b"", s.current_directory)?, s.case_sensitive)
-    let question = ts.lsp.JsonWriter.new()
-    question.open('{')
-    question.string_field("path", path)
-    question.close('}')
-    let first: Option<SnapshotProject> = .None
-    let direct: Vec<SnapshotProject> = []
-    for p in projects {
-        if is_synthetic_id(p.id) || !s.workers[p.worker].alive { continue }
-        let _ = s.workers[p.worker].connection.write_request("inclusion", question.out)
-        let answer = s.hear(p.worker)?
-        if answer == b"0" { continue }
-        if first.is_none() { first = .Some(p.clone()) }
-        if answer == b"2" { direct.push(p.clone()) }
-    }
+    let g = Gathering { projects: snapshot.projects.clone(), files: snapshot.files.clone() }
+    let name = document_name(ts.lsp.field(params, "file") ?? b"", s.current_directory)?
+    let is_open = snapshot.open_files.contains(ts.path_key(name, s.case_sensitive))
     let w = ts.lsp.JsonWriter.new()
-    if direct.len() == 1 { s.push_project(mut w, direct[0]) } else if first is .Some(p) { s.push_project(mut w, p) } else { w.raw("null") }
+    if s.find_project(mut g, name, is_open)? is .Some(p) { s.push_project(mut w, p) } else { w.raw("null") }
     move w.out
 }
 
-fn Session.worker_of(s: Session, params: [u8]) -> u64 fails { RequestError } {
+fn Session.project_of(s: Session, params: [u8]) -> SnapshotProject from {} fails { RequestError } {
     // A symbol that a checker made says itself where it belongs.
     let number = (ts.lsp.number_at(params, "snapshot") ?? ts.lsp.number_at(params, "symbol.snapshot") ?? 0).to_u64()
     let handle = (ts.lsp.number_at(params, "project") ?? ts.lsp.number_at(params, "symbol.project") ?? 0).to_u64()
     let .Some(snapshot) = s.snapshots.get_view(number) else { fail client_error("snapshot $number not found") }
-    for p in snapshot.projects { if p.handle == handle { return p.worker } }
+    for p in snapshot.projects { if p.handle == handle { return p.clone() } }
     fail client_error("project $handle not found")
 }
 

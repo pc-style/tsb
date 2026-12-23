@@ -3,10 +3,12 @@ namespace ts.apiserver
 
 /// What the process gets when it's forked.
 struct ProjectSetup {
-    /// The number of the project.
+    /// The number of the project, and that of its process.
     handle: u64
+    process: u64
     config: ts.ParsedCommandLine
     config_files: ts.DiagFileList
+    resolver: Option<ClientResolver>
     current_directory: str
     case_sensitive: bool
 }
@@ -15,20 +17,21 @@ struct ProjectSetup {
 fn run_project(move setup: ProjectSetup, libs: view ts.ParsedLibs, mut connection: Connection)
     needs { std.os.Libc, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
-    let ProjectSetup { handle, config, config_files, current_directory, case_sensitive } = move setup
+    let ProjectSetup { handle, process, config, config_files, resolver, current_directory, case_sensitive } = move setup
     // With earlier files to look in, even if there are none, the trees have all comments.
     let earlier = ts.ParsedFiles {}
     let noted = Shared.new_mutex(ts.vfs.SeenPaths { case_sensitive })
+    let given: Option<ts.module.Resolver> = if resolver is .Some(r) { .Some(r.resolver.clone()) } else { .None }
     let loaded = provide { ts.vfs.Fs.Noted(noted.share()) } {
         provide { ts.module.Cache.Live } {
-            ts.new_program(move config, mut config_files, ts.vfs.LIB_PATH, .Some(libs), .Some(earlier), .None, ts.KeptProgram {}, true)
+            ts.new_program(move config, mut config_files, ts.vfs.LIB_PATH, .Some(libs), .Some(earlier), .None, ts.KeptProgram {}, true, .None, given)
         }
     }
     let seen = Shared.with_mutex(noted) { mut s => std.mem.take(mut s) }
     Shared.release_mutex(move noted)
     if !connection.answer("", "true") { return }
     let p = OpenProject { program: loaded.program, current_directory, case_sensitive }
-    let h = Handles { project: handle }
+    let h = Handles { project: handle, process }
     for i in 0..loaded.program.files.len() { h.add(loaded.program.files[i], p.module_options(ts.FileId { i: i.to_u32() })) }
     h.sort()
     earlier.add(std.mem.take(mut loaded.parsed))
@@ -38,6 +41,7 @@ fn run_project(move setup: ProjectSetup, libs: view ts.ParsedLibs, mut connectio
     let for_completions = ts.Checker.blank(loaded.program)
     let for_emit = ts.EmitContext.new(loaded.program)
     let registry = ts.ls.AutoImportRegistry {}
+    let settings = settings_of(b"{}")
     loop {
         let m = (connection.read() ?? return) ?? return
         h.snapshot = (ts.lsp.number_at(m.payload, "snapshot") ?? ts.lsp.number_at(m.payload, "symbol.snapshot") ?? 0).to_u64()
@@ -45,6 +49,12 @@ fn run_project(move setup: ProjectSetup, libs: view ts.ParsedLibs, mut connectio
             .Ok(bytes_of(if changes_concern(seen, m.payload) { "true" } else { "false" }))
         } else if m.method == "inclusion" {
             .Ok(bytes_of(inclusion_of(loaded.program, ts.lsp.string_at(m.payload, "path") ?? "")))
+        } else if m.method == "setPreferences" {
+            settings = settings_of(m.payload)
+            .Ok(bytes_of("true"))
+        } else if m.method == "prepareAutoImports" {
+            let path = ts.lsp.string_at(m.payload, "path") ?? ""
+            .Ok(bytes_of(if origins.prepare_auto_imports(mut c, mut registry, settings, path) { "true" } else { "false" }))
         } else if m.method == "fileIds" {
             .Ok(p.file_ids(h))
         } else if is_emit_method(m.method) {
@@ -52,12 +62,14 @@ fn run_project(move setup: ProjectSetup, libs: view ts.ParsedLibs, mut connectio
         } else if m.method == "getCompletionsAtPosition" {
             if ts.lsp.true_at(m.payload, "includeSymbol") {
                 let unprepared = ts.ls.AutoImportRegistry {}
-                try origins.answer_completions(mut h, mut c, mut unprepared, true, m.payload)
+                try origins.answer_completions(mut h, mut c, mut unprepared, settings, true, m.payload)
             } else {
-                try origins.answer_completions(mut h, mut for_completions, mut registry, false, m.payload)
+                try origins.answer_completions(mut h, mut for_completions, mut registry, settings, false, m.payload)
             }
+        } else if m.method == "getPreparedCompletions" {
+            try origins.answer_completions(mut h, mut c, mut registry, settings, true, m.payload)
         } else if is_service_method(m.method) {
-            try origins.answer_service(mut h, mut c, mut registry, m.method, m.payload)
+            try origins.answer_service(mut h, mut c, mut registry, settings, m.method, m.payload)
         } else {
             let about_program = try p.answer_program(origins, mut h, mut for_diagnostics, m.method, m.payload)
             match about_program {
