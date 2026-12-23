@@ -19,13 +19,13 @@ cases divided by discovered ones.
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
 | Syntax errors | 15896 | 14181 | 14181 | 89.2% | 0 | 0 | 0 | 0 | 1715 | 0 |
 | Errors before type checking | 15896 | 14080 | 14080 | 88.5% | 0 | 53 | 0 | 0 | 1763 | 0 |
-| Errors | 15896 | 14062 | 14062 | 88.4% | 0 | 71 | 0 | 0 | 1763 | 0 |
-| Types | 13379 | 13327 | 13327 | 99.6% | 0 | 52 | 0 | 0 | 0 | 0 |
-| Symbols | 13379 | 13327 | 13327 | 99.6% | 0 | 52 | 0 | 0 | 0 | 0 |
-| JavaScript | 12357 | 12317 | 12316 | 99.6% | 1 | 31 | 0 | 0 | 9 | 0 |
-| Declarations | 1841 | 0 | 0 | 0.0% | 0 | 1832 | 0 | 0 | 9 | 0 |
-| Source maps | 153 | 137 | 137 | 89.5% | 0 | 16 | 0 | 0 | 0 | 0 |
-| Module resolution traces | 157 | 156 | 156 | 99.3% | 0 | 1 | 0 | 0 | 0 | 0 |
+| Errors | 15896 | 14115 | 14065 | 88.4% | 50 | 18 | 0 | 0 | 1763 | 0 |
+| Types | 13379 | 13361 | 13327 | 99.6% | 34 | 18 | 0 | 0 | 0 | 0 |
+| Symbols | 13379 | 13361 | 13327 | 99.6% | 34 | 18 | 0 | 0 | 0 | 0 |
+| JavaScript | 12358 | 12344 | 12317 | 99.6% | 27 | 5 | 0 | 0 | 9 | 0 |
+| Declarations | 1841 | 1831 | 1821 | 98.9% | 10 | 1 | 0 | 0 | 9 | 0 |
+| Source maps | 153 | 153 | 150 | 98.0% | 3 | 0 | 0 | 0 | 0 | 0 |
+| Module resolution traces | 157 | 157 | 156 | 99.3% | 1 | 0 | 0 | 0 | 0 | 0 |
 
 ## Syntax errors by area
 
@@ -153,7 +153,7 @@ cases divided by discovered ones.
 
 | Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| `compiler` | 8156 | 7403 | 7403 | 90.7% | 0 | 71 | 0 | 0 | 682 | 0 |
+| `compiler` | 8156 | 7456 | 7406 | 90.8% | 50 | 18 | 0 | 0 | 682 | 0 |
 | `conformance` | 4 | 4 | 4 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/Symbols` | 16 | 8 | 8 | 50.0% | 0 | 0 | 0 | 0 | 8 | 0 |
 | `conformance/additionalChecks` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -214,7 +214,7 @@ cases divided by discovered ones.
 
 | Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| `compiler` | 7242 | 7190 | 7190 | 99.2% | 0 | 52 | 0 | 0 | 0 | 0 |
+| `compiler` | 7242 | 7224 | 7190 | 99.2% | 34 | 18 | 0 | 0 | 0 | 0 |
 | `conformance` | 4 | 4 | 4 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/Symbols` | 8 | 8 | 8 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/additionalChecks` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -275,7 +275,7 @@ cases divided by discovered ones.
 
 | Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| `compiler` | 7242 | 7190 | 7190 | 99.2% | 0 | 52 | 0 | 0 | 0 | 0 |
+| `compiler` | 7242 | 7224 | 7190 | 99.2% | 34 | 18 | 0 | 0 | 0 | 0 |
 | `conformance` | 4 | 4 | 4 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/Symbols` | 8 | 8 | 8 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/additionalChecks` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -336,7 +336,7 @@ cases divided by discovered ones.
 
 | Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| `compiler` | 6345 | 6310 | 6309 | 99.4% | 1 | 31 | 0 | 0 | 4 | 0 |
+| `compiler` | 6346 | 6337 | 6310 | 99.4% | 27 | 5 | 0 | 0 | 4 | 0 |
 | `conformance` | 3 | 3 | 3 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/Symbols` | 8 | 8 | 8 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/additionalChecks` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -393,17 +393,44 @@ cases divided by discovered ones.
 
 ## Declarations by area
 
-No case has been attempted yet.
+| Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| `compiler` | 1057 | 1052 | 1042 | 98.5% | 10 | 1 | 0 | 0 | 4 | 0 |
+| `conformance/ambient` | 3 | 3 | 3 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/classes` | 30 | 30 | 30 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/constEnums` | 4 | 4 | 4 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/controlFlow` | 11 | 11 | 11 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/declarationEmit` | 21 | 21 | 21 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/dynamicImport` | 3 | 3 | 3 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/enums` | 3 | 3 | 3 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/es2020` | 12 | 12 | 12 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/es2022` | 13 | 13 | 13 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/es2026` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/es6` | 54 | 54 | 54 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/esDecorators` | 3 | 3 | 3 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/expressions` | 10 | 10 | 10 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/externalModules` | 9 | 6 | 6 | 66.6% | 0 | 0 | 0 | 0 | 3 | 0 |
+| `conformance/importAssertion` | 8 | 8 | 8 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/importAttributes` | 8 | 8 | 8 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/importDefer` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/importSource` | 12 | 12 | 12 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/jsdoc` | 136 | 134 | 134 | 98.5% | 0 | 0 | 0 | 0 | 2 | 0 |
+| `conformance/moduleResolution` | 2 | 2 | 2 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/node` | 270 | 270 | 270 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/override` | 16 | 16 | 16 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/salsa` | 30 | 30 | 30 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/statements` | 2 | 2 | 2 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/types` | 122 | 122 | 122 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 
 ## Source maps by area
 
 | Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| `compiler` | 132 | 122 | 122 | 92.4% | 0 | 10 | 0 | 0 | 0 | 0 |
-| `conformance/classes` | 2 | 0 | 0 | 0.0% | 0 | 2 | 0 | 0 | 0 | 0 |
+| `compiler` | 132 | 132 | 129 | 97.7% | 3 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/classes` | 2 | 2 | 2 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/es6` | 4 | 4 | 4 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
-| `conformance/esDecorators` | 3 | 0 | 0 | 0.0% | 0 | 3 | 0 | 0 | 0 | 0 |
-| `conformance/jsdoc` | 1 | 0 | 0 | 0.0% | 0 | 1 | 0 | 0 | 0 | 0 |
+| `conformance/esDecorators` | 3 | 3 | 3 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/jsdoc` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/jsx` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/statements` | 10 | 10 | 10 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 
@@ -411,7 +438,7 @@ No case has been attempted yet.
 
 | Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| `compiler` | 79 | 78 | 78 | 98.7% | 0 | 1 | 0 | 0 | 0 | 0 |
+| `compiler` | 79 | 79 | 78 | 98.7% | 1 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/declarationEmit` | 4 | 4 | 4 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/externalModules` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/moduleResolution` | 41 | 41 | 41 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
@@ -423,8 +450,7 @@ No case has been attempted yet.
 
 | Cases | Reason | Example |
 |--:|---|---|
-| 1821 | todo emitDeclarationFile | `compiler/DeclarationErrorsNoEmitOnError.ts` |
-| 53 | todo parseContentMapper | `compiler/contentMapperAliasDiagnostic.ts` |
+| 53 | content mappers, which the binary's API doesn't take | `compiler/contentMapperAliasDiagnostic.ts` |
 | 18 | @checkOrder: editorfirst needs signature help, inlay hints and hover | `compiler/circularBaseTypesCheckOrder(checkorder=editorfirst).ts` |
 
 ## Known differences in parse trees
