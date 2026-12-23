@@ -10,7 +10,7 @@ build/tsb-test run --kind load,trace,js                     # what needs no type
 build/tsb-test run conformance/jsx --diff                   # cases whose name contains the text; - expected, + actual
 build/tsb-test run --failed --diff                          # what did not pass in the last run
 build/tsb-test check                                        # exit 1 when a case in passing.txt stopped passing
-build/tsb-test accept                                       # rewrite passing.txt; says how many it dropped
+build/tsb-test accept                                       # rewrite passing.txt and COMPATIBILITY.md; says how many it dropped
 build/tsb-test report                                       # rewrite COMPATIBILITY.md
 build/tsb-test reduce 'compiler/foo(strict=true).ts' --kind errors --code 2322
 ```
@@ -18,7 +18,8 @@ build/tsb-test reduce 'compiler/foo(strict=true).ts' --kind errors --code 2322
 Every run lists the codes most often missing and extra, and what stopped the cases without an answer. Cases run in worker
 processes: a trap, a stack overflow or a case over `--timeout` costs that case only.
 
-- `passing.txt`: the kinds each case passes. Written by `accept`.
+- `passing.txt`: the kinds each case passes. Written by `accept`. Thread 18 updates it and `COMPATIBILITY.md` on `main`: both
+  change in many lines at once, so updates from several branches would always conflict.
 - `syntax.txt`: what the 7.1.2 binary's parser reports for each file. The reference has no such baseline. Written by
   `write-answers --kind syntax`. Options don't count here, and only `import` and `export` make a file a module.
 - `load.txt`: every error the binary reports before it checks types: config file, options, finding files, syntax and binding.

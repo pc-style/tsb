@@ -2,10 +2,12 @@
 # Compatibility with TypeScript 7.1.2
 
 `tsb` runs the reference's own compiler and conformance tests, 15896 cases once each test's option variations are
-expanded, and compares its output with the reference's baselines byte for byte. Syntax errors, which have no baseline of their own,
-are compared with what the TypeScript 7.1.2 binary reports for each file. Every case is in every total: **Share** is passing
+expanded, and compares its output with the reference's baselines byte for byte. Two kinds of output have no baseline, so they are compared
+with what the TypeScript 7.1.2 binary reports: syntax errors, and all errors that come before type checking. **Share** is passing
 cases divided by discovered ones.
 
+- Discovered: every case for the three kinds of errors, including the cases that aren't run. For the other kinds, the cases with a
+  baseline: a test without `declaration` has no declarations to compare. Writing something there is a failure.
 - Attempted: ran to an answer, crashed or timed out.
 - Unsupported: reached code that isn't ported yet, or needs output that tsb can't produce yet.
 - Skipped: the reference's own runner skips the case too, mostly for options that TypeScript 7 removed.
@@ -16,13 +18,14 @@ cases divided by discovered ones.
 | Kind | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
 | Syntax errors | 15896 | 14181 | 14181 | 89.2% | 0 | 0 | 0 | 0 | 1715 | 0 |
-| Errors | 15896 | 0 | 0 | 0.0% | 0 | 14181 | 0 | 0 | 1715 | 0 |
-| Types | 15896 | 0 | 0 | 0.0% | 0 | 14181 | 0 | 0 | 1715 | 0 |
-| Symbols | 15896 | 0 | 0 | 0.0% | 0 | 14181 | 0 | 0 | 1715 | 0 |
-| JavaScript | 15896 | 0 | 0 | 0.0% | 0 | 14181 | 0 | 0 | 1715 | 0 |
-| Declarations | 15896 | 0 | 0 | 0.0% | 0 | 14181 | 0 | 0 | 1715 | 0 |
-| Source maps | 15896 | 0 | 0 | 0.0% | 0 | 14181 | 0 | 0 | 1715 | 0 |
-| Module resolution traces | 15896 | 0 | 0 | 0.0% | 0 | 14181 | 0 | 0 | 1715 | 0 |
+| Errors before type checking | 15896 | 14080 | 13915 | 87.5% | 165 | 53 | 0 | 0 | 1763 | 0 |
+| Errors | 15896 | 0 | 0 | 0.0% | 0 | 14133 | 0 | 0 | 1763 | 0 |
+| Types | 13379 | 0 | 0 | 0.0% | 0 | 13379 | 0 | 0 | 0 | 0 |
+| Symbols | 13379 | 0 | 0 | 0.0% | 0 | 13379 | 0 | 0 | 0 | 0 |
+| JavaScript | 12383 | 12348 | 6561 | 52.9% | 5787 | 26 | 0 | 0 | 9 | 0 |
+| Declarations | 1841 | 0 | 0 | 0.0% | 0 | 1832 | 0 | 0 | 9 | 0 |
+| Source maps | 153 | 0 | 0 | 0.0% | 0 | 153 | 0 | 0 | 0 | 0 |
+| Module resolution traces | 157 | 156 | 156 | 99.3% | 0 | 1 | 0 | 0 | 0 | 0 |
 
 ## Syntax errors by area
 
@@ -85,6 +88,67 @@ cases divided by discovered ones.
 | `conformance/types` | 856 | 845 | 845 | 98.7% | 0 | 0 | 0 | 0 | 11 | 0 |
 | `conformance/typings` | 8 | 8 | 8 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 
+## Errors before type checking by area
+
+| Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| `compiler` | 8156 | 7421 | 7334 | 89.9% | 87 | 53 | 0 | 0 | 682 | 0 |
+| `conformance` | 4 | 4 | 3 | 75.0% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/Symbols` | 16 | 8 | 8 | 50.0% | 0 | 0 | 0 | 0 | 8 | 0 |
+| `conformance/additionalChecks` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/ambient` | 22 | 22 | 22 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/async` | 252 | 186 | 185 | 73.4% | 1 | 0 | 0 | 0 | 66 | 0 |
+| `conformance/asyncGenerators` | 5 | 5 | 5 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/classes` | 657 | 596 | 596 | 90.7% | 0 | 0 | 0 | 0 | 61 | 0 |
+| `conformance/constEnums` | 11 | 11 | 11 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/controlFlow` | 63 | 63 | 63 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/declarationEmit` | 21 | 21 | 21 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/decorators` | 140 | 88 | 88 | 62.8% | 0 | 0 | 0 | 0 | 52 | 0 |
+| `conformance/directives` | 6 | 6 | 6 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/dynamicImport` | 71 | 38 | 38 | 53.5% | 0 | 0 | 0 | 0 | 33 | 0 |
+| `conformance/emitter` | 17 | 13 | 13 | 76.4% | 0 | 0 | 0 | 0 | 4 | 0 |
+| `conformance/enums` | 14 | 14 | 14 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/es2016` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/es2017` | 19 | 12 | 12 | 63.1% | 0 | 0 | 0 | 0 | 7 | 0 |
+| `conformance/es2018` | 7 | 5 | 5 | 71.4% | 0 | 0 | 0 | 0 | 2 | 0 |
+| `conformance/es2019` | 22 | 16 | 16 | 72.7% | 0 | 0 | 0 | 0 | 6 | 0 |
+| `conformance/es2020` | 31 | 23 | 23 | 74.1% | 0 | 0 | 0 | 0 | 8 | 0 |
+| `conformance/es2021` | 39 | 39 | 39 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/es2022` | 18 | 16 | 16 | 88.8% | 0 | 0 | 0 | 0 | 2 | 0 |
+| `conformance/es2023` | 4 | 3 | 3 | 75.0% | 0 | 0 | 0 | 0 | 1 | 0 |
+| `conformance/es2024` | 3 | 3 | 3 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/es2025` | 4 | 4 | 4 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/es2026` | 11 | 11 | 11 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/es5` | 2 | 1 | 1 | 50.0% | 0 | 0 | 0 | 0 | 1 | 0 |
+| `conformance/es6` | 1299 | 1030 | 1017 | 78.2% | 13 | 0 | 0 | 0 | 269 | 0 |
+| `conformance/es7` | 67 | 45 | 45 | 67.1% | 0 | 0 | 0 | 0 | 22 | 0 |
+| `conformance/esDecorators` | 219 | 163 | 160 | 73.0% | 3 | 0 | 0 | 0 | 56 | 0 |
+| `conformance/esnext` | 4 | 4 | 4 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/expressions` | 430 | 402 | 402 | 93.4% | 0 | 0 | 0 | 0 | 28 | 0 |
+| `conformance/externalModules` | 292 | 241 | 240 | 82.1% | 1 | 0 | 0 | 0 | 51 | 0 |
+| `conformance/functions` | 25 | 20 | 20 | 80.0% | 0 | 0 | 0 | 0 | 5 | 0 |
+| `conformance/generators` | 17 | 15 | 14 | 82.3% | 1 | 0 | 0 | 0 | 2 | 0 |
+| `conformance/importAssertion` | 10 | 10 | 10 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/importAttributes` | 19 | 19 | 19 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/importDefer` | 28 | 28 | 28 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/importSource` | 31 | 31 | 31 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/interfaces` | 72 | 72 | 72 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/internalModules` | 78 | 77 | 77 | 98.7% | 0 | 0 | 0 | 0 | 1 | 0 |
+| `conformance/jsdoc` | 413 | 357 | 354 | 85.7% | 3 | 0 | 0 | 0 | 56 | 0 |
+| `conformance/jsx` | 230 | 227 | 227 | 98.6% | 0 | 0 | 0 | 0 | 3 | 0 |
+| `conformance/moduleResolution` | 95 | 78 | 47 | 49.4% | 31 | 0 | 0 | 0 | 17 | 0 |
+| `conformance/node` | 347 | 338 | 322 | 92.7% | 16 | 0 | 0 | 0 | 9 | 0 |
+| `conformance/nonjsExtensions` | 14 | 14 | 14 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/override` | 38 | 38 | 38 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/parser` | 905 | 820 | 820 | 90.6% | 0 | 0 | 0 | 0 | 85 | 0 |
+| `conformance/pedantic` | 2 | 2 | 2 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/references` | 15 | 15 | 15 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/salsa` | 199 | 197 | 195 | 97.9% | 2 | 0 | 0 | 0 | 2 | 0 |
+| `conformance/scanner` | 44 | 35 | 35 | 79.5% | 0 | 0 | 0 | 0 | 9 | 0 |
+| `conformance/statements` | 522 | 318 | 312 | 59.7% | 6 | 0 | 0 | 0 | 204 | 0 |
+| `conformance/types` | 856 | 845 | 845 | 98.7% | 0 | 0 | 0 | 0 | 11 | 0 |
+| `conformance/typings` | 8 | 8 | 8 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+
 ## Errors by area
 
 No case has been attempted yet.
@@ -99,7 +163,62 @@ No case has been attempted yet.
 
 ## JavaScript by area
 
-No case has been attempted yet.
+| Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| `compiler` | 6365 | 6335 | 3339 | 52.4% | 2996 | 26 | 0 | 0 | 4 | 0 |
+| `conformance` | 4 | 4 | 3 | 75.0% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/Symbols` | 8 | 8 | 7 | 87.5% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/additionalChecks` | 1 | 1 | 0 | 0.0% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/ambient` | 22 | 22 | 7 | 31.8% | 15 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/async` | 183 | 183 | 75 | 40.9% | 108 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/asyncGenerators` | 3 | 3 | 1 | 33.3% | 2 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/classes` | 573 | 573 | 210 | 36.6% | 363 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/constEnums` | 10 | 10 | 1 | 10.0% | 9 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/controlFlow` | 51 | 51 | 38 | 74.5% | 13 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/declarationEmit` | 20 | 20 | 2 | 10.0% | 18 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/decorators` | 88 | 88 | 11 | 12.5% | 77 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/directives` | 4 | 4 | 3 | 75.0% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/dynamicImport` | 38 | 38 | 8 | 21.0% | 30 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/emitter` | 13 | 13 | 5 | 38.4% | 8 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/enums` | 14 | 14 | 0 | 0.0% | 14 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/es2016` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/es2017` | 12 | 12 | 11 | 91.6% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/es2018` | 5 | 5 | 4 | 80.0% | 1 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/es2019` | 14 | 14 | 8 | 57.1% | 6 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/es2020` | 23 | 23 | 13 | 56.5% | 10 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/es2021` | 39 | 39 | 20 | 51.2% | 19 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/es2022` | 15 | 15 | 8 | 53.3% | 7 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/es2023` | 3 | 3 | 3 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/es2026` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/es5` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/es6` | 1018 | 1018 | 815 | 80.0% | 203 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/es7` | 45 | 45 | 2 | 4.4% | 43 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/esDecorators` | 162 | 162 | 52 | 32.0% | 110 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/esnext` | 4 | 4 | 2 | 50.0% | 2 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/expressions` | 388 | 388 | 188 | 48.4% | 200 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/externalModules` | 224 | 221 | 32 | 14.2% | 189 | 0 | 0 | 0 | 3 | 0 |
+| `conformance/functions` | 16 | 16 | 9 | 56.2% | 7 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/generators` | 8 | 8 | 8 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/importAssertion` | 10 | 10 | 2 | 20.0% | 8 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/importAttributes` | 17 | 17 | 3 | 17.6% | 14 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/importDefer` | 28 | 28 | 14 | 50.0% | 14 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/importSource` | 27 | 27 | 17 | 62.9% | 10 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/interfaces` | 66 | 66 | 37 | 56.0% | 29 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/internalModules` | 77 | 77 | 11 | 14.2% | 66 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/jsdoc` | 148 | 146 | 98 | 66.2% | 48 | 0 | 0 | 0 | 2 | 0 |
+| `conformance/jsx` | 226 | 226 | 67 | 29.6% | 159 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/moduleResolution` | 30 | 30 | 0 | 0.0% | 30 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/node` | 318 | 318 | 9 | 2.8% | 309 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/nonjsExtensions` | 14 | 14 | 3 | 21.4% | 11 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/override` | 27 | 27 | 18 | 66.6% | 9 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/parser` | 784 | 784 | 680 | 86.7% | 104 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/pedantic` | 2 | 2 | 0 | 0.0% | 2 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/references` | 15 | 15 | 15 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/salsa` | 55 | 55 | 43 | 78.1% | 12 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/scanner` | 34 | 34 | 30 | 88.2% | 4 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/statements` | 312 | 312 | 133 | 42.6% | 179 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/types` | 809 | 809 | 486 | 60.0% | 323 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/typings` | 8 | 8 | 7 | 87.5% | 1 | 0 | 0 | 0 | 0 | 0 |
 
 ## Declarations by area
 
@@ -111,13 +230,25 @@ No case has been attempted yet.
 
 ## Module resolution traces by area
 
-No case has been attempted yet.
+| Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| `compiler` | 79 | 78 | 78 | 98.7% | 0 | 1 | 0 | 0 | 0 | 0 |
+| `conformance/declarationEmit` | 4 | 4 | 4 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/externalModules` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/moduleResolution` | 41 | 41 | 41 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/node` | 14 | 14 | 14 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/references` | 15 | 15 | 15 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `conformance/typings` | 3 | 3 | 3 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 
 ## What stops the cases without an answer
 
 | Cases | Reason | Example |
 |--:|---|---|
-| 14181 | tsb can't compile a program yet | `compiler/2dArrays.ts` |
+| 14080 | tsb can't check types yet | `compiler/2dArrays.ts` |
+| 47 | todo parseContentMapper | `compiler/contentMapperAliasDiagnostic.ts` |
+| 28 | unsupported baseUrl | `compiler/declarationEmitMonorepoBaseUrl.ts` |
+| 20 | unsupported moduleResolution | `compiler/moduleResolutionWithExtensions_withPaths.ts` |
+| 6 | todo projectReferenceParser.parse | `compiler/contentMapperProjectReferenceSymlink.ts` |
 
 ## Known differences in parse trees
 

@@ -1,0 +1,188 @@
+// The `types` and `symbols` kinds: tsc/internal/testutil/tsbaseline/type_symbol_baseline.go. Every expression and name of the
+// test's files, with its type or its symbol, under the line it starts on.
+namespace ts.testrunner
+
+/// What a line of the baseline says about one node.
+struct Shown { line: u32, source: str, text: str }
+
+/// The files a baseline shows: the ones the program was asked for, then the others that it has.
+pub fn shown_files(p: ts.Program, plan: CompilePlan, compiled: Vec<bool>) -> Vec<(u64, ts.FileId)> {
+    let out: Vec<(u64, ts.FileId)> = []
+    for pass in [true, false] {
+        for i in 0..plan.units.len() {
+            if i.to_i64() == plan.config || compiled[i] != pass { continue }
+            if p.get_source_file(plan.units[i].name) is .Some(file) { out.push((i, file)) }
+        }
+    }
+    out
+}
+
+/// The whole baseline, or `NO_CONTENT`. `had_errors` is whether the case has an errors baseline.
+pub fn types_or_symbols_text(
+    mut c: ts.Checker, case: TestCase, plan: CompilePlan, files: Vec<(u64, ts.FileId)>, symbols: bool, had_errors: bool,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    for (unit, file) in files {
+        if out.is_empty() { out.push_str("//// [tests/cases/${case.path}] ////\r\n\r\n") }
+        let body = std.bytes.Bytes.new()
+        push_file(mut body, plan.units[unit], c.walk_file(file, symbols, had_errors))
+        out.push_bytes(ts.remove_test_path_prefixes(body))
+    }
+    if out.is_empty() { NO_CONTENT.clone() } else { out.into_str_lossy() }
+}
+
+/// `codeLinesRegexp`: a carriage return ends a line, and so does the line feed after it.
+fn split_code_lines(text: str) -> Vec<str> {
+    text.replace("\r", "\n").replace("\u{2028}", "\n").replace("\u{2029}", "\n").split("\n")
+}
+
+/// Whether nothing separates the line from the types above it: it is empty, or holds a lone `{`, `|` or `}`.
+fn is_joined_line(line: str) -> bool { line.trim() is "" | "{" | "|" | "}" }
+
+fn push_code(mut out: std.bytes.Bytes, lines: Vec<str>, from: u64, to: u64) {
+    for i in from..to {
+        if i > from { out.push_str("\r\n") }
+        out.push_str(lines[i])
+    }
+}
+
+fn push_file(mut out: std.bytes.Bytes, unit: PlanFile, shown: Vec<Shown>) {
+    out.push_str("=== ${unit.name} ===\r\n")
+    let lines = split_code_lines(unit.text)
+    // How many lines have been written.
+    let written: u64 = 0
+    for s in shown {
+        let end = std.num.min(s.line.to_u64() + 1, lines.len())
+        if end > written {
+            if written > 0 && !is_joined_line(lines[written]) { out.push_str("\r\n") }
+            push_code(mut out, lines, written, end)
+            out.push_str("\r\n")
+        }
+        written = end
+        out.push_str(">${s.source.replace("\r\n", "").replace("\n", "")} : ${s.text}\r\n")
+    }
+    if written < lines.len() {
+        if !is_joined_line(lines[written]) { out.push_str("\r\n") }
+        push_code(mut out, lines, written, lines.len())
+    }
+    out.push_str("\r\n")
+}
+
+fn is_assertion(a: ts.Ast, n: ts.Node) -> bool { a.kind(n) is .AsExpression | .SatisfiesExpression }
+
+/// `forEachASTNode`: the file's nodes in the order of the source, without what the parser made from JSDoc except for the
+/// assertions it stands for.
+fn nodes_of_file(a: ts.Ast, root: ts.Node) -> Vec<ts.Node> {
+    let out: Vec<ts.Node> = []
+    let work: Vec<ts.Node> = [root]
+    while !work.is_empty() {
+        let n = work.pop() ?? ts.NIL
+        let is_reparsed = a.node_flags(n) & ts.NodeFlagsReparsed != 0
+        let parent = a.parent(n)
+        let in_assertion = parent.some() && is_assertion(a, parent)
+        if is_reparsed && !is_assertion(a, n) && !(in_assertion && a.expression(parent) == n) { continue }
+        if !is_reparsed || in_assertion { out.push(n) }
+        let children: Vec<ts.Node> = []
+        let cursor = a.child_cursor(n)
+        loop {
+            let child = a.next_child(mut cursor)
+            if child.nil() { break }
+            children.push(child)
+        }
+        children.reverse()
+        work.append_move(children)
+    }
+    out
+}
+
+fn ts.Checker.walk_file(mut c: ts.Checker, file: ts.FileId, symbols: bool, had_errors: bool) -> Vec<Shown> {
+    let out: Vec<Shown> = []
+    for n in nodes_of_file(c.a, c.p.files[file.i].node) {
+        let is_shown = c.a.is_expression_node(n) || c.a.kind(n) is .Identifier || c.a.is_declaration_name(n)
+            || c.a.kind(n) is .QualifiedName && c.a.is_name_of_heritage_clause_type_reference(n)
+                && (symbols || c.a.kind(c.a.parent(n)) is .QualifiedName)
+        if !is_shown { continue }
+        let source = std.text.from_utf8_lossy(ts.get_source_text_of_node(ts.PrintContext { a: c.a, e: c.e, p: c.p }, file, n, false))
+        let found = if symbols { c.shown_symbol(n) } else { c.shown_type(n, source, had_errors) }
+        let .Some(text) = found else { continue }
+        let at = ts.skip_trivia(c.p.files[file.i].text, c.a.pos(n))
+        let line = ts.compute_line_of_position(c.p.files[file.i].line_starts, at)
+        out.push(Shown { line, source, text })
+    }
+    out
+}
+
+/// The node is a type, or a name that only means something as a type, so it has no type of its own to show. The name of a
+/// type alias does: its type may be worth seeing.
+fn is_type_itself(a: ts.Ast, n: ts.Node) -> bool {
+    if a.is_part_of_type_node(n) { return true }
+    if is_assertion(a, n) && a.node_flags(a.ty(n)) & ts.NodeFlagsReparsed != 0 { return true }
+    let parent = a.parent(n)
+    a.kind(n) is .Identifier && a.get_meaning_from_declaration(parent) & ts.SemanticMeaningValue == 0
+        && !(a.is_type_or_js_type_alias_declaration(parent) && a.name(parent) == n)
+}
+
+/// Whether `any` is what one expects here, so that it isn't written as an error in a test without errors.
+fn is_any_expected(a: ts.Ast, n: ts.Node, source: str) -> bool {
+    let parent = a.parent(n)
+    let k = a.kind(parent)
+    if k is .BindingElement | .MetaProperty | .PropertyAccessExpression | .QualifiedName { return true }
+    if a.is_label_name(n) || a.is_global_scope_augmentation(parent) { return true }
+    // Names in import and export statements.
+    if k is .ImportSpecifier | .ExportSpecifier && (a.name(parent) == n || a.property_name(parent) == n) { return true }
+    if k is .ImportClause | .ImportEqualsDeclaration && a.name(parent) == n { return true }
+    if k is .ExportAssignment && a.expression(parent) == n { return true }
+    k is .JsxOpeningElement | .JsxClosingElement | .JsxSelfClosingElement && a.tag_name(parent) == n && ts.is_intrinsic_jsx_name(source)
+}
+
+fn ts.Checker.shown_type(mut c: ts.Checker, n: ts.Node, source: str, had_errors: bool) -> Option<str> {
+    if is_type_itself(c.a, n) || c.a.kind(n) is .OmittedExpression { return .None }
+    let parent = c.a.parent(n)
+    let t = ts.NIL_TYPE
+    // The base class of a class shows as `C`, not as `typeof C`.
+    if c.a.is_expression_with_type_arguments_in_class_extends_clause(parent) { t = c.get_type_at_location(parent) }
+    if t.nil() || c.type_flags(t) & ts.TypeFlagsAny != 0 { t = c.get_type_at_location(n) }
+    if !had_errors && c.type_flags(t) & ts.TypeFlagsAny != 0 && !is_any_expected(c.a, n, source) {
+        return .Some(c.a.str(c.intrinsic_name(t)).to_owned())
+    }
+    let flags = ts.TypeFormatFlagsNoTruncation | ts.TypeFormatFlagsAllowUniqueESSymbolType | ts.TypeFormatFlagsGenerateNamesForShadowedTypeParams
+    let node = c.type_node_to_show(t, parent, flags)
+    // `type T = ...` says more when the name is not used for its own type.
+    if c.a.kind(n) is .Identifier && c.a.kind(parent) is .TypeAliasDeclaration && c.a.name(parent) == n
+        && c.a.kind(node) is .Identifier && c.a.text(node) == c.a.text(n) {
+        node = c.type_node_to_show(t, parent, flags | ts.TypeFormatFlagsInTypeAlias)
+    }
+    .Some(c.print_display_node(node, parent, ts.PrinterOptions { remove_comments: true }, ts.TextWriter.new_without_line_breaks()))
+}
+
+fn ts.Checker.type_node_to_show(mut c: ts.Checker, t: ts.Type, enclosing: ts.Node, flags: u32) -> ts.Node {
+    let nb = c.get_node_builder()
+    let node = nb.type_to_type_node(
+        mut c, t, enclosing, flags | ts.NodeBuilderFlagsIgnoreErrors, ts.NodeBuilderInternalFlagsAllowUnresolvedNames, .None,
+    )
+    c.release_node_builder(move nb)
+    node
+}
+
+/// `Symbol(x, Decl(a.ts, 0, 3))`, with at most five declarations.
+fn ts.Checker.shown_symbol(mut c: ts.Checker, n: ts.Node) -> Option<str> {
+    let symbol = c.get_symbol_at_location(n, false)
+    if symbol.nil() { return .None }
+    let out = "Symbol(${c.symbol_to_string_ex(symbol, c.a.parent(n), ts.SymbolFlagsNone, ts.SymbolFormatFlagsAllowAnyNodeKind)}"
+    let declarations = c.a.sym_declarations(symbol)
+    let count = c.a.len(declarations)
+    for i in 0..count {
+        if i == 5 {
+            out.push(" ... and ${count - 5} more")
+            break
+        }
+        let d = c.a.at(declarations, i)
+        let file: view ts.SourceFile = c.file(d)
+        let name = ts.get_base_file_name(file.file_name)
+        if name.starts_with("lib.") && name.ends_with(".d.ts") { out.push(", Decl($name, --, --)"); continue }
+        let (line, character) = ts.get_ecma_line_and_utf16_character_of_position(file.text, file.line_starts, c.a.pos(d))
+        out.push(", Decl($name, $line, $character)")
+    }
+    out.push(")")
+    .Some(out)
+}
