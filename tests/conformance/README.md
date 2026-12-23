@@ -35,6 +35,14 @@ A case can be right about one kind and stop in unported code at a later one: `sy
 As in the reference's harness, tsb writes the output first and then checks with the same checker. For `errors` it also checks
 with a checker that wrote nothing, which is what the command line does, and fails the case if the number of errors differs.
 
+Some baselines depend on details of the reference's harness:
+
+- While it writes the output, the reference asks for the constant value of every property access, which can change the order in
+  which types are made. tsb asks only when a file declares a const enum, so the runner sets `EmitContext.asks_every_access`.
+- The harness makes a new node builder for every node whose type it shows. One that is reused repeats types that it cut short
+  before.
+- The harness asks for the declaration errors after checking, also with `@checkOrder: isolated`, where nothing else touches that program.
+
 The corpus only has programs that somebody wrote. `tests/differential/mutate.py` compares tsb with tsc on test files with a few
 tokens changed at random.
 
@@ -55,9 +63,13 @@ The 26 come from how the API differs from the reference's harness:
 The 161 are 108 cases with `@checkOrder: typesfirst` or `editorfirst`, which query the checker before checking, and 53 with
 content mappers, which run inside the reference's harness.
 
-The oracle also gives 12,283 of 12,353 JavaScript baselines, 1,811 of 1,833 of declarations and 150 of 153 source maps; 64, 16
-and 3 need the same things the API can't do. Four cases differ because of the API: `commonSourceDirectory` and
-`declarationEmitToDeclarationDirWithDeclarationOption` have an error in a config file, `noFlakyDeclarationEmitSharedCheckerOrder`
-depends on checking and emitting with one checker, and `checkOrderSpreadCycle(checkorder=isolated)` on a new program for each file.
+The oracle also gives 12,282 of 12,357 JavaScript baselines, 1,811 of 1,841 of declarations and 150 of 153 source maps. Of the
+rest, 64, 16 and 3 need the same things the API can't do, and the reference skips 9 cases of JavaScript and declarations. Four
+cases differ because of the API:
+
+- `commonSourceDirectory` and `declarationEmitToDeclarationDirWithDeclarationOption` have an error in a config file.
+- `noFlakyDeclarationEmitSharedCheckerOrder` and `checkOrderSpreadCycle` depend on the order in which files are written and
+  checked. The binary's answers for `checkOrderSpreadCycle` change from run to run: of three runs, one gave 2 wrong JavaScript
+  baselines, one gave 1 and one gave none. These counts can be off by 2 for that reason.
 
 tsb is compared with the baselines themselves, so none of these is an excuse for tsb.
