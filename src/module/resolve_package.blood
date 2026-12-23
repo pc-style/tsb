@@ -1,0 +1,639 @@
+// What package.json files say about a name: `imports`, `exports`, `typesVersions`, `types` and `main`, and the walk through
+// `node_modules`.
+namespace ts.module
+
+/// The nearest package.json at or above `directory`. The walk ends at the editor's cache of types.
+fn State.get_package_scope_for_path(mut r: State, directory: str) -> Option<PackageInfo> from {} needs { ts.vfs.Fs, Cache } {
+    let at = directory.clone()
+    loop {
+        let info = r.get_package_json_info(at)
+        if info.is_some() || at == r.resolver.typings_location { return info }
+        let parent = ts.directory_of(at).to_owned()
+        if parent == at { return .None }
+        at = parent
+    }
+}
+
+fn State.load_module_from_self_name_reference(mut r: State) -> Option<Resolved> from {} needs { ts.vfs.Fs, Cache } {
+    let directory = r.containing_directory.clone()
+    let .Some(scope) = r.get_package_scope_for_path(directory) else { return .None }
+    if scope.contents.is_falsy(scope.contents.field(.Exports)) { return .None }
+    let .Some(own_name) = scope.contents.string_field(.Name) else { return .None }
+    let parts = ts.get_path_components(r.name)
+    let name_parts = ts.get_path_components(own_name)
+    if parts.len() < name_parts.len() { return .None }
+    for i in 0..name_parts.len() {
+        if parts[i] != name_parts[i] { return .None }
+    }
+    let subpath = ts.combine_all_paths(".", parts[name_parts.len()..])
+    // Types win over implementations, as in `node_modules`. But when a package's own JavaScript is an input, its source
+    // has to win over the declarations it's emitted to, which takes a single pass.
+    if r.project.options.get_allow_js() && !directory.contains(IN_NODE_MODULES) {
+        return r.load_module_from_exports(scope, r.extensions, subpath)
+    }
+    let found = r.load_module_from_exports(scope, r.extensions & TYPED_EXTENSIONS, subpath)
+    if found.is_some() { return found }
+    r.load_module_from_exports(scope, r.extensions & (extensionsJavaScript | extensionsJson), subpath)
+}
+
+fn State.load_module_from_imports(mut r: State) -> Option<Resolved> from {} needs { ts.vfs.Fs, Cache } {
+    if r.name == "#" || r.name.starts_with("#/") && r.features & NodeResolutionFeaturesImportsPatternRoot == 0 {
+        if r.trace.on { r.trace.write(.Invalid_import_specifier_0_has_no_possible_resolutions, [r.name.clone()]) }
+        return .None
+    }
+    let directory = r.containing_directory.clone()
+    let .Some(scope) = r.get_package_scope_for_path(directory) else {
+        if r.trace.on {
+            r.trace.write(.Directory_0_has_no_containing_package_json_scope_Imports_will_not_resolve, [directory])
+        }
+        return .None
+    }
+    let imports = scope.contents.field(.Imports)
+    if scope.contents.kind(imports) != .Object {
+        if r.trace.on { r.trace.write(.X_package_json_scope_0_has_no_imports_defined, [scope.directory.clone()]) }
+        return .None
+    }
+    let found = r.load_module_from_exports_or_imports(r.extensions, r.name.clone(), imports, scope, true)
+    if found.is_none() && r.trace.on {
+        r.trace.write(.Import_specifier_0_does_not_exist_in_package_json_scope_at_path_1, [r.name.clone(), scope.directory.clone()])
+    }
+    found
+}
+
+/// `subpath` is `.` or starts with `./`.
+fn State.load_module_from_exports(mut r: State, package: PackageInfo, extensions: u32, subpath: str) -> Option<Resolved> from {}
+    needs { ts.vfs.Fs, Cache }
+{
+    let p: view PackageJson = package.contents
+    let exports = p.field(.Exports)
+    if p.is_falsy(exports) { return .None }
+    let kind = p.object_kind(exports)
+    if subpath == "." {
+        let main = match p.kind(exports) {
+            .String | .Array => exports
+            .Object => if kind == .Conditions { exports } else { p.get(exports, ".") }
+            _ => ABSENT
+        }
+        if main != ABSENT {
+            return r.load_module_from_target_export_or_import(extensions, subpath, package, false, main, "", false, ".")
+        }
+    } else if kind == .Subpaths {
+        let found = r.load_module_from_exports_or_imports(extensions, subpath, exports, package, false)
+        if found.is_some() { return found }
+    }
+    if r.trace.on {
+        r.trace.write(.Export_specifier_0_does_not_exist_in_package_json_scope_at_path_1, [subpath.clone(), package.directory.clone()])
+    }
+    .None
+}
+
+/// Finds the entry of `table`, which is `exports` or `imports`, that covers `name`: `PACKAGE_IMPORTS_EXPORTS_RESOLVE` in
+/// Node's algorithm.
+fn State.load_module_from_exports_or_imports(
+    mut r: State, extensions: u32, name: str, table: Json, scope: PackageInfo, is_imports: bool,
+) -> Option<Resolved> from {} needs { ts.vfs.Fs, Cache } {
+    let p: view PackageJson = scope.contents
+    if !name.ends_with("/") && index_of_star(name).is_none() {
+        let target = p.get(table, name)
+        if target != ABSENT {
+            return r.load_module_from_target_export_or_import(extensions, name, scope, is_imports, target, "", false, name)
+        }
+    }
+    let expanding: Vec<str> = []
+    let entry = p.first(table)
+    for _ in 0..p.len(table) {
+        let key: view str = p.string(entry)
+        if std.text.count(key, "*") == 1 || key.ends_with("/") { expanding.push(key.to_owned()) }
+        entry = p.next(p.next(entry))
+    }
+    expanding.sort_by { a, b => compare_pattern_keys(a, b) }
+    for key in expanding {
+        let subpath = ""
+        let is_pattern = true
+        if r.features & NodeResolutionFeaturesExportsPatternTrailers != 0 && matches_pattern_with_trailer(key, name) {
+            let start = index_of_star(key) ?? 0
+            let trailer = key.len() - 1 - start
+            // The reference fails on a name in which the texts before and after the `*` overlap. Node says it's no match.
+            if name.len() < start + trailer { continue }
+            subpath = owned(name[start..name.len() - trailer])
+        } else if key.ends_with("*") && name.starts_with(key[..key.len() - 1]) {
+            subpath = owned(name[key.len() - 1..])
+        } else if name.starts_with(key) {
+            subpath = owned(name[key.len()..])
+            is_pattern = false
+        } else {
+            continue
+        }
+        return r.load_module_from_target_export_or_import(extensions, name, scope, is_imports, p.get(table, key), subpath, is_pattern, key)
+    }
+    .None
+}
+
+/// Follows one target of `exports` or `imports`. `key` is the entry it's from, `subpath` what the entry left open.
+fn State.load_module_from_target_export_or_import(
+    mut r: State, extensions: u32, name: str, scope: PackageInfo, is_imports: bool, target: Json, subpath: str,
+    is_pattern: bool, key: str,
+) -> Option<Resolved> from {} needs { ts.vfs.Fs, Cache } {
+    let p: view PackageJson = scope.contents
+    let table: str = if is_imports { "imports" } else { "exports" }
+    match p.kind(target) {
+        .String => {
+            return r.load_module_from_target_path(extensions, name, scope, is_imports, p.string(target).to_owned(), subpath, is_pattern, key)
+        }
+        .Object => {
+            if r.trace.on { r.trace.write(.Entering_conditional_exports, []) }
+            let entry = p.first(target)
+            for _ in 0..p.len(target) {
+                let condition = p.string(entry).to_owned()
+                let value = p.next(entry)
+                entry = p.next(value)
+                if !r.condition_matches(condition) {
+                    if r.trace.on { r.trace.write(.Saw_non_matching_condition_0, [condition]) }
+                    continue
+                }
+                if r.trace.on { r.trace.write(.Matched_0_condition_1, [table.clone(), condition.clone()]) }
+                let found = r.load_module_from_target_export_or_import(extensions, name, scope, is_imports, value, subpath, is_pattern, key)
+                if found is .Some(at) {
+                    if r.trace.on {
+                        if !at.path.is_empty() { r.trace.write(.Resolved_under_condition_0, [condition]) }
+                        r.trace.write(.Exiting_conditional_exports, [])
+                    }
+                    return found
+                }
+                if r.trace.on { r.trace.write(.Failed_to_resolve_under_condition_0, [condition]) }
+            }
+            if r.trace.on { r.trace.write(.Exiting_conditional_exports, []) }
+            return .None
+        }
+        .Array => {
+            let element = p.first(target)
+            for _ in 0..p.len(target) {
+                let found = r.load_module_from_target_export_or_import(extensions, name, scope, is_imports, element, subpath, is_pattern, key)
+                if found.is_some() { return found }
+                element = p.next(element)
+            }
+        }
+        .Null => {
+            if r.trace.on {
+                r.trace.write(.X_package_json_scope_0_explicitly_maps_specifier_1_to_null, [scope.directory.clone(), name.clone()])
+            }
+            return .Some(Resolved {})
+        }
+        _ => ()
+    }
+    r.reject_target(scope, name)
+}
+
+fn State.reject_target(mut r: State, scope: PackageInfo, name: str) -> Option<Resolved> {
+    if r.trace.on {
+        r.trace.write(.X_package_json_scope_0_has_invalid_type_for_target_of_specifier_1, [scope.directory.clone(), name.clone()])
+    }
+    .None
+}
+
+fn State.load_module_from_target_path(
+    mut r: State, extensions: u32, name: str, scope: PackageInfo, is_imports: bool, target: str, subpath: str,
+    is_pattern: bool, key: str,
+) -> Option<Resolved> from {} needs { ts.vfs.Fs, Cache } {
+    if !is_pattern && !subpath.is_empty() && !target.ends_with("/") { return r.reject_target(scope, name) }
+    let path = if is_pattern { std.text.replace(target, "*", subpath) } else { "$target$subpath" }
+    if !target.starts_with("./") {
+        if !is_imports || target.starts_with("../") || target.starts_with("/") || ts.is_rooted_disk_path(target) {
+            return r.reject_target(scope, name)
+        }
+        return r.load_module_from_package_target(scope, move path, key)
+    }
+    if has_invalid_segment(ts.get_path_components(target), 2) || has_invalid_segment(ts.get_path_components(subpath), 0) {
+        return r.reject_target(scope, name)
+    }
+    if r.trace.on {
+        r.trace.write(.Using_0_subpath_1_with_target_2, [if is_imports { "imports" } else { "exports" }, key.clone(), path.clone()])
+    }
+    let candidate = candidate_from_directory(scope.directory, path)
+    let found = r.try_load_input_file_for_path(candidate, subpath, scope, is_imports)
+    if found.is_none() { found = r.load_file_name_from_package_json_field(extensions, candidate, target.ends_with("*")) }
+    let .Some(at) = found else { return .None }
+    at.package_id = r.get_package_id_of(at.path, scope)
+    .Some(at)
+}
+
+priv fn has_invalid_segment(components: [str], from: u64) -> bool {
+    for i in from..components.len() {
+        if components[i] == ".." || components[i] == "." || components[i] == "node_modules" { return true }
+    }
+    false
+}
+
+/// Resolves a target of `imports` that names another package, as if the package itself had imported it.
+fn State.load_module_from_package_target(mut r: State, scope: PackageInfo, move target: str, key: str) -> Option<Resolved> from {}
+    needs { ts.vfs.Fs, Cache }
+{
+    if r.trace.on {
+        r.trace.write(.Using_0_subpath_1_with_target_2, ["imports", key.clone(), target.clone()])
+        r.trace.write(.Resolving_module_0_from_1, [target.clone(), ts.ensure_trailing_directory_separator(scope.directory)])
+    }
+    let name = std.mem.replace(mut r.name, move target)
+    let directory = std.mem.replace(mut r.containing_directory, scope.directory.clone())
+    let has_separator = r.directory_has_separator
+    r.directory_has_separator = true
+    let result = r.resolve_node_like()
+    r.name = name
+    r.containing_directory = directory
+    r.directory_has_separator = has_separator
+    if !result.is_resolved() { return .None }
+    let ResolvedModule { resolved_file_name, extension, package_id, original_path, resolved_using_ts_extension, .. } = move result
+    .Some(Resolved {
+        path: resolved_file_name, extension, package_id, original_path, using_ts_extension: resolved_using_ts_extension,
+    })
+}
+
+/// When a target of the program's own package is an output file, finds the source file it's made from.
+fn State.try_load_input_file_for_path(mut r: State, candidate: Candidate, entry: str, scope: PackageInfo, is_imports: bool)
+    -> Option<Resolved> from {} needs { ts.vfs.Fs }
+{
+    let options: view ts.CompilerOptions = r.project.options
+    if candidate.directory_only || r.is_config_lookup || options.declaration_dir.is_empty() && options.out_dir.is_empty()
+        || candidate.path.contains(IN_NODE_MODULES)
+    {
+        return .None
+    }
+    let config: view str = options.config_file_path
+    if !config.is_empty() && !ts.contains_rooted_path(scope.directory, config, r.case_sensitive) { return .None }
+    let root = options.root_dir.clone()
+    if root.is_empty() {
+        if config.is_empty() {
+            let message: ts.Msg = if is_imports {
+                .The_project_root_is_ambiguous_but_is_required_to_resolve_import_map_entry_0_in_file_1_Supply_the_2210
+            } else {
+                .The_project_root_is_ambiguous_but_is_required_to_resolve_export_map_entry_0_in_file_1_Supply_the_2209
+            }
+            let shown = if entry.is_empty() { "." } else { entry.clone() }
+            r.diagnostics.push(ts.new_compiler_diagnostic(message, [shown, ts.resolve_in_directory(scope.directory, "package.json")]))
+            return .Some(Resolved {})
+        }
+        root = ts.directory_of(config).to_owned()
+    }
+    let outputs: Vec<str> = []
+    if !options.declaration_dir.is_empty() { outputs.push(options.declaration_dir.clone()) }
+    if !options.out_dir.is_empty() && options.out_dir != options.declaration_dir { outputs.push(options.out_dir.clone()) }
+    for output in outputs {
+        let .Some(fragment) = ts.relative_path_within_directory(output, candidate.path, r.case_sensitive) else { continue }
+        let base = ts.resolve_in_directory(root, owned(fragment))
+        for extension in OUTPUT_EXTENSIONS {
+            if !ts.file_extension_is(base, extension) { continue }
+            for input_extension in ts.get_possible_original_input_extension_for_extension(base) {
+                if !extension_is_ok(r.extensions, input_extension) { continue }
+                let input = ts.change_extension(base, input_extension)
+                if !ts.vfs.Fs.file_exists(input) { continue }
+                let found = r.load_file_name_from_package_json_field(r.extensions, candidate_from_file(input), false)
+                if found.is_some() { return found }
+            }
+        }
+    }
+    .None
+}
+
+priv const OUTPUT_EXTENSIONS: [str; 7] = [".mjs", ".cjs", ".js", ".json", ".d.mts", ".d.cts", ".d.ts"]
+
+fn State.condition_matches(r: State, condition: str) -> bool {
+    condition == "default" || r.conditions.contains(condition)
+        || r.conditions.contains("types") && is_applicable_versioned_types_key(condition)
+}
+
+// ---- node_modules ----
+
+/// Looks in every ancestor's `node_modules` for types, in the package and then in `@types`, and after that in all of them
+/// again for an implementation.
+fn State.load_module_from_nearest_node_modules_directory(mut r: State, types_scope_only: bool) -> Option<Resolved> from {}
+    needs { ts.vfs.Fs, Cache }
+{
+    let priority = r.extensions & TYPED_EXTENSIONS
+    let secondary = r.extensions - priority
+    if priority != 0 {
+        if r.trace.on {
+            r.trace.write(.Searching_all_ancestor_node_modules_directories_for_preferred_extensions_Colon_0, [extensions_text(priority)])
+        }
+        let found = r.load_module_from_ancestor_node_modules(priority, types_scope_only)
+        if found.is_some() { return found }
+    }
+    if secondary == 0 || types_scope_only { return .None }
+    if r.trace.on {
+        r.trace.write(.Searching_all_ancestor_node_modules_directories_for_fallback_extensions_Colon_0, [extensions_text(secondary)])
+    }
+    r.load_module_from_ancestor_node_modules(secondary, types_scope_only)
+}
+
+fn State.load_module_from_ancestor_node_modules(mut r: State, extensions: u32, types_scope_only: bool) -> Option<Resolved> from {}
+    needs { ts.vfs.Fs, Cache }
+{
+    let directory = r.containing_directory.clone()
+    loop {
+        if ts.base_name_of(directory) != "node_modules" {
+            let found = r.load_module_from_immediate_node_modules_directory(extensions, directory, types_scope_only)
+            if found.is_some() { return found }
+        }
+        let parent = ts.directory_of(directory).to_owned()
+        if parent == directory { return .None }
+        directory = parent
+    }
+}
+
+fn State.load_module_from_immediate_node_modules_directory(
+    mut r: State, extensions: u32, directory: str, types_scope_only: bool,
+) -> Option<Resolved> from {} needs { ts.vfs.Fs, Cache } {
+    let node_modules = ts.resolve_in_directory(directory, "node_modules")
+    if !ts.vfs.Fs.directory_exists(node_modules) {
+        if r.trace.on { r.trace.write(.Directory_0_does_not_exist_skipping_all_lookups_in_it, [node_modules]) }
+        return .None
+    }
+    if !types_scope_only {
+        let found = r.load_module_from_specific_node_modules_directory(extensions, r.name.clone(), node_modules)
+        if found.is_some() { return found }
+    }
+    if extensions & extensionsDeclaration == 0 { return .None }
+    let types = ts.resolve_in_directory(node_modules, "@types")
+    if !ts.vfs.Fs.directory_exists(types) {
+        if r.trace.on { r.trace.write(.Directory_0_does_not_exist_skipping_all_lookups_in_it, [types]) }
+        return .None
+    }
+    let mangled = r.mangle_scoped_package_name()
+    r.load_module_from_specific_node_modules_directory(extensionsDeclaration, mangled, types)
+}
+
+priv fn directory_for_name(directory: str, name: str) -> str from {} {
+    if !ts.is_encoded_dynamic_file_name(directory) || ts.path_is_absolute(name) { return ts.resolve_in_directory(directory, name) }
+    ts.resolve_in_directory(directory, ts.encode_dynamic_directory_specifier(name))
+}
+
+fn State.load_module_from_specific_node_modules_directory(mut r: State, extensions: u32, name: str, node_modules: str)
+    -> Option<Resolved> from {} needs { ts.vfs.Fs, Cache }
+{
+    let candidate = candidate_from_directory(node_modules, name)
+    let candidate_directory = candidate.as_directory()
+    let (package_name, rest) = parse_package_name(name)
+    let package_directory = if package_name.is_empty() { candidate_directory.clone() } else { directory_for_name(node_modules, package_name) }
+    if r.resolve_package_directory_only {
+        if !ts.vfs.Fs.directory_exists(package_directory) { return .None }
+        return .Some(Resolved { path: package_directory })
+    }
+
+    // A package.json in the directory that `rest` leads to comes first, as in `node_modules/foo/bar/package.json`. When
+    // the package has `exports`, those decide instead.
+    let info = r.get_package_json_info(candidate_directory)
+    if !rest.is_empty() {
+        let root_info: Option<PackageInfo> = .None
+        if info is .Some(nested) {
+            if r.features & NodeResolutionFeaturesExports != 0 { root_info = r.get_package_json_info(package_directory) }
+            let has_exports = if root_info is .Some(root) { root.contents.field(.Exports) != ABSENT } else { false }
+            if !has_exports {
+                let from_file = r.load_module_from_file(extensions, candidate)
+                if from_file.is_some() { return from_file }
+                if r.load_node_module_from_directory_worker(extensions, candidate_directory, info) is .Some(found) {
+                    found.package_id = r.get_package_id_of(found.path, nested)
+                    return .Some(found)
+                }
+            }
+        }
+        if root_info.is_none() { root_info = r.get_package_json_info(package_directory) }
+        info = root_info
+    }
+
+    if info is .Some(package) {
+        r.resolved_package_directory = true
+        if r.features & NodeResolutionFeaturesExports != 0 && !package.contents.is_falsy(package.contents.field(.Exports)) {
+            // `exports` rules out every other way into the package, except when it's null.
+            return r.load_module_from_exports(package, extensions, if rest.is_empty() { "." } else { ts.combine_paths(".", rest) })
+        }
+        if !rest.is_empty() && package.contents.version_paths(mut r.trace) is .Some(versions) {
+            if r.trace.on {
+                r.trace.write(
+                    .X_package_json_has_a_typesVersions_entry_0_that_matches_compiler_version_1_looking_for_a_pattern_to_match_module_name_2,
+                    [versions.version.clone(), ts.VERSION, rest.clone()])
+            }
+            let matched = match_paths(versions.paths, try_parse_patterns(versions.paths), rest)
+            let found = r.try_load_module_using_paths(extensions, rest, package_directory, matched, .PackageSubpath, info)
+            if found.is_some() { return found }
+        }
+    }
+    r.load_from_package(extensions, candidate, rest.is_empty(), info)
+}
+
+/// Loads a package, or a file in it unless `is_root`, without `exports`.
+fn State.load_from_package(mut r: State, extensions: u32, candidate: Candidate, is_root: bool, info: Option<PackageInfo>)
+    -> Option<Resolved> from {} needs { ts.vfs.Fs, Cache }
+{
+    if !is_root || !r.esm_mode {
+        if r.load_module_from_file(extensions, candidate) is .Some(found) {
+            found.package_id = r.get_package_id(found.path, info)
+            return .Some(found)
+        }
+    }
+    let directory = candidate.as_directory()
+    if r.load_node_module_from_directory_worker(extensions, directory, info) is .Some(found) {
+        found.package_id = r.get_package_id(found.path, info)
+        return .Some(found)
+    }
+    // An ES module can't name a directory, but it can name a package without `main` that has an index.js.
+    if is_root && r.esm_mode && info is .Some(package)
+        && package.contents.kind(package.contents.field(.Exports)) is .NotPresent | .Null
+    {
+        if r.load_module_from_file(extensions, candidate_from_directory(directory, "index.js")) is .Some(found) {
+            found.package_id = r.get_package_id_of(found.path, package)
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+fn State.load_node_module_from_directory(mut r: State, extensions: u32, candidate: Candidate, consider_package_json: bool)
+    -> Option<Resolved> from {} needs { ts.vfs.Fs, Cache }
+{
+    let directory = candidate.as_directory()
+    let info: Option<PackageInfo> = if consider_package_json { r.get_package_json_info(directory) } else { .None }
+    r.load_node_module_from_directory_worker(extensions, directory, info)
+}
+
+/// Loads what a directory stands for: the file its package.json names, or its index.
+fn State.load_node_module_from_directory_worker(mut r: State, extensions: u32, directory: str, info: Option<PackageInfo>)
+    -> Option<Resolved> from {} needs { ts.vfs.Fs, Cache }
+{
+    let versions: Option<VersionPaths> = .None
+    let package_file: Option<Candidate> = .None
+    if info is .Some(package) {
+        versions = package.contents.version_paths(mut r.trace)
+        if ts.compare_rooted_paths(directory, package.directory, r.case_sensitive) == .Equal {
+            package_file = r.get_package_file(extensions, package)
+        }
+    }
+    let field_ends_with_star = if package_file is .Some(file) { file.text().ends_with("*") } else { false }
+    let index = ts.resolve_in_directory(directory, if r.is_config_lookup { "tsconfig" } else { "index" })
+    if versions is .Some(v) {
+        let path = if package_file is .Some(file) { file.path.clone() } else { index.clone() }
+        if package_file.is_none() || ts.contains_rooted_path(directory, path, false) {
+            let found = r.load_from_types_versions(extensions, directory, v, path, field_ends_with_star, info)
+            if found.is_some() { return found }
+        }
+    }
+    if package_file is .Some(file) {
+        let found = r.load_package_file(extensions, file, field_ends_with_star, info)
+        if found.is_some() { return found }
+    }
+    if r.esm_mode || !ts.vfs.Fs.directory_exists(directory) { return .None }
+    r.load_module_from_file(extensions, candidate_from_file(index))
+}
+
+/// Loads the file that `typesVersions` puts in the place of `path`, the package's entry.
+fn State.load_from_types_versions(
+    mut r: State, extensions: u32, directory: str, versions: VersionPaths, path: str, field_ends_with_star: bool,
+    info: Option<PackageInfo>,
+) -> Option<Resolved> from {} needs { ts.vfs.Fs, Cache } {
+    let name = ts.relative_path_from_directory(directory, path, false) ?? ""
+    if ts.is_encoded_dynamic_file_name(directory) { name = ts.decode_dynamic_uri_path(name) }
+    if r.trace.on {
+        r.trace.write(
+            .X_package_json_has_a_typesVersions_entry_0_that_matches_compiler_version_1_looking_for_a_pattern_to_match_module_name_2,
+            [versions.version.clone(), ts.VERSION, name.clone()])
+    }
+    let matched = match_paths(versions.paths, try_parse_patterns(versions.paths), name)
+    r.try_load_module_using_paths(extensions, name, directory, matched, .PackageFile { field_ends_with_star }, info)
+}
+
+/// Loads a path that `types`, `main` or `typesVersions` names.
+fn State.load_package_file(
+    mut r: State, extensions: u32, candidate: Candidate, field_ends_with_star: bool, info: Option<PackageInfo>,
+) -> Option<Resolved> from {} needs { ts.vfs.Fs, Cache }
+{
+    let from_file = r.load_file_name_from_package_json_field(extensions, candidate, field_ends_with_star)
+    if from_file.is_some() { return from_file }
+    // `types` may name a .ts file.
+    let expanded = if extensions == extensionsDeclaration { TYPED_EXTENSIONS } else { extensions }
+    let esm_mode = r.esm_mode
+    let ending_is_from_config = r.candidate_ending_is_from_config
+    r.candidate_ending_is_from_config = true
+    // `main` may leave out the extension unless the package is made of ES modules.
+    if info is .Some(package) && (package.contents.string_field(.Type) ?? "") != "module" { r.esm_mode = false }
+    let found = r.node_load_module_by_relative_name(expanded, candidate, false)
+    r.esm_mode = esm_mode
+    r.candidate_ending_is_from_config = ending_is_from_config
+    found
+}
+
+// ---- package.json ----
+
+fn State.get_package_json_info(mut r: State, directory: str) -> Option<PackageInfo> from {} needs { ts.vfs.Fs, Cache } {
+    let key = ts.path_key(directory, r.case_sensitive)
+    if Cache.package_json(key) is .Some(known) {
+        return match move known {
+            .Found(contents) => {
+                if r.trace.on {
+                    r.trace.write(.File_0_exists_according_to_earlier_cached_lookups, [ts.resolve_in_directory(directory, "package.json")])
+                }
+                .Some(PackageInfo { directory: directory.clone(), contents })
+            }
+            .Missing { directory_exists } => {
+                if directory_exists && r.trace.on {
+                    r.trace.write(.File_0_does_not_exist_according_to_earlier_cached_lookups,
+                        [ts.resolve_in_directory(directory, "package.json")])
+                }
+                .None
+            }
+        }
+    }
+    let file = ts.resolve_in_directory(directory, "package.json")
+    let directory_exists = ts.vfs.Fs.directory_exists(directory)
+    if directory_exists && ts.vfs.Fs.file_exists(file) {
+        let parsed = PackageJson.parse(ts.vfs.Fs.read_file(file) ?? "")
+        if r.trace.on { r.trace.write(.Found_package_json_at_0, [file]) }
+        // Another task may have stored it first.
+        if Cache.put_package_json(key, .Found(parsed)) is .Found(contents) {
+            return .Some(PackageInfo { directory: directory.clone(), contents: contents.clone() })
+        }
+        return .None
+    }
+    if directory_exists && r.trace.on { r.trace.write(.File_0_does_not_exist, [file]) }
+    let _ = Cache.put_package_json(key, .Missing { directory_exists })
+    .None
+}
+
+/// The file that the package.json names as the package's entry.
+fn State.get_package_file(mut r: State, extensions: u32, package: PackageInfo) -> Option<Candidate> from {} {
+    if r.is_config_lookup { return r.get_package_json_path_field(.TsConfig, package) }
+    if extensions & extensionsDeclaration != 0 {
+        let typings = r.get_package_json_path_field(.Typings, package)
+        if typings.is_some() { return typings }
+        let types = r.get_package_json_path_field(.Types, package)
+        if types.is_some() { return types }
+    }
+    if extensions & (extensionsImplementationFiles | extensionsDeclaration) == 0 { return .None }
+    r.get_package_json_path_field(.Main, package)
+}
+
+fn State.get_package_json_path_field(mut r: State, field: Field, package: PackageInfo) -> Option<Candidate> from {} {
+    if !r.validate_package_json_field(field, package.contents) { return .None }
+    let value = (package.contents.string_field(field) ?? "").to_owned()
+    if value.is_empty() {
+        if r.trace.on { r.trace.write(.X_package_json_had_a_falsy_0_field, [field.name()]) }
+        return .None
+    }
+    let candidate = candidate_from_directory(package.directory, value)
+    if r.trace.on {
+        r.trace.write(.X_package_json_has_0_field_1_that_references_2, [field.name(), value, candidate.text()])
+    }
+    .Some(candidate)
+}
+
+fn State.validate_package_json_field(mut r: State, field: Field, contents: PackageJson) -> bool {
+    if contents.is_valid(field) { return true }
+    if r.trace.on {
+        let kind = contents.kind(contents.field(field))
+        if kind != .NotPresent {
+            r.trace.write(.Expected_type_of_0_field_in_package_json_to_be_1_got_2, [field.name(), field.expected_type(), kind.name()])
+        }
+        r.trace.write(.X_package_json_does_not_have_a_0_field, [field.name()])
+    }
+    false
+}
+
+fn State.get_package_id(mut r: State, file: str, info: Option<PackageInfo>) -> PackageId from {} needs { ts.vfs.Fs, Cache } {
+    let .Some(package) = info else { return PackageId {} }
+    r.get_package_id_of(file, package)
+}
+
+fn State.get_package_id_of(mut r: State, file: str, package: PackageInfo) -> PackageId from {} needs { ts.vfs.Fs, Cache } {
+    let .Some(name) = package.contents.string_field(.Name) else { return PackageId {} }
+    let .Some(version) = package.contents.string_field(.Version) else { return PackageId {} }
+    let sub_module_name = (ts.relative_path_within_directory(package.directory, file, true) ?? "").to_owned()
+    PackageId {
+        name: name.to_owned(), version: version.to_owned(), sub_module_name,
+        peer_dependencies: r.read_package_json_peer_dependencies(package),
+    }
+}
+
+/// The versions of the peer dependencies next to the package. Copies of a package that see different ones are different
+/// packages.
+fn State.read_package_json_peer_dependencies(mut r: State, package: PackageInfo) -> str from {} needs { ts.vfs.Fs, Cache } {
+    let p: view PackageJson = package.contents
+    let peers = p.field(.PeerDependencies)
+    if !r.validate_package_json_field(.PeerDependencies, p) || p.len(peers) == 0 { return "" }
+    if r.trace.on { r.trace.write(.X_package_json_has_a_peerDependencies_field, []) }
+    let real = r.real_path(package.directory)
+    let .Some((_, node_modules)) = ts.split_at_last_component(real, "node_modules") else { return "" }
+    let names: Vec<str> = []
+    let entry = p.first(peers)
+    for _ in 0..p.len(peers) {
+        names.push(p.string(entry).to_owned())
+        entry = p.next(p.next(entry))
+    }
+    names.sort()
+    let out = ""
+    for name in names {
+        if r.get_package_json_info(directory_for_name(node_modules, name)) is .Some(peer) {
+            let version = (peer.contents.string_field(.Version) ?? "").to_owned()
+            out.push("+$name@$version")
+            if r.trace.on { r.trace.write(.Found_peerDependency_0_with_1_version, [name.clone(), version]) }
+        } else if r.trace.on {
+            r.trace.write(.Failed_to_find_peerDependency_0, [name.clone()])
+        }
+    }
+    out
+}

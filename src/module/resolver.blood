@@ -1,0 +1,487 @@
+// Resolving module names and type reference directives: DefaultResolver and resolutionState in
+// internal/module/resolver.go. resolve_name.blood holds the order in which places are tried, resolve_package.blood what
+// package.json files say, and resolve_file.blood the file names.
+namespace ts.module
+
+/// A project's options, with what resolution derives from them.
+pub struct ResolverProject {
+    pub options: ts.CompilerOptions
+    /// The config file, for a referenced project. Traces name it.
+    pub config_name: str = ""
+    /// The extensions that the project's content mappers handle.
+    pub content_mapper_extensions: Vec<str> = []
+    /// Whether any of those mappers has an `include`, which isn't ported yet.
+    pub content_mappers_have_include: bool = false
+    priv path_patterns: ParsedPatterns = ParsedPatterns {}
+}
+
+pub fn ResolverProject.new(move options: ts.CompilerOptions, move config_name: str) -> ResolverProject {
+    let path_patterns = if options.paths is .Some(paths) { try_parse_patterns(paths) } else { ParsedPatterns {} }
+    ResolverProject { options, config_name, path_patterns }
+}
+
+/// Resolves names for the files of one program. What it finds goes to `Cache`, so tasks can share it.
+pub struct Resolver {
+    pub project: ResolverProject
+    /// The current directory.
+    pub base_directory: str
+    /// The editor's cache of types that it downloaded by itself.
+    pub typings_location: str = ""
+    pub project_name: str = ""
+    /// The content-mapped sources of referenced projects, by path key, and their extensions. They resolve even when this
+    /// project's mappers don't cover them.
+    pub reference_sources: Map<str, ()> = Map.new()
+    pub reference_extensions: Vec<str> = []
+}
+
+pub fn Resolver.new(move options: ts.CompilerOptions, move base_directory: str) -> Resolver {
+    Resolver { project: ResolverProject.new(move options, ""), base_directory }
+}
+
+/// The outcome of the checks that every place goes through. An empty `path` means that the search is over and found
+/// nothing. While the search goes on there's no `Resolved` at all.
+@derive(Default)
+struct Resolved {
+    path: str = ""
+    extension: str = ""
+    package_id: PackageId = PackageId {}
+    original_path: str = ""
+    using_ts_extension: bool = false
+    using_extra_extensions: bool = false
+}
+
+struct PackageInfo {
+    /// The directory as this lookup spells it.
+    directory: str
+    contents: PackageJson
+}
+
+/// One request: resolutionState.
+struct State {
+    resolver: view Resolver
+    project: view ResolverProject
+    trace: Tracer
+    case_sensitive: bool
+    name: str
+    containing_directory: str
+    /// Whether traces show the directory with a separator at its end.
+    directory_has_separator: bool = false
+    is_config_lookup: bool = false
+    features: u32 = 0
+    esm_mode: bool = false
+    conditions: Vec<str> = []
+    extensions: u32
+    resolve_package_directory_only: bool = false
+    /// Whether the extension being looked up came from a config file or package.json and not from the module name.
+    candidate_ending_is_from_config: bool = false
+    resolved_package_directory: bool = false
+    diagnostics: Vec<ts.Diagnostic> = []
+}
+
+priv fn new_state(
+    resolver: Resolver, project: ResolverProject, name: str, containing_directory: str, is_type_reference: bool,
+    mode: ts.ModuleKind, trace: bool,
+) -> State from { resolver, project } needs { ts.vfs.Fs } {
+    let options: view ts.CompilerOptions = project.options
+    let extensions = if is_type_reference {
+        extensionsDeclaration
+    } else if options.no_dts_resolution == .True {
+        extensionsImplementationFiles
+    } else {
+        extensionsTypeScript | extensionsJavaScript | extensionsDeclaration
+    }
+    if !is_type_reference && options.get_resolve_json_module() { extensions = extensions | extensionsJson }
+    let kind = options.get_module_resolution_kind()
+    State {
+        resolver, project, trace: Tracer { on: trace }, case_sensitive: ts.vfs.Fs.use_case_sensitive_file_names(),
+        name: name.clone(), containing_directory: containing_directory.clone(), extensions,
+        features: get_node_resolution_features(options, kind),
+        esm_mode: kind is .Node16 | .NodeNext && mode == .ESNext,
+        conditions: get_conditions(options, mode),
+    }
+}
+
+priv fn get_node_resolution_features(options: ts.CompilerOptions, kind: ts.ModuleResolutionKind) -> u32 {
+    if kind == .Node16 { return NodeResolutionFeaturesNode16Default }
+    if kind == .NodeNext { return NodeResolutionFeaturesNodeNextDefault }
+    let features = NodeResolutionFeaturesBundlerDefault
+    if options.resolve_package_json_exports == .False { features -= NodeResolutionFeaturesExports }
+    if options.resolve_package_json_imports == .False { features -= NodeResolutionFeaturesImports }
+    features
+}
+
+/// The conditions that `exports` and `imports` are read with, for an import of the given kind.
+pub fn get_conditions(options: ts.CompilerOptions, mode: ts.ModuleKind) -> Vec<str> {
+    let is_bundler = options.get_module_resolution_kind() == .Bundler
+    let conditions: Vec<str> = []
+    conditions.push(if mode == .ESNext || mode == .None && is_bundler { "import" } else { "require" })
+    if options.no_dts_resolution != .True { conditions.push("types") }
+    if !is_bundler { conditions.push("node") }
+    if options.custom_conditions is .Some(custom) { conditions.append_cloned(custom) }
+    conditions
+}
+
+// ---- Entry points ----
+
+/// Resolves a module name that `containing_file` imports, in the given mode: `CommonJS`, `ESNext`, or `None` when the
+/// options don't tell the two apart. `redirect` is the referenced project that the file belongs to.
+pub fn Resolver.resolve_module_name(
+    r: Resolver, name: str, containing_file: str, mode: ts.ModuleKind, redirect: Option<view ResolverProject>,
+) -> (ResolvedModule, Vec<Trace>) from {} needs { ts.vfs.Fs, Cache } {
+    r.resolve_module_name_from(name, containing_file, owned(ts.directory_of(containing_file)), mode, redirect)
+}
+
+/// `resolve_module_name` for a name that isn't in any file, such as a config file's `types`.
+pub fn Resolver.resolve_module_name_from_directory(r: Resolver, name: str, directory: str, mode: ts.ModuleKind)
+    -> (ResolvedModule, Vec<Trace>) from {} needs { ts.vfs.Fs, Cache }
+{
+    r.resolve_module_name_from(name, directory, directory, mode, .None)
+}
+
+priv fn cache_key(name: str, directory: str, mode: ts.ModuleKind, project: ResolverProject) -> str from {} {
+    "$directory\0$name\0${mode.name()}\0${project.config_name}"
+}
+
+fn Resolver.resolve_module_name_from(
+    r: Resolver, name: str, containing_file: str, directory: str, mode: ts.ModuleKind,
+    redirect: Option<view ResolverProject>,
+) -> (ResolvedModule, Vec<Trace>) from {} needs { ts.vfs.Fs, Cache } {
+    let project: view ResolverProject = redirect ?? r.project
+    let tracing = r.project.options.trace_resolution == .True
+    let key = cache_key(name, directory, mode, project)
+    if !tracing && Cache.module(key) is .Some(found) { return (found, []) }
+
+    let state = new_state(r, project, name, directory, false, mode, tracing)
+    let kind = project.options.get_module_resolution_kind()
+    if tracing {
+        state.trace.write(.Resolving_module_0_from_1, [name.clone(), containing_file.clone()])
+        state.trace_redirect(redirect)
+        let kind_message: ts.Msg = if project.options.module_resolution != kind {
+            .Module_resolution_kind_is_not_specified_using_0
+        } else {
+            .Explicitly_specified_module_resolution_kind_Colon_0
+        }
+        state.trace.write(kind_message, [kind.name()])
+    }
+    assert kind is .Node16 | .NodeNext | .Bundler
+    let result = state.resolve_node_like()
+    if tracing {
+        if !result.is_resolved() {
+            state.trace.write(.Module_name_0_was_not_resolved, [name.clone()])
+        } else if !result.package_id.name.is_empty() {
+            state.trace.write(.Module_name_0_was_successfully_resolved_to_1_with_Package_ID_2,
+                [name.clone(), result.resolved_file_name.clone(), result.package_id.to_text()])
+        } else {
+            state.trace.write(.Module_name_0_was_successfully_resolved_to_1, [name.clone(), result.resolved_file_name.clone()])
+        }
+    }
+    let trace = std.mem.take(mut state.trace.lines)
+    r.try_resolve_from_typings_location(name, directory, mut result, mut trace, tracing)
+    Cache.put_module(move key, result.clone())
+    (result, trace)
+}
+
+fn State.trace_redirect(mut r: State, redirect: Option<view ResolverProject>) {
+    if redirect is .Some(project) {
+        r.trace.write(.Using_compiler_options_of_project_reference_redirect_0, [project.config_name.clone()])
+    }
+}
+
+/// Looks in the editor's cache of types for a name that led to no types.
+fn Resolver.try_resolve_from_typings_location(
+    r: Resolver, name: str, directory: str, mut result: ResolvedModule, mut trace: Vec<Trace>, tracing: bool,
+) needs { ts.vfs.Fs, Cache } {
+    if r.typings_location.is_empty() || ts.is_external_module_name_relative(name)
+        || result.is_resolved() && ts.extension_is_one_of(result.extension, ts.SUPPORTED_TS_EXTENSIONS_WITH_JSON_FLAT)
+    {
+        return
+    }
+    let state = new_state(r, r.project, name, directory, false, .None, tracing)
+    if tracing {
+        state.trace.write(
+            .Auto_discovery_for_typings_is_enabled_in_project_0_Running_extra_resolution_pass_for_module_1_using_cache_location_2,
+            [r.project_name.clone(), name.clone(), r.typings_location.clone()])
+    }
+    let found = state.load_module_from_immediate_node_modules_directory(extensionsDeclaration, r.typings_location, false)
+    trace.append_move(std.mem.take(mut state.trace.lines))
+    let .Some(resolved) = found else { return }
+    let global = state.create_resolved_module(.Some(resolved), true)
+    let diagnostics = std.mem.take(mut result.resolution_diagnostics)
+    diagnostics.append_move(std.mem.take(mut global.resolution_diagnostics))
+    global.resolution_diagnostics = diagnostics
+    result = global
+}
+
+/// Where the package or directory that `name` names is, without looking for a file in it.
+pub fn Resolver.resolve_package_directory(
+    r: Resolver, name: str, containing_file: str, mode: ts.ModuleKind, redirect: Option<view ResolverProject>,
+) -> Option<ResolvedModule> from {} needs { ts.vfs.Fs, Cache } {
+    let directory = owned(ts.directory_of(containing_file))
+    let state = new_state(r, redirect ?? r.project, name, directory, false, mode, false)
+    if ts.is_external_module_name_relative(name) {
+        let package_directory = ts.resolve_in_directory(directory, name)
+        if !ts.vfs.Fs.directory_exists(package_directory) { return .None }
+        let (original_path, path) = state.get_original_and_resolved_file_name(package_directory)
+        return .Some(state.create_resolved_module_handling_symlink(.Some(Resolved { path, original_path })))
+    }
+    state.resolve_package_directory_only = true
+    let .Some(found) = state.load_module_from_nearest_node_modules_directory(false) else { return .None }
+    if found.path.is_empty() { return .None }
+    .Some(state.create_resolved_module_handling_symlink(.Some(found)))
+}
+
+/// Finds the config file that `extends` in `containing_file` names. Provide a `Cache.Live` for it.
+pub fn resolve_config(name: str, containing_file: str) -> ResolvedModule from {} needs { ts.vfs.Fs, Cache } {
+    let directory = owned(ts.directory_of(containing_file))
+    let r = Resolver.new(ts.CompilerOptions { module_resolution: .NodeNext }, directory.clone())
+    let state = new_state(r, r.project, name, directory, false, .CommonJS, false)
+    state.is_config_lookup = true
+    state.extensions = extensionsJson
+    state.resolve_node_like()
+}
+
+/// The package.json that applies to files in `directory`, with the directory it's in.
+pub fn Resolver.get_package_scope_for_path(r: Resolver, directory: str) -> Option<(str, PackageJson)> from {}
+    needs { ts.vfs.Fs, Cache }
+{
+    let state = new_state(r, r.project, "", directory, false, .None, false)
+    let .Some(PackageInfo { directory: found, contents }) = state.get_package_scope_for_path(directory) else { return .None }
+    .Some((found, contents))
+}
+
+// ---- Type reference directives ----
+
+/// Resolves the name in a `/// <reference types="name" />` of `containing_file`, or in `types` when that is
+/// `INFERRED_TYPES_CONTAINING_FILE` in the config file's directory.
+pub fn Resolver.resolve_type_reference_directive(
+    r: Resolver, name: str, containing_file: str, mode: ts.ModuleKind, redirect: Option<view ResolverProject>,
+) -> (ResolvedTypeReferenceDirective, Vec<Trace>) from {} needs { ts.vfs.Fs, Cache } {
+    let project: view ResolverProject = redirect ?? r.project
+    let tracing = r.project.options.trace_resolution == .True
+    let directory = owned(ts.directory_of(containing_file))
+    let from_inferred = ts.base_name_of(containing_file) == INFERRED_TYPES_CONTAINING_FILE
+    let key = cache_key(name, directory, mode, project)
+    if from_inferred { key.push("\0") }
+    if !tracing && Cache.type_reference(key) is .Some(found) { return (found, []) }
+
+    let (type_roots, from_config) = get_effective_type_roots(project.options, r.base_directory)
+    let state = new_state(r, project, name, directory, true, mode, tracing)
+    if tracing {
+        state.trace.write(.Resolving_type_reference_directive_0_containing_file_1_root_directory_2,
+            [name.clone(), containing_file.clone(), std.text.join(type_roots, ",")])
+        state.trace_redirect(redirect)
+    }
+    let result = state.resolve_type_reference_directive(type_roots, from_config, from_inferred)
+    if tracing {
+        let primary = if result.primary { "true" } else { "false" }
+        if !result.is_resolved() {
+            state.trace.write(.Type_reference_directive_0_was_not_resolved, [name.clone()])
+        } else if !result.package_id.name.is_empty() {
+            state.trace.write(.Type_reference_directive_0_was_successfully_resolved_to_1_with_Package_ID_2_primary_Colon_3,
+                [name.clone(), result.resolved_file_name.clone(), result.package_id.to_text(), primary])
+        } else {
+            state.trace.write(.Type_reference_directive_0_was_successfully_resolved_to_1_primary_Colon_2,
+                [name.clone(), result.resolved_file_name.clone(), primary])
+        }
+    }
+    Cache.put_type_reference(move key, result.clone())
+    (result, std.mem.take(mut state.trace.lines))
+}
+
+/// The directories that hold packages of global types, and whether `typeRoots` lists them.
+pub fn get_effective_type_roots(options: ts.CompilerOptions, base_directory: str) -> (Vec<str>, bool) from {} {
+    if options.type_roots is .Some(roots) { return (roots.clone(), true) }
+    let directory = if options.config_file_path.is_empty() {
+        base_directory.clone()
+    } else {
+        ts.directory_of(options.config_file_path).to_owned()
+    }
+    let roots: Vec<str> = []
+    loop {
+        roots.push(ts.resolve_in_directory(directory, "node_modules/@types"))
+        let parent = ts.directory_of(directory).to_owned()
+        if parent == directory { break }
+        directory = parent
+    }
+    (roots, false)
+}
+
+fn State.resolve_type_reference_directive(
+    mut r: State, type_roots: [str], from_config: bool, from_inferred: bool,
+) -> ResolvedTypeReferenceDirective from {} needs { ts.vfs.Fs, Cache } {
+    if type_roots.is_empty() {
+        if r.trace.on { r.trace.write(.Root_directory_cannot_be_determined_skipping_primary_search_paths, []) }
+    } else {
+        if r.trace.on { r.trace.write(.Resolving_with_primary_search_path_0, [std.text.join(type_roots.to_vec(), ", ")]) }
+        for root in type_roots {
+            if r.resolve_from_type_root(root, from_config) is .Some(found) {
+                return r.create_resolved_type_reference_directive(.Some(found), true)
+            }
+        }
+    }
+    let found: Option<Resolved> = .None
+    if from_config && from_inferred {
+        if r.trace.on {
+            r.trace.write(
+                .Resolving_type_reference_directive_for_program_that_specifies_custom_typeRoots_skipping_lookup_in_node_modules_folder, [])
+        }
+    } else {
+        if r.trace.on { r.trace.write(.Looking_up_in_node_modules_folder_initial_location_0, [r.containing_directory_path()]) }
+        if !ts.is_external_module_name_relative(r.name) {
+            found = r.load_module_from_nearest_node_modules_directory(false)
+        } else {
+            let candidate = normalize_path_for_cjs_resolution(r.containing_directory, r.name)
+            found = r.node_load_module_by_relative_name(extensionsDeclaration, candidate, true)
+        }
+    }
+    r.create_resolved_type_reference_directive(found, false)
+}
+
+fn State.containing_directory_path(r: State) -> str from {} {
+    if r.directory_has_separator {
+        ts.ensure_trailing_directory_separator(r.containing_directory)
+    } else {
+        r.containing_directory.clone()
+    }
+}
+
+/// Looks for the name in one type root, as a file too when `typeRoots` lists it.
+fn State.resolve_from_type_root(mut r: State, root: str, from_config: bool) -> Option<Resolved> from {}
+    needs { ts.vfs.Fs, Cache }
+{
+    let in_types = ts.base_name_of(root) == "@types" && ts.base_name_of(owned(ts.directory_of(root))) == "node_modules"
+    let name = if in_types { r.mangle_scoped_package_name() } else { r.name.clone() }
+    let candidate = candidate_from_directory(root, name)
+    if !ts.vfs.Fs.directory_exists(root) {
+        if r.trace.on { r.trace.write(.Directory_0_does_not_exist_skipping_all_lookups_in_it, [root.clone()]) }
+        return .None
+    }
+    if from_config && !candidate.directory_only {
+        if r.load_module_from_file(extensionsDeclaration, candidate) is .Some(found) {
+            return .Some(r.with_package_id_of_its_root(found))
+        }
+    }
+    r.load_node_module_from_directory(extensionsDeclaration, candidate, true)
+}
+
+fn State.mangle_scoped_package_name(mut r: State) -> str from {} {
+    let mangled = ts.module.mangle_scoped_package_name(r.name)
+    if r.trace.on && mangled != r.name { r.trace.write(.Scoped_package_detected_looking_in_0, [mangled.clone()]) }
+    mangled
+}
+
+/// Finds the package a file in `node_modules` belongs to and takes its ID.
+fn State.with_package_id_of_its_root(mut r: State, move found: Resolved) -> Resolved from {} needs { ts.vfs.Fs, Cache } {
+    let package_directory = node_module_package_root_for_file(found.path)
+    if !package_directory.is_empty() {
+        let info = r.get_package_json_info(package_directory)
+        found.package_id = r.get_package_id(found.path, info)
+    }
+    found
+}
+
+/// The names to load types for when no file asks for them: `types`, where `*` stands for every package in the type roots.
+pub fn get_automatic_type_directive_names(options: ts.CompilerOptions, base_directory: str) -> Vec<str> from {}
+    needs { ts.vfs.Fs }
+{
+    let .Some(types) = options.types else { return [] }
+    if !options.uses_wildcard_types() { return types.clone() }
+    let matches: Vec<str> = []
+    let (roots, _) = get_effective_type_roots(options, base_directory)
+    for root in roots {
+        if !ts.vfs.Fs.directory_exists(root) { continue }
+        for name in ts.vfs.Fs.get_accessible_entries(root).directories {
+            let directory = ts.resolve_in_directory(root, name)
+            let package_json = ts.resolve_in_directory(directory, "package.json")
+            if ts.vfs.Fs.file_exists(package_json) {
+                let contents = PackageJson.parse(ts.vfs.Fs.read_file(package_json) ?? "")
+                // types-publisher writes `"typings": null` for a package that has types of its own by now.
+                if contents.kind(contents.field(.Typings)) == .Null { continue }
+            }
+            let base_name: view str = ts.base_name_of(directory)
+            if !base_name.starts_with(".") { matches.push(base_name.to_owned()) }
+        }
+    }
+    let out: Vec<str> = []
+    for t in types {
+        if t != "*" {
+            push_new(mut out, t)
+        } else {
+            for m in matches { push_new(mut out, m) }
+        }
+    }
+    out
+}
+
+priv fn push_new(mut out: Vec<str>, name: str) { if !out.contains(name) { out.push(name.clone()) } }
+
+// ---- Results ----
+
+priv const IN_NODE_MODULES: str = "/node_modules/"
+
+fn State.create_resolved_module_handling_symlink(mut r: State, move resolved: Option<Resolved>) -> ResolvedModule from {}
+    needs { ts.vfs.Fs }
+{
+    let .Some(found) = move resolved else { return r.create_resolved_module(.None, false) }
+    let is_external = found.path.contains(IN_NODE_MODULES)
+    if is_external && found.original_path.is_empty() && r.should_resolve_symlink(found.path) {
+        let (original_path, path) = r.get_original_and_resolved_file_name(found.path)
+        if !original_path.is_empty() {
+            found.path = path
+            found.original_path = original_path
+        }
+    }
+    r.create_resolved_module(.Some(found), is_external)
+}
+
+/// Whether a module found at `path` is loaded from where its links lead.
+fn State.should_resolve_symlink(r: State, path: str) -> bool {
+    r.project.options.preserve_symlinks != .True && path.contains(IN_NODE_MODULES)
+        && !ts.is_external_module_name_relative(r.name)
+}
+
+fn State.create_resolved_module(r: State, move resolved: Option<Resolved>, is_external: bool) -> ResolvedModule from {} {
+    let .Some(found) = move resolved else { return ResolvedModule { resolution_diagnostics: r.diagnostics.clone() } }
+    let Resolved { path, extension, package_id, original_path, using_ts_extension, using_extra_extensions } = move found
+    let resolved_path = if path.is_empty() { "" } else { ts.path_key(path, r.case_sensitive) }
+    ResolvedModule {
+        resolution_diagnostics: r.diagnostics.clone(), resolved_file_name: path, resolved_path, original_path, extension,
+        resolved_using_ts_extension: using_ts_extension, resolved_using_extra_extensions: using_extra_extensions,
+        is_external_library_import: is_external, package_id,
+    }
+}
+
+fn State.create_resolved_type_reference_directive(mut r: State, move resolved: Option<Resolved>, primary: bool)
+    -> ResolvedTypeReferenceDirective from {} needs { ts.vfs.Fs }
+{
+    let out = ResolvedTypeReferenceDirective { resolution_diagnostics: r.diagnostics.clone() }
+    let .Some(found) = move resolved else { return out }
+    if found.path.is_empty() { return out }
+    assert ts.extension_is_ts(found.extension)
+    out.primary = primary
+    out.is_external_library_import = found.path.contains(IN_NODE_MODULES)
+    if r.project.options.preserve_symlinks != .True {
+        let (original_path, path) = r.get_original_and_resolved_file_name(found.path)
+        out.original_path = original_path
+        found.path = path
+    }
+    out.resolved_path = ts.path_key(found.path, r.case_sensitive)
+    let Resolved { path, package_id, .. } = move found
+    out.resolved_file_name = path
+    out.package_id = package_id
+    out
+}
+
+/// The path that links hide, or nothing when there are none, and the path to load.
+fn State.get_original_and_resolved_file_name(mut r: State, path: str) -> (str, str) from {} needs { ts.vfs.Fs } {
+    let real = r.real_path(path)
+    // When only their case differs, `path` stays, for the error about inconsistent casing.
+    if ts.compare_rooted_paths(path, real, r.case_sensitive) == .Equal { return ("", path.clone()) }
+    (path.clone(), real)
+}
+
+fn State.real_path(mut r: State, path: str) -> str from {} needs { ts.vfs.Fs } {
+    let real = ts.vfs.Fs.realpath(path)
+    if r.trace.on { r.trace.write(.Resolving_real_path_for_0_result_1, [path.clone(), real.clone()]) }
+    real
+}
