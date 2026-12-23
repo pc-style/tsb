@@ -11,6 +11,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 cd "$work"
 git config user.name "tsb merge queue"
 git config user.email "queue@tsb.invalid"
+git config commit.gpgsign false
 
 answer() { # ID, text on stdin
   git -C "$bare" update-ref "refs/results/$1" "$(git -C "$bare" hash-object -w --stdin)"
