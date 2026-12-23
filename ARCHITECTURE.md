@@ -64,4 +64,5 @@ packages refer to each other constantly. Subsystems with a narrow interface have
 | `src/check/` | The checker |
 | `src/print/`, `src/transform/`, `src/sourcemap/` | Printer, transforms, source maps |
 | `src/vfs/`, `src/module/`, `src/config/`, `src/program/` | Files, module resolution, options, program construction |
+| `src/incremental/` | `.tsbuildinfo` files and what a later build can reuse |
 | `src/cli/`, `src/lsp/`, `src/testrunner/` | The command line, the language server, the conformance runner |
