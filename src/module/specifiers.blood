@@ -2,6 +2,9 @@
 //
 // Only what the node builder asks for: the first specifier under the `project-relative` preference, without an old specifier or
 // excluded patterns. Auto-imports, which want every specifier and other preferences, belong to the language service.
+//
+// The reference also refuses names for packages in the global typings cache. Only its language server sets that directory, never
+// the command line, and our language server has none, so nothing here asks for it.
 namespace ts.module
 
 /// The ways to end a specifier: `ModuleSpecifierEnding`.
@@ -189,7 +192,7 @@ pub fn find_directory_links(p: ts.Program, resolver: Resolver) -> Vec<DirectoryL
         if directory.is_empty() || !p.source_file_may_be_emitted(ts.FileId { i: i.to_u32() }) { continue }
         let key = ts.path_key(directory, p.case_sensitive)
         if !seen.insert(key.clone()) { continue }
-        let .Some(json) = p.package_jsons.get_view(key) else { continue }
+        let .Some(.Found(json)) = Cache.package_json(key) else { continue }
         let node_modules = ts.resolve_in_directory(directory, "node_modules")
         for name in json.get_runtime_dependency_names() {
             // Skip work in common case: we already saved a symlink for this package directory
@@ -203,6 +206,42 @@ pub fn find_directory_links(p: ts.Program, resolver: Resolver) -> Vec<DirectoryL
             let original = ts.resolve_in_directory(found.original_path, "package.json")
             let resolved = ts.resolve_in_directory(found.resolved_file_name, "package.json")
             add_directory_link(original, resolved, p.case_sensitive, mut out)
+        }
+    }
+    out
+}
+
+/// The package.json files that loading the program didn't read, by the path key of their directory, for every directory between
+/// a file that a name can stand for and the root of its package. Loading a file reads only the nearest one, and a referenced
+/// project's source or output may not be loaded at all. `Cache` doesn't learn of them, because .tsbuildinfo lists what it has.
+pub fn read_package_jsons_of_names(p: ts.Program, resolver: Resolver) -> Vec<(str, PackageJson)> needs { ts.vfs.Fs, Cache } {
+    let directories: Set<str> = Set.new()
+    for f in p.files { directories.insert(ts.get_directory_path(f.file_name)) }
+    for f in p.references.files {
+        directories.insert(ts.get_directory_path(f.source))
+        if !f.output_dts.is_empty() { directories.insert(ts.get_directory_path(f.output_dts)) }
+    }
+    let known: Set<str> = Set.new()
+    for (key, _) in Cache.package_json_entries() { known.insert(key.clone()) }
+    let unread: Set<str> = Set.new()
+    directories.for_each { directory =>
+        let root = ""
+        if node_module_path_parts("$directory/x") is .Some(parts) { root = parts.package_root }
+        for link in p.directory_links {
+            if root.is_empty() && ts.contains_rooted_path(link.real_path, directory, p.case_sensitive) { root = link.real_path.clone() }
+        }
+        let at = directory.clone()
+        while !root.is_empty() && ts.contains_rooted_path(root, at, p.case_sensitive) {
+            if !known.contains(ts.path_key(at, p.case_sensitive)) { unread.insert(at.clone()) }
+            let parent = ts.get_directory_path(at)
+            if parent == at { break }
+            at = parent
+        }
+    }
+    let out: Vec<(str, PackageJson)> = []
+    provide { Cache.Live } {
+        unread.for_each { directory =>
+            if resolver.get_package_scope_for_path(directory) is .Some((found, json)) { out.push((ts.path_key(found, p.case_sensitive), json)) }
         }
     }
     out
@@ -368,12 +407,48 @@ fn SpecifierRequest.process_ending(x: SpecifierRequest, specifier: str, file_nam
 
 const MODULE_FILE_EXTENSIONS: [str; 13] = [".ts", ".tsx", ".d.ts", ".js", ".jsx", ".cts", ".d.cts", ".cjs", ".mts", ".d.mts", ".mjs", ".node", ".json"]
 
-/// `tryGetAnyFileFromPath`. The reference asks the file system; the checker can't, so only files of the program count here.
-fn SpecifierRequest.has_file_named(x: SpecifierRequest, path: str) -> bool {
-    for i in 0..MODULE_FILE_EXTENSIONS.len() {
-        if x.p.get_source_file("$path${MODULE_FILE_EXTENSIONS[i]}").is_some() { return true }
+/// Whether there's a file named like the directory of an index file, beside it: `tryGetAnyFileFromPath`.
+fn SpecifierRequest.has_file_named(x: SpecifierRequest, directory: str) -> bool {
+    let key = x.key(directory)
+    if x.p.directories_beside_files.contains(key) { return true }
+    for link in x.p.directory_links {
+        let .Some(rest) = ts.relative_path_within_directory(x.key(link.symlink), key, true) else { continue }
+        if !rest.is_empty() && x.p.directories_beside_files.contains(ts.resolve_in_directory(link.real_path, owned(rest))) { return true }
     }
     false
+}
+
+/// The directories, by path key, that `has_file_named` answers yes for. The reference looks when it makes a name; the checker
+/// can't, so loading the program looks for every index file that a name can stand for, also those not written yet.
+pub fn find_directories_beside_files(p: ts.Program) -> Set<str> needs { ts.vfs.Fs } {
+    let directories: Set<str> = Set.new()
+    for f in p.files { add_index_directory(f.file_name, mut directories) }
+    for f in p.references.files {
+        add_index_directory(f.source, mut directories)
+        add_index_directory(f.output_dts, mut directories)
+    }
+    p.redirect_targets.for_each { _, others => for other in others { add_index_directory(other, mut directories) } }
+    for link in p.directory_links { directories.insert(link.symlink.clone()) }
+    let names: Map<str, Set<str>> = Map.new()
+    let out: Set<str> = Set.new()
+    directories.for_each { directory =>
+        let parent = ts.get_directory_path(directory)
+        if !names.contains(parent) {
+            let files: Set<str> = Set.new()
+            for name in ts.vfs.Fs.get_accessible_entries(parent).files { files.insert(ts.canonicalize(name, p.case_sensitive)) }
+            names.insert(parent.clone(), files)
+        }
+        let files = names.get_view(parent) ?? return
+        let name = ts.canonicalize(ts.get_base_file_name(directory), p.case_sensitive)
+        for i in 0..MODULE_FILE_EXTENSIONS.len() {
+            if files.contains("$name${MODULE_FILE_EXTENSIONS[i]}") { out.insert(ts.path_key(directory, p.case_sensitive)) }
+        }
+    }
+    out
+}
+
+fn add_index_directory(file_name: str, mut directories: Set<str>) {
+    if ts.remove_file_extension(file_name).ends_with("/index") { let _ = directories.insert(ts.get_directory_path(file_name)) }
 }
 
 // ---- Relative names, `paths` and `imports`
