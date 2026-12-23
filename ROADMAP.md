@@ -33,7 +33,7 @@ row says otherwise:
 | Member resolution | 28; properties of unions and intersections 20 | 966, 1037 | 569, 529 | 3196, 3457 |
 | Instantiation | 22 | 980, 1048 | 517, 561 | 3382, 3116 |
 | Symbols, names: done, at bf0e2bf | 15b | 421, 455 | 290, 260 | 1579, 1769 |
-| Sorting, comparing | 26 | 92, 63 | 68, 45 | 490, 314 |
+| Sorting, comparing: done, counted on 729232e | 26 | 58, 63 | 40, 45 | 311, 314 |
 | Relations | 27 | 912, 803 | 396, 326 | 3133, 2127 |
 | Unions and intersections: done, at 7fcfaa1 | 28 | 204, 170 | 141, 108 | 936, 721 |
 | Expressions, statements, contextual types, calls | 23 | 584, 585 | 329, 297 | 2200, 1950 |

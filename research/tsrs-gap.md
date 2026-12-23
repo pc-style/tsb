@@ -41,6 +41,10 @@ The types and instantiations equal tsc's. This is one count of each program, sor
 **On effect, unions and relations are 2,184 of the 3,575 million.** Instantiation is below tsrs on zod and trpc, and above it on effect:
 there `some_property_reduces_to_never` takes 452 million where tsrs takes 136.
 
+**Sorting and comparing is below tsrs since types have sort keys**: 58 to 63 on zod, 40 to 45 on trpc and 311 to 314 on effect, counted
+on 729232e. A key is one number that decides most comparisons of a type; tsrs has none. The keys take memory: 8 bytes for each type and up
+to half as much again to spare, which was 7 MB on zod and 23 MB on effect.
+
 ## What only shows on effect
 
 effect has 1.9 times the types of zod and 2.8 times the instantiations, and took 3.6 times the instructions at ae9b41f. **It is work that zod
