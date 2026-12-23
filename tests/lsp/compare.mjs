@@ -1,5 +1,6 @@
 // Asks tsb and the reference the same questions about real files, and prints where the answers differ.
 //   node tests/lsp/compare.mjs [--tsb PATH] [--ref PATH] [--only diagnostic,hover] [--diff [--width 600]] [--serial] FILE...
+// --settings '{"js/ts": {...}}' has the user's settings by section, for servers that ask with workspace/configuration.
 // Every file is opened in a directory of its own with a tsconfig.json, unless --root names a project that has it.
 // The reference answers questions side by side, and an answer can depend on what a checker was asked before. --serial waits for
 // each answer before it asks again.
@@ -9,7 +10,7 @@ import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { canonical, capabilities, Client } from "./client.mjs";
 
-const options = { tsb: "build/tsb", ref: `${process.env.HOME}/ref/tsc/node_modules/.bin/tsc`, only: "", root: "", options: "{}", width: "600" };
+const options = { tsb: "build/tsb", ref: `${process.env.HOME}/ref/tsc/node_modules/.bin/tsc`, only: "", root: "", options: "{}", settings: "", width: "600" };
 const files = [];
 let showDiff = false, serial = false;
 for (let i = 2; i < process.argv.length; i++) {
@@ -81,13 +82,11 @@ function supported(kind, answer) {
     return { result: items.length ? { ...answer.result, items } : null };
 }
 
-/** Lists follow the files of the program, and in the reference an open file moves away from its place there. Their order doesn't count. */
-const listed = (kind, answer) => /^(references|implementation)/.test(kind) && Array.isArray(answer?.result)
-    ? { result: answer.result.map(canonical).sort() } : answer;
-
 async function ask(server, root, file, text) {
     const client = server === "tsb" ? new Client(resolve(options.tsb), ["--lsp", "--stdio"], root) : new Client(options.ref, ["--lsp", "--stdio"], root);
-    await client.initialize(root, { capabilities, initializationOptions });
+    if (options.settings) client.settings = JSON.parse(options.settings);
+    await client.initialize(root, options.settings
+        ? { capabilities: { ...capabilities, workspace: { ...capabilities.workspace, configuration: true } } } : { capabilities, initializationOptions });
     client.open(file, text);
     const uri = pathToFileURL(file).href;
     const answers = new Map();
@@ -135,7 +134,7 @@ for (const file of files) {
         const total = totals.get(kind) ?? { same: 0, different: 0, crashed: 0 };
         totals.set(kind, total);
         const got = ours.get(key);
-        const shown = answer => canonical(listed(kind, supported(kind, answer)));
+        const shown = answer => canonical(supported(kind, answer));
         if (shown(got) === shown(expected)) { total.same++; continue; }
         total.different++;
         if (/panic/.test(got?.error?.message ?? "")) total.crashed++;

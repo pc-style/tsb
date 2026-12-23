@@ -9,6 +9,8 @@ export class Client {
         /** Everything the server sent on its own, in order. */
         this.notifications = [];
         this.requests = [];
+        /** The user's settings by section, for a server that asks. */
+        this.settings = {};
         this.stderr = "";
         this.next = 1;
         this.buffer = Buffer.alloc(0);
@@ -44,7 +46,7 @@ export class Client {
             this.notifications.push(message);
         } else {
             this.requests.push(message);
-            const result = message.method === "workspace/configuration" ? message.params.items.map(() => null) : null;
+            const result = message.method === "workspace/configuration" ? message.params.items.map(i => this.settings[i.section] ?? null) : null;
             this.send({ id: message.id, result });
         }
     }

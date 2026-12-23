@@ -6,6 +6,8 @@ namespace ts.lsp
 const MAX_PROJECTS: u64 = 12
 /// The id of the server's own question to a project.
 const OWN_QUESTION: str = "\"$\""
+/// The id of the server's question to the client for its settings.
+const SETTINGS_QUESTION: str = "\"settings\""
 
 /// A message for a project that is still at work on an earlier one.
 struct Queued { id: str, method: str, body: std.bytes.Bytes }
@@ -36,6 +38,9 @@ pub struct Server {
     shut_down: bool = false
     exit: Option<u8> = .None
     next_id: u64 = 1
+    /// The client has been asked for its settings, and what it sends before it answers.
+    awaits_settings: bool = false
+    held: Vec<std.bytes.Bytes> = []
     workers: Vec<Worker> = []
     configs: Map<str, ConfigFacts> = Map.new()
     /// The config file of the project that each open document belongs to, by path. "" is the project without one.
@@ -95,15 +100,31 @@ fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.Parse
         s.send(error_message("", .InvalidRequest, "InvalidRequest"))
         return
     }
-    // The answers to the server's requests say nothing it needs.
-    if m.method.is_empty() { return }
+    if m.method.is_empty() {
+        // The answers to the server's other requests say nothing it needs.
+        if m.id == SETTINGS_QUESTION { s.settle(field(m.body, "result") ?? b"[]", libs) }
+        return
+    }
+    if s.awaits_settings && !(m.method is "exit" | "shutdown" | "$/cancelRequest") {
+        s.held.push(m.body.clone())
+        return
+    }
     if !m.id.is_empty() && !s.initialized {
         if m.method == "initialize" { s.initialize(m) } else { s.send(error_message(m.id, .ServerNotInitialized, "ServerNotInitialized")) }
         return
     }
     let params = m.params()
     match m.method {
-        "initialized" => s.register_for_changes(),
+        "initialized" => {
+            s.register_for_changes()
+            s.ask_for_settings()
+        }
+        "workspace/didChangeConfiguration" => {
+            if field(params, "settings") is .Some(settings) && settings.len() > 0 && settings[0] == '{' {
+                s.client.settings = Settings.new(settings)
+                s.tell_all(m)
+            }
+        }
         "shutdown" => {
             s.shut_down = true
             s.send(result_message(m.id, "null"))
@@ -210,6 +231,31 @@ fn Server.register_for_changes(mut s: Server) needs { std.os.Libc } {
     let watchers = "[{\"globPattern\":\"**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs,json}\"}]"
     let registration = "{\"id\":\"typescript-file-watch-id\",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":$watchers}}"
     s.send(call_message(id, "client/registerCapability", "{\"registrations\":[$registration]}"))
+}
+
+/// Nothing else is answered before the settings are here, as in the reference.
+fn Server.ask_for_settings(mut s: Server) needs { std.os.Libc } {
+    if !true_at(s.client.capabilities, "workspace.configuration") { return }
+    let items: Vec<str> = []
+    for name in SETTINGS_SECTIONS { items.push("{\"section\":\"$name\"}") }
+    s.send(call_message(SETTINGS_QUESTION, "workspace/configuration", "{\"items\":[${std.text.join(items, ",")}]}"))
+    s.awaits_settings = true
+    let id = "\"ts${s.next_id}\""
+    s.next_id += 1
+    let registration = "{\"id\":\"typescript-config-watch-id\",\"method\":\"workspace/didChangeConfiguration\",\"registerOptions\":{\"section\":[\"js/ts\",\"typescript\",\"javascript\",\"editor\"]}}"
+    s.send(call_message(id, "client/registerCapability", "{\"registrations\":[$registration]}"))
+}
+
+/// Takes in the settings, a list with one object for each section, and then what the client sent meanwhile.
+fn Server.settle(mut s: Server, answer: [u8], libs: view ts.ParsedLibs)
+    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs }
+{
+    let sections = elements(answer)
+    let settings = Settings {}
+    for section in sections { settings.read(section) }
+    s.client.settings = move settings
+    s.awaits_settings = false
+    for body in std.mem.take(mut s.held) { s.receive(body.clone(), libs) }
 }
 
 fn Server.cancel(mut s: Server, id: str) needs { std.os.Libc } {
