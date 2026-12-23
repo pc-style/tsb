@@ -182,6 +182,9 @@ async function ask(server, root, file, text) {
     return answers;
 }
 
+/** Without the order of a list of places. The reference has none for what it finds in projects that it only loads for a request. */
+const unordered = answer => canonical(Array.isArray(answer?.result) ? answer.result.map(canonical).sort() : answer);
+
 const totals = new Map();
 for (const file of files) {
     let root = options.root, path = file;
@@ -195,15 +198,16 @@ for (const file of files) {
     const [ours, theirs] = [await ask("tsb", root, path, text), await ask("ref", root, path, text)];
     for (const [key, expected] of theirs) {
         const kind = key.split(" ")[0];
-        const total = totals.get(kind) ?? { same: 0, different: 0, crashed: 0 };
+        const total = totals.get(kind) ?? { same: 0, reordered: 0, different: 0, crashed: 0 };
         totals.set(kind, total);
         const got = ours.get(key);
         const shown = answer => canonical(supported(kind, answer));
         if (shown(got) === shown(expected)) { total.same++; continue; }
+        if (/^(references|implementation)/.test(kind) && unordered(got) === unordered(expected)) { total.reordered++; continue; }
         total.different++;
         if (/panic/.test(got?.error?.message ?? "")) total.crashed++;
         if (showDiff) console.log(`${basename(file)} ${key}\n  tsb: ${canonical(got)?.slice(0, +options.width)}\n  ref: ${canonical(expected).slice(0, +options.width)}`);
     }
 }
-for (const [kind, t] of totals) console.log(`${kind}: ${t.same} same, ${t.different} different${t.crashed ? `, ${t.crashed} of them crashes` : ""}`);
+for (const [kind, t] of totals) console.log(`${kind}: ${t.same} same, ${t.reordered ? `${t.reordered} in another order, ` : ""}${t.different} different${t.crashed ? `, ${t.crashed} of them crashes` : ""}`);
 process.exitCode = [...totals.values()].some(t => t.different) ? 1 : 0;

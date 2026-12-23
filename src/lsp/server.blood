@@ -45,6 +45,9 @@ pub struct Server {
     configs: Map<str, ConfigFacts> = Map.new()
     /// The config file of the project that each open document belongs to, by path. "" is the project without one.
     homes: Map<str, str> = Map.new()
+    searches: Vec<Search> = []
+    /// What the projects said since `continue_searches` last ran.
+    search_answers: Vec<SearchAnswer> = []
     /// The options of files without a config file.
     inferred: ts.CompilerOptions
 }
@@ -73,6 +76,7 @@ pub fn serve(current_directory: str, inferred: ts.CompilerOptions = inferred_opt
                 return code
             }
         }
+        s.continue_searches(libs)
         let fds: Vec<i32> = [0]
         let watched: Vec<u64> = []
         for i in 0..s.workers.len() {
@@ -161,6 +165,7 @@ fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.Parse
                 return s.send(error_message(m.id, .InvalidParams, "InvalidParams: params must be an object or array"))
             }
             s.find_homes(libs)
+            if m.method == WILL_RENAME_FILES { return s.start_file_renames(m.id, params, false, libs) }
             let file_name = file_name_of_request(m)
             if m.method == WORKSPACE_SYMBOL && (file_name == "" || s.documents.find(ts.path_key(file_name, s.documents.case_sensitive)).is_none()) {
                 // It needn't name a document, or one that a project has.
@@ -168,9 +173,9 @@ fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.Parse
                 file_name = s.documents.open[0].file_name.clone()
             }
             let .Some(home) = s.find_home(file_name, libs) else {
-                if m.method == WILL_RENAME_FILES { return s.send(result_message(m.id, "null")) }
                 return s.send(s.documents.no_project_message(m, file_name))
             }
+            if is_cross_project_request(m.method) { return s.start_search(m, home) }
             let i = s.worker_for(home, libs)
             s.workers[i].queue.push(Queued { id: m.id.clone(), method: m.method.clone(), body: m.body.clone() })
             s.pump(i)
@@ -236,6 +241,17 @@ fn Server.settle(mut s: Server, answer: [u8], libs: view ts.ParsedLibs)
 }
 
 fn Server.cancel(mut s: Server, id: str) needs { std.os.Libc } {
+    for k in 0..s.searches.len() {
+        if s.searches[k].id != id { continue }
+        let question = search_id(s.searches[k].number)
+        let _ = s.searches.remove(k) ?? return
+        for i in 0..s.workers.len() {
+            let queue = std.mem.take(mut s.workers[i].queue)
+            queue.retain { q => q.id != question }
+            s.workers[i].queue = move queue
+        }
+        return s.send(error_message(id, .RequestCancelled, "RequestCancelled"))
+    }
     for w in mut s.workers {
         if w.running == id && !id.is_empty() && !w.dropped {
             w.dropped = true
@@ -286,7 +302,9 @@ fn Server.hear(mut s: Server, i: u64, libs: view ts.ParsedLibs)
             continue
         }
         if id == OWN_QUESTION { s.workers[i].contains = .Some(Inclusion.from_number(number_at(body, "result") ?? 0)) }
-        else if !s.workers[i].dropped { s.send(body) }
+        else if s.workers[i].running_method == SEARCH_PROJECT {
+            s.search_answers.push(SearchAnswer { config_name: s.workers[i].config_name.clone(), id, body: .Some(move body) })
+        } else if !s.workers[i].dropped { s.send(body) }
         s.workers[i].running = ""
     }
     s.pump(i)
@@ -299,6 +317,7 @@ fn Server.recover(mut s: Server, i: u64, libs: view ts.ParsedLibs)
     let id = std.mem.take(mut s.workers[i].running)
     let method = s.workers[i].running_method.clone()
     if id == OWN_QUESTION { s.workers[i].contains = .Some(.Missing) }
+    else if method == SEARCH_PROJECT { s.search_answers.push(SearchAnswer { config_name: s.workers[i].config_name.clone(), id, body: .None }) }
     else if !id.is_empty() && !s.workers[i].dropped {
         s.send(error_message(id, .InternalError, "InternalError: panic handling request $method"))
     }
@@ -339,15 +358,17 @@ fn Server.worker_for(mut s: Server, config_name: str, libs: view ts.ParsedLibs) 
     at
 }
 
-/// Ends the project that was started first of those that have nothing to do.
+/// Ends the project that was started first of those that have nothing to do, if possible one that no open document belongs to.
 fn Server.make_room(mut s: Server) needs { std.os.Libc, std.test.TrapChild } {
-    let at: u64 = 0
+    let at = s.workers.len()
+    let is_home = true
     for i in 0..s.workers.len() {
-        if s.workers[i].running.is_empty() && s.workers[i].queue.is_empty() {
-            at = i
-            break
-        }
+        if !s.workers[i].running.is_empty() || !s.workers[i].queue.is_empty() { continue }
+        if at < s.workers.len() && (!is_home || s.is_home(s.workers[i].config_name)) { continue }
+        at = i
+        is_home = s.is_home(s.workers[i].config_name)
     }
+    if at == s.workers.len() { at = 0 }
     s.stop(at)
     let _ = s.workers.remove(at) ?? return
 }
@@ -391,13 +412,17 @@ fn Server.stop(mut s: Server, i: u64) needs { std.os.Libc, std.test.TrapChild } 
 
 fn Server.stop_all(mut s: Server) needs { std.os.Libc, std.test.TrapChild } { for i in 0..s.workers.len() { s.stop(i) } }
 
+fn Server.is_home(s: Server, config_name: str) -> bool {
+    let used = false
+    s.homes.for_each { _, home => if home == config_name { used = true } }
+    used
+}
+
 /// Ends the projects that no open document belongs to, and takes back what they said about their config files.
 fn Server.stop_unused(mut s: Server) needs { std.os.Libc, std.test.TrapChild } {
     for i in 0..s.workers.len() {
         if !s.workers[i].alive || !s.workers[i].running.is_empty() || !s.workers[i].queue.is_empty() { continue }
-        let used = false
-        s.homes.for_each { _, home => if home == s.workers[i].config_name { used = true } }
-        if used { continue }
+        if s.is_home(s.workers[i].config_name) { continue }
         s.stop(i)
         if s.workers[i].config_name != "" && s.client.push_diagnostics {
             let w = JsonWriter.new()

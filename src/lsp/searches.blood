@@ -1,0 +1,544 @@
+// Requests that every project with the file answers: internal/ls/crossproject.go, and `DidRequestProjectTrees` in
+// internal/project/projectcollectionbuilder.go.
+//
+// The server asks the projects side by side. Each says what it found and where the symbol is declared, which can lead to more
+// projects. When none is left, the answers become one.
+namespace ts.lsp
+
+/// The server's question to a project for its part of an answer.
+pub const SEARCH_PROJECT: str = "$/searchProject"
+
+/// Why a project is asked. The answers are merged in this order, and those of one kind by the name of the config file. The reference
+/// has no fixed order for the last two.
+@derive(Copy, Eq, Ord)
+enum SearchReason {
+    IsDefault
+    HasFile
+    HasDefinition
+    HasOriginal
+}
+
+struct SearchedProject {
+    config_name: str
+    /// Where to search, as JSON, and why. The project takes the first place whose file it has.
+    places: Vec<(str, SearchReason)> = []
+    /// How many of the places it has been told.
+    told: u64 = 0
+    is_busy: bool = false
+    /// The JSON of what it found. `.None` as long as it has none of the files.
+    answer: Option<str> = .None
+    reason: SearchReason = .HasFile
+}
+
+/// A request at work in several projects.
+struct Search {
+    number: u64
+    id: str
+    method: str
+    params: str
+    /// The first is the file's own project.
+    projects: Vec<SearchedProject> = []
+    /// Where other projects may find the symbol: its declaration, the source of that and what it's compiled to.
+    definition: Vec<str> = []
+    originals: Set<str> = Set.new()
+    /// How many projects had answered when more were last looked for.
+    looked_after: u64 = 0
+    /// The files to rename are part of the answer.
+    with_files: bool = false
+}
+
+/// What a project said to a `SEARCH_PROJECT`. Without a body, its process has ended.
+struct SearchAnswer { config_name: str, id: str, body: Option<std.bytes.Bytes> }
+
+fn is_cross_project_request(method: str) -> bool { method is "textDocument/implementation" | "textDocument/references" | "textDocument/rename" }
+
+fn search_id(number: u64) -> str { "\"search $number\"" }
+
+fn Search.add_place(mut q: Search, config_name: str, place: str, reason: SearchReason) {
+    let at = q.projects.len()
+    for i in 0..q.projects.len() { if q.projects[i].config_name == config_name { at = i } }
+    if at == q.projects.len() { q.projects.push(SearchedProject { config_name: config_name.clone() }) }
+    if q.projects[at].places.any({ p => p.0 == place }) { return }
+    q.projects[at].places.push((place.clone(), reason))
+}
+
+fn Server.new_search(mut s: Server, id: str, method: str, params: [u8]) -> Search {
+    let number = s.next_id
+    s.next_id += 1
+    Search { number, id: id.clone(), method: method.clone(), params: std.text.from_utf8_lossy(params) }
+}
+
+fn Server.start_search(mut s: Server, m: Message, home: str) needs { std.os.Libc } {
+    let params = m.params()
+    let .Some(position) = position_at(params, "position") else { return s.send(error_message(m.id, .InvalidParams, "InvalidParams: no position")) }
+    let place = place_json(string_at(params, "textDocument.uri") ?? "", position)
+    let q = s.new_search(m.id, m.method, params)
+    q.add_place(home, place, .IsDefault)
+    for name in s.projects_of_client() { q.add_place(name, place, .HasFile) }
+    s.searches.push(move q)
+}
+
+/// Asks every project what else to change when files get other names: `handleWillRenameFilesWorker`. `params` are those of
+/// `workspace/willRenameFiles`.
+fn Server.start_file_renames(mut s: Server, id: str, params: [u8], with_files: bool, libs: view ts.ParsedLibs)
+    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    for renamed in elements(field(params, "files") ?? b"[]") {
+        let _ = s.find_home(file_name_of_uri(string_at(renamed, "oldUri") ?? ""), libs)
+    }
+    let q = s.new_search(id, WILL_RENAME_FILES, params)
+    q.with_files = with_files
+    for name in s.project_trees(s.projects_of_client(), .None) { q.add_place(name, "null", .HasFile) }
+    s.searches.push(move q)
+}
+
+/// Takes in what the projects said, asks those that can be asked now, and answers the requests that are done.
+fn Server.continue_searches(mut s: Server, libs: view ts.ParsedLibs)
+    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    while !s.search_answers.is_empty() {
+        let answer = s.search_answers.remove(0) ?? break
+        s.take_search_answer(answer, libs)
+    }
+    let k: u64 = 0
+    while k < s.searches.len() {
+        if s.ask_projects(k, libs) {
+            k += 1
+            continue
+        }
+        if s.look_for_more_projects(k) { continue }
+        let q = s.searches.remove(k) ?? break
+        s.send(q.finish(s.client, s.documents))
+    }
+}
+
+/// Whether some of the search's projects are at work, or wait for room.
+fn Server.ask_projects(mut s: Server, k: u64, libs: view ts.ParsedLibs) -> bool
+    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    let waits = false
+    for i in 0..s.searches[k].projects.len() {
+        if s.searches[k].projects[i].is_busy { waits = true }
+        if s.searches[k].projects[i].is_busy || s.searches[k].projects[i].answer.is_some() { continue }
+        let told = s.searches[k].projects[i].places.len()
+        if s.searches[k].projects[i].told == told { continue }
+        waits = true
+        let name = s.searches[k].projects[i].config_name.clone()
+        if !s.has_room_for(name) { continue }
+        let id = search_id(s.searches[k].number)
+        let body = call_message(id, SEARCH_PROJECT, s.searches[k].question(i))
+        s.searches[k].projects[i].told = told
+        s.searches[k].projects[i].is_busy = true
+        let row = s.worker_for(name, libs)
+        s.workers[row].queue.push(Queued { id, method: SEARCH_PROJECT.clone(), body })
+        s.pump(row)
+    }
+    waits
+}
+
+fn Search.question(q: Search, i: u64) -> std.bytes.Bytes {
+    let w = JsonWriter.new()
+    w.open('{')
+    w.string_field("method", q.method)
+    w.raw_field("params", q.params)
+    w.raw_field("isDefault", if i == 0 { "true" } else { "false" })
+    w.key("places")
+    w.open('[')
+    for (place, _) in q.projects[i].places { w.raw(place) }
+    w.close(']')
+    w.close('}')
+    w.out
+}
+
+/// Whether a project runs or can be started without ending one that is at work.
+fn Server.has_room_for(s: Server, config_name: str) -> bool {
+    s.workers.len() < MAX_PROJECTS || s.workers.any { w => !w.alive || w.config_name == config_name || w.running.is_empty() && w.queue.is_empty() }
+}
+
+fn Server.take_search_answer(mut s: Server, a: SearchAnswer, libs: view ts.ParsedLibs)
+    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    // A canceled search is gone.
+    let k = s.searches.len()
+    for i in 0..s.searches.len() { if search_id(s.searches[i].number) == a.id { k = i } }
+    if k == s.searches.len() { return }
+    let .Some(body) = a.body else {
+        let q = s.searches.remove(k) ?? return
+        return s.send(error_message(q.id, .InternalError, "InternalError: panic handling request ${q.method}"))
+    }
+    let at = s.searches[k].projects.len()
+    for i in 0..s.searches[k].projects.len() { if s.searches[k].projects[i].config_name == a.config_name { at = i } }
+    if at == s.searches[k].projects.len() { return }
+    s.searches[k].projects[at].is_busy = false
+    let .Some(found) = field(body, "result") else { return }
+    if field(found, "fileRenames") is .Some(renames) {
+        // Renaming the path of an import is renaming the file. A client that asks before it does that gets the other edits then.
+        let q = s.searches.remove(k) ?? return
+        if !s.client.asks_before_renames { return s.start_file_renames(q.id, renames, true, libs) }
+        q.params = std.text.from_utf8_lossy(renames)
+        return s.send(result_message(q.id, combine_file_renames([], q.renamed_files(), true)))
+    }
+    let place = (number_at(found, "place") ?? 0).to_u64()
+    s.searches[k].projects[at].reason = s.searches[k].projects[at].places[place].1
+    s.searches[k].projects[at].answer = .Some(std.text.from_utf8_lossy(field(found, "answer") ?? b"null"))
+    if at == 0 { s.searches[k].definition = elements(field(found, "definition") ?? b"[]") }
+    for original in elements(field(found, "originals") ?? b"[]") {
+        if !s.searches[k].originals.insert(original.clone()) { continue }
+        // The project of the source has to be loaded, unless an open file has it loaded already: `GetProjectsForFile`.
+        let file_name = file_name_of_uri(string_at(original, "uri") ?? "")
+        let path = ts.path_key(file_name, s.documents.case_sensitive)
+        if s.documents.find(path).is_none() { let _ = s.search_upwards(file_name, path, false, libs) }
+        for name in s.projects_known_to(k) { s.searches[k].add_place(name, original, .HasOriginal) }
+    }
+}
+
+/// The projects that the reference has loaded: those that run, and those of open files, which can have ended to make room.
+fn Server.projects_of_client(s: Server) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.workers { if w.alive { out.push(w.config_name.clone()) } }
+    s.homes.for_each { _, home => if !out.contains(home) { out.push(home.clone()) } }
+    out
+}
+
+/// Those, and the ones that the search has asked.
+fn Server.projects_known_to(s: Server, k: u64) -> Vec<str> {
+    let out = s.projects_of_client()
+    for p in s.searches[k].projects { if !out.contains(p.config_name) { out.push(p.config_name.clone()) } }
+    out
+}
+
+/// Whether projects that refer to those with an answer are to be asked as well.
+fn Server.look_for_more_projects(mut s: Server, k: u64) -> bool needs { ts.vfs.Fs } {
+    if s.searches[k].definition.is_empty() { return false }
+    let answered: Vec<str> = []
+    for p in s.searches[k].projects { if p.answer.is_some() { answered.push(p.config_name.clone()) } }
+    if answered.len() == s.searches[k].looked_after { return false }
+    s.searches[k].looked_after = answered.len()
+    let definition = s.searches[k].definition.clone()
+    for name in s.project_trees(s.projects_known_to(k), .Some(answered)) {
+        for place in definition { s.searches[k].add_place(name, place, .HasDefinition) }
+    }
+    true
+}
+
+/// `known` with the projects that lead to one of `wanted`, or with all that the known ones refer to: `DidRequestProjectTrees`.
+fn Server.project_trees(mut s: Server, move known: Vec<str>, wanted: Option<Vec<str>>) -> Vec<str> needs { ts.vfs.Fs } {
+    for (config_name, below) in s.configs_above_open_files() {
+        let leads = if wanted is .Some(names) { names.contains(below) } else { true }
+        if leads && !known.contains(config_name) { known.push(config_name.clone()) }
+    }
+    let next: u64 = 0
+    while next < known.len() {
+        let name = known[next].clone()
+        next += 1
+        if name == "" { continue }
+        let facts = s.config_facts(name)
+        if facts.disable_referenced_project_load { continue }
+        for r in facts.references {
+            if known.contains(r) { continue }
+            let leads = if wanted is .Some(names) { s.leads_to(r, names) } else { true }
+            if leads { known.push(r.clone()) }
+        }
+    }
+    known
+}
+
+/// Whether a project refers to one of `wanted`, directly or through others.
+fn Server.leads_to(mut s: Server, config_name: str, wanted: Vec<str>) -> bool needs { ts.vfs.Fs } {
+    let seen: Vec<str> = [config_name.clone()]
+    let next: u64 = 0
+    while next < seen.len() {
+        let name = seen[next].clone()
+        next += 1
+        for r in s.config_facts(name).references {
+            if seen.contains(r) { continue }
+            if wanted.contains(r) { return true }
+            seen.push(r.clone())
+        }
+    }
+    false
+}
+
+/// The config files above the projects of open files that aren't loaded, such as a solution's, each with the one below it:
+/// `createAncestorTree`.
+fn Server.configs_above_open_files(mut s: Server) -> Vec<(str, str)> needs { ts.vfs.Fs } {
+    let out: Vec<(str, str)> = []
+    let homes: Vec<str> = []
+    s.homes.for_each { _, home => if home != "" && !homes.contains(home) { homes.push(home.clone()) } }
+    for home in homes {
+        let name = home.clone()
+        loop {
+            let facts = s.config_facts(name)
+            let is_loaded = s.is_loaded(name)
+            if is_loaded && (!facts.is_composite() || facts.disable_solution_searching) { break }
+            let above = compute_config_file_name(name, true)
+            if above == "" { break }
+            if !s.is_loaded(above) && facts.is_composite() { out.push((above.clone(), name.clone())) }
+            name = above
+        }
+    }
+    out
+}
+
+// ---- One answer from several
+
+fn Search.finish(q: Search, client: Client, documents: Documents) -> std.bytes.Bytes {
+    let rows: Vec<u64> = []
+    for i in 0..q.projects.len() { if q.projects[i].answer.is_some() { rows.push(i) } }
+    rows.sort_by { a, b =>
+        let x: view SearchedProject = q.projects[a]
+        let y: view SearchedProject = q.projects[b]
+        // The project of files without a config file comes last.
+        if x.reason != y.reason { x.reason.cmp(y.reason) }
+        else if (x.config_name == "") != (y.config_name == "") { if x.config_name == "" { .Greater } else { .Less } }
+        else { x.config_name.cmp(y.config_name) }
+    }
+    let answers: Vec<str> = []
+    for i in rows { if q.projects[i].answer is .Some(answer) { answers.push(answer.clone()) } }
+    if q.method == WILL_RENAME_FILES {
+        let files: Vec<(str, str)> = if q.with_files { q.renamed_files() } else { Vec.new() }
+        return result_message(q.id, combine_file_renames(answers, files, client.document_changes))
+    }
+    if answers.is_empty() {
+        return error_message(q.id, .InternalError, "no project found for URI ${string_at(q.params, "textDocument.uri") ?? ""}")
+    }
+    if answers.len() == 1 { return result_message(q.id, answers[0]) }
+    result_message(q.id, if q.method == "textDocument/rename" { combine_renames(answers) } else { combine_locations(answers) })
+}
+
+/// The old and new URIs of the files that the request renames.
+fn Search.renamed_files(q: Search) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for renamed in elements(field(q.params, "files") ?? b"[]") { out.push((string_at(renamed, "oldUri") ?? "", string_at(renamed, "newUri") ?? "")) }
+    out
+}
+
+/// Lists of `Location` or `LocationLink`: `combineResponseLocations` and `combineImplementations`.
+fn combine_locations(answers: [str]) -> std.bytes.Bytes {
+    let seen: Set<str> = Set.new()
+    let w = JsonWriter.new()
+    w.open('[')
+    for answer in answers {
+        for location in elements(answer) {
+            let key = location.clone()
+            if string_at(location, "targetUri") is .Some(uri) { key = key_of_range(uri, field(location, "targetRange")) }
+            if seen.insert(key) { w.raw(location) }
+        }
+    }
+    w.close(']')
+    w.out
+}
+
+fn key_of_range(uri: str, range: Option<[u8]>) -> str { "$uri ${std.text.from_utf8_lossy(range ?? b"")}" }
+
+/// The edits of a `WorkspaceEdit` as JSON, by file.
+struct EditsByFile { uris: Vec<str> = [], lists: Vec<JsonWriter> = [] }
+
+fn EditsByFile.add(mut e: EditsByFile, uri: str, edit: [u8]) {
+    let row = e.uris.len()
+    for i in 0..e.uris.len() { if e.uris[i] == uri { row = i } }
+    if row == e.uris.len() {
+        let list = JsonWriter.new()
+        list.open('[')
+        e.uris.push(uri.clone())
+        e.lists.push(move list)
+    }
+    e.lists[row].raw(edit)
+}
+
+fn EditsByFile.push(mut e: EditsByFile, mut w: JsonWriter) {
+    w.open('{')
+    w.key("changes")
+    w.open('{')
+    for i in 0..e.uris.len() {
+        e.lists[i].close(']')
+        w.raw_field(e.uris[i], e.lists[i].out)
+    }
+    w.close('}')
+    w.close('}')
+}
+
+/// `combineRenameResponse`
+fn combine_renames(answers: [str]) -> std.bytes.Bytes {
+    let edits = EditsByFile {}
+    let seen: Set<str> = Set.new()
+    for answer in answers {
+        for (uri, list) in members(field(answer, "changes") ?? b"{}") {
+            for edit in elements(list) { if seen.insert(key_of_range(uri, field(edit, "range"))) { edits.add(uri, edit) } }
+        }
+    }
+    let w = JsonWriter.new()
+    if edits.uris.is_empty() { w.raw("null") } else { edits.push(mut w) }
+    w.out
+}
+
+/// The changes that go with renaming files, and `files` themselves. Each answer is a list of `TextDocumentEdit` and `RenameFile`.
+fn combine_file_renames(answers: [str], files: [(str, str)], document_changes: bool) -> std.bytes.Bytes {
+    let w = JsonWriter.new()
+    let by_file = EditsByFile {}
+    let seen: Map<str, str> = Map.new()
+    let renamed: Set<str> = Set.new()
+    let count: u64 = 0
+    w.open('{')
+    w.key("documentChanges")
+    w.open('[')
+    for answer in answers {
+        for change in elements(answer) {
+            if string_at(change, "oldUri") is .Some(old) {
+                if !renamed.insert(old) { continue }
+                w.raw(change)
+                count += 1
+                continue
+            }
+            let uri = string_at(change, "textDocument.uri") ?? ""
+            let kept: Vec<str> = []
+            for edit in elements(field(change, "edits") ?? b"[]") {
+                let key = key_of_range(uri, field(edit, "range"))
+                let text = string_at(edit, "newText") ?? ""
+                if seen.get_cloned(key) is .Some(known) && known == text { continue }
+                seen.insert(key, text)
+                by_file.add(uri, edit)
+                kept.push(edit.clone())
+            }
+            if kept.is_empty() { continue }
+            count += 1
+            w.open('{')
+            w.raw_field("textDocument", field(change, "textDocument") ?? b"null")
+            w.key("edits")
+            w.open('[')
+            for edit in kept { w.raw(edit) }
+            w.close(']')
+            w.close('}')
+        }
+    }
+    for (old, new) in files {
+        push_rename_file(mut w, old, new)
+        count += 1
+    }
+    w.close(']')
+    w.close('}')
+    if count > 0 && document_changes { return w.out }
+    let other = JsonWriter.new()
+    if count == 0 { other.raw("null") } else { by_file.push(mut other) }
+    other.out
+}
+
+// ---- In a project
+
+fn place_json(uri: str, position: Position) -> str {
+    let w = JsonWriter.new()
+    w.open('{')
+    w.string_field("uri", uri)
+    w.key("position")
+    push_position(mut w, position)
+    w.close('}')
+    w.out.into_str_lossy()
+}
+
+/// This project's part of an answer, or null when it has none of the files.
+fn Project.search(p: Project, loaded: ts.LoadedProgram, files: ts.ReportedFiles, mut c: ts.Checker, m: Message) -> std.bytes.Bytes
+    needs { ts.vfs.Fs }
+{
+    let method = string_at(m.params(), "method") ?? ""
+    let params = field(m.params(), "params") ?? b"{}"
+    let is_default = true_at(m.params(), "isDefault")
+    let v = Converter { files, documents: p.documents }
+    let w = JsonWriter.new()
+    w.open('{')
+    if method == WILL_RENAME_FILES {
+        c.start()
+        w.raw_field("answer", p.rename_files(loaded, files, mut c, params))
+        w.close('}')
+        return result_message(m.id, w.out)
+    }
+    let places = elements(field(m.params(), "places") ?? b"[]")
+    for i in 0..places.len() {
+        let path = ts.path_key(file_name_of_uri(string_at(places[i], "uri") ?? ""), p.documents.case_sensitive)
+        let file = loaded.program.get_source_file_by_path(path) ?? continue
+        let pos = v.offset(file, position_at(places[i], "position") ?? continue)
+        c.start()
+        let settings = p.client.rename_settings()
+        let new_name = string_at(params, "newName") ?? ""
+        let is_rename = method == "textDocument/rename"
+        if is_rename && is_default && ts.ls.get_rename_target(loaded, mut c, file, pos, new_name, settings) is .Ok(target)
+            && target.file is .Some(renamed) {
+            w.key("fileRenames")
+            w.raw(renamed_files_json(p.documents.uri_of(renamed.0), p.documents.uri_of(renamed.1)))
+            w.close('}')
+            return result_message(m.id, w.out)
+        }
+        w.number_field("place", i.to_i64())
+        let options = if is_rename { settings.search_options() }
+            else { ts.ls.ReferenceOptions { implementations: method == "textDocument/implementation" } }
+        let found = ts.ls.find_symbols_and_entries(loaded, mut c, file, pos, options)
+        w.key("answer")
+        match method {
+            "textDocument/implementation" => v.push_definitions(mut w, file, ts.ls.get_implementation_links(c, found), p.client.implementation_links),
+            "textDocument/rename" => match ts.ls.get_rename_edits_of(loaded, mut c, file, pos, found, new_name, settings) {
+                .None => w.raw("null"),
+                .Some(edits) => v.push_workspace_edit(mut w, edits),
+            }
+            _ => {
+                w.open('[')
+                for place in ts.ls.get_reference_places(c.a, found, true_at(params, "context.includeDeclaration")) { v.push_source_location(mut w, place) }
+                w.close(']')
+            }
+        }
+        w.key("originals")
+        w.open('[')
+        for d in ts.ls.get_declaration_places(c, found) {
+            let f: view ts.SourceFile = loaded.program.files[d.file.i.to_u64()]
+            if ts.is_declaration_file_name(f.file_name) { if v.source_of_range(d) is .Some(source) { w.raw(source) } }
+            else if loaded.program.references.has_source(f.path) { w.raw(v.place_of_range(d)) }
+        }
+        w.close(']')
+        if is_default && ts.ls.get_non_local_definition(mut c, found) is .Some(d) {
+            w.key("definition")
+            w.open('[')
+            w.raw(v.place_of_range(d))
+            if v.source_of_range(d) is .Some(source) { w.raw(source) }
+            if v.output_of_range(loaded.program, d) is .Some(output) { w.raw(output) }
+            w.close(']')
+        }
+        w.close('}')
+        return result_message(m.id, w.out)
+    }
+    result_message(m.id, "null")
+}
+
+fn renamed_files_json(old_uri: str, new_uri: str) -> str {
+    let w = JsonWriter.new()
+    w.open('{')
+    w.key("files")
+    w.open('[')
+    w.open('{')
+    w.string_field("oldUri", old_uri)
+    w.string_field("newUri", new_uri)
+    w.close('}')
+    w.close(']')
+    w.close('}')
+    w.out.into_str_lossy()
+}
+
+fn Converter.place_of_range<F: ts.DiagFiles>(mut v: Converter<F>, d: ts.ls.FileRange) -> str {
+    let start = v.position(d.file, d.pos)
+    place_json(v.documents.uri_of(v.files.diag_file_name(d.file).to_owned()), start)
+}
+
+/// Where the source of a place in a declaration file starts, if the file has a map.
+fn Converter.source_of_range<F: ts.DiagFiles>(mut v: Converter<F>, d: ts.ls.FileRange) -> Option<str> needs { ts.vfs.Fs } {
+    let source = v.sources.mappers.try_get_source_position(v.files.diag_file_name(d.file).to_owned(), d.pos)?
+    let utf8 = v.documents.utf8
+    .Some(place_json(v.documents.uri_of(source.file_name), v.sources.position(source, utf8)))
+}
+
+/// Where a place of a source file is in the declaration file that it's compiled to, if that has a map: `tryGetGeneratedPosition`.
+fn Converter.output_of_range<F: ts.DiagFiles>(mut v: Converter<F>, program: ts.Program, d: ts.ls.FileRange) -> Option<str> needs { ts.vfs.Fs } {
+    let f: view ts.SourceFile = program.files[d.file.i.to_u64()]
+    if ts.is_declaration_file_name(f.file_name) || program.references.has_source(f.path) { return .None }
+    let declarations = ts.get_output_declaration_file_name(
+        f.file_name, program.options, program.common_source_directory, program.case_sensitive, program.mapped_outputs)
+    let output = ts.get_document_position_mapper(declarations)?.get_generated_position(f.path, d.pos, program.case_sensitive)?
+    let utf8 = v.documents.utf8
+    .Some(place_json(v.documents.uri_of(output.file_name), v.sources.position(output, utf8)))
+}
