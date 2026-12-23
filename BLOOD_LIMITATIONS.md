@@ -226,3 +226,17 @@ Appending the same items to one `Vec` per worker takes 128 and 103 ms. A worker 
 
 Keep lists as ranges in one pool (`ListPool`, `Ast.lists`), and reuse a scratch `Vec` with `clear()`, which is 5 times faster than a
 new one even on one thread.
+
+## `to_vec` on a byte slice copies one byte at a time
+
+```blood
+fn slow(text: [u8]) -> Vec<u8> { text.to_vec() }
+fn fast(text: [u8]) -> Vec<u8> {
+    let copy: Vec<u8> = Vec.with_capacity(text.len())
+    copy.push_bytes(text)
+    copy
+}
+```
+
+For 4 MB, the best of 50 runs is 1.24 ms for `slow` and 0.25 ms for `fast`. Use `push_bytes` for whole files; for short
+slices it doesn't matter.
