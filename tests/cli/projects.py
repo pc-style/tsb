@@ -244,6 +244,10 @@ def clean_output(text):
     return re.sub(r"(?:\.\./)*bundled:///libs", "bundled:///libs", LIB.sub("bundled:///libs", CLOCK.sub("HH:MM:SS AM", text)))
 
 
+# How a build of --watch starts. When the config file is gone there is only the error.
+CYCLE = re.compile(r"[^\n]*(?:Starting incremental compilation|Starting compilation in watch mode)\.\.\.\n|(?=^error TS5083: )", re.M)
+
+
 def play_watch(at, files, links, steps):
     """Like `play`, for one command that goes on while the later steps change files. How many builds there are depends on when each
     change is noticed, so only the last one counts, once nothing more is printed for a while."""
@@ -273,7 +277,7 @@ def play_watch(at, files, links, steps):
                         break
                 if process.poll() is not None:
                     return "stopped", "tsc crashes" if compiler == ORACLE else stopped_at(text, 0) or f"exit {process.returncode}"
-                last = re.split(r"[^\n]*(?:Starting incremental compilation|Starting compilation in watch mode)\.\.\.\n", text)[-1]
+                last = CYCLE.split(text)[-1]
                 results.append((clean_output(last), read_folder(at)))
             process.terminate()
             process.wait()
