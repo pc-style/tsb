@@ -1,0 +1,172 @@
+// The language server keeps the program when a file only gets another text, and otherwise what loading the files that stay found out.
+// A session here is a row of edits, and after the last one it must say what a server says that is started then.
+namespace model
+
+struct Editor {
+    of: Scenario
+    /// The longest session.
+    most: u64
+}
+
+@derive(Eq, Hash)
+struct Session {
+    /// Places in `Scenario.edits`, and those of the texts there.
+    edits: Vec<(u32, u32)>
+}
+
+impl verify.Model<Session, (u32, u32)> for Editor {
+    fn init(_m: Editor, mut out: Vec<Session>) { out.push(Session { edits: [] }) }
+
+    fn actions(m: Editor, s: Session, mut out: Vec<(u32, u32)>) {
+        if s.edits.len() == m.most { return }
+        for i in 0..m.of.edits.len().to_u32() {
+            let now: u32 = 0
+            for (file, text) in s.edits { if file == i { now = text } }
+            for j in 0..m.of.edits[i].1.len().to_u32() { if j != now { out.push((i, j)) } }
+        }
+    }
+
+    fn step(_m: Editor, s: Session, a: (u32, u32)) -> Option<Session> {
+        let next = s.clone()
+        next.edits.push(a)
+        .Some(next)
+    }
+
+    fn check(m: Editor, s: Session, mut broken: Vec<verify.FailureId>) {
+        let right = m.of.answers(s, s.edits.len())
+        if m.of.answers(s, 1) != right { broken.push(verify.FailureId.invariant("editor", .Custom("other errors than from a new server"))) }
+        if s.edits.len() > 2 && m.of.answers(s, 2) != right {
+            broken.push(verify.FailureId.invariant("editor", .Custom("other errors than from a new server after two edits at once")))
+        }
+    }
+}
+
+/// What the edits since the last answer did: the fields of `Project` in src/lsp/project.blood.
+@derive(Default)
+struct Noticed {
+    stale: bool = false
+    config_is_stale: bool = false
+    imports_are_stale: bool = false
+    come_or_gone: Vec<str> = []
+    edited: Vec<ts.FileId> = []
+}
+
+/// The errors after the session's last edit. The server answers after every edit but the last `at_once`, which it gets together.
+/// With all of them at once it is a new server, as they come before it loads anything.
+fn Scenario.answers(of: Scenario, s: Session, at_once: u64) -> str from {} {
+    let disk = ts.vfs.MemoryFiles.new(true)
+    for (path, text) in of.fixed { disk.add(path, text) catch { _ => {} } }
+    for (path, texts) in of.edits { if texts[0] != "" { disk.add(path, texts[0]) catch { _ => {} } } }
+    let missed: Shared<Mutex<Map<str, bool>>> = Shared.new_mutex(Map.new())
+    defer Shared.release_mutex(move missed)
+    provide { std.tasks.Tasks.Deterministic, ts.vfs.Fs.Memory(move disk), Noting(missed), ts.contentmapper.Tools.None } {
+        let at: u64 = 0
+        if at_once == s.edits.len() { while at < s.edits.len() { of.put(s.edits[at]); at += 1 } }
+        // As in `Project.answer_messages` and `Project.serve`.
+        let parsed = ts.ParsedFiles {}
+        let kept = ts.KeptProgram { is_wanted: true }
+        let files = ts.DiagFileList {}
+        let config = parse_config(mut files) ?? return "no config"
+        let p = Noticed {}
+        loop {
+            if p.config_is_stale {
+                files = ts.DiagFileList {}
+                let new = parse_config(mut files) ?? return "no config"
+                kept.read_again(new.options == config.options)
+                config = move new
+                p = Noticed {}
+            }
+            provide { ts.module.Cache.Live } {
+                while !p.config_is_stale {
+                    if p.come_or_gone.any({ name => config.possibly_matches_file_name(name) }) { config.reload_file_names() }
+                    if p.imports_are_stale {
+                        let but_in_packages = !p.come_or_gone.any({ name => name.contains("/node_modules/") })
+                        kept.resolve_again(but_in_packages)
+                        ts.module.Cache.forget_modules(but_in_packages)
+                    }
+                    p = Noticed {}
+                    let own_files = files.clone()
+                    let loaded = ts.new_program(config.clone(), mut own_files, ts.vfs.LIB_PATH, .None, .Some(parsed), .None, std.mem.take(mut kept), true)
+                    parsed.add(std.mem.take(mut loaded.parsed))
+                    loop {
+                        let said = describe(loaded, own_files)
+                        if at == s.edits.len() { return said }
+                        let end = if at + at_once == s.edits.len() { s.edits.len() } else { at + 1 }
+                        while at < end { of.notice(s.edits[at], loaded.program, mut p); at += 1 }
+                        if p.stale || p.config_is_stale { break }
+                        let is_done = true
+                        for id in p.edited.clone() {
+                            let text = ts.vfs.Fs.read_file(loaded.program.files[id.i.to_u64()].file_name) ?? ""
+                            if is_done && !loaded.replace_file(mut parsed, id, move text) { is_done = false }
+                        }
+                        if !is_done { break }
+                        p.edited = []
+                    }
+                    kept = ts.LoadedProgram.into_kept(move loaded, p.edited)
+                }
+            }
+        }
+    }
+}
+
+fn parse_config(mut files: ts.DiagFileList) -> Option<ts.ParsedCommandLine> needs { ts.vfs.Fs } {
+    try {
+        .Some(ts.get_parsed_command_line_of_config_file("$HOME/tsconfig.json", ts.CompilerOptions {}, ts.ConfigObject.new(), mut files)?)
+    } catch { _ => .None }
+}
+
+/// `Project.notice` for a file that the client opens with a text, gives another one, or closes. A closed file is gone, as if it had
+/// never been saved.
+fn Scenario.notice(of: Scenario, edit: (u32, u32), program: ts.Program, mut p: Noticed) needs { ts.vfs.Fs } {
+    let (path, texts) = of.edits[edit.0].clone()
+    let text = texts[edit.1].clone()
+    let was_there = ts.vfs.Fs.file_exists(path)
+    let is_new_to_all = !path.contains("/node_modules/") && !ts.vfs.Fs.may_have_looked_at(path)
+    let has_directory = ts.vfs.Fs.directory_exists(ts.get_directory_path(path))
+    of.put(edit)
+    if p.config_is_stale { return }
+    let is_script = ts.has_ts_file_extension(path) || ts.has_js_file_extension(path)
+    if program.get_source_file_by_path(path) is .Some(id) {
+        if text == program.files[id.i.to_u64()].text { return }
+        if !p.edited.contains(id) { p.edited.push(id) }
+        if text != "" { return }
+    } else if was_there && text != "" && is_script { return }
+    p.stale = true
+    if !is_script || !has_directory {
+        p.config_is_stale = true
+        return
+    }
+    if text == "" || !is_new_to_all { p.imports_are_stale = true }
+    p.come_or_gone.push(path)
+}
+
+/// Remembers which files were looked for and weren't there. In the server an open file is found before anyone looks on disk.
+layer Noting(missed: Shared<Mutex<Map<str, bool>>>): ts.vfs.Fs needs { ts.vfs.Fs } {
+    fn file_exists(path: str) -> bool {
+        let found = ts.vfs.Fs.file_exists(path)
+        if !found { Shared.with_mutex(missed) { mut m => m.insert(path.clone(), true) } }
+        found
+    }
+    fn may_have_looked_at(path: str) -> bool { Shared.with_mutex(missed) { mut m => m.contains(path) } }
+    ..
+}
+
+fn Scenario.put(of: Scenario, edit: (u32, u32)) needs { ts.vfs.Fs } {
+    let (path, texts) = of.edits[edit.0].clone()
+    let text = texts[edit.1].clone()
+    try { if text == "" { ts.vfs.Fs.remove(path)? } else { ts.vfs.Fs.write_file(path, text)? } } catch { _ => {} }
+}
+
+/// Everything that an editor shows about the project and its files.
+fn describe(loaded: ts.LoadedProgram, files: ts.DiagFileList) -> str {
+    let out = std.bytes.Bytes.new()
+    let reported = ts.ReportedFiles { program: loaded.program, others: files }
+    let options = ts.FormattingOptions { new_line: "\n", current_directory: HOME, case_sensitive: true }
+    ts.write_format_diagnostics(mut out, reported, ts.ls.get_project_diagnostics(loaded, reported), options)
+    let c = ts.Checker.blank(loaded.program)
+    for i in 0..loaded.program.files.len().to_u32() {
+        out.push_str("${loaded.program.files[i].file_name}\n")
+        ts.write_format_diagnostics(mut out, reported, ts.ls.get_all_diagnostics(loaded, mut c, ts.FileId { i }), options)
+    }
+    out.into_str_lossy()
+}

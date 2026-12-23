@@ -1,0 +1,192 @@
+// A project on a disk in memory, and what the real compiler makes of it. A state is every file with its text and age, so two ways to
+// the same disk are one state, and the walk ends by itself: the edits have finitely many texts, and a build only writes what follows
+// from the texts that were there.
+namespace model
+
+@derive(Eq, Hash)
+struct ModelFile {
+    path: str
+    text: str
+    /// The place of its time among those of all files, or 0 where no rule looks at times.
+    age: u32
+}
+
+@derive(Eq, Hash)
+struct World {
+    /// By path.
+    files: Vec<ModelFile>
+    /// What the last build said, until something is edited.
+    said: Option<Said>
+}
+
+@derive(Eq, Hash)
+struct Said { status: i64, printed: str, command: u32 = 0 }
+
+fn World.text(w: World, path: str) -> Option<str> {
+    for f in w.files { if f.path == path { return .Some(f.text.clone()) } }
+    .None
+}
+
+fn World.has(w: World, path: str, text: str) -> bool { w.files.any({ f => f.path == path && f.text == text }) }
+
+/// Puts a file there, or takes it away.
+fn World.edited(w: World, path: str, text: Option<str>, has_ages: bool) -> World from {} {
+    let files: Vec<ModelFile> = []
+    let newest: u32 = 0
+    for f in w.files {
+        newest = std.num.max(newest, f.age)
+        if f.path != path { files.push(f.clone()) }
+    }
+    if text is .Some(t) { files.push(ModelFile { path: path.clone(), text: t.clone(), age: newest + 1 }) }
+    settled(move files, .None, has_ages)
+}
+
+/// Sorts the files and counts their ages from 1 without gaps. Only their order means something.
+fn settled(move files: Vec<ModelFile>, move said: Option<Said>, has_ages: bool) -> World {
+    files.sort_by { (a: ModelFile, b: ModelFile) -> Ordering => a.path.cmp(b.path) }
+    let ages: Vec<u32> = []
+    for f in files { ages.push(f.age) }
+    ages.sort()
+    ages.dedup()
+    for i in 0..files.len() {
+        let age: u32 = 0
+        if has_ages { for a in ages { if a <= files[i].age { age += 1 } } }
+        files[i].age = age
+    }
+    World { files, said }
+}
+
+/// What happens in the middle of a build.
+struct Trouble {
+    /// It comes before the build looks at `path` again after so many times, or before it writes again after so many times.
+    looks: i64 = NOT_YET
+    writes: i64 = NOT_YET
+    path: str = ""
+    /// The text that `path` gets, or nothing when the file goes away. Without either, the build is killed.
+    is_edit: bool = false
+    text: Option<str> = .None
+    /// The write it is killed at has put half of the text there.
+    is_torn: bool = false
+}
+
+const NOT_YET: i64 = 1_000_000_000
+
+/// Gives each write the time on the clock, and lets the trouble happen.
+layer Troubled(trouble: Shared<Mutex<Trouble>>, clock: Shared<Mutex<i64>>): ts.vfs.Fs needs { ts.vfs.Fs } {
+    fn file_exists(path: str) -> bool { look(trouble, clock, path); ts.vfs.Fs.file_exists(path) }
+    fn read_file(path: str) -> Option<str> { look(trouble, clock, path); ts.vfs.Fs.read_file(path) }
+    fn stat(path: str) -> Option<ts.vfs.FileInfo> { look(trouble, clock, path); ts.vfs.Fs.stat(path) }
+    fn get_accessible_entries(path: str) -> ts.vfs.Entries { look(trouble, clock, path); ts.vfs.Fs.get_accessible_entries(path) }
+    fn write_file(path: str, data: [u8]) fails { ts.vfs.Error } {
+        match next_write(trouble, clock) {
+            .Whole => { ts.vfs.Fs.write_file(path, data)?; ts.vfs.Fs.chtimes(path, tick(clock))? }
+            .Half => { ts.vfs.Fs.write_file(path, data[..data.len() / 2])?; ts.vfs.Fs.chtimes(path, tick(clock))? }
+            .Lost => {}
+        }
+    }
+    fn append_file(path: str, data: [u8]) fails { ts.vfs.Error } { if next_write(trouble, clock) is .Whole { ts.vfs.Fs.append_file(path, data)? } }
+    fn remove(path: str) fails { ts.vfs.Error } { if next_write(trouble, clock) is .Whole { ts.vfs.Fs.remove(path)? } }
+    fn chtimes(path: str, modified: std.time.Timestamp) fails { ts.vfs.Error } { if next_write(trouble, clock) is .Whole { ts.vfs.Fs.chtimes(path, modified)? } }
+    ..
+}
+
+enum Reach { Whole, Half, Lost }
+
+fn next_write(trouble: Shared<Mutex<Trouble>>, clock: Shared<Mutex<i64>>) -> Reach needs { ts.vfs.Fs } {
+    let (left, is_edit, is_torn) = Shared.with_mutex(trouble) { mut t =>
+        t.writes -= 1
+        (t.writes + 1, t.is_edit, t.is_torn)
+    }
+    if left > 0 { return .Whole }
+    if is_edit {
+        if left == 0 { land(trouble, clock) }
+        return .Whole
+    }
+    if left == 0 && is_torn { .Half } else { .Lost }
+}
+
+fn look(trouble: Shared<Mutex<Trouble>>, clock: Shared<Mutex<i64>>, path: str) needs { ts.vfs.Fs } {
+    let left = Shared.with_mutex(trouble) { mut t =>
+        if t.path == path || ts.get_directory_path(t.path) == path {
+            t.looks -= 1
+            t.looks + 1
+        } else { 1 }
+    }
+    if left == 0 { land(trouble, clock) }
+}
+
+/// Edits the file.
+fn land(trouble: Shared<Mutex<Trouble>>, clock: Shared<Mutex<i64>>) needs { ts.vfs.Fs } {
+    let (path, text) = Shared.with_mutex(trouble) { mut t => (t.path.clone(), t.text.clone()) }
+    try {
+        if text is .Some(t) {
+            ts.vfs.Fs.write_file(path, t)?
+            ts.vfs.Fs.chtimes(path, tick(clock))?
+        } else if ts.vfs.Fs.file_exists(path) { ts.vfs.Fs.remove(path)? }
+    } catch { _ => {} }
+}
+
+/// Later at each look, and later than every file.
+layer SharedClock(clock: Shared<Mutex<i64>>): std.sys.Clock {
+    fn now() -> u64 { tick(clock).ns.to_u64() }
+    fn wall() -> std.time.Timestamp { tick(clock) }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+fn tick(clock: view Shared<Mutex<i64>>) -> std.time.Timestamp {
+    Shared.with_mutex(clock) { mut seconds =>
+        seconds += 1
+        std.time.Timestamp { ns: seconds * 1_000_000_000 }
+    }
+}
+
+const HOME: str = "/p"
+
+/// Runs `tsb` on the files, and answers with the files that are there afterwards.
+fn build(files: Vec<ModelFile>, args: Vec<str>, move trouble: Trouble, has_ages: bool) -> World from {} {
+    let disk = ts.vfs.MemoryFiles.new(true)
+    let troubles = Shared.new_mutex(move trouble)
+    defer Shared.release_mutex(move troubles)
+    let clock: Shared<Mutex<i64>> = Shared.new_mutex(1000)
+    defer Shared.release_mutex(move clock)
+    for f in files { disk.add(f.path, f.text) catch { _ => {} } }
+    provide { std.tasks.Tasks.Deterministic, ts.vfs.Fs.Memory(move disk) } {
+        for f in files { ts.vfs.Fs.chtimes(f.path, std.time.Timestamp { ns: f.age.to_i64() * 1_000_000 }) catch { _ => {} } }
+        let said = provide {
+            Troubled(troubles, clock), SharedClock(clock), ts.module.Cache.Live, ts.contentmapper.Tools.None, std.sys.Env.Test, std.sys.Stdio.Capture,
+        } {
+            let sys = ts.cli.System { current_directory: HOME, default_library_path: ts.vfs.LIB_PATH.clone(), terminal_width: 0 }
+            let out = std.bytes.Bytes.new()
+            let watcher: Option<ts.cli.Watching> = .None
+            let status = ts.cli.command_line(args.clone(), sys, mut watcher, mut out)
+            let printed = std.sys.Stdio.Capture.stdout_text() ?? ""
+            printed.push(out.into_str_lossy())
+            Said { status: status.code().to_i64(), printed }
+        }
+        let found: Vec<(str, str, i64)> = []
+        list_files(HOME, mut found)
+        // Times become ages.
+        let times: Vec<i64> = []
+        for (_, _, at) in found { times.push(at) }
+        times.sort()
+        times.dedup()
+        let after: Vec<ModelFile> = []
+        for (path, text, at) in found {
+            let age: u32 = 0
+            for t in times { if t <= at { age += 1 } }
+            after.push(ModelFile { path: path.clone(), text: text.clone(), age })
+        }
+        settled(move after, .Some(said), has_ages)
+    }
+}
+
+fn list_files(directory: str, mut out: Vec<(str, str, i64)>) needs { ts.vfs.Fs } {
+    let entries = ts.vfs.Fs.get_accessible_entries(directory)
+    for name in entries.files {
+        let path = "$directory/$name"
+        let modified = if ts.vfs.Fs.stat(path) is .Some(info) { info.modified.ns } else { 0 }
+        out.push((path.clone(), ts.vfs.Fs.read_file(path) ?? "", modified))
+    }
+    for name in entries.directories { list_files("$directory/$name", mut out) }
+}

@@ -1,0 +1,205 @@
+// Tries every order of edits and builds of a small project, and compares each build with a first build of the same files. The steps
+// are the real compiler's, and Blood's `verify` package walks the states, so a proof here is about the code that ships.
+//   tests/model/run.sh [SCENARIO] [MAX_STATES]
+namespace model
+
+struct Project { of: Scenario }
+
+enum Act {
+    /// The file's place in `Scenario.edits`, and the text's place there.
+    Edit { file: u32, text: u32 }
+    Build { command: u32 }
+    /// It is killed before its writes number `writes`, or in the middle of that one.
+    Killed { command: u32, writes: u32, is_torn: bool }
+    /// The file changes while the build runs: before the build looks at it or writes again after so many times.
+    Overtaken { command: u32, file: u32, text: u32, at: u32, is_write: bool }
+}
+
+impl verify.Model<World, Act> for Project {
+    fn init(m: Project, mut out: Vec<World>) {
+        let files: Vec<ModelFile> = []
+        for (path, text) in m.of.fixed { files.push(ModelFile { path: path.clone(), text: text.clone(), age: 1 }) }
+        for (path, texts) in m.of.edits { if texts[0] != "" { files.push(ModelFile { path: path.clone(), text: texts[0].clone(), age: 1 }) } }
+        out.push(settled(move files, .None, m.of.has_ages))
+    }
+
+    fn actions(m: Project, w: World, mut out: Vec<Act>) {
+        for i in 0..m.of.edits.len().to_u32() {
+            let (path, texts) = m.of.edits[i].clone()
+            let now = w.text(path) ?? ""
+            for j in 0..texts.len().to_u32() { if texts[j] != now { out.push(.Edit { file: i, text: j }) } }
+        }
+        for c in 0..m.of.commands.len().to_u32() {
+            out.push(.Build { command: c })
+            if w.said.is_some() { continue }
+            for writes in 0..m.of.kills.to_u32() {
+                out.push(.Killed { command: c, writes, is_torn: false })
+                out.push(.Killed { command: c, writes, is_torn: true })
+            }
+            for i in 0..m.of.edits.len().to_u32() {
+                let (path, texts) = m.of.edits[i].clone()
+                let now = w.text(path) ?? ""
+                for j in 0..texts.len().to_u32() {
+                    if texts[j] == now { continue }
+                    for at in 0..m.of.moments.to_u32() {
+                        out.push(.Overtaken { command: c, file: i, text: j, at, is_write: false })
+                        out.push(.Overtaken { command: c, file: i, text: j, at, is_write: true })
+                    }
+                }
+            }
+        }
+    }
+
+    fn step(m: Project, w: World, a: Act) -> Option<World> {
+        match a {
+            .Edit { file, text } => {
+                let (path, texts) = m.of.edits[file].clone()
+                let new: Option<str> = if texts[text] == "" { .None } else { .Some(texts[text].clone()) }
+                .Some(w.edited(path, new, m.of.has_ages))
+            }
+            .Build { command } => {
+                let next = build(w.files, m.of.commands[command], Trouble {}, m.of.has_ages)
+                let said = std.mem.take(mut next.said)
+                if move said is .Some(own) {
+                    own.command = command
+                    next.said = .Some(move own)
+                }
+                .Some(next)
+            }
+            .Killed { command, writes, is_torn } => {
+                let next = build(w.files, m.of.commands[command], Trouble { writes: writes.to_i64(), is_torn }, m.of.has_ages)
+                next.said = .None
+                .Some(next)
+            }
+            .Overtaken { command, file, text, at, is_write } => {
+                let (path, texts) = m.of.edits[file].clone()
+                let trouble = Trouble { path: path.clone(), is_edit: true }
+                if texts[text] != "" { trouble.text = .Some(texts[text].clone()) }
+                if is_write { trouble.writes = at.to_i64() } else { trouble.looks = at.to_i64() }
+                let next = build(w.files, m.of.commands[command], move trouble, m.of.has_ages)
+                next.said = .None
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(m: Project, w: World, mut broken: Vec<verify.FailureId>) {
+        let .Some(said) = w.said.clone() else { return }
+        let clean = m.clean_build(w, said.command)
+        if clean.said is .Some(first) && (first.printed != said.printed || first.status != said.status) {
+            broken.push(verify.FailureId.invariant("errors", .Custom("differ from a first build's")))
+        }
+        for f in clean.files {
+            if f.path.ends_with(".tsbuildinfo") || w.has(f.path, f.text) { continue }
+            broken.push(verify.FailureId.invariant(f.path, .Custom("isn't what a first build writes")))
+        }
+    }
+}
+
+/// The same command where only the sources are.
+fn Project.clean_build(m: Project, w: World, command: u32) -> World from {} {
+    let sources: Vec<ModelFile> = []
+    for f in w.files {
+        if m.of.fixed.any({ s => s.0 == f.path }) || m.of.edits.any({ s => s.0 == f.path }) { sources.push(f.clone()) }
+    }
+    build(sources, m.of.commands[command], Trouble {}, m.of.has_ages)
+}
+
+fn Project.name_of(m: Project, a: Act) -> str {
+    match a {
+        .Edit { file, text } => m.name_of_edit(file, text),
+        .Build { command } => "tsb ${std.text.join(m.of.commands[command], " ")}",
+        .Killed { command, writes, is_torn } =>
+            "tsb ${std.text.join(m.of.commands[command], " ")}, killed ${if is_torn { "in the middle of" } else { "before" }} write ${writes + 1}",
+        .Overtaken { command, file, text, at, is_write } =>
+            "tsb ${std.text.join(m.of.commands[command], " ")}, and before its ${if is_write { "write" } else { "look at the file" }} ${at + 1}: ${m.name_of_edit(file, text)}",
+    }
+}
+
+fn Project.name_of_edit(m: Project, file: u32, text: u32) -> str {
+    let (path, texts) = m.of.edits[file].clone()
+    if texts[text] == "" { "remove $path" } else { "write $path: ${std.json.encode(texts[text])}" }
+}
+
+fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+    let args = std.os.args()
+    let wanted = if args.len() > 0 { args[0].clone() } else { "all" }
+    let max_states: Option<u64> = if args.len() > 1 { .Some(std.num.parse_u64(args[1]) ?? 1000) } else { .None }
+    let failed: u8 = 0
+    for of in scenarios() {
+        if wanted != "all" && of.name != wanted { continue }
+        let start = std.sys.Clock.now()
+        let builds = verify.spec<Project, World, Act>(Project { of: of.clone() })
+        let found = builds.try_explore(verify.ExploreOptions { name: of.name.clone(), max_states })
+        if steps_to_failure(of.name, found.verdict, start) is .Some(steps) {
+            failed = 1
+            explain_trace(Project { of: of.clone() }, steps)
+        }
+        // The server doesn't look at times.
+        if of.has_ages { continue }
+        start = std.sys.Clock.now()
+        let sessions = verify.spec<Editor, Session, (u32, u32)>(Editor { of: of.clone(), most: LONGEST_SESSION })
+        let seen = sessions.try_explore(verify.ExploreOptions { name: of.name.clone(), max_states })
+        if steps_to_failure("${of.name} in an editor", seen.verdict, start) is .Some(steps) {
+            failed = 1
+            let s = Session { edits: steps }
+            let m = Project { of: of.clone() }
+            for (file, text) in s.edits { say("  ${m.name_of_edit(file, text)}") }
+            say("  the server says:\n${of.answers(s, 1)}  after the last two at once:\n${of.answers(s, 2)}  a new one says:\n${of.answers(s, s.edits.len())}")
+        }
+    }
+    failed
+}
+
+const LONGEST_SESSION: u64 = 4
+
+/// Says what came of the walk, and answers with the way to a wrong state if there is one.
+fn steps_to_failure<A: Clone>(name: str, proof: verify.Proof<A>, start: u64) -> Option<Vec<A>> needs { std.sys.Stdio, std.sys.Clock } {
+    let seconds = (std.sys.Clock.now() - start) / 1_000_000_000
+    match proof {
+        .Proved { stats } => {
+            if stats is .Graph { states, edges, depth, .. } {
+                say("$name: all is as at first, in $states states and $edges steps, up to $depth deep ($seconds s)")
+            }
+            .None
+        }
+        .Bounded { states, edges, depth, .. } => {
+            say("$name: nothing found in the first $states states and $edges steps, up to $depth deep ($seconds s)")
+            .None
+        }
+        .Violated { id, witness, .. } => {
+            say("$name: ${id.text()} ($seconds s)")
+            if witness is .Trace { steps, .. } { .Some(steps.clone()) } else { .Some([]) }
+        }
+        _ => {
+            say("$name: undecided")
+            .Some([])
+        }
+    }
+}
+
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+fn say_all(said: Said) needs { std.sys.Stdio } {
+    for line in said.printed.lines() { say("    $line") }
+    say("    exit ${said.status}")
+}
+
+fn explain_trace(m: Project, steps: Vec<Act>) needs { std.sys.Stdio } {
+    let starts: Vec<World> = []
+    verify.Model.init(m, mut starts)
+    let w = starts[0].clone()
+    for a in steps {
+        say("  ${m.name_of(a)}")
+        w = verify.Model.step(m, w, a) ?? return
+        if w.said is .Some(said) { say_all(said) }
+    }
+    let .Some(said) = w.said.clone() else { return }
+    let clean = m.clean_build(w, said.command)
+    say("  a first build says:")
+    if clean.said is .Some(first) { say_all(first) }
+    for f in clean.files {
+        let now = w.text(f.path) ?? "(missing)"
+        if !f.path.ends_with(".tsbuildinfo") && now != f.text { say("  ${f.path} has ${std.json.encode(now)}, and not ${std.json.encode(f.text)}") }
+    }
+}
