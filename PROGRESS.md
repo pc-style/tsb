@@ -21,6 +21,7 @@ ROADMAP.md has the order of the remaining work, and COMPATIBILITY.md has the mea
 | 1,215 configs of 101 repositories (tsb 24, builds of 03:23Z and 04:11Z) | errors equal; 7 with syntax errors differ in the counts of `--extendedDiagnostics` |
 | `-b` on TypeScript 5.9's solution, first build and four edits | errors equal; `.tsbuildinfo` files as described under "Known differences" |
 | Programs changed at random, `mutate.py`: 3,000 at 69256bc, with written files | equal, except for the path of the library and an id that `tsc` changes from run to run |
+| The audit (tsb 30): 32,000 programs one at a time, 223,000 more files in groups with all output compared, 840 edit sequences with `--incremental` and `-b`, and 185,000 files through both parsers | equal, except for what "Known differences" lists |
 | 1,436 editor answers after 145 edits (tsb 20) | 1,434 equal |
 
 ## How the swarm works
@@ -92,7 +93,8 @@ All of them have finished their work. A finished thread keeps its context, so as
     the use as the one that sets the property, so it reports no TS2729.
   - `const x: T = { *[yield 0]() {} }` in a generator, with `T` an index signature of methods. `tsb` checks the `yield` as if `x`
     had no type annotation.
-- `export default class { @dec accessor b }` below ES2022: `tsc` prints an invalid name in the JavaScript, and `tsb` a valid one.
+- `export default class { @dec accessor b }` below ES2022: `tsc` prints an invalid name in the JavaScript, and `tsb` a valid one. The
+  same goes for `class { @dec static #x: any }` at ES2015.
 - `tsb` has the library declarations inside it, so messages name them `bundled:///libs/lib.dom.d.ts`, where `tsc` from npm names the
   file on disk. This also changes where they sort, among other errors and in the `referencedMap` of a `.tsbuildinfo` file.
 - A `.tsbuildinfo` file doesn't record the lookups of `package.json` that naming a module made (`missingPackageJsons`). So `-b` can
@@ -102,6 +104,8 @@ All of them have finished their work. A finished thread keeps its context, so as
 - `--extendedDiagnostics` has no "Bind time", because each file is bound right after it is parsed, and no times of content mappers.
   The traces of `--generateTrace` have no `bindSourceFiles` for the same reason, and miss some short events.
 - `--explainFiles` can list the importers of a referenced project's source in another order. `tsc`'s order varies between runs.
+- `changeFileSet` in a `.tsbuildinfo` had another order after one edit sequence with `--incremental --noEmit`. We don't know why, or
+  whether `tsc`'s own order is stable there.
 - `--outDir` with bytes that aren't UTF-8 writes to a folder with another name.
 - A content mapper with `dynamicConfig` gets `openProject` up to three times in a build, where `tsc` sends it once.
 - References in zod: `tsc` also lists an empty range in a `.js` file of a package.
