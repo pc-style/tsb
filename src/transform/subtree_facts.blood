@@ -1,0 +1,208 @@
+namespace ts
+
+// What syntax a node's subtree contains (ast/subtreefacts.go), so a transform can skip what it has nothing to do with.
+
+/// The facts of a node and everything in it, computed once per node.
+pub fn EmitContext.subtree_facts(mut c: EmitContext, n: Node) -> u32 {
+    if n.nil() { return 0 }
+    let own = c.a.owns(n)
+    let at = if own { n.i - c.a.lo } else { n.i - c.facts_lo }
+    if own {
+        while c.own_facts.len() <= at.to_u64() { c.own_facts.push(0) }
+    }
+    let known = if own { c.own_facts[at] } else { c.facts[at] }
+    if known != 0 { return known & ~SubtreeFactsComputed }
+    let facts = c.compute_subtree_facts(n)
+    if own { c.own_facts[at] = facts | SubtreeFactsComputed } else { c.facts[at] = facts | SubtreeFactsComputed }
+    facts
+}
+
+/// What a node's subtree tells its parent: a scope keeps to itself what only matters inside it.
+priv fn EmitContext.propagate_subtree_facts(mut c: EmitContext, n: Node) -> u32 {
+    let k = c.a.kind(n)
+    if k.is_type_syntax() { return SubtreeContainsTypeScript }
+    let facts = c.subtree_facts(n)
+    match k {
+        .ArrowFunction => facts & ~SubtreeExclusionsArrowFunction,
+        .FunctionDeclaration | .FunctionExpression | .Constructor => facts & ~SubtreeExclusionsFunction,
+        // A computed name is evaluated outside the member.
+        .MethodDeclaration | .GetAccessor | .SetAccessor => {
+            facts & ~SubtreeExclusionsMethod | c.propagate_subtree_facts(c.a.name(n))
+        }
+        .PropertyDeclaration => facts & ~SubtreeExclusionsProperty | c.propagate_subtree_facts(c.a.name(n)),
+        .ModuleDeclaration => facts & ~SubtreeExclusionsModule,
+        .ObjectLiteralExpression | .VariableDeclarationList | .CatchClause => facts & ~SubtreeExclusionsObjectLiteral,
+        .ObjectBindingPattern | .ArrayBindingPattern => facts & ~SubtreeExclusionsBindingPattern,
+        _ => facts,
+    }
+}
+
+priv fn EmitContext.compute_subtree_facts(mut c: EmitContext, n: Node) -> u32 {
+    let k = c.a.kind(n)
+    if k.is_type_syntax() { return SubtreeContainsTypeScript }
+    let facts: u32 = match k {
+        .Identifier => return SubtreeContainsIdentifier,
+        .PrivateIdentifier => return SubtreeContainsClassFields,
+        .BreakStatement | .ContinueStatement | .MetaProperty => return 0,
+        .NoSubstitutionTemplateLiteral | .TemplateHead | .TemplateMiddle | .TemplateTail => {
+            return if c.a.template_flags(n) & TokenFlagsContainsInvalidEscape != 0 { SubtreeContainsInvalidTemplateEscape } else { 0 }
+        }
+        .VariableStatement | .ClassDeclaration | .ClassExpression | .EnumDeclaration | .ModuleDeclaration => {
+            if c.a.has_syntactic_modifier(n, ModifierFlagsAmbient) { return SubtreeContainsTypeScript }
+            if k is .EnumDeclaration | .ModuleDeclaration { SubtreeContainsTypeScript } else { 0 }
+        }
+        .FunctionDeclaration | .MethodDeclaration => {
+            if c.a.body(n).nil() || k is .FunctionDeclaration && c.a.has_syntactic_modifier(n, ModifierFlagsAmbient) {
+                return SubtreeContainsTypeScript
+            }
+            c.a.function_subtree_facts(n) | erased(c.a.postfix_token(n))
+        }
+        .FunctionExpression => c.a.function_subtree_facts(n),
+        .ArrowFunction => if c.a.has_syntactic_modifier(n, ModifierFlagsAsync) { SubtreeContainsAnyAwait } else { 0 },
+        .Constructor | .GetAccessor | .SetAccessor => {
+            if c.a.body(n).nil() { return SubtreeContainsTypeScript }
+            0
+        }
+        .PropertyDeclaration => erased(c.a.postfix_token(n)) | SubtreeContainsClassFields,
+        .ClassStaticBlockDeclaration => SubtreeContainsClassFields,
+        .Parameter => {
+            if c.a.name(n).some() && c.a.is_this_identifier(c.a.name(n)) { return SubtreeContainsTypeScript }
+            erased(c.a.question_token(n))
+        }
+        .VariableDeclaration => erased(c.a.exclamation_token(n)),
+        .VariableDeclarationList => if c.a.node_flags(n) & NodeFlagsUsing != 0 { SubtreeContainsUsing } else { 0 },
+        .BindingElement => if c.a.dot_dot_dot_token(n).some() { SubtreeContainsRestOrSpread } else { 0 },
+        .ObjectBindingPattern | .ArrayBindingPattern => return c.binding_pattern_subtree_facts(n, k),
+        .HeritageClause => match c.a.token(n) {
+            .ExtendsKeyword => 0,
+            .ImplementsKeyword => return SubtreeContainsTypeScript,
+            _ => return 0,
+        },
+        .ImportEqualsDeclaration => {
+            if c.a.is_type_only(n) || !c.a.is_external_module_reference(c.a.module_reference(n)) { return SubtreeContainsTypeScript }
+            0
+        }
+        .ImportSpecifier | .ExportSpecifier => {
+            if c.a.is_type_only(n) { return SubtreeContainsTypeScript }
+            0
+        }
+        .ImportClause => {
+            if c.a.phase_modifier(n) is .TypeKeyword { return SubtreeContainsTypeScript }
+            0
+        }
+        .ExportAssignment => if c.a.is_export_equals(n) { SubtreeContainsTypeScript } else { 0 },
+        .ExportDeclaration => if c.a.is_type_only(n) { SubtreeContainsTypeScript } else { 0 },
+        .EnumMember | .AsExpression | .SatisfiesExpression | .NonNullExpression | .TypeAssertionExpression
+            | .ShorthandPropertyAssignment => SubtreeContainsTypeScript,
+        .Decorator => SubtreeContainsTypeScript | SubtreeContainsDecorators,
+        .ForInStatement | .ForOfStatement => if c.a.await_modifier(n).some() { SubtreeContainsForAwaitOrAsyncGenerator } else { 0 },
+        // A value returned in an ES2018 async generator must be awaited.
+        .ReturnStatement | .YieldExpression => SubtreeContainsForAwaitOrAsyncGenerator,
+        .AwaitExpression => SubtreeContainsAwait | SubtreeContainsAnyAwait | SubtreeContainsForAwaitOrAsyncGenerator,
+        .CatchClause => if c.a.variable_declaration(n).nil() { SubtreeContainsMissingCatchClauseVariable } else { 0 },
+        .SpreadElement => SubtreeContainsRestOrSpread,
+        .SpreadAssignment => SubtreeContainsESObjectRestOrSpread | SubtreeContainsObjectRestOrSpread,
+        .BinaryExpression => c.binary_subtree_facts(n),
+        .PropertyAccessExpression => if c.a.is_identifier(c.a.name(n)) { 0 } else { SubtreeContainsPrivateIdentifierInExpression },
+        .CallExpression => if c.a.is_import_call(n) { SubtreeContainsDynamicImport } else { 0 },
+        .JsxElement | .JsxAttributes | .JsxNamespacedName | .JsxOpeningElement | .JsxSelfClosingElement | .JsxFragment
+            | .JsxOpeningFragment | .JsxClosingFragment | .JsxAttribute | .JsxSpreadAttribute | .JsxClosingElement
+            | .JsxExpression | .JsxText => SubtreeContainsJsx,
+        _ => token_subtree_facts(k),
+    }
+    // An empty list, as in `f<>()`, counts as TypeScript too.
+    if c.a.type_parameters(n).some() || c.a.type_arguments(n).some() { facts |= SubtreeContainsTypeScript }
+    for s in 0..child_slot_count(k) {
+        let v = c.a.slot(n, s.to_u8())
+        if v == 0 { continue }
+        if slot_class(k, s) == 'N' {
+            facts |= c.propagate_subtree_facts(Node { i: v })
+        } else {
+            let l = NodeList { i: v }
+            for i in 0..c.a.len(l) { facts |= c.propagate_subtree_facts(c.a.at(l, i)) }
+        }
+    }
+    facts
+}
+
+@inline
+priv fn erased(n: Node) -> u32 { if n.some() { SubtreeContainsTypeScript } else { 0 } }
+
+priv fn Ast.function_subtree_facts(a: Ast, n: Node) -> u32 {
+    if !a.has_syntactic_modifier(n, ModifierFlagsAsync) { return 0 }
+    if a.asterisk_token(n).some() { SubtreeContainsForAwaitOrAsyncGenerator } else { SubtreeContainsAnyAwait }
+}
+
+priv fn EmitContext.binding_pattern_subtree_facts(mut c: EmitContext, n: Node, k: Kind) -> u32 {
+    let facts: u32 = 0
+    let elements = c.a.elements(n)
+    for i in 0..c.a.len(elements) {
+        let f = c.propagate_subtree_facts(c.a.at(elements, i))
+        if f & SubtreeContainsRestOrSpread != 0 {
+            f &= ~SubtreeContainsRestOrSpread
+            if k is .ObjectBindingPattern { f |= SubtreeContainsObjectRestOrSpread | SubtreeContainsESObjectRestOrSpread }
+        }
+        facts |= f
+    }
+    facts
+}
+
+/// What a binary expression has beyond its operands.
+priv fn EmitContext.binary_subtree_facts(mut c: EmitContext, n: Node) -> u32 {
+    let left = c.a.left(n)
+    match c.a.kind(c.a.operator_token(n)) {
+        .InKeyword if c.a.is_private_identifier(left) => {
+            SubtreeContainsClassFields | SubtreeContainsPrivateIdentifierInExpression
+        }
+        .EqualsToken if c.a.kind(left) is .ObjectLiteralExpression | .ArrayLiteralExpression => {
+            if c.contains_object_rest_or_spread(left) { SubtreeContainsObjectRestOrSpread } else { 0 }
+        }
+        _ => 0,
+    }
+}
+
+pub fn EmitContext.contains_object_rest_or_spread(mut c: EmitContext, n: Node) -> bool {
+    let facts = c.subtree_facts(n)
+    if facts & SubtreeContainsObjectRestOrSpread != 0 { return true }
+    if facts & SubtreeContainsESObjectRestOrSpread == 0 { return false }
+    // A nested spread counts too: otherwise `{ x: { a, ...b } = foo } = c` isn't taken for a rest assignment.
+    let elements = c.a.get_elements_of_binding_or_assignment_pattern(n)
+    for i in 0..c.a.len(elements) {
+        let target = c.a.get_target_of_binding_or_assignment_element(c.a.at(elements, i))
+        if target.some() && c.a.is_assignment_pattern(target) && c.contains_object_rest_or_spread(target) { return true }
+    }
+    false
+}
+
+priv fn token_subtree_facts(k: Kind) -> u32 {
+    match k {
+        .UsingKeyword => SubtreeContainsUsing,
+        .PublicKeyword | .PrivateKeyword | .ProtectedKeyword | .ReadonlyKeyword | .AbstractKeyword | .DeclareKeyword
+            | .ConstKeyword | .AnyKeyword | .NumberKeyword | .BigIntKeyword | .NeverKeyword | .ObjectKeyword | .InKeyword
+            | .OutKeyword | .OverrideKeyword | .StringKeyword | .BooleanKeyword | .SymbolKeyword | .VoidKeyword
+            | .UnknownKeyword | .UndefinedKeyword | .ExportKeyword => SubtreeContainsTypeScript,
+        .AccessorKeyword => SubtreeContainsClassFields,
+        .AsyncKeyword => SubtreeContainsAnyAwait,
+        .SuperKeyword => SubtreeContainsLexicalSuper,
+        .ThisKeyword => SubtreeContainsLexicalThis,
+        .AsteriskAsteriskToken | .AsteriskAsteriskEqualsToken => SubtreeContainsExponentiationOperator,
+        .QuestionQuestionToken => SubtreeContainsNullishCoalescing,
+        .QuestionDotToken => SubtreeContainsOptionalChaining,
+        .QuestionQuestionEqualsToken | .BarBarEqualsToken | .AmpersandAmpersandEqualsToken => SubtreeContainsLogicalAssignments,
+        _ => 0,
+    }
+}
+
+/// Whether a node of this kind only exists in TypeScript and is erased as a whole: a type, a type's member, or a
+/// declaration of a type. Keywords that are types are tokens and answered by `token_subtree_facts`.
+priv fn Kind.is_type_syntax(k: Kind) -> bool {
+    match k {
+        .TypeParameter | .InterfaceDeclaration | .TypeAliasDeclaration | .JSTypeAliasDeclaration
+            | .NamespaceExportDeclaration | .CallSignature | .ConstructSignature | .IndexSignature | .MethodSignature
+            | .PropertySignature => true,
+        .ExpressionWithTypeArguments => false,
+        _ => k.ix() >= KindFirstTypeNode && k.ix() <= KindLastTypeNode
+            || (k is .JSDocTypeExpression | .JSDocNameReference | .JSDocAllType | .JSDocNullableType | .JSDocNonNullableType
+                | .JSDocOptionalType | .JSDocVariadicType | .JSDocTypeLiteral | .JSDocSignature),
+    }
+}

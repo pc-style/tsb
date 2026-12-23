@@ -1,0 +1,449 @@
+namespace ts
+
+/// What the transforms of one file share (printer/emitcontext.go): the store they add nodes to, the notes they leave for
+/// the printer, and the scopes that collect the variables they hoist. The program stays as it is.
+pub struct EmitContext {
+    pub a: Ast
+    pub e: EmitData
+    pub p: view Program
+    pub file: FileId
+    /// Subtree facts of the file's own nodes, then of the nodes made here; 0 where they aren't computed yet.
+    facts_lo: u32
+    facts: Vec<u32>
+    own_facts: Vec<u32> = []
+    priv var_scopes: Vec<VarScope> = []
+    priv let_scopes: Vec<VarScope> = []
+    priv requested_helpers: Vec<EmitHelper> = []
+}
+
+priv struct VarScope {
+    variables: Vec<Node> = []
+    functions: Vec<Node> = []
+    initialization_statements: Vec<Node> = []
+    in_parameters: bool = false
+    /// Whether a variable was hoisted while the parameters were visited.
+    hoisted_in_parameters: bool = false
+}
+
+pub fn EmitContext.new(p: view Program, file: FileId) -> EmitContext from { p } {
+    let a = Ast.over(p.ast)
+    let e = EmitData.new(a)
+    let f = p.files[file.i]
+    EmitContext { a, e, p, file, facts_lo: f.node_lo, facts: Vec.filled((f.node_hi - f.node_lo).to_u64(), 0) }
+}
+
+/// The file being emitted.
+@inline
+pub fn EmitContext.source(c: EmitContext) -> view SourceFile { c.p.files[c.file.i] }
+
+/// The context as the printer and the functions it shares with the transforms take it.
+@inline
+pub fn EmitContext.reader(c: EmitContext) -> PrintContext from { c } { PrintContext { a: c.a, e: c.e, p: c.p } }
+
+// ---- Ranges and notes
+
+@inline
+pub fn EmitContext.pos(c: EmitContext, n: Node) -> i32 { signed_pos(c.a.pos(n)) }
+@inline
+pub fn EmitContext.end(c: EmitContext, n: Node) -> i32 { signed_pos(c.a.end(n)) }
+@inline
+pub fn EmitContext.loc(c: EmitContext, n: Node) -> TextRange { TextRange { pos: c.pos(n), end: c.end(n) } }
+@inline
+pub fn EmitContext.list_loc(c: EmitContext, l: NodeList) -> TextRange {
+    TextRange { pos: signed_pos(c.a.list_pos(l)), end: signed_pos(c.a.list_end(l)) }
+}
+pub fn EmitContext.set_loc(mut c: EmitContext, n: Node, r: TextRange) { c.a.set_range(n, unsigned_pos(r.pos), unsigned_pos(r.end)) }
+pub fn EmitContext.set_list_loc(mut c: EmitContext, l: NodeList, r: TextRange) {
+    c.a.set_list_range(l, unsigned_pos(r.pos), unsigned_pos(r.end))
+}
+
+@inline
+pub fn EmitContext.emit_flags(c: EmitContext, n: Node) -> u32 { c.e.emit_flags(n) }
+@inline
+pub fn EmitContext.set_emit_flags(mut c: EmitContext, n: Node, flags: u32) { c.e.set_emit_flags(n, flags) }
+@inline
+pub fn EmitContext.add_emit_flags(mut c: EmitContext, n: Node, flags: u32) { c.e.add_emit_flags(n, flags) }
+@inline
+pub fn EmitContext.set_original(mut c: EmitContext, n: Node, original: Node) { c.e.set_original(n, original) }
+@inline
+pub fn EmitContext.most_original(c: EmitContext, n: Node) -> Node { c.e.most_original(n) }
+@inline
+pub fn EmitContext.parse_node(c: EmitContext, n: Node) -> Node { c.e.parse_node(n) }
+
+pub fn EmitContext.comment_range(c: EmitContext, n: Node) -> TextRange { c.reader().comment_range(n) }
+pub fn EmitContext.set_comment_range(mut c: EmitContext, n: Node, r: TextRange) { c.e.set_comment_range(n, r) }
+pub fn EmitContext.assign_comment_range(mut c: EmitContext, to: Node, from_node: Node) {
+    let r = c.comment_range(from_node)
+    c.e.set_comment_range(to, r)
+}
+pub fn EmitContext.source_map_range(c: EmitContext, n: Node) -> TextRange { c.reader().source_map_range(n) }
+pub fn EmitContext.set_source_map_range(mut c: EmitContext, n: Node, r: TextRange) { c.e.set_source_map_range(n, r) }
+pub fn EmitContext.assign_source_map_range(mut c: EmitContext, to: Node, from_node: Node) {
+    let r = c.source_map_range(from_node)
+    c.e.set_source_map_range(to, r)
+}
+pub fn EmitContext.assign_comment_and_source_map_ranges(mut c: EmitContext, to: Node, from_node: Node) {
+    c.assign_comment_range(to, from_node)
+    c.assign_source_map_range(to, from_node)
+}
+
+/// A statement that emits nothing but the comments of the one it replaces.
+pub fn EmitContext.new_not_emitted_statement(mut c: EmitContext, n: Node) -> Node {
+    let statement = c.a.new_not_emitted_statement()
+    c.set_loc(statement, c.loc(n))
+    c.set_original(statement, n)
+    c.assign_comment_range(statement, n)
+    statement
+}
+
+// ---- Copies of nodes
+
+/// What the reference's `Update*` functions do: the answer is `n` when `candidate`, a new node of the same kind, has the
+/// same fields, and else `candidate` with the flags and range of `n` and `n` as its original.
+pub fn EmitContext.update(mut c: EmitContext, n: Node, candidate: Node) -> Node {
+    let k = c.a.kind(n)
+    assert c.a.kind(candidate).ix() == k.ix() && c.a.owns(candidate)
+    for s in 0..slot_count(k) {
+        if is_syntax_slot(k, s) && c.a.slot(n, s.to_u8()) != c.a.slot(candidate, s.to_u8()) { return c.updated(candidate, n) }
+    }
+    c.a.drop_last_node(candidate)
+    n
+}
+
+/// Finishes a node that replaces `original` and is of the same kind.
+fn EmitContext.updated(mut c: EmitContext, n: Node, original: Node) -> Node {
+    let flags = c.a.node_flags(original)
+    c.a.set_flags(n, flags)
+    c.a.set_range(n, c.a.pos(original), c.a.end(original))
+    c.e.set_original(n, original)
+    c.e.set_updated(n)
+    n
+}
+
+/// A new node with the fields of `n` that the parser sets, not those of the binder.
+fn EmitContext.copy_node(mut c: EmitContext, n: Node) -> Node {
+    let k = c.a.kind(n)
+    let out = c.a.new_node(k)
+    for s in 0..slot_count(k) {
+        if is_syntax_slot(k, s) { c.a.set_slot(out, s.to_u8(), c.a.slot(n, s.to_u8())) }
+    }
+    out
+}
+
+@inline
+priv fn is_syntax_slot(k: Kind, s: u32) -> bool {
+    let class = slot_class(k, s)
+    class != 'S' && class != 'T' && class != 'F' && class != 'P'
+}
+
+/// Takes back a node that nothing refers to yet, if it is the newest.
+priv fn Ast.drop_last_node(mut a: Ast, n: Node) {
+    let at = (n.i - a.lo).to_u64()
+    if at + 1 != a.kinds.len() { return }
+    a.extra.truncate(a.data[at].to_u64())
+    a.data.truncate(at)
+    a.kinds.truncate(at)
+    a.flags.truncate(at)
+    a.starts.truncate(at)
+    a.ends.truncate(at)
+    a.parents.truncate(at)
+}
+
+/// A copy of the node with the same children. A copied generated name stays the same name.
+pub fn EmitContext.clone_node(mut c: EmitContext, n: Node) -> Node {
+    let out = c.copy_node(n)
+    let _ = c.updated(out, n)
+    if c.e.has_auto_generate_info(n) { c.e.set_auto_generate_info(out, c.e.get_auto_generate_info(n)) }
+    out
+}
+
+/// A copy of the whole tree under the node, at no position. Trailing commas, which lists know by position, are lost.
+pub fn EmitContext.deep_clone_node(mut c: EmitContext, n: Node) -> Node {
+    if n.nil() { return n }
+    let out = c.clone_node(n)
+    let k = c.a.kind(n)
+    for s in 0..child_slot_count(k) {
+        let v = c.a.slot(n, s.to_u8())
+        if v == 0 { continue }
+        let copy = if slot_class(k, s) == 'N' {
+            c.deep_clone_node(Node { i: v }).i
+        } else {
+            let l = NodeList { i: v }
+            let items = c.a.nodes(l)
+            for x in mut items { x = c.deep_clone_node(x) }
+            c.new_node_list(items).i
+        }
+        c.a.set_slot(out, s.to_u8(), copy)
+    }
+    c.a.set_range(out, NO_POS, NO_POS)
+    out
+}
+
+@inline
+pub fn EmitContext.new_node_list(mut c: EmitContext, nodes: [Node]) -> NodeList { c.a.new_list(nodes, NO_POS, NO_POS) }
+
+/// A list with the range of the list it replaces.
+@inline
+pub fn EmitContext.new_node_list_like(mut c: EmitContext, nodes: [Node], like: NodeList) -> NodeList {
+    c.a.new_list(nodes, c.a.list_pos(like), c.a.list_end(like))
+}
+
+/// A node that stands for several where a visitor may answer one.
+pub fn EmitContext.new_syntax_list(mut c: EmitContext, nodes: [Node]) -> Node { c.a.new_syntax_list(c.new_node_list(nodes)) }
+
+// ---- Environments
+
+/// Starts collecting hoisted `var`s and functions, for a function or a file.
+pub fn EmitContext.start_variable_environment(mut c: EmitContext) {
+    c.var_scopes.push(VarScope {})
+    c.start_lexical_environment()
+}
+
+/// The statements that belong at the start of the environment that ends here.
+pub fn EmitContext.end_variable_environment(mut c: EmitContext) -> Vec<Node> {
+    let at = c.var_scopes.len() - 1
+    let statements = c.var_scopes[at].functions.clone()
+    if !c.var_scopes[at].variables.is_empty() {
+        let variables = c.var_scopes[at].variables.clone()
+        statements.push(c.new_hoisted_variable_statement(variables, NodeFlagsNone))
+    }
+    push_nodes(mut statements, c.var_scopes[at].initialization_statements)
+    c.var_scopes.truncate(at)
+    push_nodes(mut statements, c.end_lexical_environment())
+    statements
+}
+
+pub fn EmitContext.end_and_merge_variable_environment_list(mut c: EmitContext, statements: NodeList) -> NodeList {
+    let declarations = c.end_variable_environment()
+    c.merge_environment_list(statements, declarations)
+}
+
+pub fn EmitContext.end_and_merge_variable_environment(mut c: EmitContext, statements: [Node]) -> Vec<Node> {
+    let declarations = c.end_variable_environment()
+    c.merge_environment(statements, declarations)
+}
+
+/// Starts collecting block-scoped declarations.
+pub fn EmitContext.start_lexical_environment(mut c: EmitContext) { c.let_scopes.push(VarScope {}) }
+
+pub fn EmitContext.end_lexical_environment(mut c: EmitContext) -> Vec<Node> {
+    let at = c.let_scopes.len() - 1
+    let variables = c.let_scopes[at].variables.clone()
+    c.let_scopes.truncate(at)
+    if variables.is_empty() { return [] }
+    [c.new_hoisted_variable_statement(variables, NodeFlagsLet)]
+}
+
+pub fn EmitContext.end_and_merge_lexical_environment_list(mut c: EmitContext, statements: NodeList) -> NodeList {
+    let declarations = c.end_lexical_environment()
+    c.merge_environment_list(statements, declarations)
+}
+
+pub fn EmitContext.end_and_merge_lexical_environment(mut c: EmitContext, statements: [Node]) -> Vec<Node> {
+    let declarations = c.end_lexical_environment()
+    c.merge_environment(statements, declarations)
+}
+
+priv fn EmitContext.new_hoisted_variable_statement(mut c: EmitContext, variables: [Node], flags: u32) -> Node {
+    let list = c.a.new_variable_declaration_list(c.new_node_list(variables), flags)
+    let statement = c.a.new_variable_statement(NIL_LIST, list)
+    c.set_emit_flags(statement, EFCustomPrologue)
+    statement
+}
+
+priv fn EmitContext.new_hoisted_variable(mut c: EmitContext, name: Node) -> Node {
+    let declaration = c.a.new_variable_declaration(name, NIL, NIL, NIL)
+    c.set_emit_flags(declaration, EFNoNestedSourceMaps)
+    declaration
+}
+
+/// Declares a `var` at the start of the current function or file.
+pub fn EmitContext.add_variable_declaration(mut c: EmitContext, name: Node) {
+    let declaration = c.new_hoisted_variable(name)
+    let at = c.var_scopes.len() - 1
+    c.var_scopes[at].variables.push(declaration)
+    if c.var_scopes[at].in_parameters { c.var_scopes[at].hoisted_in_parameters = true }
+}
+
+pub fn EmitContext.add_hoisted_function_declaration(mut c: EmitContext, n: Node) {
+    c.set_emit_flags(n, EFCustomPrologue)
+    let at = c.var_scopes.len() - 1
+    c.var_scopes[at].functions.push(n)
+}
+
+/// Declares a `let` at the start of the current block.
+pub fn EmitContext.add_lexical_declaration(mut c: EmitContext, name: Node) {
+    let declaration = c.new_hoisted_variable(name)
+    let at = c.let_scopes.len() - 1
+    c.let_scopes[at].variables.push(declaration)
+}
+
+/// Adds a statement that runs at the start of the current function, after its hoisted declarations.
+pub fn EmitContext.add_initialization_statement(mut c: EmitContext, n: Node) {
+    c.add_emit_flags(n, EFCustomPrologue)
+    let at = c.var_scopes.len() - 1
+    c.var_scopes[at].initialization_statements.push(n)
+}
+
+fn EmitContext.set_in_parameters(mut c: EmitContext, v: bool) -> bool {
+    let at = c.var_scopes.len() - 1
+    let old = c.var_scopes[at].in_parameters
+    c.var_scopes[at].in_parameters = v
+    old
+}
+
+fn EmitContext.were_variables_hoisted_in_parameters(c: EmitContext) -> bool {
+    c.var_scopes[c.var_scopes.len() - 1].hoisted_in_parameters
+}
+
+pub fn EmitContext.merge_environment_list(mut c: EmitContext, statements: NodeList, declarations: [Node]) -> NodeList {
+    if declarations.is_empty() { return statements }
+    let merged = c.merge_environment(c.a.nodes(statements), declarations)
+    c.new_node_list_like(merged, statements)
+}
+
+/// Puts the declarations of an environment that ended into the statements it is about. Both sides are, in order, standard
+/// prologues, hoisted functions, hoisted variables and initialization statements; `statements` may go on with others.
+/// Each part of `declarations` goes before the same part of `statements`, because what an earlier transform left there may
+/// depend on what a later one adds.
+pub fn EmitContext.merge_environment(c: EmitContext, statements: [Node], declarations: [Node]) -> Vec<Node> {
+    if declarations.is_empty() { return statements.to_vec() }
+    let left = c.prologue_parts(statements)
+    let right = c.prologue_parts(declarations)
+    let custom_end = right.variables
+    while custom_end < declarations.len() && c.is_custom_prologue(declarations[custom_end]) { custom_end += 1 }
+    assert custom_end == declarations.len()
+
+    let out: Vec<Node> = []
+    for n in declarations[..right.standard] {
+        let known = false
+        for m in statements[..left.standard] {
+            if c.a.text(c.a.expression(m)) == c.a.text(c.a.expression(n)) { known = true }
+        }
+        if !known { out.push(n) }
+    }
+    push_nodes(mut out, statements[..left.standard])
+    push_nodes(mut out, declarations[right.standard..right.functions])
+    push_nodes(mut out, statements[left.standard..left.functions])
+    push_nodes(mut out, declarations[right.functions..right.variables])
+    push_nodes(mut out, statements[left.functions..left.variables])
+    push_nodes(mut out, declarations[right.variables..])
+    push_nodes(mut out, statements[left.variables..])
+    out
+}
+
+/// Where the standard prologues, the hoisted functions and the hoisted variables end.
+@derive(Copy)
+priv struct PrologueParts { standard: u64, functions: u64, variables: u64 }
+
+priv fn EmitContext.prologue_parts(c: EmitContext, statements: [Node]) -> PrologueParts {
+    let i: u64 = 0
+    while i < statements.len() && c.a.is_prologue_directive(statements[i]) { i += 1 }
+    let standard = i
+    while i < statements.len() && c.is_custom_prologue(statements[i]) && c.a.is_function_declaration(statements[i]) { i += 1 }
+    let functions = i
+    while i < statements.len() && c.is_hoisted_variable_statement(statements[i]) { i += 1 }
+    PrologueParts { standard, functions, variables: i }
+}
+
+pub fn EmitContext.is_custom_prologue(c: EmitContext, n: Node) -> bool { c.emit_flags(n) & EFCustomPrologue != 0 }
+
+priv fn EmitContext.is_hoisted_variable_statement(c: EmitContext, n: Node) -> bool {
+    if !c.is_custom_prologue(n) || !c.a.is_variable_statement(n) { return false }
+    let declarations = c.a.declarations(c.a.declaration_list(n))
+    for i in 0..c.a.len(declarations) {
+        let d = c.a.at(declarations, i)
+        if !c.a.is_identifier(c.a.name(d)) || c.a.initializer(d).some() { return false }
+    }
+    true
+}
+
+// ---- Parameters whose variables were hoisted
+
+/// Since ES2015 a parameter's initializer runs in a scope of its own, where a variable hoisted into the body can't be
+/// seen. So when visiting the parameters hoisted one, their patterns and initializers move to the body.
+fn EmitContext.add_default_value_assignments_if_needed(mut c: EmitContext, l: NodeList) -> NodeList {
+    let changed = false
+    let out = c.a.nodes(l)
+    for n in mut out {
+        let updated = c.add_default_value_assignment_if_needed(n)
+        if updated != n { changed = true }
+        n = updated
+    }
+    if changed { c.new_node_list_like(out, l) } else { l }
+}
+
+priv fn EmitContext.add_default_value_assignment_if_needed(mut c: EmitContext, n: Node) -> Node {
+    // A rest parameter can't have a pattern or an initializer, so it is left alone.
+    if c.a.dot_dot_dot_token(n).some() { return n }
+    if c.a.is_binding_pattern(c.a.name(n)) { return c.add_default_value_assignment_for_binding_pattern(n) }
+    if c.a.initializer(n).some() { return c.add_default_value_assignment_for_initializer(n) }
+    n
+}
+
+priv fn EmitContext.add_default_value_assignment_for_binding_pattern(mut c: EmitContext, n: Node) -> Node {
+    let initializer = c.a.initializer(n)
+    let value = if initializer.some() {
+        let condition = c.new_strict_equality_expression(c.new_generated_name_for_node(n), c.new_void_zero_expression())
+        c.a.new_conditional_expression(condition, c.a.new_token(.QuestionToken), initializer, c.a.new_token(.ColonToken), c.new_generated_name_for_node(n))
+    } else {
+        c.new_generated_name_for_node(n)
+    }
+    let declaration = c.a.new_variable_declaration(c.a.name(n), NIL, c.a.ty(n), value)
+    let list = c.a.new_variable_declaration_list(c.new_node_list([declaration]), NodeFlagsNone)
+    c.add_initialization_statement(c.a.new_variable_statement(NIL_LIST, list))
+    let name = c.new_generated_name_for_node(n)
+    c.update(n, c.a.new_parameter_declaration(c.a.modifiers(n), NIL, name, c.a.question_token(n), c.a.ty(n), NIL))
+}
+
+priv fn EmitContext.add_default_value_assignment_for_initializer(mut c: EmitContext, n: Node) -> Node {
+    let name = c.a.name(n)
+    let initializer = c.a.initializer(n)
+    c.add_emit_flags(initializer, EFNoSourceMap | EFNoComments)
+    let target = c.clone_node(name)
+    c.add_emit_flags(target, EFNoSourceMap)
+    let assignment = c.new_assignment_expression(target, initializer)
+    c.set_loc(assignment, c.loc(n))
+    c.add_emit_flags(assignment, EFNoComments)
+    let block = c.a.new_block(c.new_node_list([c.a.new_expression_statement(assignment)]), false)
+    c.set_loc(block, c.loc(n))
+    c.add_emit_flags(block, EFSingleLine | EFNoTrailingSourceMap | EFNoTokenSourceMaps | EFNoComments)
+    let condition = c.new_type_check(c.clone_node(name), "undefined")
+    c.add_initialization_statement(c.a.new_if_statement(condition, block, NIL))
+    c.update(n, c.a.new_parameter_declaration(c.a.modifiers(n), NIL, name, c.a.question_token(n), c.a.ty(n), NIL))
+}
+
+/// The block that a function body stands for: itself, or one that returns the expression.
+pub fn EmitContext.convert_to_function_block(mut c: EmitContext, n: Node, multi_line: bool) -> Node {
+    if c.a.is_block(n) { return n }
+    let loc = c.loc(n)
+    let statement = c.a.new_return_statement(n)
+    c.set_loc(statement, loc)
+    let statements = c.new_node_list([statement])
+    c.set_list_loc(statements, loc)
+    let block = c.a.new_block(statements, multi_line)
+    c.set_loc(block, loc)
+    block
+}
+
+// ---- Helpers
+
+/// Asks for a helper that the file needs, after those it calls.
+pub fn EmitContext.request_emit_helper(mut c: EmitContext, helper: EmitHelper) {
+    assert !helper.scoped()
+    for h in helper.dependencies() { c.request_emit_helper(h) }
+    if !c.requested_helpers.contains(helper) { c.requested_helpers.push(helper) }
+}
+
+/// Takes the helpers asked for since the last call.
+pub fn EmitContext.read_emit_helpers(mut c: EmitContext) -> Vec<EmitHelper> {
+    let helpers = c.requested_helpers.clone()
+    c.requested_helpers.clear()
+    helpers
+}
+
+pub fn EmitContext.is_call_to_helper(c: EmitContext, n: Node, name: str) -> bool {
+    if !c.a.is_call_expression(n) || !c.a.is_identifier(c.a.expression(n)) { return false }
+    let callee = c.a.expression(n)
+    c.emit_flags(callee) & EFHelperName != 0 && c.a.str(c.a.text(callee)) == name
+}

@@ -1,0 +1,392 @@
+namespace ts
+
+/// Drops everything that only TypeScript has and that runs no code (tstransforms/typeeraser.go).
+pub struct TypeEraser {
+    parent: Node = NIL
+    current: Node = NIL
+}
+
+impl Visitor for TypeEraser {
+    fn visit_as(mut tx: Self, mut c: EmitContext, how: VisitorKind, n: Node) -> Node {
+        if c.subtree_facts(n) & SubtreeContainsTypeScript == 0 { return n }
+        if c.a.is_statement(n) && c.a.has_syntactic_modifier(n, ModifierFlagsAmbient) { return c.new_not_emitted_statement(n) }
+        let grandparent = tx.parent
+        tx.parent = tx.current
+        tx.current = n
+        let visited = tx.erase(mut c, n)
+        tx.current = tx.parent
+        tx.parent = grandparent
+        visited
+    }
+}
+
+priv fn TypeEraser.erase(mut tx: TypeEraser, mut c: EmitContext, node: Node) -> Node {
+    match c.a.kind(node) {
+        .PublicKeyword | .PrivateKeyword | .ProtectedKeyword | .AbstractKeyword | .OverrideKeyword
+            | .ConstKeyword | .DeclareKeyword | .ReadonlyKeyword | .ArrayType | .TupleType | .OptionalType
+            | .RestType | .TypeLiteral | .TypePredicate | .TypeParameter | .AnyKeyword | .UnknownKeyword
+            | .BooleanKeyword | .StringKeyword | .NumberKeyword | .NeverKeyword | .VoidKeyword | .SymbolKeyword
+            | .ConstructorType | .FunctionType | .TypeQuery | .TypeReference | .UnionType | .IntersectionType
+            | .ConditionalType | .ParenthesizedType | .ThisType | .TypeOperator | .IndexedAccessType
+            | .MappedType | .LiteralType | .ImportType | .JSDocNullableType | .JSDocNonNullableType
+            | .JSDocOptionalType | .JSDocVariadicType | .IndexSignature => NIL,
+        .InKeyword | .OutKeyword => {
+            // TypeScript `in`/`out` variance modifiers are elided. These keywords are only
+            // meaningful as modifiers on type parameters (which are themselves elided), but they may
+            // appear as a grammar error on other declarations and must not leak into the emitted JS.
+            // The `in` binary operator shares this token kind, so only elide when used as a modifier.
+            if tx.parent.nil() || !c.a.is_binary_expression(tx.parent) { return NIL }
+            visit_each_child(mut tx, mut c, .Visit, node)
+        }
+        .JSImportDeclaration => NIL,
+        .TypeAliasDeclaration | .JSTypeAliasDeclaration | .InterfaceDeclaration => c.new_not_emitted_statement(node),
+        .NamespaceExportDeclaration => NIL,
+        .ModuleDeclaration => {
+            if !c.a.is_identifier(c.a.name(node)) || !c.a.is_instantiated_module(node, c.p.options.should_preserve_const_enums()) || c.a.body(c.a.get_innermost_module_declaration_from_dotted_module(node)).nil() {
+                // TypeScript module declarations are elided if they are not instantiated or have no body
+                return c.new_not_emitted_statement(node)
+            }
+            visit_each_child(mut tx, mut c, .Visit, node)
+        }
+        .ExpressionWithTypeArguments => {
+            c.update(node, c.a.new_expression_with_type_arguments(
+                visit_node(mut tx, mut c, .Visit, c.a.expression(node)), NIL_LIST,
+            ))
+        }
+        .PropertyDeclaration => {
+            if c.p.options.experimental_decorators.is_true() && c.a.has_syntactic_modifier(node, ModifierFlagsAmbient | ModifierFlagsAbstract) && c.a.has_decorators(node) {
+                // declare/abstract props with decorators must be preserved until the decorator transform can process them and remove them
+                let updated = c.update(node, c.a.new_property_declaration(
+                    visit_modifiers(mut tx, mut c, .Visit, c.a.modifiers(node)),
+                    visit_node(mut tx, mut c, .Visit, c.a.name(node)), NIL, NIL,
+                    visit_node(mut tx, mut c, .Visit, c.a.initializer(node)),
+                ))
+                if updated != node && !c.a.has_syntactic_modifier(node, ModifierFlagsAmbient) {
+                    // `abstract` is elided by VisitModifiers; mark the rebuilt node ambient so the decorator transform
+                    // erases the field and treats its computed name like a `declare` property's.
+                    c.a.set_flags(updated, c.a.node_flags(updated) | NodeFlagsAmbient)
+                }
+                return updated
+            }
+            if c.a.has_syntactic_modifier(node, ModifierFlagsAmbient | ModifierFlagsAbstract) {
+                // TypeScript `declare` fields are elided
+                return NIL
+            }
+            c.update(node, c.a.new_property_declaration(
+                visit_modifiers(mut tx, mut c, .Visit, c.a.modifiers(node)),
+                visit_node(mut tx, mut c, .Visit, c.a.name(node)), NIL, NIL,
+                visit_node(mut tx, mut c, .Visit, c.a.initializer(node)),
+            ))
+        }
+        .Constructor => {
+            if c.a.node_is_missing(c.a.body(node)) {
+                // TypeScript overloads are elided
+                return NIL
+            }
+            c.update(node, c.a.new_constructor_declaration(
+                NIL_LIST, NIL_LIST, visit_nodes(mut tx, mut c, .Visit, c.a.parameters(node)), NIL, NIL,
+                visit_node(mut tx, mut c, .Visit, c.a.body(node)),
+            ))
+        }
+        .MethodDeclaration => {
+            if c.a.node_is_missing(c.a.body(node)) {
+                // TypeScript overloads are elided
+                return NIL
+            }
+            c.update(node, c.a.new_method_declaration(
+                visit_modifiers(mut tx, mut c, .Visit, c.a.modifiers(node)), c.a.asterisk_token(node),
+                visit_node(mut tx, mut c, .Visit, c.a.name(node)), NIL, NIL_LIST,
+                visit_nodes(mut tx, mut c, .Visit, c.a.parameters(node)), NIL, NIL,
+                visit_node(mut tx, mut c, .Visit, c.a.body(node)),
+            ))
+        }
+        .GetAccessor => {
+            if c.a.node_is_missing(c.a.body(node)) && c.a.has_syntactic_modifier(node, ModifierFlagsAbstract) {
+                // Abstract accessors are elided
+                return NIL
+            }
+            let body = visit_node(mut tx, mut c, .Visit, c.a.body(node))
+            if body.nil() {
+                body = c.a.new_block(c.new_node_list([]), false)
+            }
+            c.update(node, c.a.new_get_accessor_declaration(
+                visit_modifiers(mut tx, mut c, .Visit, c.a.modifiers(node)),
+                visit_node(mut tx, mut c, .Visit, c.a.name(node)), NIL_LIST,
+                visit_nodes(mut tx, mut c, .Visit, c.a.parameters(node)), NIL, NIL, body,
+            ))
+        }
+        .SetAccessor => {
+            if c.a.node_is_missing(c.a.body(node)) && c.a.has_syntactic_modifier(node, ModifierFlagsAbstract) {
+                // Abstract accessors are elided
+                return NIL
+            }
+            let body = visit_node(mut tx, mut c, .Visit, c.a.body(node))
+            if body.nil() {
+                body = c.a.new_block(c.new_node_list([]), false)
+            }
+            c.update(node, c.a.new_set_accessor_declaration(
+                visit_modifiers(mut tx, mut c, .Visit, c.a.modifiers(node)),
+                visit_node(mut tx, mut c, .Visit, c.a.name(node)), NIL_LIST,
+                visit_nodes(mut tx, mut c, .Visit, c.a.parameters(node)), NIL, NIL, body,
+            ))
+        }
+        .VariableDeclaration => {
+            let updated = c.update(node, c.a.new_variable_declaration(
+                visit_node(mut tx, mut c, .Visit, c.a.name(node)), NIL, NIL,
+                visit_node(mut tx, mut c, .Visit, c.a.initializer(node)),
+            ))
+            if c.a.ty(node).some() {
+                c.e.set_type_node(c.a.name(updated), c.a.ty(node))
+            }
+            updated
+        }
+        .HeritageClause => {
+            if c.a.token(node) is .ImplementsKeyword {
+                // TypeScript `implements` clauses are elided
+                return NIL
+            }
+            c.update(node, c.a.new_heritage_clause(c.a.token(node), visit_nodes(mut tx, mut c, .Visit, c.a.types(node))))
+        }
+        .ClassDeclaration => {
+            c.update(node, c.a.new_class_declaration(
+                visit_modifiers(mut tx, mut c, .Visit, c.a.modifiers(node)),
+                visit_node(mut tx, mut c, .Visit, c.a.name(node)), NIL_LIST,
+                visit_nodes(mut tx, mut c, .Visit, c.a.heritage_clauses(node)),
+                visit_nodes(mut tx, mut c, .Visit, c.a.members(node)),
+            ))
+        }
+        .ClassExpression => {
+            c.update(node, c.a.new_class_expression(
+                visit_modifiers(mut tx, mut c, .Visit, c.a.modifiers(node)),
+                visit_node(mut tx, mut c, .Visit, c.a.name(node)), NIL_LIST,
+                visit_nodes(mut tx, mut c, .Visit, c.a.heritage_clauses(node)),
+                visit_nodes(mut tx, mut c, .Visit, c.a.members(node)),
+            ))
+        }
+        .FunctionDeclaration => {
+            if c.a.node_is_missing(c.a.body(node)) {
+                // TypeScript overloads are elided
+                return c.new_not_emitted_statement(node)
+            }
+            c.update(node, c.a.new_function_declaration(
+                visit_modifiers(mut tx, mut c, .Visit, c.a.modifiers(node)), c.a.asterisk_token(node),
+                visit_node(mut tx, mut c, .Visit, c.a.name(node)), NIL_LIST,
+                visit_nodes(mut tx, mut c, .Visit, c.a.parameters(node)), NIL, NIL,
+                visit_node(mut tx, mut c, .Visit, c.a.body(node)),
+            ))
+        }
+        .FunctionExpression => {
+            c.update(node, c.a.new_function_expression(
+                visit_modifiers(mut tx, mut c, .Visit, c.a.modifiers(node)), c.a.asterisk_token(node),
+                visit_node(mut tx, mut c, .Visit, c.a.name(node)), NIL_LIST,
+                visit_nodes(mut tx, mut c, .Visit, c.a.parameters(node)), NIL, NIL,
+                visit_node(mut tx, mut c, .Visit, c.a.body(node)),
+            ))
+        }
+        .ArrowFunction => {
+            c.update(node, c.a.new_arrow_function(
+                visit_modifiers(mut tx, mut c, .Visit, c.a.modifiers(node)), NIL_LIST,
+                visit_nodes(mut tx, mut c, .Visit, c.a.parameters(node)), NIL, NIL, c.a.equals_greater_than_token(node),
+                visit_node(mut tx, mut c, .Visit, c.a.body(node)),
+            ))
+        }
+        .Parameter => {
+            if c.a.is_this_parameter(node) {
+                // TypeScript `this` parameters are elided
+                return NIL
+            }
+            // preserve parameter property modifiers to be handled by the runtime transformer
+            let modifiers: NodeList = NIL_LIST
+            if c.a.is_parameter_property_declaration(node, tx.parent) {
+                modifiers = c.extract_modifiers(c.a.modifiers(node), ModifierFlagsParameterPropertyModifier)
+            }
+            // preserve decorators for the decorator transforms
+            if c.a.has_decorators(node) {
+                let all = c.a.nodes(modifiers)
+                for m in c.a.nodes(c.a.modifiers(node)) {
+                    if !c.a.is_decorator(m) { continue }
+                    let visited = visit_node(mut tx, mut c, .Visit, m)
+                    if visited.some() { all.push(visited) }
+                }
+                modifiers = c.new_node_list(all)
+            }
+            c.update(node, c.a.new_parameter_declaration(
+                modifiers, c.a.dot_dot_dot_token(node), visit_node(mut tx, mut c, .Visit, c.a.name(node)), NIL, NIL,
+                visit_node(mut tx, mut c, .Visit, c.a.initializer(node)),
+            ))
+        }
+        .CallExpression => {
+            c.update(node, c.a.new_call_expression(
+                visit_node(mut tx, mut c, .Visit, c.a.expression(node)), c.a.question_dot_token(node), NIL_LIST,
+                visit_nodes(mut tx, mut c, .Visit, c.a.arguments(node)), c.a.node_flags(node),
+            ))
+        }
+        .NewExpression => {
+            c.update(node, c.a.new_new_expression(
+                visit_node(mut tx, mut c, .Visit, c.a.expression(node)), NIL_LIST,
+                visit_nodes(mut tx, mut c, .Visit, c.a.arguments(node)),
+            ))
+        }
+        .TaggedTemplateExpression => {
+            c.update(node, c.a.new_tagged_template_expression(
+                visit_node(mut tx, mut c, .Visit, c.a.tag(node)), c.a.question_dot_token(node), NIL_LIST,
+                visit_node(mut tx, mut c, .Visit, c.a.template(node)), c.a.node_flags(node),
+            ))
+        }
+        .NonNullExpression | .TypeAssertionExpression | .AsExpression | .SatisfiesExpression => {
+            let partial = c.a.new_partially_emitted_expression(visit_node(mut tx, mut c, .Visit, c.a.expression(node)))
+            c.set_original(partial, node)
+            c.set_loc(partial, c.loc(node))
+            partial
+        }
+        .ParenthesizedExpression => {
+            if !c.a.is_jsdoc_type_assertion(node) {
+                let expression = c.a.skip_outer_expressions(c.a.expression(node), OEKAllExceptAssertionsOrExpressionsWithTypeArguments)
+                if c.a.is_assertion_expression(expression) || c.a.is_satisfies_expression(expression) {
+                    let partial = c.a.new_partially_emitted_expression(visit_node(mut tx, mut c, .Visit, c.a.expression(node)))
+                    c.set_original(partial, node)
+                    c.set_loc(partial, c.loc(node))
+                    return partial
+                }
+            }
+            visit_each_child(mut tx, mut c, .Visit, node)
+        }
+        .JsxSelfClosingElement => {
+            c.update(node, c.a.new_jsx_self_closing_element(
+                visit_node(mut tx, mut c, .Visit, c.a.tag_name(node)), NIL_LIST,
+                visit_node(mut tx, mut c, .Visit, c.a.attributes(node)),
+            ))
+        }
+        .JsxOpeningElement => {
+            c.update(node, c.a.new_jsx_opening_element(
+                visit_node(mut tx, mut c, .Visit, c.a.tag_name(node)), NIL_LIST,
+                visit_node(mut tx, mut c, .Visit, c.a.attributes(node)),
+            ))
+        }
+        .ImportEqualsDeclaration => {
+            if c.a.is_type_only(node) {
+                // elide type-only imports
+                return NIL
+            }
+            visit_each_child(mut tx, mut c, .Visit, node)
+        }
+        .ImportDeclaration => {
+            if c.a.import_clause(node).nil() {
+                // Do not elide a side-effect only import declaration.
+                //  import "foo";
+                return node
+            }
+            let import_clause = visit_node(mut tx, mut c, .Visit, c.a.import_clause(node))
+            if import_clause.nil() { return NIL }
+            c.update(node, c.a.new_import_declaration(
+                c.a.kind(node), c.a.modifiers(node), import_clause, c.a.module_specifier(node), c.a.attributes(node),
+            ))
+        }
+        .ImportClause => {
+            if c.a.is_type_only(node) {
+                // Always elide type-only imports
+                return NIL
+            }
+            let name = c.a.name(node)
+            let named_bindings = visit_node(mut tx, mut c, .Visit, c.a.named_bindings(node))
+            // Empty {} due to type-only import erasure can be skipped if there is also a default import
+            if name.some() && named_bindings.some() && c.a.is_named_imports(named_bindings) && c.a.len(c.a.elements(named_bindings)) == 0 && c.a.len(c.a.elements(c.a.named_bindings(node))) != 0 {
+                // the default binding keeps the import; a source-written {} is left as is
+                named_bindings = NIL
+            }
+            if name.nil() && named_bindings.nil() {
+                // all import bindings were elided
+                return NIL
+            }
+            c.update(node, c.a.new_import_clause(c.a.phase_modifier(node), name, named_bindings))
+        }
+        .NamedImports => {
+            if c.a.len(c.a.elements(node)) == 0 {
+                // Do not elide a side-effect only import declaration.
+                return node
+            }
+            let elements = visit_nodes(mut tx, mut c, .Visit, c.a.elements(node))
+            if !c.p.options.verbatim_module_syntax.is_true() && c.a.len(elements) == 0 {
+                // all import specifiers were elided
+                return NIL
+            }
+            c.update(node, c.a.new_named_imports(elements))
+        }
+        .ImportSpecifier => {
+            if c.a.is_type_only(node) {
+                // elide type-only or unused imports
+                return NIL
+            }
+            node
+        }
+        .ExportDeclaration => {
+            if c.a.is_type_only(node) {
+                // elide type-only exports
+                return NIL
+            }
+            let export_clause: Node = NIL
+            if c.a.export_clause(node).some() {
+                export_clause = visit_node(mut tx, mut c, .Visit, c.a.export_clause(node))
+                if export_clause.nil() {
+                    // all export bindings were elided
+                    return NIL
+                }
+            }
+            c.update(node, c.a.new_export_declaration(
+                NIL_LIST, false, export_clause, visit_node(mut tx, mut c, .Visit, c.a.module_specifier(node)),
+                visit_node(mut tx, mut c, .Visit, c.a.attributes(node)),
+            ))
+        }
+        .NamedExports => {
+            if c.a.len(c.a.elements(node)) == 0 {
+                // Do not elide an empty export declaration.
+                return node
+            }
+            let elements = visit_nodes(mut tx, mut c, .Visit, c.a.elements(node))
+            if !c.p.options.verbatim_module_syntax.is_true() && c.a.len(elements) == 0 {
+                // all export specifiers were elided
+                return NIL
+            }
+            c.update(node, c.a.new_named_exports(elements))
+        }
+        .ExportSpecifier => {
+            if c.a.is_type_only(node) {
+                // elide unused export
+                return NIL
+            }
+            node
+        }
+        .ExportAssignment => {
+            c.update(node, c.a.new_export_assignment(
+                visit_modifiers(mut tx, mut c, .Visit, c.a.modifiers(node)), c.a.is_export_equals(node), NIL,
+                visit_node(mut tx, mut c, .Visit, c.a.expression(node)),
+            ))
+        }
+        .EnumDeclaration => {
+            if !c.a.is_enum_const(node) { return visit_each_child(mut tx, mut c, .Visit, node) }
+            if !c.p.options.should_preserve_const_enums() { return node }
+            // Preserve the const modifier for the runtime syntax transform.
+            c.update(node, c.a.new_enum_declaration(
+                c.a.modifiers(node), c.a.name(node), visit_nodes(mut tx, mut c, .Visit, c.a.members(node)),
+            ))
+        }
+        _ => visit_each_child(mut tx, mut c, .Visit, node),
+    }
+}
+
+/// The namespace that has the statements of `namespace a.b.c {}`.
+fn Ast.get_innermost_module_declaration_from_dotted_module(a: Ast, n: Node) -> Node {
+    let n = n
+    while a.is_module_declaration(a.body(n)) { n = a.body(n) }
+    n
+}
+
+/// The modifiers whose flags are in `allowed`.
+fn EmitContext.extract_modifiers(mut c: EmitContext, l: NodeList, allowed: u32) -> NodeList {
+    let kept: Vec<Node> = []
+    for n in c.a.nodes(l) {
+        let flag = modifier_to_flag(c.a.kind(n))
+        if flag == ModifierFlagsNone || flag & allowed != 0 { kept.push(n) }
+    }
+    if kept.len().to_u32() == c.a.len(l) { l } else { c.new_node_list_like(kept, l) }
+}

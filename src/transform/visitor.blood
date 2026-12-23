@@ -1,0 +1,162 @@
+namespace ts
+
+/// A transform: it visits a node and answers what to put in its place. Nil removes the node, a `.SyntaxList` puts several
+/// nodes in its place. `how` picks the visitor, for transforms that treat a node differently by where it stands.
+pub trait Visitor {
+    fn visit_as(mut t: Self, mut c: EmitContext, how: VisitorKind, n: Node) -> Node;
+}
+
+/// The visitors of all transforms, named as the reference names them. `.Visit` is the main one of each.
+@derive(Copy, Eq)
+pub enum VisitorKind { Visit }
+
+pub fn visit_node<T: Visitor>(mut t: T, mut c: EmitContext, how: VisitorKind, n: Node) -> Node {
+    if n.nil() { return n }
+    let visited = t.visit_as(mut c, how, n)
+    if visited.nil() || !c.a.is_syntax_list(visited) { return visited }
+    let only = c.a.children(visited)
+    assert c.a.len(only) == 1
+    c.a.at(only, 0)
+}
+
+/// Visits a list. A list that changes becomes a new one with the same range, which tells of a trailing comma.
+pub fn visit_nodes<T: Visitor>(mut t: T, mut c: EmitContext, how: VisitorKind, l: NodeList) -> NodeList {
+    let len = c.a.len(l)
+    for i in 0..len {
+        let n = c.a.at(l, i)
+        let visited = t.visit_as(mut c, how, n)
+        if visited == n { continue }
+        let out: Vec<Node> = []
+        for j in 0..i { out.push(c.a.at(l, j)) }
+        c.a.append_visited(mut out, visited)
+        for j in i + 1..len {
+            let next = t.visit_as(mut c, how, c.a.at(l, j))
+            c.a.append_visited(mut out, next)
+        }
+        return c.a.new_list(out, c.a.list_pos(l), c.a.list_end(l))
+    }
+    l
+}
+
+@inline
+pub fn visit_modifiers<T: Visitor>(mut t: T, mut c: EmitContext, how: VisitorKind, l: NodeList) -> NodeList {
+    visit_nodes(mut t, mut c, how, l)
+}
+
+pub fn visit_slice<T: Visitor>(mut t: T, mut c: EmitContext, how: VisitorKind, nodes: [Node]) -> Vec<Node> {
+    let out: Vec<Node> = []
+    for n in nodes {
+        let visited = t.visit_as(mut c, how, n)
+        c.a.append_visited(mut out, visited)
+    }
+    out
+}
+
+priv fn Ast.append_visited(a: Ast, mut out: Vec<Node>, visited: Node) {
+    if visited.nil() { return }
+    if !a.is_syntax_list(visited) {
+        out.push(visited)
+        return
+    }
+    let l = a.children(visited)
+    for i in 0..a.len(l) { out.push(a.at(l, i)) }
+}
+
+pub fn push_nodes(mut out: Vec<Node>, nodes: [Node]) { for n in nodes { out.push(n) } }
+
+/// Visits a statement that stands where only one may; several become a block, and none an empty statement.
+pub fn visit_embedded_statement<T: Visitor>(mut t: T, mut c: EmitContext, how: VisitorKind, n: Node) -> Node {
+    if n.nil() { return n }
+    let visited = t.visit_as(mut c, how, n)
+    if visited.some() { visited = c.lift_to_block(visited) }
+    if visited.some() && !c.a.is_not_emitted_statement(visited) { return visited }
+    let empty = c.a.new_empty_statement()
+    c.set_loc(empty, c.loc(n))
+    c.e.set_original(empty, n)
+    c.assign_comment_range(empty, n)
+    empty
+}
+
+priv fn EmitContext.lift_to_block(mut c: EmitContext, n: Node) -> Node {
+    if !c.a.is_syntax_list(n) { return n }
+    let l = c.a.children(n)
+    if c.a.len(l) == 1 { c.a.at(l, 0) } else { c.a.new_block(l, true) }
+}
+
+/// Visits the body of a loop, which has a lexical environment of its own.
+pub fn visit_iteration_body<T: Visitor>(mut t: T, mut c: EmitContext, how: VisitorKind, body: Node) -> Node {
+    if body.nil() { return body }
+    c.start_lexical_environment()
+    let updated = visit_embedded_statement(mut t, mut c, how, body)
+    let statements = c.end_lexical_environment()
+    if statements.is_empty() { return updated }
+    if c.a.is_block(updated) {
+        let l = c.a.statements(updated)
+        push_nodes(mut statements, c.a.nodes(l))
+        let merged = c.a.new_list(statements, c.a.list_pos(l), c.a.list_end(l))
+        return c.update(updated, c.a.new_block(merged, c.a.multi_line(updated)))
+    }
+    statements.push(updated)
+    c.a.new_block(c.new_node_list(statements), true)
+}
+
+/// Visits parameters. This starts the function's variable environment, which `visit_function_body` ends.
+pub fn visit_parameters<T: Visitor>(mut t: T, mut c: EmitContext, how: VisitorKind, l: NodeList) -> NodeList {
+    c.start_variable_environment()
+    let old = c.set_in_parameters(true)
+    let visited = visit_nodes(mut t, mut c, how, l)
+    if c.were_variables_hoisted_in_parameters() { visited = c.add_default_value_assignments_if_needed(visited) }
+    let _ = c.set_in_parameters(old)
+    visited
+}
+
+/// Visits a function's body and puts the variables its environment hoisted at the start.
+pub fn visit_function_body<T: Visitor>(mut t: T, mut c: EmitContext, how: VisitorKind, n: Node) -> Node {
+    let updated = visit_node(mut t, mut c, how, n)
+    let declarations = c.end_variable_environment()
+    if declarations.is_empty() { return updated }
+    if updated.nil() { return c.a.new_block(c.new_node_list(declarations), true) }
+    if !c.a.is_block(updated) {
+        c.add_emit_flags(updated, EFNoComments)
+        updated = c.convert_to_function_block(updated, false)
+    }
+    let merged = c.merge_environment_list(c.a.statements(updated), declarations)
+    c.update(updated, c.a.new_block(merged, c.a.multi_line(updated)))
+}
+
+pub fn visit_top_level_statements<T: Visitor>(mut t: T, mut c: EmitContext, how: VisitorKind, l: NodeList) -> NodeList {
+    c.start_variable_environment()
+    let visited = visit_nodes(mut t, mut c, how, l)
+    c.end_and_merge_variable_environment_list(visited)
+}
+
+/// Visits each child of a node; when one changes, the answer is a copy of the node with the new children.
+pub fn visit_each_child<T: Visitor>(mut t: T, mut c: EmitContext, how: VisitorKind, n: Node) -> Node {
+    if n.nil() { return n }
+    let k = c.a.kind(n)
+    let count = child_slot_count(k)
+    let values: Vec<u32> = []
+    let changed = false
+    for i in 0..count {
+        let s = c.a.visit_slot(n, k, i)
+        let old = c.a.slot(n, s.to_u8())
+        let node = Node { i: old }
+        let list = NodeList { i: old }
+        // Parameters and body are visited even when absent: they start and end the function's environment.
+        let new = match slot_role(k, s) {
+            'L' | 'M' => visit_nodes(mut t, mut c, how, list).i,
+            'P' => visit_parameters(mut t, mut c, how, list).i,
+            'S' => visit_top_level_statements(mut t, mut c, how, list).i,
+            'F' => visit_function_body(mut t, mut c, how, node).i,
+            'I' => visit_iteration_body(mut t, mut c, how, node).i,
+            'E' => visit_embedded_statement(mut t, mut c, how, node).i,
+            _ => visit_node(mut t, mut c, how, node).i,
+        }
+        if new != old { changed = true }
+        values.push(new)
+    }
+    if !changed { return n }
+    let updated = c.copy_node(n)
+    for i in 0..count { c.a.set_slot(updated, c.a.visit_slot(n, k, i).to_u8(), values[i]) }
+    c.updated(updated, n)
+}

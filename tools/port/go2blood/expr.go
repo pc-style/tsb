@@ -874,6 +874,16 @@ func (g *gen) call(c *ast.CallExpr) string {
 		return snake(name) + "(mut " + rn + ", mut c, " + v + ", " + strings.Join(as, ", ") + ")"
 	}
 	if isCtxType(xt) {
+		if kind, ok := strings.CutPrefix(name, "Update"); ok && len(as) > 0 && kind != "SourceFile" {
+			fields := as[1:]
+			if kindFactory[kind] {
+				fields = append([]string{"c.a.kind(" + as[0] + ")"}, fields...)
+			}
+			return "c.update(" + as[0] + ", c.a.new_" + snake(kind) + "(" + strings.Join(fields, ", ") + "))"
+		}
+		if strings.HasPrefix(name, "New") && len(as) > 1 && as[len(as)-1] == "TokenFlagsNone" && strings.HasSuffix(name, "Literal") {
+			as = as[:len(as)-1]
+		}
 		if strings.HasPrefix(name, "New") && pkgShort(o) == "ast" && name != "NewNodeList" && name != "NewModifierList" && !textFactory[name] {
 			return g.at() + "." + snake(name) + "(" + strings.Join(as, ", ") + ")"
 		}
@@ -1010,6 +1020,9 @@ func (g *gen) builtin(name string, c *ast.CallExpr) string {
 	}
 	return "TODO_" + name + "(" + strings.Join(xs, ", ") + ")"
 }
+
+// Factories that take the kind of the node, because several kinds share them.
+var kindFactory = map[string]bool{"ForInOrOfStatement": true, "BindingPattern": true, "TypeAliasDeclaration": true, "ImportDeclaration": true}
 
 var textFactory = map[string]bool{"NewIdentifier": true, "NewPrivateIdentifier": true, "NewStringLiteral": true, "NewNumericLiteral": true, "NewBigIntLiteral": true, "NewRegularExpressionLiteral": true, "NewNoSubstitutionTemplateLiteral": true, "NewTemplateHead": true, "NewTemplateMiddle": true, "NewTemplateTail": true, "NewJsxText": true, "NewSyntaxList": true}
 
