@@ -1,0 +1,205 @@
+// The requests about a project's program that need no checker, or only one to find errors: files, module resolution, diagnostics.
+namespace ts.apiserver
+
+/// What the program was made from.
+struct Origins {
+    loaded: view ts.LoadedProgram
+    /// The config file and those that it extends or refers to.
+    config_files: view ts.DiagFileList
+}
+
+/// Answers a request about the program, or nothing when it isn't one. `c` finds errors and nothing else, because some types print
+/// differently after a checker has done something else.
+fn OpenProject.answer_program(
+    p: OpenProject, o: Origins, mut h: Handles, mut c: ts.Checker, method: str, params: [u8],
+) -> Option<std.bytes.Bytes> needs { ts.vfs.Fs } fails { RequestError } {
+    let program: view ts.Program = p.program
+    let reported = ts.ReportedFiles { program, others: o.config_files }
+    let answer = match method {
+        "getSyntacticDiagnostics" | "getBindDiagnostics" | "getSemanticDiagnostics" | "getSuggestionDiagnostics" | "getDeclarationDiagnostics" => {
+            let found: Vec<ts.Diagnostic> = []
+            if ts.lsp.field(params, "files") is .Some(names) {
+                for name in ts.lsp.elements(names) { found.append_move(o.diagnostics_of(mut c, method, [file_named(program, name)?])) }
+            } else {
+                let all: Vec<ts.FileId> = []
+                for i in 0..program.files.len() { all.push(ts.FileId { i: i.to_u32() }) }
+                found = o.diagnostics_of(mut c, method, all)
+            }
+            diagnostics_answer(found, reported)
+        }
+        "getConfigFileParsingDiagnostics" => diagnostics_answer(o.loaded.config.get_config_file_parsing_diagnostics(), reported)
+        "getProgramDiagnostics" => diagnostics_answer(o.loaded.get_program_diagnostics(reported), reported)
+        "getGlobalDiagnostics" => {
+            // Checking the files is what asks for the global types that may be missing.
+            c.start()
+            for i in 0..program.files.len() { let _ = o.loaded.get_semantic_diagnostics_of_file(mut c, ts.FileId { i: i.to_u32() }) }
+            let found = o.loaded.config.get_config_file_parsing_diagnostics()
+            found.append_move(o.loaded.get_program_diagnostics(reported))
+            ts.add_global_diagnostics(mut c, mut found)
+            found.retain { d => !d.has_file() }
+            diagnostics_answer(ts.sort_and_deduplicate_diagnostics(reported, move found), reported)
+        }
+        "getConfigFileNames" => {
+            let name = o.loaded.config.config_name()
+            if name.is_empty() { return .Some(bytes_of("[]")) }
+            let w = ts.lsp.JsonWriter.new()
+            w.open('[')
+            w.string(name)
+            for extended in o.loaded.config.extended_source_files() { w.string(extended) }
+            w.close(']')
+            move w.out
+        }
+        "getConfigSourceFile" => {
+            let wanted = ts.path_key(document_name(ts.lsp.field(params, "file") ?? b"", program.base_directory)?, p.case_sensitive)
+            let name = o.loaded.config.config_name()
+            if name.is_empty() { return .Some(std.bytes.Bytes.new()) }
+            let names: Vec<str> = [name]
+            names.append_move(o.loaded.config.extended_source_files())
+            for name in names {
+                if ts.path_key(name, p.case_sensitive) != wanted { continue }
+                for f in o.config_files.files {
+                    if f.name != name { continue }
+                    let source = ts.new_tsconfig_source_file(name, f.text, mut ts.DiagFileList {})
+                    let options = ts.ExternalModuleIndicatorOptions {}
+                    let tree = encode_source_file(source.parsed.ast, source.parsed.file, options)
+                    clear_hash(mut tree.bytes)
+                    set_file_id(mut tree.bytes, file_id(source.parsed.file, options))
+                    return .Some(move tree.bytes)
+                }
+            }
+            std.bytes.Bytes.new()
+        }
+        "getModeForUsageLocation" => {
+            let file = requested_file(program, params, "file")?
+            let usage = h.node(program.ast, program.files, ts.lsp.string_at(params, "usage") ?? "")?
+            if !program.ast.is_string_literal_like(usage) { fail client_error("usage must be a StringLiteralLike node") }
+            mode_answer(program.get_mode_for_usage_location(file, usage))
+        }
+        "getModeForResolutionAtIndex" => {
+            let file = requested_file(program, params, "file")?
+            let f: view ts.SourceFile = program.files[file.i.to_u64()]
+            let names = f.imports.clone()
+            for n in f.module_augmentations { if program.ast.kind(n) is .StringLiteral { names.push(n) } }
+            let index = ts.lsp.number_at(params, "index") ?? 0
+            if index < 0 || index.to_u64() >= names.len() { fail client_error("invalid resolution index") }
+            mode_answer(program.get_mode_for_usage_location(file, names[index.to_u64()]))
+        }
+        "getResolvedModule" => {
+            let file = requested_file(program, params, "file")?
+            let given = ts.lsp.string_at(params, "moduleName") ?? ""
+            let name = program.ast.atoms.find(given)
+            let row: Option<ts.ModuleRow> = if mode_in(params, "mode") is .Some(mode) { program.get_resolved_module(file, name, mode) } else { .None }
+            module_answer(program, row)
+        }
+        "getResolvedModuleFromModuleSpecifier" => {
+            let node = h.node(program.ast, program.files, ts.lsp.string_at(params, "moduleSpecifier") ?? "")?
+            if !program.ast.is_string_literal_like(node) { fail client_error("moduleSpecifier must be a StringLiteralLike node") }
+            let is_given = ts.lsp.field(params, "sourceFile").is_some()
+            let file = if is_given { requested_file(program, params, "sourceFile")? } else { program.file_of(node) }
+            module_answer(program, program.get_resolved_module_from_module_specifier(file, node))
+        }
+        "getResolvedTypeReferenceDirective" => {
+            let file = requested_file(program, params, "file")?
+            type_reference_answer(program, file, ts.lsp.string_at(params, "typeDirectiveName") ?? "", mode_in(params, "mode"))
+        }
+        "getResolvedTypeReferenceDirectiveFromTypeReferenceDirective" => {
+            let file = requested_file(program, params, "sourceFile")?
+            let mode = mode_in(params, "resolutionMode")
+            if mode is .Some(.None) { mode = .Some(program.get_default_resolution_mode_for_file(file)) }
+            type_reference_answer(program, file, ts.lsp.string_at(params, "typeDirectiveName") ?? "", mode)
+        }
+        _ => return .None
+    }
+    .Some(answer)
+}
+
+/// The errors of one kind in `files`, sorted.
+fn Origins.diagnostics_of(o: Origins, mut c: ts.Checker, method: str, files: Vec<ts.FileId>) -> Vec<ts.Diagnostic> {
+    let program: view ts.Program = o.loaded.program
+    let out: Vec<ts.Diagnostic> = []
+    if method != "getSyntacticDiagnostics" && method != "getBindDiagnostics" { c.start() }
+    if method == "getDeclarationDiagnostics" { return ts.sort_and_deduplicate_diagnostics(program, program.get_declaration_diagnostics(mut c, files)) }
+    for file in files {
+        let f: view ts.SourceFile = program.files[file.i.to_u64()]
+        let found: Vec<ts.Diagnostic> = []
+        match method {
+            "getSyntacticDiagnostics" => program.add_syntactic_diagnostics_of_file(file, mut found)
+            "getBindDiagnostics" => found.append_cloned(f.bind_diagnostics)
+            "getSemanticDiagnostics" => found = o.loaded.get_semantic_diagnostics_of_file(mut c, file)
+            _ => {
+                if !program.skip_type_checking(file, false) {
+                    for d in c.get_suggestion_diagnostics(f.node) { found.push(c.diags[d.i.to_u64()].clone()) }
+                }
+            }
+        }
+        f.drop_unnecessary_in_virtual_code(file, mut found)
+        out.append_move(move found)
+    }
+    ts.sort_and_deduplicate_diagnostics(program, move out)
+}
+
+fn diagnostics_answer<F: ts.DiagFiles>(diagnostics: [ts.Diagnostic], files: F) -> std.bytes.Bytes {
+    let w = ts.lsp.JsonWriter.new()
+    push_diagnostics(mut w, diagnostics, files)
+    move w.out
+}
+
+fn mode_answer(mode: ts.ModuleKind) -> std.bytes.Bytes { bytes_of("${mode.value()}") }
+
+/// The mode that a parameter gives, or nothing for a number that no import has as its mode.
+fn mode_in(params: [u8], name: str) -> Option<ts.ModuleKind> {
+    let mode = ts.ModuleKind.from_value(ts.lsp.number_at(params, name) ?? 0) ?? return .None
+    if mode is .None | .CommonJS | .ESNext { .Some(mode) } else { .None }
+}
+
+/// A `ResolvedModule`, or `null` when the import leads nowhere.
+fn module_answer(program: ts.Program, row: Option<ts.ModuleRow>) -> std.bytes.Bytes {
+    let .Some(row) = row else { return bytes_of("null") }
+    let r: view ts.module.ResolvedModule = program.resolved_module(row)
+    if r.resolved_file_name.is_empty() { return bytes_of("null") }
+    let w = ts.lsp.JsonWriter.new()
+    w.open('{')
+    w.string_field("resolvedFileName", r.resolved_file_name)
+    if !r.original_path.is_empty() { w.string_field("originalPath", r.original_path) }
+    w.string_field("extension", r.extension)
+    w.key("resolvedUsingTsExtension")
+    w.bool(r.resolved_using_ts_extension)
+    w.key("resolvedUsingExtraExtensions")
+    w.bool(r.resolved_using_extra_extensions)
+    push_package_id(mut w, r.package_id)
+    w.key("isExternalLibraryImport")
+    w.bool(r.is_external_library_import)
+    if !r.alternate_result.is_empty() { w.string_field("alternateResult", r.alternate_result) }
+    w.close('}')
+    move w.out
+}
+
+/// A `ResolvedTypeReferenceDirective`, or `null` when the file has no such directive or it leads nowhere.
+fn type_reference_answer(program: ts.Program, file: ts.FileId, name: str, mode: Option<ts.ModuleKind>) -> std.bytes.Bytes {
+    for t in program.facts[file.i.to_u64()].type_references {
+        if t.name != name || mode != .Some(t.mode) || !t.resolved.is_resolved() { continue }
+        let w = ts.lsp.JsonWriter.new()
+        w.open('{')
+        w.key("primary")
+        w.bool(t.resolved.primary)
+        w.string_field("resolvedFileName", t.resolved.resolved_file_name)
+        if !t.resolved.original_path.is_empty() { w.string_field("originalPath", t.resolved.original_path) }
+        push_package_id(mut w, t.resolved.package_id)
+        w.key("isExternalLibraryImport")
+        w.bool(t.resolved.is_external_library_import)
+        w.close('}')
+        return move w.out
+    }
+    bytes_of("null")
+}
+
+fn push_package_id(mut w: ts.lsp.JsonWriter, id: ts.module.PackageId) {
+    if id.name.is_empty() { return }
+    w.key("packageId")
+    w.open('{')
+    w.string_field("name", id.name)
+    w.string_field("subModuleName", id.sub_module_name)
+    w.string_field("version", id.version)
+    w.string_field("peerDependencies", id.peer_dependencies)
+    w.close('}')
+}

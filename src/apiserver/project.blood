@@ -3,34 +3,43 @@ namespace ts.apiserver
 
 /// What the process gets when it's forked.
 struct ProjectSetup {
+    /// The number of the project.
+    handle: u64
     config: ts.ParsedCommandLine
     config_files: ts.DiagFileList
     current_directory: str
     case_sensitive: bool
 }
 
-/// Loads the program, says so with an answer to nothing, and answers requests from `c` until it ends.
-fn run_project(move setup: ProjectSetup, libs: view ts.ParsedLibs, mut c: Connection)
+/// Loads the program, says so with an answer to nothing, and answers requests from `connection` until it ends.
+fn run_project(move setup: ProjectSetup, libs: view ts.ParsedLibs, mut connection: Connection)
     needs { std.os.Libc, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
-    let ProjectSetup { config, config_files, current_directory, case_sensitive } = move setup
+    let ProjectSetup { handle, config, config_files, current_directory, case_sensitive } = move setup
     // With earlier files to look in, even if there are none, the trees have all comments.
     let earlier = ts.ParsedFiles {}
     let loaded = provide { ts.module.Cache.Live } {
         ts.new_program(move config, mut config_files, ts.vfs.LIB_PATH, .Some(libs), .Some(earlier), .None, ts.KeptProgram {}, true)
     }
-    if !c.answer("", "true") { return }
-    let p = OpenProject { program: loaded.program, file_ids: [], current_directory, case_sensitive }
-    for i in 0..loaded.program.files.len() {
-        let id = ts.FileId { i: i.to_u32() }
-        p.file_ids.push(file_id(loaded.program.files[i], p.module_options(id)))
-    }
+    if !connection.answer("", "true") { return }
+    let p = OpenProject { program: loaded.program, current_directory, case_sensitive }
+    let h = Handles { project: handle }
+    for i in 0..loaded.program.files.len() { h.add(loaded.program.files[i], p.module_options(ts.FileId { i: i.to_u32() })) }
+    h.sort()
+    let origins = Origins { loaded, config_files }
+    let c = ts.Checker.blank(loaded.program)
+    let for_diagnostics = ts.Checker.blank(loaded.program)
     loop {
-        let m = (c.read() ?? return) ?? return
-        let result = try p.answer(m.method, m.payload)
+        let m = (connection.read() ?? return) ?? return
+        let about_program = try p.answer_program(origins, mut h, mut for_diagnostics, m.method, m.payload)
+        let result: Result<std.bytes.Bytes, RequestError> = match about_program {
+            .Ok(.Some(answer)) => .Ok(answer)
+            .Ok(.None) => try p.answer(mut h, mut c, m.method, m.payload)
+            .Err(e) => .Err(e)
+        }
         let gone = match result {
-            .Ok(result) => !c.answer(m.id, result)
-            .Err(e) => !c.answer_error(m.id, e.message)
+            .Ok(result) => !connection.answer(m.id, result)
+            .Err(e) => !connection.answer_error(m.id, e.message)
         }
         if gone { return }
     }
@@ -38,24 +47,24 @@ fn run_project(move setup: ProjectSetup, libs: view ts.ParsedLibs, mut c: Connec
 
 struct OpenProject {
     program: view ts.Program
-    /// The number of each file in handles.
-    file_ids: Vec<u64>
     current_directory: str
     case_sensitive: bool
 }
 
-/// The methods that a project's process answers.
-fn is_project_method(method: str) -> bool { method is "getSourceFile" | "getSourceFileNames" | "getSourceFileMetadata" }
-
 /// Trees are bytes here, whatever the client's protocol is.
-fn OpenProject.answer(p: OpenProject, method: str, params: [u8]) -> std.bytes.Bytes fails { RequestError } {
+fn OpenProject.answer(p: OpenProject, mut h: Handles, mut c: ts.Checker, method: str, params: [u8]) -> std.bytes.Bytes fails { RequestError } {
+    h.snapshot = (ts.lsp.number_at(params, "snapshot") ?? ts.lsp.number_at(params, "symbol.snapshot") ?? 0).to_u64()
+    if is_symbol_method(method) && (ts.lsp.number_at(params, "symbol.kind") ?? 0) == 0 {
+        let row = h.described_file(ts.lsp.field(params, if method == "getSymbolOfDeclaration" { "file" } else { "symbol.file" }) ?? b"")?
+        return h.answer_symbol_method(p.program.ast, p.program.files, row, method, params)?
+    }
     match method {
         "getSourceFile" => {
             let .Some(id) = p.requested_file(params)? else { return std.bytes.Bytes.new() }
-            p.tree(id)
+            p.tree(h, id.i.to_u64())
         }
-        "treeOfFile" => p.tree(p.numbered_file(params)?)
-        "textOfFile" => bytes_of(p.program.files[p.numbered_file(params)?.i.to_u64()].text)
+        "treeOfFile" => p.tree(h, h.numbered_file(params)?)
+        "textOfFile" => bytes_of(p.program.files[h.numbered_file(params)?].text)
         "getSourceFileNames" => {
             let w = ts.lsp.JsonWriter.new()
             w.open('[')
@@ -78,22 +87,17 @@ fn OpenProject.answer(p: OpenProject, method: str, params: [u8]) -> std.bytes.By
             w.close('}')
             move w.out
         }
-        _ => fail not_answered(method)
+        _ => {
+            if h.answer_checker(p.program, mut c, method, params)? is .Some(answer) { return answer }
+            h.answer_written(mut c, method, params)? ?? fail not_answered(method)
+        }
     }
 }
 
-fn OpenProject.tree(p: OpenProject, id: ts.FileId) -> std.bytes.Bytes {
-    let i = id.i.to_u64()
-    let tree = encode_source_file(p.program.ast, p.program.files[i], p.module_options(id))
-    set_file_id(mut tree.bytes, p.file_ids[i])
+fn OpenProject.tree(p: OpenProject, h: Handles, row: u64) -> std.bytes.Bytes {
+    let tree = encode_source_file(p.program.ast, p.program.files[row], h.options[row])
+    set_file_id(mut tree.bytes, h.ids[row])
     move tree.bytes
-}
-
-/// The file that has the number `params` in handles.
-fn OpenProject.numbered_file(p: OpenProject, params: [u8]) -> ts.FileId fails { RequestError } {
-    let wanted = std.text.from_utf8_lossy(params)
-    for i in 0..p.file_ids.len() { if "${p.file_ids[i]}" == wanted { return ts.FileId { i: i.to_u32() } } }
-    fail client_error("source file is not available")
 }
 
 /// The file that `file` in the parameters names, if the program has it.

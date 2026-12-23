@@ -1,0 +1,227 @@
+// The numbers and texts that stand for files, nodes and symbols between requests: the handles of internal/api/session.go.
+namespace ts.apiserver
+
+/// The files that an answer can name: those of a program, or one that the client holds alone.
+struct Handles {
+    /// The number of each file, and what it was parsed as.
+    ids: Vec<u64> = []
+    options: Vec<ts.ExternalModuleIndicatorOptions> = []
+    rows: Map<u64, u64> = Map.new()
+    /// The places of each file's nodes in its encoded tree. Without any nodes until the first handle needs them.
+    indexes: Vec<NodeIndex> = []
+    /// Each file's `SourceFileDescriptor` in JSON, or "" until a symbol needs it: it has a hash of the whole text.
+    descriptors: Vec<str> = []
+    /// Where each file's nodes start, and its row, in the order of the store.
+    starts: Vec<(u32, u64)> = []
+    /// The project whose checker made the symbols that no file has, and the snapshot that the client asks about. 0 for a file alone.
+    project: u64 = 0
+    snapshot: u64 = 0
+}
+
+fn Handles.add(mut h: Handles, f: ts.SourceFile, options: ts.ExternalModuleIndicatorOptions) {
+    let id = file_id(f, options)
+    h.rows.insert(id, h.ids.len())
+    h.starts.push((f.node_lo, h.ids.len()))
+    h.ids.push(id)
+    h.options.push(options)
+    h.indexes.push(NodeIndex { nodes: [] })
+    h.descriptors.push("")
+}
+
+/// To be called after the last file.
+fn Handles.sort(mut h: Handles) { h.starts.sort() }
+
+/// The row of the file that has the number `text`.
+fn Handles.numbered_file(h: Handles, text: [u8]) -> u64 fails { RequestError } {
+    let id = std.num.parse_u64(std.text.from_utf8_lossy(text)) ?? 0
+    let .Some(row) = h.rows.lookup(id) else { fail client_error("source file is not available") }
+    row
+}
+
+/// The row of the file that a `SourceFileDescriptor` describes.
+fn Handles.described_file(h: Handles, descriptor: [u8]) -> u64 fails { RequestError } {
+    let .Some(row) = h.rows.lookup(file_id_of_descriptor(descriptor)?) else { fail client_error("source file is not available") }
+    row
+}
+
+/// The row of the file that has node `n`.
+fn Handles.row(h: Handles, n: ts.Node) -> u64 {
+    let lo: u64 = 0
+    let hi = h.starts.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if h.starts[mid].0 <= n.i { lo = mid } else { hi = mid }
+    }
+    h.starts[lo].1
+}
+
+fn Handles.index(mut h: Handles, a: ts.Ast, f: ts.SourceFile, row: u64) -> view NodeIndex {
+    if h.indexes[row].nodes.is_empty() { h.indexes[row] = index_nodes(a, f) }
+    h.indexes[row]
+}
+
+// ---- Nodes
+
+/// Names a node by its place in the tree that the client has, its kind and its file.
+fn Handles.node_text(mut h: Handles, a: ts.Ast, files: [ts.SourceFile], n: ts.Node) -> str {
+    let row = h.row(n)
+    let place = h.index(a, files[row], row).place_of(n)
+    "$place.${a.kind(n).ix()}.#${h.ids[row]}.${files[row].path}"
+}
+
+/// The node that `text` names, which is `PLACE.#FILE`.
+fn Handles.node(mut h: Handles, a: ts.Ast, files: [ts.SourceFile], text: str) -> ts.Node fails { RequestError } {
+    let parts = text.split(".#")
+    if parts.len() != 2 { fail client_error("invalid node handle ${quoted(text)}") }
+    let (at, id) = try { (std.num.parse_u64(parts[0])?, std.num.parse_u64(parts[1])?) } catch { _ => { fail client_error("invalid node handle ${quoted(text)}") } }
+    if h.rows.lookup(id) is .Some(row) {
+        let n = h.index(a, files[row], row).nodes.get(at) ?? ts.NIL
+        if n.some() { return n }
+    }
+    fail client_error("node handle ${quoted(text)} could not be resolved (file may not be loaded or handle may be stale)")
+}
+
+// ---- Symbols
+
+/// The row of the file that owns a symbol. A checker owns those that it made, and those of files that a content mapper made,
+/// because the client can't ask for such a file.
+fn Handles.owner(h: Handles, a: ts.Ast, files: [ts.SourceFile], s: ts.Symbol) -> Option<u64> {
+    let file = a.get_source_file_of_symbol(s)
+    if file.nil() { return .None }
+    let row = h.row(file)
+    if files[row].is_content_mapped() { .None } else { .Some(row) }
+}
+
+/// The number of a symbol. Symbols of a file count from its first one, so every process gives them the same number. A checker's
+/// have the project's number in front, because the client keeps those of all projects together.
+fn Handles.symbol_id(h: Handles, files: [ts.SourceFile], s: ts.Symbol, owner: Option<u64>) -> i64 {
+    if owner is .Some(row) { (s.i - files[row].sym_lo).to_i64() } else { (h.project << 32 | s.i.to_u64()).to_i64() }
+}
+
+/// The symbol with number `id` in a file.
+fn Handles.symbol_of_file(h: Handles, a: ts.Ast, files: [ts.SourceFile], row: u64, id: u64) -> ts.Symbol fails { RequestError } {
+    let s = ts.Symbol { i: std.num.min(id + files[row].sym_lo.to_u64(), 0xffff_ffff).to_u32() }
+    if id == 0 || s.i >= a.sym_lo + a.syms.len().to_u32() || h.owner(a, files, s) != .Some(row) {
+        fail client_error("symbol handle $id not found in source file")
+    }
+    s
+}
+
+/// A `CompactSymbolReference`.
+fn Handles.push_symbol_reference(h: Handles, mut w: ts.lsp.JsonWriter, a: ts.Ast, files: [ts.SourceFile], s: ts.Symbol) {
+    let owner = h.owner(a, files, s)
+    w.open('{')
+    w.number_field("id", h.symbol_id(files, s, owner))
+    if owner is .Some(row) { w.string_field("file", "${h.ids[row]}") }
+    w.close('}')
+}
+
+/// A `SymbolResponse`.
+fn Handles.push_symbol(mut h: Handles, mut w: ts.lsp.JsonWriter, a: ts.Ast, files: [ts.SourceFile], s: ts.Symbol) {
+    if s.nil() {
+        w.raw("null")
+        return
+    }
+    let owner = h.owner(a, files, s)
+    w.open('{')
+    w.key("reference")
+    w.open('{')
+    w.number_field("kind", if owner is .Some(_) { 0 } else { 1 })
+    if owner is .Some(row) {
+        w.key("file")
+        if h.descriptors[row].is_empty() { h.descriptors[row] = descriptor_of(files[row], h.options[row], h.ids[row]) }
+        w.raw(h.descriptors[row])
+    } else {
+        w.number_field("snapshot", h.snapshot.to_i64())
+        w.number_field("project", h.project.to_i64())
+    }
+    w.number_field("id", h.symbol_id(files, s, owner))
+    w.close('}')
+    w.string_field("name", a.escape_symbol_name(a.sym_name(s)))
+    w.number_field("flags", a.sym_flags(s).to_i64())
+    if a.sym_check_flags(s) != 0 { w.number_field("checkFlags", a.sym_check_flags(s).to_i64()) }
+    let declarations = a.sym_declarations(s)
+    if a.len(declarations) != 0 {
+        w.key("declarations")
+        w.open('[')
+        for i in 0..a.len(declarations) { w.string(h.node_text(a, files, a.at(declarations, i))) }
+        w.close(']')
+    }
+    let value = a.sym_value_declaration(s)
+    if value.some() { w.string_field("valueDeclaration", h.node_text(a, files, value)) }
+    if a.sym_parent(s).some() {
+        w.key("parent")
+        h.push_symbol_reference(mut w, a, files, a.sym_parent(s))
+    }
+    if a.sym_export_symbol(s).some() {
+        w.key("exportSymbol")
+        h.push_symbol_reference(mut w, a, files, a.sym_export_symbol(s))
+    }
+    w.close('}')
+}
+
+/// A `SourceFileDescriptor`.
+fn descriptor_of(f: ts.SourceFile, options: ts.ExternalModuleIndicatorOptions, id: u64) -> str {
+    let w = ts.lsp.JsonWriter.new()
+    w.open('{')
+    w.string_field("fileName", f.file_name)
+    w.string_field("path", f.path)
+    w.string_field("contentHash", ts.xxh3_128_hex(f.text))
+    w.string_field("parseOptionsKey", "${ts.bool_u32(options.jsx) | ts.bool_u32(options.force) << 1}")
+    w.number_field("scriptKind", f.script_kind.to_i64())
+    w.string_field("nodeId", "$id")
+    w.close('}')
+    w.out.into_str_lossy()
+}
+
+// ---- Questions about one file's symbols, which need no checker
+
+/// Whether a request names its symbol alone, or a declaration, and no project.
+fn is_symbol_method(method: str) -> bool {
+    method is "getParentOfSymbol" | "getMembersOfSymbol" | "getExportsOfSymbol" | "getExportSymbolOfSymbol" | "getSymbolOfDeclaration"
+}
+
+/// Answers for a symbol of the file in `row`, whose number in the parameters is `id`.
+fn Handles.answer_symbol_method(
+    mut h: Handles, a: ts.Ast, files: [ts.SourceFile], row: u64, method: str, params: [u8],
+) -> std.bytes.Bytes fails { RequestError } {
+    let w = ts.lsp.JsonWriter.new()
+    if method == "getSymbolOfDeclaration" {
+        let place = (ts.lsp.number_at(params, "index") ?? 0).to_u64()
+        let nodes = h.index(a, files[row], row).nodes
+        if place == 0 || place >= nodes.len() { fail client_error("declaration node index $place is out of range") }
+        if nodes[place].nil() { fail client_error("node index $place is not a node") }
+        let s = a.symbol(nodes[place])
+        h.push_symbol(mut w, a, files, s)
+        return move w.out
+    }
+    let s = h.symbol_of_file(a, files, row, (ts.lsp.number_at(params, "symbol.id") ?? 0).to_u64())?
+    match method {
+        "getParentOfSymbol" => h.push_symbol(mut w, a, files, a.sym_parent(s))
+        "getExportSymbolOfSymbol" => h.push_symbol(mut w, a, files, a.sym_export_symbol(s))
+        _ => {
+            let table = if method == "getMembersOfSymbol" { a.sym_members(s) } else { a.sym_exports(s) }
+            let found: Vec<ts.Symbol> = []
+            for i in 0..a.table_len(table) { found.push(a.table_symbol_at(table, i)) }
+            found.sort_by { x, y => compare_symbols_of_file(a, x, y) }
+            h.push_symbols(mut w, a, files, found)
+        }
+    }
+    move w.out
+}
+
+fn Handles.push_symbols(mut h: Handles, mut w: ts.lsp.JsonWriter, a: ts.Ast, files: [ts.SourceFile], symbols: [ts.Symbol]) {
+    w.open('[')
+    for s in symbols { h.push_symbol(mut w, a, files, s) }
+    w.close(']')
+}
+
+/// Orders symbols of one file by their declarations, then by name.
+fn compare_symbols_of_file(a: ts.Ast, x: ts.Symbol, y: ts.Symbol) -> std.Ordering {
+    let (dx, dy) = (a.first(a.sym_declarations(x)), a.first(a.sym_declarations(y)))
+    if dx.some() != dy.some() { return if dx.some() { .Less } else { .Greater } }
+    let by_place = a.pos(dx).cmp(a.pos(dy))
+    if by_place != .Equal { return by_place }
+    let by_name = a.atoms.bytes(a.sym_name(x)).cmp(a.atoms.bytes(a.sym_name(y)))
+    if by_name != .Equal { by_name } else { x.i.cmp(y.i) }
+}
