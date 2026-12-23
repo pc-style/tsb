@@ -261,6 +261,57 @@ To try it again, link with `-Wl,--emit-relocs -Wl,-z,separate-loadable-segments`
 find its runtime library. Record with `--instrument` on the programs of `tools/release.sh`, and rewrite with `--reorder-blocks=ext-tsp
 --reorder-functions=cdsort --split-functions --split-all-cold --split-eh --icf=1 --use-gnu-stack`, the main options of tsrs.
 
+## Loading with four threads
+
+Loading trpc with four threads takes tsb 113 ms and tsrs 84. **Both gain about the same from the threads now: tsb is 3.0 times as fast as
+with one, tsrs 3.2 times.** Measured at de1635e on 4 CPUs, medians of 11 `--noCheck` runs in ms. This tsb is a plain build and tsrs its
+published one, which has a profile, so compare the gain and not the times:
+
+| | tsb, 1 thread | tsb, 4 threads | gain | tsrs, 1 thread | tsrs, 4 threads | gain |
+|---|---:|---:|---:|---:|---:|---:|
+| trpc | 337 | 113 | 3.0x | 267 | 84 | 3.2x |
+| effect | 485 | 165 | 2.9x | 415 | 123 | 3.4x |
+| zod | 145 | 53 | 2.7x | 123 | 44 | 2.8x |
+| query-core | 156 | 61 | 2.6x | 115 | 38 | 3.0x |
+
+Two things make up the 29 ms on trpc:
+
+- **The same work takes more time on each thread.** With one thread the difference is 70 ms, which four threads share: about 17 ms
+  of loading. A profile makes that smaller: at 976fde0 the release build was 30 ms behind with one thread, so about 8 ms.
+- **tsb copies the trees, and tsrs doesn't.** Each thread fills a small store and copies it to the program's (`SharedStore.add`). Moving
+  the handles, copying, and waiting for the locks take 58 ms of the four threads' time on trpc, or about 14 ms of loading, and 118 on
+  effect, or about 29. perf was running for these, which makes loading take longer. tsrs reserves 32 GiB of addresses at a fixed place,
+  and its threads put nodes there directly, so no handle ever changes. The columns of an `Ast` are vectors, which one thread can't write
+  while another makes them grow.
+
+The rest is small. One thread runs alone for 16 ms in tsb and for 15 in tsrs. Apart from page faults, the kernel takes 37 ms of the
+threads' time in tsb and 21 in tsrs, though both make about 22,100 file system calls. We don't know why.
+
+### Moving field slots without a branch gains nothing
+
+`shift_slots` branches on the class of every slot, which a processor can't predict. We tried a version without that branch: it writes
+down what to add to the slots of 256 nodes, adds that in one vectorized loop, and renumbers the names after that. By itself it is 2.1 to
+2.5 times as fast: 11 ms instead of 28 for all trees of effect. In a whole run nothing of that shows. Loading with four threads in ms, plain
+builds, medians of 19 interleaved runs on 4 CPUs:
+
+| | before de1635e | de1635e | and the new `shift_slots` |
+|---|---:|---:|---:|
+| effect | 152 | 143 | 142 |
+| trpc | 121 | 117 | 117 |
+| zod | 48 | 45 | 44 |
+| query-core | 56 | 54 | 53 |
+
+And on 16 CPUs, medians of 25 runs in random order:
+
+| | before de1635e | de1635e | and the new `shift_slots` |
+|---|---:|---:|---:|
+| effect | 95 | 85 | 87 |
+| trpc | 81 | 77 | 75 |
+| zod | 49 | 48 | 47 |
+| query-core | 50 | 49 | 51 |
+
+It gave the right handles in all 19,262 conformance cases and on 15 projects, but 60 more lines aren't worth 1 ms, so it was dropped.
+
 ## How to repeat it
 
 `tools/profile/compare.py` reads the counts. It needs `~/ref/ts` and the source of tsrs.
