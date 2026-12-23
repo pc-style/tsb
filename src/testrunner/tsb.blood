@@ -9,10 +9,7 @@ pub fn tsb_answer(plan: CompilePlan, libs: view ts.ParsedLibs, mut p: Progress) 
         let setup = set_up(plan)?
         let skip = unsupported_options(setup.line.options)
         if !skip.is_empty() { return p.stop(.Skipped, skip) }
-        let files = program_files(plan, setup, p.o.corpus)?
-        let loaded = provide { ts.vfs.Fs.Memory(move files), ts.module.Cache.Live } {
-            ts.new_program(setup.line.clone(), ts.vfs.LIB_PATH, .Some(libs))
-        }
+        let loaded = load_program(plan, setup, false, libs, p.o.corpus)?
         if setup.line.options.trace_resolution.is_true() { p.say(.Trace, trace_text(plan, loaded.traces))? }
         let reported = ts.ReportedFiles { program: loaded.program, others: setup.others }
         let early = setup.line.get_config_file_parsing_diagnostics()
@@ -23,33 +20,50 @@ pub fn tsb_answer(plan: CompilePlan, libs: view ts.ParsedLibs, mut p: Progress) 
             all.append_move(loaded.program.get_bind_diagnostics())
             p.say(.Load, load_text(reported, ts.sort_and_deduplicate_diagnostics(reported, move all)))?
         }
-        let asks_checker = p.o.kinds.contains(.Errors) || plan.types
-        // What was asked before can change the checker's answers, and the reference checks the program that it has emitted.
-        let emitter = ts.EmitContext.new(loaded.program)
-        emitter.check.start()
-        let same_program = emits_before_checking(setup.line.options, plan.check_order)
-        if plan.emit || asks_checker && same_program {
-            if plan.check_order == "typesfirst" { query_files(loaded, mut emitter.check) }
-            let emitted = emit_program(loaded.program, mut emitter)
-            if plan.emit { p.say(.Js, js_text(emitted, .None, wants_full_paths(p.c)))? }
-            if !same_program {
-                emitter = ts.EmitContext.new(loaded.program)
-                emitter.check.start()
+        let wants_errors = p.o.kinds.contains(.Errors)
+        if !plan.emit && !wants_errors && !plan.types { return p.stop(.Unsupported, "tsb doesn't write this kind yet") }
+        if plan.check_order == "editorfirst" {
+            return p.stop(.Unsupported, "@checkOrder: editorfirst needs signature help, inlay hints and hover")
+        }
+        let options: view ts.CompilerOptions = loaded.program.options
+        // The harness emits before it checks, with the same checker, since writing the output can make a difference to the errors.
+        let c = ts.EmitContext.new(loaded.program)
+        c.check.start()
+        let emitted = emit_program(loaded, reported, mut c, plan.check_order)
+        let sorted: Vec<ts.Diagnostic> = []
+        if wants_errors || plan.types || emitted.depends_on_errors() {
+            sorted = all_diagnostics(loaded, reported, early, mut c.check, plan)
+            emitted.has_diagnostics = !sorted.is_empty()
+        }
+        if plan.emit {
+            // The baseline also has what `--noCheck` writes differently, which can only be files that errors held back.
+            let unchecked: Option<Emitted> = .None
+            if emitted.no_emit_on_error && emitted.outputs.is_empty() && !options.no_check.is_true() {
+                let other = load_program(plan, setup, true, libs, p.o.corpus)?
+                let again = ts.EmitContext.new(other.program)
+                again.check.start()
+                unchecked = .Some(emit_program(other, ts.ReportedFiles { program: other.program, others: setup.others }, mut again, plan.check_order))
+            }
+            p.say(.Js, js_text(emitted, unchecked, wants_full_paths(p.c)))?
+            if options.get_emit_declarations() { p.result.add_rest([.Dts], .Unsupported, "todo emitDeclarationFile") }
+            if options.get_are_declaration_maps_enabled() { p.result.add_rest([.Map], .Unsupported, "todo emitDeclarationFile") }
+            else { p.say(.Map, map_text(emitted, plan, wants_full_paths(p.c)))? }
+        }
+        if options.get_emit_declarations() { p.result.add_rest([.Errors], .Unsupported, "todo GetDeclarationDiagnostics") }
+        else if wants_errors {
+            // It also checks a program that emits nothing, and says so when that finds another number of errors.
+            let own = ts.Checker.new(loaded.program)
+            let before = all_diagnostics(loaded, reported, early, mut own, plan).len()
+            if before != sorted.len() {
+                p.result.add_rest([.Errors], .Fail, "$before errors before emitting, but ${sorted.len()} after")
+            } else {
+                p.say(.Errors, errors_text(reported, plan, setup.compiled, sorted, options.pretty.is_true()))?
             }
         }
-        if !p.o.kinds.contains(.Errors) && !plan.types { return p.stop(.Unsupported, "tsb doesn't write this kind yet") }
-        // The harness asks for every kind of error, even when an earlier kind has some.
-        if plan.check_order == "editorfirst" { return p.stop(.Unsupported, "@checkOrder: editorfirst needs signature help, inlay hints and hover") }
-        let all = move early
-        all.append_move(checker_diagnostics(loaded, mut emitter.check, plan.check_order))
-        if plan.capture_suggestions { all.append_move(suggestions(loaded.program, mut emitter.check)) }
-        let sorted = ts.sort_and_deduplicate_diagnostics(reported, move all)
-        if setup.line.options.get_emit_declarations() { p.result.add_rest([.Errors], .Unsupported, "todo GetDeclarationDiagnostics") }
-        else { p.say(.Errors, errors_text(reported, plan, setup.compiled, sorted, setup.line.options.pretty.is_true()))? }
         if plan.types {
             let files = shown_files(loaded.program, plan, setup.compiled)
-            p.say(.Types, types_or_symbols_text(mut emitter.check, p.c, plan, files, false, !sorted.is_empty()))?
-            p.say(.Symbols, types_or_symbols_text(mut emitter.check, p.c, plan, files, true, !sorted.is_empty()))?
+            p.say(.Types, types_or_symbols_text(mut c.check, p.c, plan, files, false, !sorted.is_empty()))?
+            p.say(.Symbols, types_or_symbols_text(mut c.check, p.c, plan, files, true, !sorted.is_empty()))?
         }
         p.stop(.Unsupported, "tsb doesn't write this kind yet")
     } catch {
@@ -58,27 +72,60 @@ pub fn tsb_answer(plan: CompilePlan, libs: view ts.ParsedLibs, mut p: Progress) 
     }
 }
 
-/// Whether the reference has emitted the program itself, not a copy of it, by the time it asks for errors. With `noEmitOnError`
-/// the errors come first.
-fn emits_before_checking(o: ts.CompilerOptions, order: str) -> bool { !o.no_emit_on_error.is_true() && order != "isolated" }
+fn load_program(
+    plan: CompilePlan, setup: Setup, no_check: bool, libs: view ts.ParsedLibs, corpus: Corpus,
+) -> ts.LoadedProgram needs { std.sys.Fs, std.tasks.Tasks } fails { BadTest, std.sys.IoError } {
+    let files = program_files(plan, setup, corpus)?
+    let line = setup.line.clone()
+    if no_check { line.options.no_check = .True }
+    provide { ts.vfs.Fs.Memory(move files), ts.module.Cache.Live } { ts.new_program(move line, ts.vfs.LIB_PATH, .Some(libs)) }
+}
 
-/// The JavaScript of every file, made from the last file to the first as the reference does with one checker. There are no
-/// output paths yet, so each file is written next to its source.
-fn emit_program(p: ts.Program, mut c: ts.EmitContext) -> Emitted {
-    let e = Emitted {}
-    let count = p.files.len()
-    for i in 0..count {
-        let index = count - 1 - i
-        let name = p.files[index].file_name
-        e.sources.push(name.clone())
-        let file = ts.FileId { i: index.to_u32() }
-        if p.options.no_emit.is_true() || p.options.emit_declaration_only.is_true() || !p.source_file_may_be_emitted(file) { continue }
-        let text = c.emit_js_file(file)
-        e.outputs.push(EmittedFile { name: "${strip_extension(name)}${ts.get_output_extension(name, p.options.jsx)}", text, source: name.clone() })
+/// Every kind of error, even when an earlier kind has some. `early` has the ones that need no checker.
+fn all_diagnostics(
+    p: ts.LoadedProgram, files: ts.ReportedFiles, early: Vec<ts.Diagnostic>, mut c: ts.Checker, plan: CompilePlan,
+) -> Vec<ts.Diagnostic> {
+    let all = early.clone()
+    all.append_move(checker_diagnostics(p, mut c, plan.check_order))
+    if plan.capture_suggestions { all.append_move(suggestions(p.program, mut c)) }
+    ts.sort_and_deduplicate_diagnostics(files, move all)
+}
+
+/// The JavaScript and source maps of every file, the last file first as with one checker. Declarations are still a todo, which is
+/// why this doesn't call `Program.emit`.
+fn emit_program(loaded: ts.LoadedProgram, reported: ts.ReportedFiles, mut c: ts.EmitContext, check_order: str) -> Emitted {
+    let p: view ts.Program = loaded.program
+    let o: view ts.CompilerOptions = p.options
+    let out = Emitted {
+        source_map: o.source_map.is_true(), inline_source_map: o.inline_source_map.is_true(), declaration: o.get_emit_declarations(),
+        no_emit: o.no_emit.is_true(), no_emit_on_error: o.no_emit_on_error.is_true(),
     }
-    e.sources.reverse()
-    e.outputs.reverse()
-    e
+    for f in p.files { out.sources.push(f.file_name.clone()) }
+    if out.no_emit { return out }
+    if out.no_emit_on_error && !loaded.get_diagnostics_of_any_program(reported, mut c.check).is_empty() { return out }
+    let files = p.get_source_files_to_emit(false, false)
+    files.reverse()
+    if check_order == "typesfirst" { query_files(loaded, mut c.check) }
+    provide { ts.vfs.Fs.Memory(ts.vfs.MemoryFiles.new(p.case_sensitive)) } {
+        for file in files {
+            let source: view str = p.files[file.i].file_name
+            let paths = ts.get_output_paths_for(source, o, p.common_source_directory, p.case_sensitive, ts.ForceEmitPaths {})
+            if paths.js_file_path.is_empty() || p.is_emit_blocked(paths.js_file_path) { continue }
+            let r = ts.EmitResult {}
+            if check_order == "isolated" {
+                let own = ts.EmitContext.new(p)
+                own.check.start()
+                p.write_js_file(file, paths, mut own, mut r)
+            } else { p.write_js_file(file, paths, mut c, mut r) }
+            for name in r.emitted_files {
+                let text = ts.vfs.Fs.read_file(name) ?? ""
+                // Reading drops the mark.
+                if o.emit_bom.is_true() && name == paths.js_file_path { text = "\u{feff}$text" }
+                out.outputs.push(EmittedFile { name: name.clone(), text, source: source.to_owned() })
+            }
+        }
+    }
+    out
 }
 
 /// `syntaxErrors` in tests/conformance/oracle.mjs, by tsb's parser.

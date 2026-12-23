@@ -6,7 +6,7 @@ expanded) and compares tsb's output with the reference's baselines. The runner i
 ```sh
 blood build tsb_test.main -o build/tsb-test --dev --opt 2   # --dev keeps the names that todo("...") prints
 build/tsb-test run --kind syntax                            # the parser alone, on every file
-build/tsb-test run --kind load,trace,js                     # what needs no type checker; all of it takes under a minute
+build/tsb-test run --kind errors,types,symbols              # what the checker says; every kind takes 80 s on 4 cores
 build/tsb-test run conformance/jsx --diff                   # cases whose name contains the text; - expected, + actual
 build/tsb-test run --failed --diff                          # what did not pass in the last run
 build/tsb-test check                                        # exit 1 when a case in passing.txt stopped passing
@@ -29,8 +29,14 @@ processes: a trap, a stack overflow or a case over `--timeout` costs that case o
 `reduce` keeps the codes that only one side reports. For a kind without codes, or with equal codes, it keeps the first missing
 line and the first line too many.
 
-A case can be right about one kind and stop in unported code at a later one: `syntax`, `trace`, `load`, `js`, then `errors`.
-Each kind is recorded as soon as it is known.
+A case can be right about one kind and stop in unported code at a later one: `syntax`, `trace`, `load`, `js`, `map`, `errors`,
+`types`, then `symbols`. Each kind is recorded as soon as it is known.
+
+As in the reference's harness, tsb writes the output first and then checks with the same checker. For `errors` it also checks
+with a checker that wrote nothing, which is what the command line does, and fails the case if the number of errors differs.
+
+The corpus only has programs that somebody wrote. `tests/differential/mutate.py` compares tsb with tsc on test files with a few
+tokens changed at random.
 
 ## The harness against the real compiler
 
@@ -54,5 +60,4 @@ and 3 need the same things the API can't do. Four cases differ because of the AP
 `declarationEmitToDeclarationDirWithDeclarationOption` have an error in a config file, `noFlakyDeclarationEmitSharedCheckerOrder`
 depends on checking and emitting with one checker, and `checkOrderSpreadCycle(checkorder=isolated)` on a new program for each file.
 
-tsb is compared with the baselines themselves, so none of these is an excuse for tsb. **To get the `errors` baselines right,
-tsb must emit first and then check with the same checkers.**
+tsb is compared with the baselines themselves, so none of these is an excuse for tsb.
