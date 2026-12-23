@@ -1,0 +1,504 @@
+// Intersections and their reductions, and the predicates on pattern literals and empty objects (checker.go,
+// `intersectTypes` to `isGenericStringLikeType`).
+namespace ts
+
+/// The reference's `orderedSet[*Type]`: insertion order, with a map once a linear scan stops paying off.
+pub struct TypeSet {
+    pub values: Vec<Type> = []
+    /// 1 for a member, 2 for one that was replaced.
+    priv seen: PagedMap = PagedMap {}
+    priv mapped: bool = false
+}
+pub fn TypeSet.contains(s: TypeSet, t: Type) -> bool { if s.mapped { s.seen.get(t.i) == 1 } else { s.values.contains(t) } }
+pub fn TypeSet.add(mut s: TypeSet, t: Type) {
+    s.values.push(t)
+    if s.mapped {
+        s.seen.set(t.i, 1)
+    } else if s.values.len() > 16 {
+        s.mapped = true
+        for k in 0..s.values.len() { s.seen.set(s.values[k].i, 1) }
+    }
+}
+/// Preserves order. The caller must ensure `new_value` is not already in the set.
+pub fn TypeSet.replace(mut s: TypeSet, old_value: Type, new_value: Type) -> bool {
+    if !s.contains(old_value) { return false }
+    for k in 0..s.values.len() {
+        if s.values[k] == old_value {
+            s.values[k] = new_value
+            break
+        }
+    }
+    if s.mapped {
+        s.seen.set(old_value.i, 2)
+        s.seen.set(new_value.i, 1)
+    }
+    true
+}
+
+pub fn Checker.intersect_types(mut c: Checker, type1: Type, type2: Type) -> Type {
+    if type1.nil() { return type2 }
+    if type2.nil() { return type1 }
+    c.intersection_of([type1, type2], IntersectionFlagsNone, NIL_ALIAS)
+}
+// We normalize combinations of intersection and union types based on the distributive property of the '&'
+// operator. Specifically, because X & (A | B) is equivalent to X & A | X & B, we can transform intersection
+// types with union type constituents into equivalent union types with intersection type constituents and
+// effectively ensure that union types are always at the top level in type representations.
+//
+// We do not perform structural deduplication on intersection types. Intersection types are created only by the &
+// type operator and we can't reduce those because we want to support recursive intersection types. For example,
+// a type alias of the form "type List<T> = T & { next: List<T> }" cannot be reduced during its declaration.
+// Also, unlike union types, the order of the constituent types is preserved in order that overload resolution
+// for intersections of types with signatures can be deterministic.
+pub fn Checker.get_intersection_type(mut c: Checker, types: List<Type>) -> Type { c.get_intersection_type_ex(types, IntersectionFlagsNone, NIL_ALIAS) }
+pub fn Checker.get_intersection_type_ex(mut c: Checker, types: List<Type>, flags: u32, alias: TypeAlias) -> Type {
+    c.intersection_of(c.vec(types), flags, alias)
+}
+/// `getIntersectionTypeEx` for types that are in a buffer.
+pub fn Checker.intersection_of(mut c: Checker, types: [Type], flags: u32, alias: TypeAlias) -> Type {
+    let set = TypeSet {}
+    let includes = 0u32
+    for t in types { includes = c.add_type_to_intersection(mut set, includes, c.get_regular_type_of_literal_type(t)) }
+    let object_flags = ObjectFlagsNone
+    // An intersection type is considered empty if it contains
+    // the type never, or
+    // more than one unit type or,
+    // an object type and a nullable type (null or undefined), or
+    // a string-like type and a type known to be non-string-like, or
+    // a number-like type and a type known to be non-number-like, or
+    // a symbol-like type and a type known to be non-symbol-like, or
+    // a void-like type and a type known to be non-void-like, or
+    // a non-primitive type and a type known to be primitive.
+    if includes & TypeFlagsNever != 0 { return if set.contains(c.silent_never_type) { c.silent_never_type } else { c.never_type } }
+    if c.strict_null_checks && includes & TypeFlagsNullable != 0
+        && includes & (TypeFlagsObject | TypeFlagsNonPrimitive | TypeFlagsIncludesEmptyObject) != 0
+        || is_disjoint(includes, TypeFlagsNonPrimitive)
+        || is_disjoint(includes, TypeFlagsStringLike)
+        || is_disjoint(includes, TypeFlagsNumberLike)
+        || is_disjoint(includes, TypeFlagsBigIntLike)
+        || is_disjoint(includes, TypeFlagsESSymbolLike)
+        || is_disjoint(includes, TypeFlagsVoidLike) {
+        return c.never_type
+    }
+    let type_set = move set.values
+    if includes & (TypeFlagsTemplateLiteral | TypeFlagsStringMapping) != 0 && includes & TypeFlagsStringLiteral != 0 {
+        if c.extract_redundant_template_literals(mut type_set) { return c.never_type }
+    }
+    if includes & TypeFlagsAny != 0 {
+        if includes & TypeFlagsIncludesWildcard != 0 { return c.wildcard_type }
+        if includes & TypeFlagsIncludesError != 0 { return c.error_type }
+        return c.any_type
+    }
+    if !c.strict_null_checks && includes & TypeFlagsNullable != 0 {
+        if includes & TypeFlagsIncludesEmptyObject != 0 { return c.never_type }
+        if includes & TypeFlagsUndefined != 0 { return c.undefined_type }
+        return c.null_type
+    }
+    if includes & TypeFlagsString != 0 && includes & (TypeFlagsStringLiteral | TypeFlagsTemplateLiteral | TypeFlagsStringMapping) != 0
+        || includes & TypeFlagsNumber != 0 && includes & TypeFlagsNumberLiteral != 0
+        || includes & TypeFlagsBigInt != 0 && includes & TypeFlagsBigIntLiteral != 0
+        || includes & TypeFlagsESSymbol != 0 && includes & TypeFlagsUniqueESSymbol != 0
+        || includes & TypeFlagsVoid != 0 && includes & TypeFlagsUndefined != 0
+        || includes & TypeFlagsIncludesEmptyObject != 0 && includes & TypeFlagsDefinitelyNonNullable != 0 {
+        if flags & IntersectionFlagsNoSupertypeReduction == 0 { c.remove_redundant_supertypes(mut type_set, includes) }
+    }
+    if includes & TypeFlagsIncludesMissingType != 0 {
+        for k in 0..type_set.len() {
+            if type_set[k] == c.undefined_type {
+                type_set[k] = c.missing_type
+                break
+            }
+        }
+    }
+    if type_set.is_empty() { return c.unknown_type }
+    if type_set.len() == 1 { return type_set[0] }
+    if type_set.len() == 2 && flags & IntersectionFlagsNoConstraintReduction == 0 {
+        let first_is_variable = c.type_flags(type_set[0]) & TypeFlagsTypeVariable != 0
+        let type_variable = if first_is_variable { type_set[0] } else { type_set[1] }
+        let primitive_type = if first_is_variable { type_set[1] } else { type_set[0] }
+        if c.type_flags(type_variable) & TypeFlagsTypeVariable != 0
+            && (c.type_flags(primitive_type) & (TypeFlagsPrimitive | TypeFlagsNonPrimitive) != 0 && !c.is_generic_string_like_type(primitive_type)
+                || includes & TypeFlagsIncludesEmptyObject != 0) {
+            // We have an intersection T & P or P & T, where T is a type variable and P is a primitive type, the object type, or {}.
+            let constraint = c.get_base_constraint_of_type(type_variable)
+            // Check that T's constraint is similarly composed of primitive types, the object type, or {}.
+            if constraint.some() && c.every_type(constraint, Checker.is_primitive_or_object_or_empty_type) {
+                // If T's constraint is a subtype of P, simply return T. For example, given `T extends "a" | "b"`,
+                // the intersection `T & string` reduces to just T.
+                if c.is_type_strict_subtype_of(constraint, primitive_type) { return type_variable }
+                if !(c.type_flags(constraint) & TypeFlagsUnion != 0
+                    && c.some_type_by(constraint, primitive_type, 0, { mut c, p, _, n => c.is_type_strict_subtype_of(n, p) })) {
+                    // No constituent of T's constraint is a subtype of P. If P is also not a subtype of T's constraint,
+                    // then the constraint and P are unrelated, and the intersection reduces to never. For example, given
+                    // `T extends "a" | "b"`, the intersection `T & number` reduces to never.
+                    if !c.is_type_strict_subtype_of(primitive_type, constraint) { return c.never_type }
+                }
+                // Some constituent of T's constraint is a subtype of P, or P is a subtype of T's constraint. Thus,
+                // the intersection further constrains the type variable. For example, given `T extends string | number`,
+                // the intersection `T & "a"` is marked as a constrained type variable. Likewise, given `T extends "a" | 1`,
+                // the intersection `T & number` is marked as a constrained type variable.
+                object_flags = ObjectFlagsIsConstrainedTypeVariable
+            }
+        }
+    }
+    let key_types = c.list(type_set)
+    let key = c.get_intersection_key(key_types, flags, alias)
+    let result = Type { i: c.intersection_types.get(key) }
+    if result.nil() {
+        if includes & TypeFlagsUnion != 0 {
+            result = c.intersect_unions(mut type_set, types.len(), flags, alias)
+        } else {
+            let propagating = c.get_propagating_flags_of_types(c.list(types), TypeFlagsNullable)
+            result = c.new_intersection_type(object_flags | propagating, key_types)
+            c.set_type_alias(result, alias)
+        }
+        c.intersection_types.set(key, result.i)
+    }
+    result
+}
+/// Whether an intersection includes a type from `domain` and one from another disjoint domain.
+priv fn is_disjoint(includes: u32, domain: u32) -> bool { includes & domain != 0 && includes & (TypeFlagsDisjointDomains & ~domain) != 0 }
+/// The part of `getIntersectionTypeEx` for a type set that includes unions; the arguments were `input_count` long.
+priv fn Checker.intersect_unions(mut c: Checker, mut type_set: Vec<Type>, input_count: u64, flags: u32, alias: TypeAlias) -> Type {
+    if c.intersect_unions_of_primitive_types(mut type_set) {
+        // When the intersection creates a reduced set (which might mean that *all* union types have
+        // disappeared), we restart the operation to get a new set of combined flags. Once we have
+        // reduced we'll never reduce again, so this occurs at most once.
+        return c.intersection_of(type_set, flags, alias)
+    }
+    let all_with_undefined = true
+    let all_with_null = true
+    for t in type_set {
+        if !c.is_union_with_undefined(t) { all_with_undefined = false }
+        if !c.is_union_with_null(t) { all_with_null = false }
+    }
+    if all_with_undefined {
+        let contained_undefined_type = c.undefined_type
+        for k in 0..type_set.len() {
+            if c.contains_missing_type(type_set[k]) {
+                contained_undefined_type = c.missing_type
+                break
+            }
+        }
+        for k in 0..type_set.len() { type_set[k] = c.filter_type(type_set[k], { mut c, t => c.is_not_undefined_type(t) }) }
+        let rest = c.intersection_of(type_set, flags, NIL_ALIAS)
+        return c.union_of([rest, contained_undefined_type], UnionReductionLiteral, alias, NIL_TYPE)
+    }
+    if all_with_null {
+        for k in 0..type_set.len() { type_set[k] = c.filter_type(type_set[k], { mut c, t => c.is_not_null_type(t) }) }
+        let rest = c.intersection_of(type_set, flags, NIL_ALIAS)
+        return c.union_of([rest, c.null_type], UnionReductionLiteral, alias, NIL_TYPE)
+    }
+    if type_set.len() >= 3 && input_count > 2 {
+        // When we have three or more constituents, more than two inputs (to head off infinite reexpansion), some of which are unions, we employ a "divide and conquer" strategy
+        // where A & B & C & D is processed as (A & B) & (C & D). Since intersections of unions often produce far smaller
+        // unions of intersections than the full cartesian product (due to some intersections becoming `never`), this can
+        // dramatically reduce the overall work.
+        let middle = type_set.len() / 2
+        let left = c.intersection_of(type_set[..middle], flags, NIL_ALIAS)
+        let right = c.intersection_of(type_set[middle..], flags, NIL_ALIAS)
+        return c.intersection_of([left, right], flags, alias)
+    }
+    // We are attempting to construct a type of the form X & (A | B) & (C | D). Transform this into a type of
+    // the form X & A & C | X & A & D | X & B & C | X & B & D. If the estimated size of the resulting union type
+    // exceeds 100000 constituents, report an error.
+    if !c.check_cross_product_union(c.list(type_set)) { return c.error_type }
+    let constituents = c.get_cross_product_intersections(type_set, flags)
+    // We attach a denormalized origin type when at least one constituent of the cross-product union is an
+    // intersection (i.e. when the intersection didn't just reduce one or more unions to smaller unions) and
+    // the denormalized origin has fewer constituents than the union itself.
+    let origin = NIL_TYPE
+    let has_intersection = false
+    for t in constituents { if c.is_intersection_type(t) { has_intersection = true } }
+    if has_intersection && c.constituent_count_of(constituents) > c.constituent_count_of(type_set) {
+        let origin_types = c.list(type_set)
+        origin = c.new_intersection_type(ObjectFlagsNone, origin_types)
+    }
+    c.union_of(constituents, UnionReductionLiteral, alias, origin)
+}
+pub fn Checker.is_union_with_undefined(c: Checker, t: Type) -> bool {
+    c.type_flags(t) & TypeFlagsUnion != 0 && c.type_flags(c.at(c.union_types(t), 0)) & TypeFlagsUndefined != 0
+}
+pub fn Checker.is_union_with_null(c: Checker, t: Type) -> bool {
+    if c.type_flags(t) & TypeFlagsUnion == 0 { return false }
+    let types = c.union_types(t)
+    (c.type_flags(c.at(types, 0)) | c.type_flags(c.at(types, 1))) & TypeFlagsNull != 0
+}
+pub fn Checker.is_intersection_type(c: Checker, t: Type) -> bool { c.type_flags(t) & TypeFlagsIntersection != 0 }
+pub fn Checker.is_primitive_union(c: Checker, t: Type) -> bool { c.type_object_flags(t) & ObjectFlagsPrimitiveUnion != 0 }
+pub fn Checker.is_not_undefined_type(c: Checker, t: Type) -> bool { c.type_flags(t) & TypeFlagsUndefined == 0 }
+pub fn Checker.is_not_null_type(c: Checker, t: Type) -> bool { c.type_flags(t) & TypeFlagsNull == 0 }
+// Add the given type to the given type set. Order is preserved, freshness is removed from literal
+// types, duplicates are removed, and nested types of the given kind are flattened into the set.
+priv fn Checker.add_type_to_intersection(mut c: Checker, mut type_set: TypeSet, includes: u32, t: Type) -> u32 {
+    let includes = includes
+    let t = t
+    let flags = c.type_flags(t)
+    if flags & TypeFlagsIntersection != 0 {
+        let types = c.union_types(t)
+        for i in 0..c.len(types) {
+            let u = c.get_regular_type_of_literal_type(c.at(types, i))
+            includes = c.add_type_to_intersection(mut type_set, includes, u)
+        }
+        return includes
+    }
+    if c.is_empty_anonymous_object_type(t) {
+        if includes & TypeFlagsIncludesEmptyObject == 0 {
+            includes |= TypeFlagsIncludesEmptyObject
+            type_set.add(t)
+        }
+        return includes
+    }
+    if flags & TypeFlagsAnyOrUnknown != 0 {
+        if t == c.wildcard_type { includes |= TypeFlagsIncludesWildcard }
+        if c.is_error_type(t) { includes |= TypeFlagsIncludesError }
+    } else if c.strict_null_checks || flags & TypeFlagsNullable == 0 {
+        if t == c.missing_type {
+            includes |= TypeFlagsIncludesMissingType
+            t = c.undefined_type
+        }
+        if !type_set.contains(t) {
+            if c.type_flags(t) & TypeFlagsUnit != 0 && includes & TypeFlagsUnit != 0 {
+                // An enum member is a subtype of the plain literal with the same value.
+                if flags & TypeFlagsEnumLiteral != 0 {
+                    let literal = c.get_matching_non_enum_literal(t)
+                    if literal.some() && type_set.replace(literal, t) { return includes | flags & TypeFlagsIncludesMask }
+                } else if flags & TypeFlagsStringOrNumberLiteral != 0 && includes & TypeFlagsEnumLiteral != 0 {
+                    for existing in type_set.values { if c.get_matching_non_enum_literal(existing) == t { return includes } }
+                }
+                // We have seen two distinct unit types which means we should reduce to an
+                // empty intersection. Adding TypeFlags.NonPrimitive causes that to happen.
+                includes |= TypeFlagsNonPrimitive
+            }
+            type_set.add(t)
+        }
+    }
+    includes | flags & TypeFlagsIncludesMask
+}
+priv fn Checker.remove_redundant_supertypes(mut c: Checker, mut types: Vec<Type>, includes: u32) {
+    let i = types.len()
+    while i > 0 {
+        i -= 1
+        let t = types[i]
+        let flags = c.type_flags(t)
+        let remove = flags & TypeFlagsString != 0 && includes & (TypeFlagsStringLiteral | TypeFlagsTemplateLiteral | TypeFlagsStringMapping) != 0
+            || flags & TypeFlagsNumber != 0 && includes & TypeFlagsNumberLiteral != 0
+            || flags & TypeFlagsBigInt != 0 && includes & TypeFlagsBigIntLiteral != 0
+            || flags & TypeFlagsESSymbol != 0 && includes & TypeFlagsUniqueESSymbol != 0
+            || flags & TypeFlagsVoid != 0 && includes & TypeFlagsUndefined != 0
+            || c.is_empty_anonymous_object_type(t) && includes & TypeFlagsDefinitelyNonNullable != 0
+        if remove { delete_at(mut types, i) }
+    }
+}
+/// Drops the templates and string mappings that a string literal of the set makes redundant. True when they exclude each other.
+priv fn Checker.extract_redundant_template_literals(mut c: Checker, mut types: Vec<Type>) -> bool {
+    let literals: Vec<Type> = []
+    for t in types { if c.type_flags(t) & TypeFlagsStringLiteral != 0 { literals.push(t) } }
+    let i = types.len()
+    while i > 0 {
+        i -= 1
+        let t = types[i]
+        if c.type_flags(t) & (TypeFlagsTemplateLiteral | TypeFlagsStringMapping) == 0 { continue }
+        for k in 0..literals.len() {
+            if c.is_type_subtype_of(literals[k], t) {
+                // For example, `get${T}` & "getX" is just "getX", and Lowercase<string> & "foo" is just "foo"
+                delete_at(mut types, i)
+                break
+            }
+            if c.is_pattern_literal_type(t) { return true }
+        }
+    }
+    false
+}
+// If the given list of types contains more than one union of primitive types, replace the
+// first with a union containing an intersection of those primitive types, then remove the
+// other unions and return true. Otherwise, do nothing and return false.
+priv fn Checker.intersect_unions_of_primitive_types(mut c: Checker, mut types: Vec<Type>) -> bool {
+    let union_types: Vec<Type> = []
+    let index = 0u64
+    for k in 0..types.len() {
+        if c.is_primitive_union(types[k]) {
+            if union_types.is_empty() { index = k }
+            union_types.push(types[k])
+        }
+    }
+    // Return false if there was only one union of primitive types
+    if union_types.len() < 2 { return false }
+    // Remove all but the first union of primitive types.
+    let i = types.len()
+    while i > index + 1 {
+        i -= 1
+        if c.is_primitive_union(types[i]) { delete_at(mut types, i) }
+    }
+    // We have more than one union of primitive types, now intersect them. For each
+    // type in each union we check if the type is matched in every union and if so
+    // we include it in the result.
+    let checked = PagedMap {}
+    let result: Vec<Type> = []
+    for u in union_types {
+        let l = c.union_types(u)
+        for k in 0..c.len(l) {
+            let t = c.at(l, k)
+            if checked.get(t.i) != 0 { continue }
+            checked.set(t.i, 1)
+            if !c.each_union_contains(union_types, t) { continue }
+            // undefinedType/missingType are always sorted first so we leverage that here
+            if t == c.undefined_type && result.len() != 0 && result[0] == c.missing_type { continue }
+            if t == c.missing_type && result.len() != 0 && result[0] == c.undefined_type {
+                result[0] = c.missing_type
+                continue
+            }
+            c.insert_type(mut result, t)
+        }
+    }
+    // Finally replace the first union with the result
+    types[index] = c.get_union_type_from_sorted_list(c.list(result), ObjectFlagsPrimitiveUnion, NIL_ALIAS, NIL_TYPE)
+    true
+}
+// Check that the given type has a match in every union. A given type is matched by
+// an identical type, a literal type by its corresponding primitive type, an enum member
+// by its plain literal, and missingType by undefinedType (and vice versa).
+priv fn Checker.each_union_contains(c: Checker, union_types: [Type], t: Type) -> bool {
+    let literal = c.get_matching_non_enum_literal(t)
+    for u in union_types {
+        if !c.union_contains_type(u, t, true) && (literal.nil() || !c.contains_type(c.union_types(u), literal)) { return false }
+    }
+    true
+}
+pub fn Checker.union_contains_type(c: Checker, union: Type, t: Type, match_symbol: bool) -> bool {
+    let types = c.union_types(union)
+    if c.contains_type(types, t) { return true }
+    if t == c.missing_type { return c.contains_type(types, c.undefined_type) }
+    if t == c.undefined_type { return c.contains_type(types, c.missing_type) }
+    let flags = c.type_flags(t)
+    let primitive = NIL_TYPE
+    if flags & TypeFlagsStringLiteral != 0 {
+        primitive = c.string_type
+    } else if flags & (TypeFlagsEnum | TypeFlagsNumberLiteral) != 0 {
+        primitive = c.number_type
+    } else if flags & TypeFlagsBigIntLiteral != 0 {
+        primitive = c.bigint_type
+    } else if flags & TypeFlagsUniqueESSymbol != 0 && match_symbol {
+        primitive = c.es_symbol_type
+    }
+    primitive.some() && c.contains_type(types, primitive)
+}
+priv fn Checker.get_cross_product_intersections(mut c: Checker, types: Vec<Type>, flags: u32) -> Vec<Type> {
+    let pooled = c.list(types)
+    let count = c.get_cross_product_union_size(pooled)
+    let intersections: Vec<Type> = []
+    for i in 0..count {
+        let constituents: Vec<Type> = types.clone()
+        let n = i
+        let j = types.len()
+        while j > 0 {
+            j -= 1
+            if c.type_flags(types[j]) & TypeFlagsUnion != 0 {
+                let source_types = c.union_types(types[j])
+                let length = c.len(source_types)
+                constituents[j] = c.at(source_types, n % length)
+                n = n / length
+            }
+        }
+        let t = c.intersection_of(constituents, flags, NIL_ALIAS)
+        if c.type_flags(t) & TypeFlagsNever == 0 { intersections.push(t) }
+    }
+    intersections
+}
+pub fn Checker.get_constituent_count(c: Checker, t: Type) -> u32 {
+    if c.type_flags(t) & TypeFlagsUnionOrIntersection == 0 || c.type_alias(t).some() { return 1 }
+    if c.type_flags(t) & TypeFlagsUnion != 0 && c.union_origin(t).some() { return c.get_constituent_count(c.union_origin(t)) }
+    c.get_constituent_count_of_types(c.union_types(t))
+}
+pub fn Checker.get_constituent_count_of_types(c: Checker, types: List<Type>) -> u32 {
+    let n = 0u32
+    for i in 0..c.len(types) { n += c.get_constituent_count(c.at(types, i)) }
+    n
+}
+/// `get_constituent_count_of_types` for a buffer.
+priv fn Checker.constituent_count_of(c: Checker, types: [Type]) -> u32 {
+    let n = 0u32
+    for t in types { n += c.get_constituent_count(t) }
+    n
+}
+pub fn Checker.check_cross_product_union(mut c: Checker, types: List<Type>) -> bool {
+    let size = c.get_cross_product_union_size(types)
+    if size >= 100_000 {
+        c.error(c.current_node, .Expression_produces_a_union_type_that_is_too_complex_to_represent, [])
+        return false
+    }
+    true
+}
+/// The number of intersections in the cross product, or the largest `u32` when it has more than that.
+pub fn Checker.get_cross_product_union_size(c: Checker, types: List<Type>) -> u32 {
+    let size = 1u64
+    for i in 0..c.len(types) {
+        let t = c.at(types, i)
+        if c.type_flags(t) & TypeFlagsUnion != 0 {
+            size *= c.len(c.union_types(t)).to_u64()
+            // The reference caps the result at the largest int and returns there, before it sees a `never`.
+            if size > 0xffff_ffff { return 0xffff_ffff }
+        } else if c.type_flags(t) & TypeFlagsNever != 0 {
+            return 0
+        }
+    }
+    size.to_u32()
+}
+
+// ---- Predicates
+
+pub fn Checker.is_empty_anonymous_object_type(mut c: Checker, t: Type) -> bool {
+    if c.type_object_flags(t) & ObjectFlagsAnonymous == 0 { return false }
+    if c.type_object_flags(t) & ObjectFlagsMembersResolved != 0 && c.is_empty_resolved_type(t) { return true }
+    let symbol = c.type_symbol(t)
+    symbol.some() && c.a.sym_flags(symbol) & SymbolFlagsTypeLiteral != 0 && c.a.table_len(c.get_members_of_symbol(symbol)) == 0
+}
+pub fn Checker.is_empty_resolved_type(c: Checker, t: Type) -> bool {
+    t != c.any_function_type && !c.structured_has_properties(t) && c.len(c.structured_signatures(t)) == 0 && c.len(c.structured_index_infos(t)) == 0
+}
+pub fn Checker.is_primitive_or_object_or_empty_type(mut c: Checker, t: Type) -> bool {
+    c.type_flags(t) & (TypeFlagsPrimitive | TypeFlagsNonPrimitive) != 0 || c.is_empty_anonymous_object_type(t)
+}
+pub fn Checker.is_empty_object_type(mut c: Checker, t: Type) -> bool {
+    let flags = c.type_flags(t)
+    if flags & TypeFlagsObject != 0 {
+        if c.is_generic_mapped_type(t) { return false }
+        let resolved = c.resolve_structured_type_members(t)
+        return c.is_empty_resolved_type(resolved)
+    }
+    if flags & TypeFlagsNonPrimitive != 0 { return true }
+    if flags & TypeFlagsUnion != 0 { return c.some_of(c.union_types(t), Checker.is_empty_object_type) }
+    if flags & TypeFlagsIntersection != 0 { return c.every_of(c.union_types(t), Checker.is_empty_object_type) }
+    false
+}
+pub fn Checker.is_pattern_literal_placeholder_type(c: Checker, t: Type) -> bool {
+    if c.type_flags(t) & TypeFlagsIntersection != 0 {
+        // Return true if the intersection consists of one or more placeholders and zero or
+        // more object type tags.
+        let seen_placeholder = false
+        let types = c.union_types(t)
+        for i in 0..c.len(types) {
+            let s = c.at(types, i)
+            if c.type_flags(s) & (TypeFlagsLiteral | TypeFlagsNullable) != 0 || c.is_pattern_literal_placeholder_type(s) {
+                seen_placeholder = true
+            } else if c.type_flags(s) & TypeFlagsObject == 0 {
+                return false
+            }
+        }
+        return seen_placeholder
+    }
+    c.type_flags(t) & (TypeFlagsAny | TypeFlagsString | TypeFlagsNumber | TypeFlagsBigInt) != 0 || c.is_pattern_literal_type(t)
+}
+pub fn Checker.is_pattern_literal_type(c: Checker, t: Type) -> bool {
+    // A pattern literal type is a template literal or a string mapping type that contains only
+    // non-generic pattern literal placeholders.
+    if c.type_flags(t) & TypeFlagsTemplateLiteral != 0 {
+        let types = c.template_literal_types(t)
+        for i in 0..c.len(types) { if !c.is_pattern_literal_placeholder_type(c.at(types, i)) { return false } }
+        return true
+    }
+    c.type_flags(t) & TypeFlagsStringMapping != 0 && c.is_pattern_literal_placeholder_type(c.string_mapping_target(t))
+}
+pub fn Checker.is_generic_string_like_type(c: Checker, t: Type) -> bool {
+    c.type_flags(t) & (TypeFlagsTemplateLiteral | TypeFlagsStringMapping) != 0 && !c.is_pattern_literal_type(t)
+}
