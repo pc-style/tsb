@@ -160,6 +160,12 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 - `--extendedDiagnostics` prints fewer `Symbols`: 623,481 for zod, where `tsc` prints 831,429. When an interface extends a mapped type,
   `tsc` makes the members of that type again for every type argument, and `tsb` makes them when they are asked for. `Types` and
   `Instantiations` are the same.
+  After a syntax error it prints more, because `tsc` then doesn't bind the files, unless the build is incremental.
+- With several checkers, `--extendedDiagnostics` doesn't count work that `tsb` threw away. `tsc` looks for errors in declaration files,
+  and writes output with `--noEmitOnError`, only after all checkers are done and none found an error. A checker of `tsb` doesn't wait
+  for the others, so it can have made types there when another one finds an error: 37 on hono-spec, besides the 832,607 that both
+  print. `Symbols`, `Types` and `Instantiations` then say what `tsc` would have made, and not all that `tsb` made. The
+  `types_N.json` files of `--generateTrace` list those types too, so they are longer than those of `tsc`.
 - `tsc --lsp` keeps the module names that it found for an open file, even when the imports of that file change. `tsb --lsp` looks them up
   again, so the imports it offers can have another name or order, those of a freshly started `tsc`.
 - The error TS4118 can name a property such as `__@hasInstance@281474976713156`. `tsc` prints another number in each run.
