@@ -34,7 +34,8 @@ NAMED = {
     "member resolution": "get_property_at get_member_hashed get_member get_inherited_layout_member get_slots signatures_of_structured_type "
                          "new_mapped_type_member structured_member structured_property_at structured_properties structured_members "
                          "lazy_slots set_structured_type_members",
-    "instantiation": "map_type_with map_other escape_mapper map_type_ex find_active_mapper push_active_mapper pop_active_mapper "
+    "instantiation": "map_type_with map_other escape_mapper map_type_ex map_type_parameter map_type_parameters "
+                     "contains_type_parameter_reference find_active_mapper push_active_mapper pop_active_mapper "
                      "get_conditional_type_key is_non_deferred_type_reference",
     "relations": "maybe_stack_has maybe_stack_push intersection_has_matching_recursion_identity is_deeply_nested_on_stack",
     "unions, intersections": "merge_ascending_runs add_type",
