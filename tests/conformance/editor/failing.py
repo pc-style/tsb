@@ -39,21 +39,25 @@ def go_functions():
     return out
 
 
+def request_group(method, name, code):
+    """The group of a request that has one to itself, or None."""
+    if "/_vs_" in method:
+        return "_vs_*"
+    if method != "textDocument/codeAction":
+        return REQUESTS.get(method)
+    if "VerifyOrganizeImports" in code:
+        return "organize imports"
+    if re.search(r'VerifyImportFix|"fixMissingImport"|(Add|Update) import from', code) or "/importNameCodeFix" in name:
+        return "import fixes"
+    return "other code fixes"
+
+
 def unsupported_group(note, name, code):
     if "content mappers" in note:
         return "content mappers"
     if "own projects" in note:
         return "the reference server's projects"
-    method = note.rsplit(" ", 1)[-1]
-    if "/_vs_" in method:
-        return "_vs_*"
-    if method != "textDocument/codeAction":
-        return REQUESTS.get(method, "other")
-    if "VerifyOrganizeImports" in code:
-        return "organize imports"
-    if re.search(r'VerifyImportFix|"fixMissingImport"|(Add|Update) import from|^\S*importNameCodeFix', code) or "/importNameCodeFix" in name:
-        return "import fixes"
-    return "other code fixes"
+    return request_group(note.rsplit(" ", 1)[-1], name, code) or "other"
 
 
 def failing_group(name, code):
@@ -62,6 +66,9 @@ def failing_group(name, code):
         return "Visual Studio text"
     if area == "willRenameFiles":
         return "file renames"
+    for method in [f"textDocument/{area}", f"custom/textDocument/{area}", f"workspace/{area}"]:
+        if group := request_group(method, name, code):
+            return group
     if "LoneSurrogate" in short:
         return "lone surrogates"
     if area == "completion":
@@ -70,6 +77,7 @@ def failing_group(name, code):
             (r"IncludeCompletionsWithClassMemberSnippets", "class member snippets"),
             (r"ObjectLiteralMethodSnippet", "object literal methods"),
             (r"func TestJsxAttribute", "JSX attribute snippets"),
+            (r"VerifyJSDocCompletion|func Test(DocCommentTemplate|JSDocSnippet)", "JSDoc comment snippets"),
             (r"AutoImport|func Test(CompletionsImport|ImportStatement|ImportType)|VerifyApplyCodeActionFromCompletion", "auto-imports"),
             (r"QuotePreference|ImportModuleSpecifierEnding", "ignored preferences"),
         ]:

@@ -1,0 +1,150 @@
+// The reference's baselines for its tools, which are few: a folder for each of `astnav`, `project`, `api` and `lsp`.
+namespace ts.testrunner
+
+fn answer_tool_case(mut p: Progress, kind: Kind) needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    match kind {
+        .Astnav => answer_token_case(mut p)?,
+        .Project => answer_project_case(mut p)?,
+        .Api => p.stop(.Unsupported, "tsb has no `--api` server, which sends syntax trees in this binary form"),
+        _ => p.stop(.Unsupported, "removes file paths from stack traces of the Go runtime, and tsb has no such traces"),
+    }
+}
+
+/// The token that a function finds from each position of a range: `tokenRun`.
+@derive(std.Json)
+struct TokenRun { startPos: u64, endPos: u64, kind: str, nodePos: u32, nodeEnd: u32 }
+
+/// What the functions of src/ls/tokens.blood find at every position of one file: tsc/internal/astnav/tokens_test.go.
+///
+/// Three functions also have a `.txt` baseline: where the Go compiler finds another token than the older compiler in TypeScript. It names
+/// the Go compiler's token for each range, so tsb's goes in its place. Everywhere else the two compilers agree, and the JSON says on what.
+/// Only at the end of the file does nothing say it: `FindPrecedingToken` goes that far just in the `.txt`.
+fn answer_token_case(mut p: Progress) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = base_name_of(p.c.path)
+    let function = name[0..name.find(".") ?? name.len()].clone()
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read("${p.o.corpus.root}/fixtures/services/mapCode.ts")?)
+    let folder = "${p.o.corpus.root}/baselines/reference/astnav"
+    let runs = token_runs(function, text)
+    let expected = read_baseline("$folder/$function.mapCode.ts.baseline.json")
+    let actual = std.json.encode_pretty(runs)
+    if name.ends_with(".txt") {
+        let differences = read_baseline("$folder/$name")
+        actual.push(with_own_tokens(differences, runs))
+        expected.push(differences)
+    }
+    p.compare(.Astnav, expected, actual)?
+}
+
+/// The `.txt` baseline with the tokens in `runs` where it has the Go compiler's.
+fn with_own_tokens(differences: str, runs: Vec<TokenRun>) -> str {
+    let range = "〚Positions: ["
+    let from: u64 = 0
+    let to: u64 = 0
+    let out: Vec<str> = []
+    for line in differences.split("\n") {
+        if line.starts_with(range) {
+            let ends = line[range.len()..line.find("]") ?? line.len()].clone().split(", ")
+            from = std.num.parse_u64(ends[0]) ?? 0
+            to = std.num.parse_u64(ends.get(1) ?? "") ?? 0
+        }
+        if !line.starts_with("《Go: ") {
+            out.push(line.clone())
+            continue
+        }
+        let found: Vec<str> = []
+        for r in runs { if r.startPos <= to && r.endPos >= from { found.push("《Go: ${r.kind} [${r.nodePos}, ${r.nodeEnd})》") } }
+        out.push(if found.is_empty() { "《Go: nil》" } else { std.text.join(found, " ") })
+    }
+    std.text.join(out, "\n")
+}
+
+fn token_runs(function: str, text: str) -> Vec<TokenRun> {
+    let parsed = ts.parse_source_file("/file.ts", "/file.ts", text.clone(), ts.ScriptKindTS, ts.ExternalModuleIndicatorOptions {}, true)
+    let ts.ParsedFile { ast, file } = move parsed
+    let runs: Vec<TokenRun> = []
+    let previous = ts.NIL
+    for at in 0..text.len() {
+        let position = at.to_u32()
+        let node = match function {
+            "GetTokenAtPosition" => ts.ls.get_token_at_position(mut ast, file, position),
+            "GetTouchingPropertyName" => ts.ls.get_touching_property_name(mut ast, file, position),
+            "FindPrecedingToken" => ts.ls.find_preceding_token(mut ast, file, position),
+            "FindNextToken" => {
+                let token = ts.ls.get_token_at_position(mut ast, file, position)
+                ts.ls.find_next_token(mut ast, file, token, file.node)
+            }
+            _ => ts.NIL,
+        }
+        if node.some() {
+            let same = previous.some() && ast.kind(previous) == ast.kind(node) && ast.pos(previous) == ast.pos(node)
+                && ast.end(previous) == ast.end(node)
+            if same { runs[runs.len() - 1].endPos = at } else {
+                let kind = if ast.kind(node) == ts.Kind.EndOfFile { "EndOfFileToken" } else { ast.kind(node).name() }
+                runs.push(TokenRun { startPos: at, endPos: at, kind, nodePos: ast.pos(node), nodeEnd: ast.end(node) })
+            }
+        }
+        previous = node
+    }
+    runs
+}
+
+const PROJECT_FILE: str = "type Json = string | Json[];\ntype Parsed<T> = T extends object ? { [K in keyof T]: Parsed<T[K]> } : T;\ndeclare function wrap<T>(value: T): Parsed<T>;\nexport const value = wrap({ items: [] as Json[] });"
+
+/// `query globals before semantic checking` and `after`, in tsc/internal/project/project_test.go: one project of the server answers
+/// requests, and what it publishes about its config file after each hover counts too.
+fn answer_project_case(mut p: Progress) needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let uri = "file:///src/repro.ts"
+    let document = "\"textDocument\":{\"uri\":\"$uri\"}"
+    let check = ("Document diagnostics", "textDocument/diagnostic", "{$document}")
+    let hover = ("Hover on value", "textDocument/hover", "{$document,\"position\":{\"line\":3,\"character\":14}}")
+    let steps: Vec<(str, str, str)> = if p.c.path.contains("-after-") { [check.clone()] } else { [] }
+    steps.append_move([hover.clone(), hover, check])
+
+    let requests = "${p.o.scratch}/${p.c.id()}.requests"
+    let answers = "${p.o.scratch}/${p.c.id()}.answers"
+    std.sys.Fs.make_dir_all(folder_of(requests))?
+    let to = std.os.into_raw(std.sys.Fs.open(requests, .Truncate)?)
+    for i in 0..steps.len() { let _ = ts.lsp.write_frame(to, ts.lsp.call_message("$i", steps[i].1, steps[i].2)) }
+    std.os.close_quiet(std.os.from_raw(to))
+
+    let files = ts.vfs.MemoryFiles.new(false)
+    try {
+        files.add("/src/tsconfig.json", "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true}}")?
+        files.add("/src/repro.ts", PROJECT_FILE)?
+    } catch { ts.vfs.Error { message } => { return p.stop(.Crash, message) } }
+    let documents = ts.lsp.Documents { case_sensitive: false }
+    documents.apply("textDocument/didOpen", "{\"textDocument\":{\"uri\":\"$uri\",\"version\":1,\"text\":${std.json.encode(PROJECT_FILE)}}}")
+    let project = ts.lsp.Project {
+        config_name: "/src/tsconfig.json", roots: [], base_directory: "/", documents, client: ts.lsp.Client {}, inferred: ts.CompilerOptions {},
+    }
+    let input = std.os.into_raw(std.sys.Fs.open(requests, .Read)?)
+    let output = std.os.into_raw(std.sys.Fs.open(answers, .Truncate)?)
+    let libs = ts.parse_libs(true)
+    provide { ts.vfs.Fs.Memory(move files), ts.contentmapper.Tools.None } { project.run(libs, input, output) }
+    std.os.close_quiet(std.os.from_raw(input))
+    std.os.close_quiet(std.os.from_raw(output))
+
+    let from = std.os.into_raw(std.sys.Fs.open(answers, .Read)?)
+    let reader = ts.lsp.FrameReader.new(from)
+    while reader.fill() {}
+    std.os.close_quiet(std.os.from_raw(from))
+    let text = ""
+    let published: Vec<str> = []
+    let answered: u64 = 0
+    while reader.next() is .Message(body) {
+        let json = body.into_str_lossy()
+        if ts.lsp.string_at(json, "method").is_some() {
+            published.push(std.text.from_utf8_lossy(ts.lsp.field(json, "params") ?? b"null"))
+            continue
+        }
+        if answered > 0 && steps[answered - 1].1 == "textDocument/hover" {
+            push_captioned(mut text, "Published after hover", "[${std.text.join(published, ",")}]")
+        }
+        published = []
+        push_captioned(mut text, steps[answered].0, std.text.from_utf8_lossy(ts.lsp.field(json, "result") ?? b"null"))
+        answered += 1
+    }
+    p.compare(.Project, expected_text(p.c, .Project, p.o), text)?
+}
+
+fn push_captioned(mut out: str, caption: str, json: str) { out.push("// $caption\n${std.json.format_pretty(json) ?? json}\n\n") }

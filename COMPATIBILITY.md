@@ -4,14 +4,18 @@
 `tsb` runs the reference's own compiler and conformance tests, 15896 cases once each test's option variations are
 expanded, and 816 tests of whole command lines and of transpiling one file. It compares its output with the reference's baselines byte
 for byte. A test of command lines passes when every command gives the right output, exit status and files, one edit after another.
+The 4726 editor tests are the reference's own program, which asks `tsb --lsp` instead of the reference's language server.
+`tests/conformance/editor/failing.txt` names those that don't pass, grouped by what stops them.
+14 more cases are baselines of single parts of the reference: `astnav`, `project`, `api` and `lsp`. Three of `astnav` list where the Go compiler
+finds another token than the older compiler written in TypeScript; they pass when tsb's tokens are the Go compiler's.
 Two kinds of output have no baseline, so they are compared with what the TypeScript 7.1.2 binary reports: syntax errors, and all errors that come before type checking. **Share** is passing
 cases divided by discovered ones.
 
 - Discovered: every case for the three kinds of errors, including the cases that aren't run. For the other kinds, the cases with a
   baseline: a test without `declaration` has no declarations to compare. Writing something there is a failure.
 - Attempted: ran to an answer, crashed or timed out.
-- Unsupported: reached code that isn't ported yet, needs output that tsb can't produce yet, or has no answer from the TypeScript
-  binary to compare with.
+- Unsupported: reached code that isn't ported yet, needs output that tsb can't produce yet, has no answer from the TypeScript
+  binary to compare with, or is about something that only the reference's program has.
 - Skipped: the reference's own runner skips the case too, mostly for options that TypeScript 7 removed.
 - Regressions: listed in `tests/conformance/passing.txt` but no longer passing.
 
@@ -33,6 +37,11 @@ cases divided by discovered ones.
 | Watching (`tsc -w`) | 42 | 42 | 42 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | Watching builds (`tsc -b -w`) | 65 | 65 | 65 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | Transpiling one file | 41 | 41 | 41 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| Editor tests (`fourslash`) | 4726 | 3444 | 3169 | 67.0% | 275 | 874 | 0 | 0 | 408 | 0 |
+| Tokens at a position (`astnav`) | 7 | 7 | 7 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| Projects of the server (`project`) | 2 | 2 | 2 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| Syntax trees in binary (`api`) | 2 | 0 | 0 | 0.0% | 0 | 2 | 0 | 0 | 0 | 0 |
+| Stack traces of the server (`lsp`) | 3 | 0 | 0 | 0.0% | 0 | 3 | 0 | 0 | 0 | 0 |
 
 ## Syntax errors by area
 
@@ -556,18 +565,86 @@ cases divided by discovered ones.
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
 | `transpile` | 41 | 41 | 41 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 
+## Editor tests (`fourslash`) by area
+
+| Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| `fourslash/_vs_onAutoInsert` | 4 | 0 | 0 | 0.0% | 0 | 4 | 0 | 0 | 0 | 0 |
+| `fourslash/_vs_references` | 5 | 0 | 0 | 0.0% | 0 | 5 | 0 | 0 | 0 | 0 |
+| `fourslash/codeAction` | 555 | 0 | 0 | 0.0% | 0 | 555 | 0 | 0 | 0 | 0 |
+| `fourslash/codeLens` | 15 | 0 | 0 | 0.0% | 0 | 15 | 0 | 0 | 0 | 0 |
+| `fourslash/completion` | 1081 | 1065 | 831 | 76.8% | 234 | 16 | 0 | 0 | 0 | 0 |
+| `fourslash/definition` | 230 | 223 | 223 | 96.9% | 0 | 7 | 0 | 0 | 0 | 0 |
+| `fourslash/diagnostic` | 154 | 145 | 144 | 93.5% | 1 | 9 | 0 | 0 | 0 | 0 |
+| `fourslash/documentHighlight` | 139 | 138 | 138 | 99.2% | 0 | 1 | 0 | 0 | 0 | 0 |
+| `fourslash/documentSymbol` | 86 | 84 | 84 | 97.6% | 0 | 2 | 0 | 0 | 0 | 0 |
+| `fourslash/edits` | 17 | 17 | 17 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `fourslash/foldingRange` | 41 | 36 | 36 | 87.8% | 0 | 5 | 0 | 0 | 0 | 0 |
+| `fourslash/formatting` | 169 | 165 | 164 | 97.0% | 1 | 4 | 0 | 0 | 0 | 0 |
+| `fourslash/hover` | 530 | 460 | 455 | 85.8% | 5 | 70 | 0 | 0 | 0 | 0 |
+| `fourslash/implementation` | 68 | 67 | 66 | 97.0% | 1 | 1 | 0 | 0 | 0 | 0 |
+| `fourslash/inlayHint` | 71 | 70 | 70 | 98.5% | 0 | 1 | 0 | 0 | 0 | 0 |
+| `fourslash/linkedEditingRange` | 12 | 0 | 0 | 0.0% | 0 | 12 | 0 | 0 | 0 | 0 |
+| `fourslash/multiDocumentHighlight` | 7 | 0 | 0 | 0.0% | 0 | 7 | 0 | 0 | 0 | 0 |
+| `fourslash/onTypeFormatting` | 97 | 97 | 97 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `fourslash/prepareCallHierarchy` | 43 | 0 | 0 | 0.0% | 0 | 43 | 0 | 0 | 0 | 0 |
+| `fourslash/prepareRename` | 26 | 25 | 25 | 96.1% | 0 | 1 | 0 | 0 | 0 | 0 |
+| `fourslash/rangeFormatting` | 26 | 25 | 25 | 96.1% | 0 | 1 | 0 | 0 | 0 | 0 |
+| `fourslash/references` | 361 | 359 | 357 | 98.8% | 2 | 2 | 0 | 0 | 0 | 0 |
+| `fourslash/rename` | 163 | 160 | 160 | 98.1% | 0 | 3 | 0 | 0 | 0 | 0 |
+| `fourslash/selectionRange` | 37 | 36 | 36 | 97.2% | 0 | 1 | 0 | 0 | 0 | 0 |
+| `fourslash/semanticTokens` | 46 | 46 | 46 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+| `fourslash/signatureHelp` | 174 | 170 | 141 | 81.0% | 29 | 4 | 0 | 0 | 0 | 0 |
+| `fourslash/skipped` | 408 | 0 | 0 | 0.0% | 0 | 0 | 0 | 0 | 408 | 0 |
+| `fourslash/sourceDefinition` | 88 | 0 | 0 | 0.0% | 0 | 88 | 0 | 0 | 0 | 0 |
+| `fourslash/symbol` | 15 | 0 | 0 | 0.0% | 0 | 15 | 0 | 0 | 0 | 0 |
+| `fourslash/typeDefinition` | 21 | 20 | 20 | 95.2% | 0 | 1 | 0 | 0 | 0 | 0 |
+| `fourslash/willRenameFiles` | 37 | 36 | 34 | 91.8% | 2 | 1 | 0 | 0 | 0 | 0 |
+
+## Tokens at a position (`astnav`) by area
+
+| Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| `astnav` | 7 | 7 | 7 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+
+## Projects of the server (`project`) by area
+
+| Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| `project` | 2 | 2 | 2 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
+
+## Syntax trees in binary (`api`) by area
+
+No case has been attempted. "What stops the cases without an answer" says why.
+
+## Stack traces of the server (`lsp`) by area
+
+No case has been attempted. "What stops the cases without an answer" says why.
+
 ## What stops the cases without an answer
 
 | Cases | Reason | Example |
 |--:|---|---|
+| 555 | tsb --lsp doesn't answer textDocument/codeAction | `fourslash/codeAction/addAllMissingImportsNoCrash` |
+| 91 | tsb --lsp doesn't answer custom/textDocument/sourceDefinition | `fourslash/definition/goToDefinitionPreferSourceDefinition` |
+| 66 | content mappers that run inside the test | `fourslash/codeAction/contentMapperDiagnosticCodeDoesNotSelectTypeScriptFix` |
+| 64 | the baseline lists the reference server's own projects, which no request asks for | `fourslash/hover/callHierarchyAcrossProject` |
 | 53 | content mappers, which the binary's API doesn't take | `compiler/contentMapperAliasDiagnostic.ts` |
+| 43 | tsb --lsp doesn't answer textDocument/prepareCallHierarchy | `fourslash/prepareCallHierarchy/callHierarchyAccessor` |
+| 15 | tsb --lsp doesn't answer workspace/symbol | `fourslash/symbol/declareFunction` |
+| 12 | tsb --lsp doesn't answer textDocument/linkedEditingRange | `fourslash/linkedEditingRange/linkedEditingJsxTag1` |
+| 11 | tsb --lsp doesn't answer textDocument/codeLens | `fourslash/codeLens/codeLensFunctionExpressions01` |
+| 8 | tsb --lsp doesn't answer custom/textDocument/multiDocumentHighlight | `fourslash/multiDocumentHighlight/documentHighlights02` |
+| 5 | tsb --lsp doesn't answer textDocument/_vs_references | `fourslash/_vs_references/constructorFindAllReferences1VS` |
+| 4 | tsb --lsp doesn't answer textDocument/_vs_onAutoInsert | `fourslash/_vs_onAutoInsert/autoCloseFragment` |
+| 3 | removes file paths from stack traces of the Go runtime, and tsb has no such traces | `lsp/stackSanitizer/completionsDebugStackTrace.md` |
+| 2 | tsb has no `--api` server, which sends syntax trees in this binary form | `api/encodeSourceFile.txt` |
 
 ## Baselines outside of these tables
 
 `tests/config/compare.py` covers the reference's `config` and `tsoptions` baselines, for reading `tsconfig.json` files and command lines.
 All 237 `config` baselines match, and 62 of the 70 `tsoptions` baselines. The other 8 of `tsoptions` aren't run and count as unsupported:
-they use `--optionName`, an option that only the reference's test defines. Nothing here counts the `api`, `astnav`, `fourslash`, `lsp` and
-`project` baselines, which are for editors and tools.
+they use `--optionName`, an option that only the reference's test defines.
 
 ## Known differences in parse trees
 

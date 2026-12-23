@@ -1,15 +1,15 @@
 # Conformance tests
 
 `tsb-test` runs the reference's own compiler and conformance tests (13,213 files, 15,896 cases once option variations are
-expanded) and compares tsb's output with the reference's baselines. It also runs the 775 tests of whole command lines and the 41 of
-transpiling one file. The runner is in
-`src/testrunner/`.
+expanded) and compares tsb's output with the reference's baselines. It also runs the 775 tests of whole command lines, the 41 of
+transpiling one file, 4,726 editor tests and 14 small baselines of the reference's tools. The runner is in `src/testrunner/`.
 
 ```sh
 blood build tsb_test.main -o build/tsb-test --dev --opt 2   # --dev keeps the names that todo("...") prints
 build/tsb-test run --kind syntax                            # the parser alone, on every file
-build/tsb-test run --kind errors,types,symbols              # what the checker says; every kind takes 80 s on 4 cores
+build/tsb-test run --kind errors,types,symbols              # what the checker says; every kind takes 5 minutes on 4 cores, 3 of them for fourslash
 build/tsb-test run --kind tsc,tsbuild --diff                # whole command lines, in 2 s
+build/tsb-test run --kind fourslash --diff NAME             # editor tests; build them first: editor/README.md
 build/tsb-test run conformance/jsx --diff                   # cases whose name contains the text; - expected, + actual
 build/tsb-test run --failed --diff                          # what did not pass in the last run
 build/tsb-test check                                        # exit 1 when a case in passing.txt stopped passing
@@ -28,6 +28,8 @@ processes: a trap, a stack overflow or a case over `--timeout` costs that case o
 - `load.txt`: every error the binary reports before it checks types: config file, options, finding files, syntax and binding.
   Written by `write-answers --kind load`. Errors in JSON files have no position here.
 - `command_settings.txt`: what the baselines of command lines don't show, such as environment variables.
+- `fourslash.txt`: the editor tests, and why the reference skips some. Written by `write-answers --kind fourslash`.
+- `editor/`: what the editor tests need, and `failing.txt`, the list of those that don't pass.
 - `oracle.mjs`: compiles cases with the 7.1.2 binary, for `--engine oracle`, `write-answers` and `reduce`.
 
 `reduce` keeps the codes that only one side reports. For a kind without codes, or with equal codes, it keeps the first missing
@@ -61,6 +63,15 @@ file.
 
 The corpus only has programs that somebody wrote. `tests/differential/mutate.py` compares tsb with tsc on test files with a few
 tokens changed at random.
+
+## The reference's tools
+
+- `astnav` has the token that four functions find at every position of one file. Its three `.txt` files list where the Go compiler finds
+  another token than the older compiler written in TypeScript. The runner puts tsb's token where they have the Go compiler's. At the end of the
+  file, only there and only for `FindPrecedingToken`, the baselines don't say which token is right, so nothing checks it.
+- `project` has the answers and published errors of one project of the language server.
+- `api` is the binary form in which `tsc --api` sends syntax trees. tsb has no `--api`, so both cases are unsupported.
+- `lsp` removes file paths from stack traces of the Go runtime. tsb has no such traces, so the three cases are unsupported.
 
 ## The harness against the real compiler
 

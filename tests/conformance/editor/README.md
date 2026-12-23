@@ -28,9 +28,9 @@ first thing it asks the server for, and its Go code is in `~/ref/ts/tsc/internal
 
 ## A fresh machine
 
-`build.sh` needs the reference checkout that `tools/swarm/setup.sh` makes, Python 3, and the network the first time: it downloads Go to
-`~/ref/go` if that is missing, and the reference's Go modules to `~/go`. It leaves the reference checkout as it is. Run it again only when a file
-in this folder changes.
+`build.sh` needs the reference checkout that `tools/swarm/setup.sh` makes, `python3`, `curl` and the network. It downloads Go to `~/ref/go` if that
+is missing, and the reference's Go modules to `~/go`. The first build takes 4 to 5 minutes on 4 cores and 3 GB, of which 2.5 GB are Go's cache
+in `~/.cache/go-build` and can go afterwards. The reference checkout stays as it is. Run it again only when a file in this folder changes.
 
 ## The files here
 

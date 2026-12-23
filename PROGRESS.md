@@ -8,7 +8,7 @@ ROADMAP.md has the order of the remaining work, and COMPATIBILITY.md has the mea
   source maps, and runs `-b`, `--incremental`, `--watch`, `--generateTrace` and content mappers. `--lsp` serves editors, and
   `ts.api` is a library for linters and codemods. "Missing" below has what isn't there.
 - COMPATIBILITY.md has the results of TypeScript's own tests for the compiler and the command line: no case fails. 53 have no answer
-  for one kind of output, because `tsc`'s binary can't tell us the right one. Of TypeScript's 4,726 editor tests, 2,899 pass; `tests/conformance/editor/failing.txt` lists the others. BENCHMARKS.md has the times: faster than `tsc` on every project, slower than tsrs on most.
+  for one kind of output, because `tsc`'s binary can't tell us the right one. Of TypeScript's 4,726 editor tests, 3,169 pass; `tests/conformance/editor/failing.txt` lists the others. BENCHMARKS.md has the times: faster than `tsc` on every project, slower than tsrs on most.
 - The binaries that were timed are from 69256bc. Later commits add `--generateTrace` and fix two rare differences in output.
 - What else we compared with `tsc` 7.1.2, all on December 23:
 
@@ -141,8 +141,6 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   type annotations for `isolatedDeclarations`, implementing an interface and organizing imports each fail with an error. Completions
   don't import a name, write a JSDoc comment, or insert a snippet for a member or a JSX attribute. Colored text for Visual Studio, the user's `locale`, stopping a
   request that is under way and content mappers are missing too, and a new import loads the whole program again.
-- TypeScript's `lsp`, `api`, `astnav` and `project` baselines, 14 files, aren't run. The editor tests (`fourslash`) are: see
-  `tests/conformance/editor/README.md`.
 - `--api`, the server that the npm package `typescript` talks to. `ts.api` is a library for Blood programs and doesn't replace it.
 - `--watch` works on Linux only. Nothing has run on macOS or Windows.
 - `TS_WATCH_DEBUG` and `TS_CONTENT_MAPPER_DEBUG`.
