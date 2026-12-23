@@ -1,0 +1,513 @@
+// Arrays, tuples and their type nodes (checker.go).
+namespace ts
+
+pub fn Checker.create_normalized_type_reference(mut c: Checker, target: Type, type_arguments: List<Type>) -> Type {
+    if c.type_object_flags(target) & ObjectFlagsTuple != 0 { return c.create_normalized_tuple_type(target, type_arguments) }
+    c.create_type_reference(target, type_arguments)
+}
+
+pub fn Checker.create_normalized_tuple_type_ex(mut c: Checker, target: Type, element_types: List<Type>, object_flags: u32) -> Type {
+    let combined_flags = c.tuple_combined_flags(target)
+    if combined_flags & ElementFlagsNonRequired == 0 {
+        // No need to normalize when we only have regular required elements
+        return c.create_type_reference_ex(target, element_types, object_flags)
+    }
+    let element_infos = c.tuple_element_infos(target)
+    let n_infos = c.len(element_infos)
+    if combined_flags & ElementFlagsVariadic != 0 {
+        for i in 0..c.len(element_types) {
+            let e = c.at(element_types, i)
+            if i < n_infos && c.at(element_infos, i).flags() & ElementFlagsVariadic != 0 && c.type_flags(e) & (TypeFlagsNever | TypeFlagsUnion) != 0 {
+                // Transform [A, ...(X | Y | Z)] into [A, ...X] | [A, ...Y] | [A, ...Z]
+                let check_types: Vec<Type> = []
+                for j in 0..c.len(element_types) {
+                    check_types.push(if j < n_infos && c.at(element_infos, j).flags() & ElementFlagsVariadic != 0 { c.at(element_types, j) } else { c.unknown_type })
+                }
+                if c.check_cross_product_union(c.list(check_types)) {
+                    return c.map_type_with_context(e, target.i, element_types.i, i, object_flags, Checker.normalized_tuple_with_element, NIL_ALIAS)
+                }
+            }
+        }
+    }
+    // We have optional, rest, or variadic elements that may need normalizing. Normalization ensures that all variadic
+    // elements are generic and that the tuple type has one of the following layouts, disregarding variadic elements:
+    // (1) Zero or more required elements, followed by zero or more optional elements, followed by zero or one rest element.
+    // (2) Zero or more required elements, followed by a rest element, followed by zero or more required elements.
+    // In either layout, zero or more generic variadic elements may be present at any location.
+    // Note that the element types may contain an extra 'this' type argument that we want to ignore during normalization
+    // and then just append to the normalized element types.
+    let n = TupleNormalizer { types: [], infos: [] }
+    if !n.normalize(mut c, element_types, element_infos) {
+        return c.error_type
+    }
+    if c.len(element_types) > n_infos { n.types.push(c.at(element_types, n_infos)) }
+    let infos = c.list(n.infos)
+    let tuple_target = c.get_tuple_target_type(infos, c.tuple_readonly(target))
+    if tuple_target == c.empty_generic_type { return c.empty_object_type }
+    if n.types.len() != 0 {
+        let types = c.list(n.types)
+        return c.create_type_reference_ex(tuple_target, types, object_flags)
+    }
+    tuple_target
+}
+
+/// The tuple with `t` in place of the element at `index`: a constituent of a distributed variadic element.
+priv fn Checker.normalized_tuple_with_element(mut c: Checker, target: u32, element_types: u32, index: u32, object_flags: u32, t: Type) -> Type {
+    let elements: List<Type> = List { i: element_types }
+    let v = c.vec(elements)
+    v[index] = t
+    c.create_normalized_tuple_type_ex(Type { i: target }, c.list(v), object_flags)
+}
+
+pub fn Checker.create_normalized_tuple_type(mut c: Checker, target: Type, element_types: List<Type>) -> Type {
+    c.create_normalized_tuple_type_ex(target, element_types, ObjectFlagsNone)
+}
+
+pub struct TupleNormalizer {
+    pub types: Vec<Type>
+    pub infos: Vec<TupleElementInfo>
+    pub last_required_index: i32 = -1
+    pub first_rest_index: i32 = -1
+    pub last_optional_or_rest_index: i32 = -1
+}
+
+/// Adds the element types that `element_infos` describes; there may be one more, which is left to the caller.
+pub fn TupleNormalizer.normalize(mut n: TupleNormalizer, mut c: Checker, element_types: List<Type>, element_infos: List<TupleElementInfo>) -> bool {
+    for i in 0..c.len(element_infos) {
+        let t = c.at(element_types, i)
+        let info = c.at(element_infos, i)
+        if info.flags() & ElementFlagsVariadic == 0 {
+            // Copy other element kinds with no change.
+            n.add(mut c, t, info)
+        } else if c.type_flags(t) & TypeFlagsAny != 0 {
+            n.add(mut c, t, TupleElementInfo.new(ElementFlagsRest, info.labeled_declaration()))
+        } else if c.some_contained_type(t, { mut c, u => c.type_flags(u) & TypeFlagsInstantiableNonPrimitive != 0 || c.is_generic_mapped_type(u) }) {
+            // Generic variadic elements stay as they are.
+            n.add(mut c, t, info)
+        } else if c.is_tuple_type(t) {
+            let spread_types = c.get_element_types(t)
+            if c.len(spread_types).to_u64() + n.types.len() >= 10_000 {
+                // c.currentNode is nil when declaration emit resolves a type through the emit
+                // resolver. There is no location to report against, and a diagnostic raised
+                // during emit would never be shown on the command line or in the editor.
+                if c.current_node.some() {
+                    let message: Msg = if c.a.is_part_of_type_node(c.current_node) {
+                        .Type_produces_a_tuple_type_that_is_too_large_to_represent
+                    } else {
+                        .Expression_produces_a_tuple_type_that_is_too_large_to_represent
+                    }
+                    c.error(c.current_node.clone(), message, [])
+                }
+                return false
+            }
+            // Spread variadic elements with tuple types into the resulting tuple.
+            let spread_infos = c.tuple_element_infos(c.object_target(t))
+            for j in 0..c.len(spread_types) {
+                let s = c.at(spread_types, j)
+                let spread_info = c.at(spread_infos, j)
+                n.add(mut c, s, spread_info)
+            }
+        } else {
+            // Treat everything else as an array type and create a rest element.
+            let s: Type = NIL_TYPE
+            if c.is_array_like_type(t) { s = c.get_index_type_of_type(t, c.number_type.clone()) }
+            if s.nil() { s = c.error_type }
+            n.add(mut c, s, TupleElementInfo.new(ElementFlagsRest, info.labeled_declaration()))
+        }
+    }
+    // Turn optional elements preceding the last required element into required elements
+    for i in 0..n.last_required_index {
+        let info = n.infos[i.to_u64()]
+        if info.flags() & ElementFlagsOptional != 0 { n.infos[i.to_u64()] = TupleElementInfo.new(ElementFlagsRequired, info.labeled_declaration()) }
+    }
+    if n.first_rest_index >= 0 && n.first_rest_index < n.last_optional_or_rest_index {
+        // Turn elements between first rest and last optional/rest into a single rest element
+        let first = n.first_rest_index.to_u64()
+        let last = n.last_optional_or_rest_index.to_u64()
+        let types: Vec<Type> = []
+        for i in first..=last {
+            let t = n.types[i]
+            if n.infos[i].flags() & ElementFlagsVariadic != 0 { t = c.get_indexed_access_type(t, c.number_type.clone()) }
+            types.push(t)
+        }
+        n.types[first] = c.get_union_type(c.list(types))
+        for i in last + 1..n.types.len() {
+            n.types[first + i - last] = n.types[i]
+            n.infos[first + i - last] = n.infos[i]
+        }
+        let kept = n.types.len() - (last - first)
+        n.types.truncate(kept)
+        n.infos.truncate(kept)
+    }
+    true
+}
+
+priv fn TupleNormalizer.add(mut n: TupleNormalizer, mut c: Checker, t: Type, info: TupleElementInfo) {
+    let at = n.types.len().to_i32()
+    let flags = info.flags()
+    if flags & ElementFlagsRequired != 0 { n.last_required_index = at }
+    if flags & ElementFlagsRest != 0 && n.first_rest_index < 0 { n.first_rest_index = at }
+    if flags & (ElementFlagsOptional | ElementFlagsRest) != 0 { n.last_optional_or_rest_index = at }
+    n.types.push(c.add_optionality_ex(t, true, flags & ElementFlagsOptional != 0))
+    n.infos.push(info)
+}
+
+/// Return count of starting consecutive tuple elements of the given kind(s)
+pub fn Checker.get_start_element_count(c: Checker, t: Type, flags: u32) -> i32 {
+    let infos = c.tuple_element_infos(t)
+    for i in 0..c.len(infos) { if c.at(infos, i).flags() & flags == 0 { return i.to_i32() } }
+    c.len(infos).to_i32()
+}
+
+/// Return count of ending consecutive tuple elements of the given kind(s)
+pub fn Checker.get_end_element_count(c: Checker, t: Type, flags: u32) -> i32 {
+    let infos = c.tuple_element_infos(t)
+    let n = c.len(infos)
+    for i in 0..n { if c.at(infos, n - 1 - i).flags() & flags == 0 { return i.to_i32() } }
+    n.to_i32()
+}
+
+pub fn Checker.get_total_fixed_element_count(c: Checker, t: Type) -> i32 {
+    c.tuple_fixed_length(t).to_i32() + c.get_end_element_count(t, ElementFlagsFixed)
+}
+
+/// The type arguments of a tuple without the extra `this` type.
+pub fn Checker.get_element_types(mut c: Checker, t: Type) -> List<Type> {
+    let type_arguments = c.get_type_arguments(t)
+    c.slice(type_arguments, 0, c.get_type_reference_arity(t).to_u32())
+}
+
+pub fn Checker.get_type_reference_arity(c: Checker, t: Type) -> i32 {
+    let n = c.len(c.interface_all_type_parameters(c.object_target(t)))
+    if n == 0 { 0 } else { n.to_i32() - 1 }
+}
+
+pub fn Checker.is_array_type(c: Checker, t: Type) -> bool {
+    if c.type_object_flags(t) & ObjectFlagsReference == 0 { return false }
+    let target = c.object_target(t)
+    target == c.global_array_type || target == c.global_readonly_array_type
+}
+
+pub fn Checker.is_readonly_array_type(c: Checker, t: Type) -> bool {
+    c.type_object_flags(t) & ObjectFlagsReference != 0 && c.object_target(t) == c.global_readonly_array_type
+}
+
+pub fn Checker.is_tuple_type(c: Checker, t: Type) -> bool {
+    c.type_object_flags(t) & ObjectFlagsReference != 0 && c.type_object_flags(c.object_target(t)) & ObjectFlagsTuple != 0
+}
+
+pub fn Checker.is_mutable_tuple_type(c: Checker, t: Type) -> bool {
+    c.is_tuple_type(t) && !c.tuple_readonly(c.object_target(t))
+}
+
+pub fn Checker.is_generic_tuple_type(c: Checker, t: Type) -> bool {
+    c.is_tuple_type(t) && c.tuple_combined_flags(c.object_target(t)) & ElementFlagsVariadic != 0
+}
+
+pub fn Checker.is_single_element_generic_tuple_type(c: Checker, t: Type) -> bool {
+    c.is_generic_tuple_type(t) && c.len(c.tuple_element_infos(c.object_target(t))) == 1
+}
+
+pub fn Checker.is_array_or_tuple_type(c: Checker, t: Type) -> bool {
+    c.is_array_type(t) || c.is_tuple_type(t)
+}
+
+pub fn Checker.is_mutable_array_or_tuple(c: Checker, t: Type) -> bool {
+    c.is_array_type(t) && !c.is_readonly_array_type(t) || c.is_mutable_tuple_type(t)
+}
+
+/// The element type of an array type, or nil for any other type.
+pub fn Checker.get_element_type_of_array_type(mut c: Checker, t: Type) -> Type {
+    if !c.is_array_type(t) { return NIL_TYPE }
+    let type_arguments = c.get_type_arguments(t)
+    c.at(type_arguments, 0)
+}
+
+pub fn Checker.is_array_like_type(mut c: Checker, t: Type) -> bool {
+    // A type is array-like if it is a reference to the global Array or global ReadonlyArray type,
+    // or if it is not the undefined or null type and if it is assignable to ReadonlyArray<any>
+    c.is_array_type(t) || c.type_flags(t) & TypeFlagsNullable == 0 && c.is_type_assignable_to(t, c.any_readonly_array_type.clone())
+}
+
+pub fn Checker.is_mutable_array_like_type(mut c: Checker, t: Type) -> bool {
+    // A type is mutable-array-like if it is a reference to the global Array type, or if it is not the
+    // any, undefined or null type and if it is assignable to Array<any>
+    c.is_mutable_array_or_tuple(t) || c.type_flags(t) & (TypeFlagsAny | TypeFlagsNullable | TypeFlagsNever) == 0 && c.is_type_assignable_to(t, c.any_array_type.clone())
+}
+
+pub fn Checker.is_empty_array_literal_type(mut c: Checker, t: Type) -> bool {
+    let element_type = c.get_element_type_of_array_type(t)
+    element_type.some() && c.is_empty_literal_type(element_type)
+}
+
+pub fn Checker.is_empty_literal_type(c: Checker, t: Type) -> bool {
+    if c.strict_null_checks { t == c.implicit_never_type } else { t == c.undefined_widening_type }
+}
+
+pub fn Checker.is_tuple_like_type(mut c: Checker, t: Type) -> bool {
+    if c.is_tuple_type(t) || c.get_property_of_type(t, c.a.intern("0")).some() { return true }
+    if c.is_array_like_type(t) {
+        let length_type = c.get_type_of_property_of_type(t, Atom.LENGTH)
+        if length_type.some() {
+            return c.every_type(length_type, { mut c, u => c.type_flags(u) & TypeFlagsNumberLiteral != 0 })
+        }
+    }
+    false
+}
+
+pub fn Checker.is_array_or_tuple_like_type(mut c: Checker, t: Type) -> bool {
+    c.is_array_like_type(t) || c.is_tuple_like_type(t)
+}
+
+pub fn Checker.is_array_or_tuple_or_intersection(c: Checker, t: Type) -> bool {
+    if c.type_flags(t) & TypeFlagsIntersection == 0 { return false }
+    let types = c.type_types(t)
+    for i in 0..c.len(types) { if !c.is_array_or_tuple_type(c.at(types, i)) { return false } }
+    true
+}
+
+pub fn Checker.get_tuple_element_type(mut c: Checker, t: Type, index: i32) -> Type {
+    let prop_type = c.get_type_of_property_of_type(t, c.a.intern("${index}"))
+    if prop_type.some() { return prop_type }
+    if c.every_type(t, { mut c, u => c.is_tuple_type(u) }) {
+        let undefined_like_type = if c.options.no_unchecked_indexed_access.is_true() { c.undefined_type } else { NIL_TYPE }
+        return c.get_tuple_element_type_out_of_start_count(t, index.to_f64(), undefined_like_type)
+    }
+    NIL_TYPE
+}
+
+pub fn Checker.get_type_from_array_or_tuple_type_node(mut c: Checker, node: Node) -> Type {
+    let links = c.type_node_links.at(node.i)
+    if c.type_node_links.rows[links].resolved_type.nil() {
+        let t = c.get_type_from_array_or_tuple_type_node_worker(node)
+        c.type_node_links.rows[links].resolved_type = t
+    }
+    c.type_node_links.rows[links].resolved_type
+}
+
+priv fn Checker.get_type_from_array_or_tuple_type_node_worker(mut c: Checker, node: Node) -> Type {
+    let target = c.get_array_or_tuple_target_type(node)
+    if target == c.empty_generic_type { return c.empty_object_type }
+    let is_tuple = c.a.kind(node) is .TupleType
+    let has_variadic = false
+    if is_tuple {
+        let elements = c.a.elements(node)
+        for i in 0..c.a.len(elements) { if c.is_variadic_tuple_element(c.a.at(elements, i)) { has_variadic = true } }
+    }
+    if !has_variadic && c.is_deferred_type_reference_node(node, false) {
+        if is_tuple && c.a.len(c.a.elements(node)) == 0 { return target }
+        return c.create_deferred_type_reference(target, node, NIL_MAPPER, NIL_ALIAS)
+    }
+    let element_types: List<Type> = List { i: 0 }
+    if is_tuple {
+        element_types = c.types_from_nodes(c.a.elements(node))
+    } else {
+        let element_type = c.get_type_from_type_node(c.a.element_type(node))
+        element_types = c.list([element_type])
+    }
+    if c.type_object_flags(target) & ObjectFlagsTuple != 0 {
+        return c.create_normalized_tuple_type_ex(target, element_types, ObjectFlagsFromTypeNode)
+    }
+    c.create_type_reference_ex(target, element_types, ObjectFlagsFromTypeNode)
+}
+
+pub fn Checker.is_variadic_tuple_element(c: Checker, node: Node) -> bool {
+    c.get_tuple_element_flags(node) & ElementFlagsVariadic != 0
+}
+
+pub fn Checker.get_array_or_tuple_target_type(mut c: Checker, node: Node) -> Type {
+    let readonly = c.is_readonly_type_operator(c.a.parent(node))
+    if c.get_array_element_type_node(node).some() {
+        return if readonly { c.global_readonly_array_type } else { c.global_array_type }
+    }
+    let elements = c.a.elements(node)
+    let infos: Vec<TupleElementInfo> = []
+    for i in 0..c.a.len(elements) { infos.push(c.get_tuple_element_info(c.a.at(elements, i))) }
+    c.get_tuple_target_type(c.list(infos), readonly)
+}
+
+pub fn Checker.is_readonly_type_operator(c: Checker, node: Node) -> bool {
+    c.a.is_type_operator_node(node) && c.a.operator(node) is .ReadonlyKeyword
+}
+
+pub fn Checker.get_type_from_named_tuple_type_node(mut c: Checker, node: Node) -> Type {
+    let links = c.type_node_links.at(node.i)
+    if c.type_node_links.rows[links].resolved_type.nil() {
+        let t = if c.a.dot_dot_dot_token(node).some() {
+            c.get_type_from_rest_type_node(node)
+        } else {
+            let declared = c.get_type_from_type_node(c.a.ty(node))
+            c.add_optionality_ex(declared, true, c.a.question_token(node).some())
+        }
+        c.type_node_links.rows[links].resolved_type = t
+    }
+    c.type_node_links.rows[links].resolved_type
+}
+
+pub fn Checker.get_type_from_rest_type_node(mut c: Checker, node: Node) -> Type {
+    let element_type_node = c.get_array_element_type_node(c.a.ty(node))
+    c.get_type_from_type_node(or_else(element_type_node, c.a.ty(node)))
+}
+
+/// The element type node of `T[]`, of `[...T[]]` and of either in parentheses; nil for other nodes.
+pub fn Checker.get_array_element_type_node(c: Checker, node: Node) -> Node {
+    match c.a.kind(node) {
+        .ParenthesizedType => c.get_array_element_type_node(c.a.ty(node)),
+        .TupleType => {
+            if c.a.len(c.a.elements(node)) == 1 {
+                let element = c.a.at(c.a.elements(node), 0)
+                if c.a.kind(element) is .RestType || c.a.kind(element) is .NamedTupleMember && c.a.dot_dot_dot_token(element).some() {
+                    return c.get_array_element_type_node(c.a.ty(element))
+                }
+            }
+            NIL
+        }
+        .ArrayType => c.a.element_type(node),
+        _ => NIL,
+    }
+}
+
+pub fn Checker.get_type_from_optional_type_node(mut c: Checker, node: Node) -> Type {
+    let t = c.get_type_from_type_node(c.a.ty(node))
+    c.add_optionality_ex(t, true, true)
+}
+
+pub fn Checker.get_tuple_element_flags(c: Checker, node: Node) -> u32 {
+    let kind = c.a.kind(node)
+    if kind is .OptionalType { return ElementFlagsOptional }
+    if kind is .NamedTupleMember && c.a.question_token(node).some() { return ElementFlagsOptional }
+    if kind is .RestType || kind is .NamedTupleMember && c.a.dot_dot_dot_token(node).some() {
+        return if c.get_array_element_type_node(c.a.ty(node)).some() { ElementFlagsRest } else { ElementFlagsVariadic }
+    }
+    ElementFlagsRequired
+}
+
+pub fn Checker.get_tuple_element_info(c: Checker, node: Node) -> TupleElementInfo {
+    let labeled = c.a.is_named_tuple_member(node) || c.a.is_parameter_declaration(node)
+    TupleElementInfo.new(c.get_tuple_element_flags(node), if labeled { node } else { NIL })
+}
+
+pub fn Checker.create_tuple_type(mut c: Checker, element_types: List<Type>) -> Type {
+    let infos: Vec<TupleElementInfo> = Vec.filled(c.len(element_types).to_u64(), TupleElementInfo.new(ElementFlagsRequired, NIL))
+    c.create_tuple_type_ex(element_types, c.list(infos), false)
+}
+
+pub fn Checker.create_tuple_type_ex(mut c: Checker, element_types: List<Type>, element_infos: List<TupleElementInfo>, readonly: bool) -> Type {
+    let tuple_target = c.get_tuple_target_type(element_infos, readonly)
+    if tuple_target == c.empty_generic_type { return c.empty_object_type }
+    if c.len(element_types) != 0 { return c.create_normalized_type_reference(tuple_target, element_types) }
+    tuple_target
+}
+
+pub fn Checker.get_tuple_target_type(mut c: Checker, element_infos: List<TupleElementInfo>, readonly: bool) -> Type {
+    if c.len(element_infos) == 1 && c.at(element_infos, 0).flags() & ElementFlagsRest != 0 {
+        // [...X[]] is equivalent to just X[]
+        return if readonly { c.global_readonly_array_type } else { c.global_array_type }
+    }
+    let key = c.get_tuple_key(element_infos, readonly)
+    let t = Type { i: c.tuple_types.get(key) }
+    if t.nil() {
+        t = c.create_tuple_target_type(element_infos, readonly)
+        c.tuple_types.set(key, t.i)
+    }
+    t
+}
+
+/// We represent tuple types as type references to synthesized generic interface types created by
+/// this function. The types are of the form:
+///
+///	interface Tuple<T0, T1, T2, ...> extends Array<T0 | T1 | T2 | ...> { 0: T0, 1: T1, 2: T2, ... }
+///
+/// Note that the generic type created by this function has no symbol associated with it. The same
+/// is true for each of the synthesized type parameters.
+pub fn Checker.create_tuple_target_type(mut c: Checker, element_infos: List<TupleElementInfo>, readonly: bool) -> Type {
+    let arity = c.len(element_infos)
+    let min_length = 0u32
+    for i in 0..arity { if c.at(element_infos, i).flags() & (ElementFlagsRequired | ElementFlagsVariadic) != 0 { min_length += 1 } }
+    let type_parameters: Vec<Type> = []
+    let members = c.a.new_table()
+    let combined_flags = ElementFlagsNone
+    let check_flags = if readonly { CheckFlagsReadonly } else { CheckFlagsNone }
+    for i in 0..arity {
+        let type_parameter = c.new_type_parameter(NIL_SYMBOL)
+        type_parameters.push(type_parameter)
+        let flags = c.at(element_infos, i).flags()
+        combined_flags |= flags
+        if combined_flags & ElementFlagsVariable == 0 {
+            let name = c.a.intern("${i}")
+            let property = c.new_symbol_ex(SymbolFlagsProperty | (if flags & ElementFlagsOptional != 0 { SymbolFlagsOptional } else { 0 }), name, check_flags)
+            let links = c.value_symbol_links.at(property.i)
+            c.value_symbol_links.rows[links].resolved_type = type_parameter
+            c.a.set(members, name, property)
+        }
+    }
+    let fixed_length = c.a.table_len(members)
+    let length_symbol = c.new_symbol_ex(SymbolFlagsProperty, Atom.LENGTH, check_flags)
+    let length_type = c.number_type
+    if combined_flags & ElementFlagsVariable == 0 {
+        let literal_types: Vec<Type> = []
+        for i in min_length..=arity { literal_types.push(c.get_number_literal_type(i.to_f64())) }
+        length_type = c.get_union_type(c.list(literal_types))
+    }
+    let length_links = c.value_symbol_links.at(length_symbol.i)
+    c.value_symbol_links.rows[length_links].resolved_type = length_type
+    c.a.set(members, Atom.LENGTH, length_symbol)
+    let t = c.new_object_type(ObjectFlagsTuple | ObjectFlagsReference, NIL_SYMBOL)
+    let this_type = c.new_type_parameter(NIL_SYMBOL)
+    c.set_interface_this_type(t, this_type)
+    c.set_type_parameter_is_this_type(this_type, true)
+    c.set_type_parameter_constraint(this_type, t)
+    let own = c.list(type_parameters)
+    c.set_interface_all_type_parameters(t, c.append(own, this_type))
+    c.instantiations.set(pair(t.i, own.key()), t.i)
+    c.set_object_target(t, t)
+    c.set_object_resolved_type_arguments(t, own)
+    c.set_interface_declared_members_resolved(t, true)
+    c.set_interface_declared_members(t, members)
+    c.set_tuple_element_infos(t, element_infos)
+    c.set_tuple_min_length(t, min_length)
+    c.set_tuple_fixed_length(t, fixed_length)
+    c.set_tuple_combined_flags(t, combined_flags)
+    c.set_tuple_readonly(t, readonly)
+    t
+}
+
+pub fn Checker.get_element_type_of_slice_of_tuple_type(mut c: Checker, t: Type, index: i32, end_skip_count: i32, writing: bool, no_reductions: bool) -> Type {
+    let length = c.get_type_reference_arity(t) - end_skip_count
+    if index >= length { return NIL_TYPE }
+    let element_infos = c.tuple_element_infos(c.object_target(t))
+    let type_arguments = c.get_type_arguments(t)
+    let element_types: Vec<Type> = []
+    for i in index.to_u32()..length.to_u32() {
+        let e = c.at(type_arguments, i)
+        if c.at(element_infos, i).flags() & ElementFlagsVariadic != 0 { e = c.get_indexed_access_type(e, c.number_type.clone()) }
+        element_types.push(e)
+    }
+    if writing { return c.get_intersection_type(c.list(element_types)) }
+    c.get_union_type_ex(c.list(element_types), if no_reductions { UnionReductionNone } else { UnionReductionLiteral }, NIL_ALIAS, NIL_TYPE)
+}
+
+pub fn Checker.get_rest_type_of_tuple_type(mut c: Checker, t: Type) -> Type {
+    let fixed_length = c.tuple_fixed_length(c.object_target(t)).to_i32()
+    c.get_element_type_of_slice_of_tuple_type(t, fixed_length, 0, false, false)
+}
+
+/// The type at `index`, which is past the fixed elements at the start; `undefined_like_type` is added when the element may be missing.
+pub fn Checker.get_tuple_element_type_out_of_start_count(mut c: Checker, t: Type, index: f64, undefined_like_type: Type) -> Type {
+    // An index beyond every tuple compares the same as this one.
+    let at = if index < 0.0 { 0u32 } else if index >= 4_000_000_000.0 { 4_000_000_000u32 } else { index.to_u32() }
+    c.map_type_with_context(t, at, undefined_like_type.i, 0, 0, Checker.rest_type_at, NIL_ALIAS)
+}
+
+priv fn Checker.rest_type_at(mut c: Checker, index: u32, undefined_like_type: u32, none: u32, none2: u32, t: Type) -> Type {
+    let rest_type = c.get_rest_type_of_tuple_type(t)
+    if rest_type.nil() { return c.undefined_type }
+    if undefined_like_type != 0 && index >= c.get_total_fixed_element_count(c.object_target(t)).to_u32() {
+        return c.get_union_type(c.list([rest_type, Type { i: undefined_like_type }]))
+    }
+    rest_type
+}
+
+pub fn Checker.is_unary_tuple_type_node(c: Checker, node: Node) -> bool {
+    c.a.is_tuple_type_node(node) && c.a.len(c.a.elements(node)) == 1
+}

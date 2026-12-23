@@ -1,0 +1,378 @@
+// Declared types of symbols: type aliases, enums, enum members and type parameters, and which type parameters are in scope (checker.go).
+namespace ts
+
+/// Get type from reference to type alias. When a type alias is generic, the declared type of the type alias may include
+/// references to the type parameters of the alias. We replace those with the actual type arguments by instantiating the
+/// declared type. Instantiations are cached using the type identities of the type arguments as the key.
+pub fn Checker.get_type_from_type_alias_reference(mut c: Checker, node: Node, symbol: Symbol) -> Type {
+    if c.a.sym_check_flags(symbol) & CheckFlagsUnresolved != 0 {
+        let alias = c.new_type_alias(symbol, c.get_type_arguments_from_node(node))
+        let key = c.get_alias_key(alias)
+        let error_type = Type { i: c.error_types.get(key) }
+        if error_type.nil() {
+            error_type = c.new_intrinsic_type(TypeFlagsAny, Atom.ERROR)
+            c.set_type_alias(error_type, alias)
+            c.error_types.set(key, error_type.i)
+        }
+        return error_type
+    }
+    let t = c.get_declared_type_of_symbol(symbol)
+    let links = c.type_alias_links.at(symbol.i)
+    let type_parameters = c.type_alias_links.rows[links].type_parameters
+    if c.len(type_parameters) != 0 {
+        let num_type_arguments = c.a.len(c.a.type_arguments(node)).to_i32()
+        let min_type_argument_count = c.get_min_type_argument_count(type_parameters)
+        let max = c.len(type_parameters).to_i32()
+        if num_type_arguments < min_type_argument_count || num_type_arguments > max {
+            let message: Msg = if min_type_argument_count == max { .Generic_type_0_requires_1_type_argument_s } else { .Generic_type_0_requires_between_1_and_2_type_arguments }
+            let name = c.symbol_to_string(symbol)
+            c.error(node, message, [name, "${min_type_argument_count}", "${max}"])
+            return c.error_type
+        }
+        // We refrain from associating a local type alias with an instantiation of a top-level type alias
+        // because the local alias may end up being referenced in an inferred return type where it is not
+        // accessible--which in turn may lead to a large structural expansion of the type when generating
+        // a .d.ts file. See #43622 for an example.
+        let alias_symbol = c.get_alias_symbol_for_type_node(node)
+        let new_alias_symbol: Symbol = NIL_SYMBOL
+        if alias_symbol.some() && (c.is_local_type_alias(symbol) || !c.is_local_type_alias(alias_symbol)) {
+            new_alias_symbol = alias_symbol
+        }
+        let alias_type_arguments: List<Type> = List { i: 0 }
+        if new_alias_symbol.some() {
+            alias_type_arguments = c.get_type_arguments_for_alias_symbol(new_alias_symbol)
+        } else if c.a.is_type_reference_type(node) {
+            let import_symbol = c.resolve_type_reference_name(node, SymbolFlagsAlias, true)
+            // refers to an alias import/export/reexport - by making sure we use the target as an aliasSymbol,
+            // we ensure the exported symbol is used to refer to the type when it is reserialized later
+            if import_symbol.some() && import_symbol != c.unknown_symbol {
+                let resolved = c.resolve_alias(import_symbol)
+                if resolved.some() && c.a.sym_flags(resolved) & SymbolFlagsTypeAlias != 0 {
+                    new_alias_symbol = resolved
+                    alias_type_arguments = c.get_type_arguments_from_node(node)
+                }
+            }
+        }
+        let new_alias = if new_alias_symbol.some() { c.new_type_alias(new_alias_symbol, alias_type_arguments) } else { NIL_ALIAS }
+        return c.get_type_alias_instantiation(symbol, c.get_type_arguments_from_node(node), new_alias)
+    }
+    if c.check_no_type_arguments(node, symbol) {
+        return t
+    }
+    c.error_type
+}
+
+pub fn Checker.get_type_alias_instantiation(mut c: Checker, symbol: Symbol, type_arguments: List<Type>, alias: TypeAlias) -> Type {
+    let t = c.get_declared_type_of_symbol(symbol)
+    if t == c.intrinsic_marker_type && c.len(type_arguments) == 1 {
+        let kind = c.intrinsic_type_kind(symbol)
+        if kind == IntrinsicTypeKindNoInfer { return c.get_no_infer_type(c.at(type_arguments, 0)) }
+        if kind != IntrinsicTypeKindUnknown { return c.get_string_mapping_type(symbol, c.at(type_arguments, 0)) }
+    }
+    let links = c.type_alias_links.at(symbol.i)
+    let type_parameters = c.type_alias_links.rows[links].type_parameters
+    let key = pair(symbol.i, c.get_type_alias_instantiation_key(type_arguments, alias))
+    let instantiation = Type { i: c.alias_instantiations.get(key) }
+    if instantiation.nil() {
+        let min = c.get_min_type_argument_count(type_parameters)
+        let is_js = c.a.is_in_js_file(c.a.sym_value_declaration(symbol))
+        let filled = c.fill_missing_type_arguments(type_arguments, type_parameters, min, is_js)
+        let mapper = c.new_type_mapper(type_parameters, filled)
+        instantiation = c.instantiate_type_with_alias(t, mapper, alias)
+        c.alias_instantiations.set(key, instantiation.i)
+    }
+    instantiation
+}
+
+/// `intrinsicTypeKinds[symbol.Name()]`
+pub fn Checker.intrinsic_type_kind(c: Checker, symbol: Symbol) -> u32 {
+    let name = c.a.str(c.a.sym_name(symbol))
+    if name == "Uppercase" { return IntrinsicTypeKindUppercase }
+    if name == "Lowercase" { return IntrinsicTypeKindLowercase }
+    if name == "Capitalize" { return IntrinsicTypeKindCapitalize }
+    if name == "Uncapitalize" { return IntrinsicTypeKindUncapitalize }
+    if name == "NoInfer" { return IntrinsicTypeKindNoInfer }
+    IntrinsicTypeKindUnknown
+}
+
+pub fn Checker.is_local_type_alias(c: Checker, symbol: Symbol) -> bool {
+    let declarations = c.a.sym_declarations(symbol)
+    for i in 0..c.a.len(declarations) {
+        let d = c.a.at(declarations, i)
+        if c.a.is_type_or_js_type_alias_declaration(d) { return c.a.get_containing_function(d).some() }
+    }
+    false
+}
+
+pub fn Checker.get_declared_type_of_symbol(mut c: Checker, symbol: Symbol) -> Type {
+    let result = c.try_get_declared_type_of_symbol(symbol)
+    if result.some() { result } else { c.error_type }
+}
+
+pub fn Checker.try_get_declared_type_of_symbol(mut c: Checker, symbol: Symbol) -> Type {
+    let flags = c.a.sym_flags(symbol)
+    if flags & (SymbolFlagsClass | SymbolFlagsInterface) != 0 { return c.get_declared_type_of_class_or_interface(symbol) }
+    if flags & SymbolFlagsTypeParameter != 0 { return c.get_declared_type_of_type_parameter(symbol) }
+    if flags & SymbolFlagsTypeAlias != 0 { return c.get_declared_type_of_type_alias(symbol) }
+    if flags & SymbolFlagsEnum != 0 { return c.get_declared_type_of_enum(symbol) }
+    if flags & SymbolFlagsEnumMember != 0 { return c.get_declared_type_of_enum_member(symbol) }
+    if flags & SymbolFlagsAlias != 0 { return c.get_declared_type_of_alias(symbol) }
+    NIL_TYPE
+}
+
+/// The entity name of a type reference; nil for an expression that isn't a simple qualified name.
+pub fn Checker.get_type_reference_name(c: Checker, node: Node) -> Node {
+    match c.a.kind(node) {
+        .TypeReference => c.a.type_name(node),
+        .ExpressionWithTypeArguments => if c.a.is_entity_name_expression(c.a.expression(node)) { c.a.expression(node) } else { NIL },
+        _ => NIL,
+    }
+}
+
+pub fn Checker.get_alias_for_type_node(mut c: Checker, node: Node) -> TypeAlias {
+    let symbol = c.get_alias_symbol_for_type_node(node)
+    if symbol.nil() { return NIL_ALIAS }
+    c.new_type_alias(symbol, c.get_type_arguments_for_alias_symbol(symbol))
+}
+
+pub fn Checker.get_alias_symbol_for_type_node(mut c: Checker, node: Node) -> Symbol {
+    let host = c.a.parent(node)
+    while c.a.is_parenthesized_type_node(host) || c.a.is_type_operator_node(host) && c.a.operator(host) is .ReadonlyKeyword {
+        host = c.a.parent(host)
+    }
+    if c.a.is_type_or_js_type_alias_declaration(host) { return c.get_symbol_of_declaration(host) }
+    NIL_SYMBOL
+}
+
+pub fn Checker.get_type_arguments_for_alias_symbol(mut c: Checker, symbol: Symbol) -> List<Type> {
+    if symbol.nil() { return List { i: 0 } }
+    c.get_local_type_parameters_of_class_or_interface_or_type_alias(symbol)
+}
+
+pub fn Checker.get_outer_type_parameters_of_class_or_interface(mut c: Checker, symbol: Symbol) -> List<Type> {
+    let declaration = c.get_class_or_interface_like_declaration(symbol)
+    assert declaration.some()
+    c.get_outer_type_parameters(declaration, false)
+}
+
+/// Returns the declaration used to obtain a class, interface, or function symbol's outer type parameters.
+pub fn Checker.get_class_or_interface_like_declaration(c: Checker, symbol: Symbol) -> Node {
+    if c.a.sym_flags(symbol) & (SymbolFlagsClass | SymbolFlagsFunction) != 0 { return c.a.sym_value_declaration(symbol) }
+    let declarations = c.a.sym_declarations(symbol)
+    for i in 0..c.a.len(declarations) {
+        let d = c.a.at(declarations, i)
+        if c.a.is_interface_declaration(d) { return d }
+        if c.a.is_variable_declaration(d) {
+            let initializer = c.a.initializer(d)
+            if initializer.some() && c.a.is_function_expression_or_arrow_function(initializer) { return d }
+        }
+    }
+    NIL
+}
+
+pub fn Checker.can_get_type_parameters_of_class_or_interface(c: Checker, symbol: Symbol) -> bool {
+    c.get_class_or_interface_like_declaration(symbol).some()
+}
+
+/// Return the outer type parameters of a node or undefined if the node has no outer type parameters.
+pub fn Checker.get_outer_type_parameters(mut c: Checker, node: Node, include_this_types: bool) -> List<Type> {
+    let node = node
+    loop {
+        node = c.a.parent(node)
+        if node.nil() { return List { i: 0 } }
+        let kind = c.a.kind(node)
+        match kind {
+            .ClassDeclaration | .ClassExpression | .InterfaceDeclaration | .CallSignature | .ConstructSignature
+                | .MethodSignature | .FunctionType | .ConstructorType | .FunctionDeclaration | .MethodDeclaration
+                | .FunctionExpression | .ArrowFunction | .TypeAliasDeclaration | .JSTypeAliasDeclaration
+                | .MappedType | .ConditionalType => { break }
+            _ => {}
+        }
+    }
+    let kind = c.a.kind(node)
+    let outer_type_parameters = c.get_outer_type_parameters(node, include_this_types)
+    if (kind is .FunctionExpression | .ArrowFunction || c.a.is_object_literal_method(node)) && c.is_context_sensitive(node) {
+        let t = c.get_type_of_symbol(c.get_symbol_of_declaration(node))
+        let signatures = c.get_signatures_of_type(t, SignatureKindCall)
+        let signature = c.first(signatures)
+        if signature.some() && c.len(c.signature_type_parameters(signature)) != 0 {
+            let own = c.signature_type_parameters(signature)
+            return c.concat(outer_type_parameters, own)
+        }
+    }
+    if kind is .MappedType {
+        let own = c.get_declared_type_of_type_parameter(c.get_symbol_of_declaration(c.a.type_parameter(node)))
+        return c.append(outer_type_parameters, own)
+    }
+    if kind is .ConditionalType {
+        return c.concat(outer_type_parameters, c.get_infer_type_parameters(node))
+    }
+    let outer_and_own_type_parameters = c.append_type_parameters(outer_type_parameters, c.a.type_parameters(node))
+    if include_this_types && kind is .ClassDeclaration | .ClassExpression | .InterfaceDeclaration {
+        let declared = c.get_declared_type_of_class_or_interface(c.get_symbol_of_declaration(node))
+        let this_type = c.interface_this_type(declared)
+        if this_type.some() { return c.append(outer_and_own_type_parameters, this_type) }
+    }
+    outer_and_own_type_parameters
+}
+
+pub fn Checker.get_infer_type_parameters(mut c: Checker, node: Node) -> List<Type> {
+    let locals = c.a.locals(node)
+    let result: Vec<Type> = []
+    for i in 0..c.a.table_len(locals) {
+        let symbol = c.a.table_symbol_at(locals, i)
+        if c.a.sym_flags(symbol) & SymbolFlagsTypeParameter != 0 { result.push(c.get_declared_type_of_symbol(symbol)) }
+    }
+    if result.len() == 0 { return List { i: 0 } }
+    c.sort_types(mut result)
+    c.list(result)
+}
+
+/// The local type parameters are the combined set of type parameters from all declarations of the class,
+/// interface, or type alias.
+pub fn Checker.get_local_type_parameters_of_class_or_interface_or_type_alias(mut c: Checker, symbol: Symbol) -> List<Type> {
+    c.append_local_type_parameters_of_class_or_interface_or_type_alias(List { i: 0 }, symbol)
+}
+
+pub fn Checker.append_local_type_parameters_of_class_or_interface_or_type_alias(mut c: Checker, types: List<Type>, symbol: Symbol) -> List<Type> {
+    let result = types
+    let declarations = c.a.sym_declarations(symbol)
+    for i in 0..c.a.len(declarations) {
+        let node = c.a.at(declarations, i)
+        if c.a.kind(node) is .InterfaceDeclaration | .ClassDeclaration | .ClassExpression || c.a.is_type_or_js_type_alias_declaration(node) {
+            result = c.append_type_parameters(result, c.a.type_parameters(node))
+        }
+    }
+    result
+}
+
+/// Appends the type parameters given by a list of declarations to a set of type parameters and returns the resulting set.
+pub fn Checker.append_type_parameters(mut c: Checker, type_parameters: List<Type>, declarations: NodeList) -> List<Type> {
+    if c.a.len(declarations) == 0 { return type_parameters }
+    let result = c.vec(type_parameters)
+    for i in 0..c.a.len(declarations) {
+        let t = c.get_declared_type_of_type_parameter(c.get_symbol_of_declaration(c.a.at(declarations, i)))
+        if !result.contains(t) { result.push(t) }
+    }
+    c.list(result)
+}
+
+pub fn Checker.get_declared_type_of_type_parameter(mut c: Checker, symbol: Symbol) -> Type {
+    let links = c.declared_type_links.at(symbol.i)
+    if c.declared_type_links.rows[links].declared_type.nil() {
+        let t = c.new_type_parameter(symbol)
+        c.declared_type_links.rows[links].declared_type = t
+    }
+    c.declared_type_links.rows[links].declared_type
+}
+
+pub fn Checker.get_declared_type_of_type_alias(mut c: Checker, symbol: Symbol) -> Type {
+    let links = c.type_alias_links.at(symbol.i)
+    if c.type_alias_links.rows[links].declared_type.nil() {
+        // Note that we use the links object as the target here because the symbol object is used as the unique
+        // identity for resolution of the 'type' property in SymbolLinks.
+        if !c.push_type_resolution(.Symbol(symbol), TypeSystemPropertyNameDeclaredType) {
+            return c.error_type
+        }
+        let declaration: Node = NIL
+        let declarations = c.a.sym_declarations(symbol)
+        for i in 0..c.a.len(declarations) {
+            if c.a.is_type_or_js_type_alias_declaration(c.a.at(declarations, i)) {
+                declaration = c.a.at(declarations, i)
+                break
+            }
+        }
+        let t = c.get_type_from_type_node(c.a.ty(declaration))
+        if c.pop_type_resolution() {
+            let type_parameters = c.get_local_type_parameters_of_class_or_interface_or_type_alias(symbol)
+            if c.len(type_parameters) != 0 {
+                // The reference also caches the declared type as an instantiation here, under a key that its lookups
+                // never compute: they hash the alias too, and this key doesn't.
+                c.type_alias_links.rows[links].type_parameters = type_parameters
+            }
+            if t == c.intrinsic_marker_type && c.a.sym_name(symbol) == Atom.G_BUILTIN_ITERATOR_RETURN {
+                t = c.get_builtin_iterator_return_type()
+            }
+        } else {
+            let error_node = or_else(c.a.name(declaration), declaration)
+            let name = c.symbol_to_string(symbol)
+            c.error(error_node, .Type_alias_0_circularly_references_itself, [name])
+            t = c.error_type
+        }
+        if c.type_alias_links.rows[links].declared_type.nil() {
+            c.type_alias_links.rows[links].declared_type = t
+        }
+    }
+    c.type_alias_links.rows[links].declared_type
+}
+
+pub fn Checker.get_declared_type_of_enum(mut c: Checker, symbol: Symbol) -> Type {
+    let links = c.declared_type_links.at(symbol.i)
+    if c.declared_type_links.rows[links].declared_type.nil() {
+        let member_type_list: Vec<Type> = []
+        let declarations = c.a.sym_declarations(symbol)
+        for i in 0..c.a.len(declarations) {
+            let declaration = c.a.at(declarations, i)
+            if !(c.a.kind(declaration) is .EnumDeclaration) { continue }
+            let members = c.a.members(declaration)
+            for j in 0..c.a.len(members) {
+                let member = c.a.at(members, j)
+                if c.a.has_dynamic_name(member) { continue }
+                let member_symbol = c.get_symbol_of_declaration(member)
+                let value = c.get_enum_member_value(member).value
+                let member_type = if value is .None {
+                    c.create_computed_enum_type(member_symbol)
+                } else {
+                    c.get_enum_literal_type(value, symbol, member_symbol)
+                }
+                let fresh = c.get_fresh_type_of_literal_type(member_type)
+                let member_links = c.declared_type_links.at(member_symbol.i)
+                c.declared_type_links.rows[member_links].declared_type = fresh
+                member_type_list.push(member_type)
+            }
+        }
+        let enum_type: Type = NIL_TYPE
+        if member_type_list.len() != 0 {
+            let alias = c.new_type_alias(symbol, List { i: 0 })
+            enum_type = c.get_union_type_ex(c.list(member_type_list), UnionReductionLiteral, alias, NIL_TYPE)
+        } else {
+            enum_type = c.create_computed_enum_type(symbol)
+        }
+        if c.type_flags(enum_type) & TypeFlagsUnion != 0 {
+            c.set_type_flags(enum_type, c.type_flags(enum_type) | TypeFlagsEnumLiteral)
+            c.set_type_symbol(enum_type, symbol)
+        }
+        c.declared_type_links.rows[links].declared_type = enum_type
+    }
+    c.declared_type_links.rows[links].declared_type
+}
+
+pub fn Checker.create_computed_enum_type(mut c: Checker, symbol: Symbol) -> Type {
+    let regular_type = c.new_literal_type(TypeFlagsEnum, .None, NIL_TYPE)
+    c.set_type_symbol(regular_type, symbol)
+    let fresh_type = c.new_literal_type(TypeFlagsEnum, .None, regular_type)
+    c.set_type_symbol(fresh_type, symbol)
+    c.set_literal_fresh_type(regular_type, fresh_type)
+    c.set_literal_fresh_type(fresh_type, fresh_type)
+    regular_type
+}
+
+pub fn Checker.get_declared_type_of_enum_member(mut c: Checker, symbol: Symbol) -> Type {
+    let links = c.declared_type_links.at(symbol.i)
+    if c.declared_type_links.rows[links].declared_type.nil() {
+        let enum_type = c.get_declared_type_of_enum(c.get_parent_of_symbol(symbol))
+        if c.declared_type_links.rows[links].declared_type.nil() {
+            c.declared_type_links.rows[links].declared_type = enum_type
+        }
+    }
+    c.declared_type_links.rows[links].declared_type
+}
+
+pub fn Checker.get_declared_type_of_alias(mut c: Checker, symbol: Symbol) -> Type {
+    let links = c.declared_type_links.at(symbol.i)
+    if c.declared_type_links.rows[links].declared_type.nil() {
+        let t = c.get_declared_type_of_symbol(c.resolve_alias(symbol))
+        c.declared_type_links.rows[links].declared_type = t
+    }
+    c.declared_type_links.rows[links].declared_type
+}
