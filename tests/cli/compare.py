@@ -73,11 +73,15 @@ def file_entries(text):
     return [(parts[i], parts[i + 1].strip(), parts[i + 2].removesuffix("\n")) for i in range(1, len(parts), 3)]
 
 
+def without_symbol_ids(text):
+    return re.sub("(\ufffd@[^@]+@)[0-9]+", r"\1<symbolId>", text)
+
+
 def fake_version(output):
     def padded(found):
         return f"{'Version FakeTSVersion':<{len(found[0])}}"
 
-    output = re.sub(rf"Version {re.escape(VERSION)} {{2,}}", padded, output)
+    output = without_symbol_ids(re.sub(rf"Version {re.escape(VERSION)} {{2,}}", padded, output))
     return output.replace(f"Version {VERSION}", "Version FakeTSVersion").replace(f"'{VERSION}'", "'FakeTSVersion'")
 
 
@@ -166,7 +170,7 @@ def baseline_case(item):
         for f in step["edits"]:
             files[f["name"]] = f["text"]
         output, program = program_state(got["output"])
-        changed = {n: c.replace(f'"version":"{VERSION}"', '"version":"FakeTSVersion"', 1) if n.endswith(".tsbuildinfo") else c
+        changed = {n: without_symbol_ids(c.replace(f'"version":"{VERSION}"', '"version":"FakeTSVersion"', 1) if n.endswith(".tsbuildinfo") else c)
                    for n, c in got["files"].items() if files.get(n) != c}
         haves.append({
             "status": STATUS[got["status"]], "output": reword_lookups(fake_version(output)).rstrip("\n"), "files": changed,
