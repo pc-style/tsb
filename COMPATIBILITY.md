@@ -20,7 +20,7 @@ cases divided by discovered ones.
 | Syntax errors | 15896 | 14181 | 14181 | 89.2% | 0 | 0 | 0 | 0 | 1715 | 0 |
 | Errors before type checking | 15896 | 14080 | 14080 | 88.5% | 0 | 53 | 0 | 0 | 1763 | 0 |
 | Errors | 15896 | 12187 | 12186 | 76.6% | 1 | 1946 | 0 | 0 | 1763 | 0 |
-| Types | 13379 | 13327 | 13315 | 99.5% | 12 | 52 | 0 | 0 | 0 | 0 |
+| Types | 13379 | 13327 | 13322 | 99.5% | 5 | 52 | 0 | 0 | 0 | 0 |
 | Symbols | 13379 | 13327 | 13326 | 99.6% | 1 | 52 | 0 | 0 | 0 | 0 |
 | JavaScript | 12357 | 12317 | 12316 | 99.6% | 1 | 31 | 0 | 0 | 9 | 0 |
 | Declarations | 1841 | 0 | 0 | 0.0% | 0 | 1832 | 0 | 0 | 9 | 0 |
@@ -214,7 +214,7 @@ cases divided by discovered ones.
 
 | Area | Discovered | Attempted | Passing | Share | Failing | Unsupported | Crashes | Timeouts | Skipped | Regressions |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| `compiler` | 7242 | 7190 | 7179 | 99.1% | 11 | 52 | 0 | 0 | 0 | 0 |
+| `compiler` | 7242 | 7190 | 7186 | 99.2% | 4 | 52 | 0 | 0 | 0 | 0 |
 | `conformance` | 4 | 4 | 3 | 75.0% | 1 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/Symbols` | 8 | 8 | 8 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
 | `conformance/additionalChecks` | 1 | 1 | 1 | 100.0% | 0 | 0 | 0 | 0 | 0 | 0 |
