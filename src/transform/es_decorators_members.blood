@@ -1,0 +1,535 @@
+namespace ts
+
+// The elements of classes with decorators; see es_decorators.blood for the steps.
+
+/// What stays of an element after its decorators are taken off.
+@derive(Copy)
+struct UndecoratedElement {
+    modifiers: NodeList
+    name: Node
+    /// The variables of a decorated element that has them, or nil.
+    initializers_name: Node = NIL
+    extra_initializers_name: Node = NIL
+    /// Of a private element, whose functions move into an object that decorators can change.
+    descriptor_name: Node = NIL
+}
+
+fn ESDecoratorTransformer.visit_class_element(mut tx: ESDecoratorTransformer, mut c: EmitContext, n: Node) -> Node {
+    match c.a.kind(n) {
+        .Constructor => tx.visit_constructor_declaration(mut c, n),
+        .MethodDeclaration | .GetAccessor | .SetAccessor => tx.visit_method_or_accessor(mut c, n),
+        .PropertyDeclaration => tx.visit_property_declaration(mut c, n),
+        .ClassStaticBlockDeclaration => tx.visit_class_static_block_declaration(mut c, n),
+        _ => visit_node(mut tx, mut c, .Visit, n),
+    }
+}
+
+/// Keeps the comments of the whole element but starts its place in the source map after the decorators.
+priv fn EmitContext.finish_undecorated_element(mut c: EmitContext, updated: Node, original: Node) -> Node {
+    if updated != original {
+        c.assign_comment_range(updated, original)
+        c.set_source_map_range(updated, c.move_range_past_decorators(original))
+    }
+    updated
+}
+
+// ---- Constructors
+
+/// The initializers that no field has taken along, as statements for the constructor.
+fn ESDecoratorTransformer.prepare_constructor(mut tx: ESDecoratorTransformer, mut c: EmitContext, class: u64) -> Vec<Node> {
+    let pending = std.mem.take(mut tx.classes[class].pending_instance_initializers)
+    if pending.is_empty() { return [] }
+    [c.a.new_expression_statement(c.inline_expressions(pending))]
+}
+
+priv fn ESDecoratorTransformer.visit_constructor_declaration(mut tx: ESDecoratorTransformer, mut c: EmitContext, n: Node) -> Node {
+    tx.enter_class_element(c, n)
+    let modifiers = visit_modifiers(mut tx, mut c, .Modifier, c.a.modifiers(n))
+    let parameters = visit_nodes(mut tx, mut c, .Visit, c.a.parameters(n))
+    let old_body = c.a.body(n)
+    let initializers: Vec<Node> = []
+    if old_body.some() && tx.class != 0 { initializers = tx.prepare_constructor(mut c, tx.class) }
+    let body = if initializers.is_empty() { visit_node(mut tx, mut c, .Visit, old_body) } else {
+        let old = c.a.nodes(c.a.statements(old_body))
+        let prologue_len = c.standard_prologue_len(old)
+        let statements = old[..prologue_len].to_vec()
+        let rest = old[prologue_len..]
+        let super_path = c.a.find_super_statement_index_path(rest, 0)
+        if super_path.is_empty() {
+            push_nodes(mut statements, initializers)
+            push_nodes(mut statements, visit_slice(mut tx, mut c, .Visit, rest))
+        } else {
+            tx.add_initializers_after_super(mut c, mut statements, rest, super_path, initializers)
+        }
+        let block = c.a.new_block(c.new_node_list(statements), true)
+        c.set_original(block, old_body)
+        c.set_loc(block, c.loc(old_body))
+        block
+    }
+    tx.exit_scope(.ClassElement)
+    c.update(n, c.a.new_constructor_declaration(modifiers, NIL_LIST, parameters, NIL, NIL, body))
+}
+
+/// Visits statements with a call of `super` at `super_path`, which leads through `try` blocks, and puts the initializers after it.
+priv fn ESDecoratorTransformer.add_initializers_after_super(
+    mut tx: ESDecoratorTransformer, mut c: EmitContext, mut out: Vec<Node>, statements: [Node], super_path: [u64], initializers: [Node],
+) {
+    let at = super_path[0]
+    for s in statements[..at] { out.push(visit_node(mut tx, mut c, .Visit, s)) }
+    let statement = statements[at]
+    if c.a.is_try_statement(statement) {
+        let old_block = c.a.try_block(statement)
+        let inner: Vec<Node> = []
+        tx.add_initializers_after_super(mut c, mut inner, c.a.nodes(c.a.statements(old_block)), super_path[1..], initializers)
+        let block = c.a.new_block(c.new_node_list(inner), true)
+        c.set_loc(block, c.loc(old_block))
+        let catch_clause = visit_node(mut tx, mut c, .Visit, c.a.catch_clause(statement))
+        let finally_block = visit_node(mut tx, mut c, .Visit, c.a.finally_block(statement))
+        out.push(c.update(statement, c.a.new_try_statement(block, catch_clause, finally_block)))
+    } else {
+        out.push(visit_node(mut tx, mut c, .Visit, statement))
+        push_nodes(mut out, initializers)
+    }
+    for s in statements[at + 1..] { out.push(visit_node(mut tx, mut c, .Visit, s)) }
+}
+
+// ---- Decorators of elements
+
+/// The decorators of a declaration as expressions.
+fn ESDecoratorTransformer.transform_decorators(mut tx: ESDecoratorTransformer, mut c: EmitContext, n: Node) -> Vec<Node> {
+    let out: Vec<Node> = []
+    for decorator in c.a.get_decorators(n) {
+        let expression = visit_node(mut tx, mut c, .Visit, c.a.expression(decorator))
+        c.set_emit_flags(expression, EFNoComments)
+        // `@a.b` calls `b` with `a` as `this`.
+        if c.a.is_access_expression(c.a.skip_outer_expressions(expression, OEKAll)) {
+            let (target, this_arg) = c.create_decorator_binding(expression)
+            let bound = c.new_function_bind_call(target, this_arg, [])
+            expression = c.restore_outer_expressions(expression, bound, OEKAll)
+        }
+        out.push(expression)
+    }
+    out
+}
+
+/// The function that `a.b` or `a[b]` stands for, and its `this`, which goes into a variable unless it's trivial.
+priv fn EmitContext.create_decorator_binding(mut c: EmitContext, expression: Node) -> (Node, Node) {
+    let callee = c.a.skip_outer_expressions(expression, OEKAll)
+    if c.a.is_super_property(callee) { return (callee, c.new_this_expression()) }
+    if c.is_helper_name(callee) { return (callee, c.new_void_zero_expression()) }
+    let object = c.a.expression(callee)
+    if c.a.kind(c.a.skip_parentheses(object)) is .ThisKeyword | .NumericLiteral | .BigIntLiteral | .StringLiteral { return (callee, object) }
+    let this_arg = c.new_temp_variable()
+    c.add_variable_declaration(this_arg)
+    let assignment = c.new_assignment_expression(this_arg, object)
+    c.set_loc(assignment, c.loc(object))
+    let target = if c.a.is_property_access_expression(callee) { c.new_property_access(assignment, c.a.name(callee)) } else {
+        c.a.new_element_access_expression(assignment, NIL, c.a.argument_expression(callee), NodeFlagsNone)
+    }
+    c.set_loc(target, c.loc(callee))
+    (target, this_arg)
+}
+
+/// A variable of the function around the class that tells which element it is for, such as `_static_private_get_x_decorators`.
+priv fn EmitContext.new_element_variable(mut c: EmitContext, member: Node, suffix: str) -> Node {
+    let name = c.a.name(member)
+    let text: str = match c.a.kind(name) {
+        _ if c.is_generated_identifier(name) => "member",
+        .Identifier => c.a.str(c.a.text(name)).to_owned(),
+        .PrivateIdentifier => "${c.a.str(c.a.text(name))[1..]}",
+        .StringLiteral if is_identifier_text(c.a.atoms.bytes(c.a.text(name)), false) => c.a.str(c.a.text(name)).to_owned(),
+        _ => "member",
+    }
+    let static_part = if c.a.is_static(member) { "static_" } else { "" }
+    let private_part = if c.a.is_private_identifier(name) { "private_" } else { "" }
+    let accessor_part = match c.a.kind(member) {
+        .GetAccessor => "get_",
+        .SetAccessor => "set_",
+        _ => "",
+    }
+    let full = "_${static_part}${private_part}${accessor_part}${text}_${suffix}"
+    let flags = GeneratedIdentifierFlagsOptimistic | GeneratedIdentifierFlagsReservedInNestedScopes
+    c.new_unique_name_ex(full, AutoGenerateOptions { flags })
+}
+
+/// Takes the decorators off an element and notes the calls that apply them.
+priv fn ESDecoratorTransformer.undecorate(mut tx: ESDecoratorTransformer, mut c: EmitContext, member: Node) -> UndecoratedElement {
+    if tx.class == 0 {
+        let modifiers = visit_modifiers(mut tx, mut c, .Modifier, c.a.modifiers(member))
+        return UndecoratedElement { modifiers, name: tx.visit_member_name(mut c, member) }
+    }
+    // Decorators are evaluated outside of the class, where `this` isn't the class.
+    let class_this = tx.class_this
+    tx.class_this = NIL
+    let decorators = tx.transform_decorators(mut c, member)
+    tx.class_this = class_this
+    let modifiers = visit_modifiers(mut tx, mut c, .Modifier, c.a.modifiers(member))
+    let out = UndecoratedElement { modifiers, name: NIL }
+    if !decorators.is_empty() { tx.apply_decorators(mut c, member, decorators, mut out) }
+    if out.name.nil() { out.name = tx.visit_member_name(mut c, member) }
+    // Without modifiers, the comments of the element would be printed again with its name.
+    if c.a.len(modifiers) == 0 && c.a.kind(member) is .MethodDeclaration | .PropertyDeclaration {
+        c.set_emit_flags(out.name, EFNoLeadingComments)
+    }
+    out
+}
+
+/// Steps 4a to 8 for one element: evaluates its decorators in the place of its name, and calls `__esDecorate` in the static block.
+priv fn ESDecoratorTransformer.apply_decorators(
+    mut tx: ESDecoratorTransformer, mut c: EmitContext, member: Node, decorators: [Node], mut out: UndecoratedElement,
+) {
+    let class = tx.class
+    let variables = DecoratedMember { member, decorators_name: c.new_element_variable(member, "decorators") }
+    let array = c.a.new_array_literal_expression(c.new_node_list(decorators), false)
+    tx.pending_expressions.push(c.new_assignment_expression(variables.decorators_name, array))
+
+    let name = c.a.name(member)
+    let is_computed = !(c.a.kind(name) is .Identifier | .PrivateIdentifier)
+    let name_expression = name
+    if is_computed {
+        let literal = if c.a.is_computed_property_name(name) { c.a.expression(name) } else { name }
+        if c.a.is_property_name_literal(literal) && !c.a.is_identifier(literal) {
+            name_expression = c.new_string_literal_from_node(literal)
+        } else {
+            // The name is evaluated once, in its place in the class, and kept for the decorators.
+            tx.enter_name()
+            name_expression = c.new_generated_name_for_node(name)
+            c.add_variable_declaration(name_expression)
+            let key = c.new_helper_call(.PropKey, [visit_node(mut tx, mut c, .Visit, literal)])
+            let assignment = c.new_assignment_expression(name_expression, key)
+            out.name = c.update(name, c.a.new_computed_property_name(tx.inject_pending_expressions(mut c, assignment)))
+            tx.exit_scope(.Name)
+        }
+    }
+
+    let is_static = c.a.is_static(member)
+    let is_property = c.a.is_property_declaration(member)
+    let is_auto_accessor = c.a.is_auto_accessor_property_declaration(member)
+    let metadata = tx.classes[class].metadata_reference
+    let context = c.new_class_element_context(member, is_computed, name_expression, metadata)
+    let this_arg = NIL
+    let descriptor = NIL
+    let initializers_name = NIL
+    let extra_initializers_name = NIL
+    // `__esDecorate` changes the property of the class itself, unless `this` is null.
+    if is_property {
+        variables.initializers_name = c.new_element_variable(member, "initializers")
+        variables.extra_initializers_name = c.new_element_variable(member, "extraInitializers")
+        out.initializers_name = variables.initializers_name
+        out.extra_initializers_name = variables.extra_initializers_name
+        initializers_name = variables.initializers_name
+        extra_initializers_name = variables.extra_initializers_name
+    } else if is_static {
+        extra_initializers_name = tx.classes[class].static_method_extra_initializers_name
+    } else {
+        extra_initializers_name = tx.classes[class].instance_method_extra_initializers_name
+    }
+    assert extra_initializers_name.some()
+    if !is_property || is_auto_accessor { this_arg = c.new_this_expression() }
+    // The class can't change its private elements later, so these get a descriptor object in a variable.
+    if c.a.is_private_identifier_class_element_declaration(member) && (!is_property || is_auto_accessor) {
+        let object = tx.create_descriptor_object(mut c, member, out.modifiers)
+        variables.descriptor_name = c.new_element_variable(member, "descriptor")
+        out.descriptor_name = variables.descriptor_name
+        descriptor = c.new_assignment_expression(variables.descriptor_name, object)
+    }
+    if this_arg.nil() { this_arg = c.a.new_keyword_expression(.NullKeyword) }
+    if descriptor.nil() { descriptor = c.a.new_keyword_expression(.NullKeyword) }
+    if initializers_name.nil() { initializers_name = c.a.new_keyword_expression(.NullKeyword) }
+    let arguments = [this_arg, descriptor, variables.decorators_name, context, initializers_name, extra_initializers_name]
+    let statement = c.a.new_expression_statement(c.new_helper_call(.EsDecorate, arguments))
+    c.set_source_map_range(statement, c.move_range_past_decorators(member))
+    tx.classes[class].members.push(variables)
+    let is_field = is_property && !is_auto_accessor
+    if is_field && is_static { tx.classes[class].static_field_decorations.push(statement) }
+    else if is_field { tx.classes[class].instance_field_decorations.push(statement) }
+    else if is_static { tx.classes[class].static_non_field_decorations.push(statement) }
+    else { tx.classes[class].instance_non_field_decorations.push(statement) }
+}
+
+/// `{ kind: "method", name: "x", static: false, private: false, access: { has: obj => "x" in obj, get: obj => obj.x }, metadata: _metadata }`
+priv fn EmitContext.new_class_element_context(mut c: EmitContext, member: Node, is_computed: bool, name: Node, metadata: Node) -> Node {
+    let kind = match c.a.kind(member) {
+        .GetAccessor => "getter",
+        .SetAccessor => "setter",
+        .MethodDeclaration => "method",
+        _ => if c.a.is_auto_accessor_property_declaration(member) { "accessor" } else { "field" },
+    }
+    let is_private = c.a.is_private_identifier(c.a.name(member))
+    let name_value = if is_computed { name } else { c.new_string_literal_from_node(name) }
+
+    // `#x in obj` checks a private name, which isn't a string.
+    let key = if is_computed || is_private { name } else { c.new_string_literal_from_node(name) }
+    let accessors: Vec<Node> = []
+    let has = c.new_binary(key, .InKeyword, c.new_identifier("obj"))
+    accessors.push(c.new_property("has", c.new_arrow([c.new_parameter("obj")], has)))
+    if !(c.a.kind(member) is .SetAccessor) {
+        let get = c.new_obj_access(is_computed, name)
+        accessors.push(c.new_property("get", c.new_arrow([c.new_parameter("obj")], get)))
+    }
+    if c.a.kind(member) is .PropertyDeclaration | .SetAccessor {
+        let set = c.new_assignment_expression(c.new_obj_access(is_computed, name), c.new_identifier("value"))
+        let body = c.a.new_block(c.new_node_list([c.a.new_expression_statement(set)]), false)
+        accessors.push(c.new_property("set", c.new_arrow([c.new_parameter("obj"), c.new_parameter("value")], body)))
+    }
+    let access = c.new_object(accessors)
+
+    let is_static_value = c.new_bool(c.a.is_static(member))
+    let is_private_value = c.new_bool(is_private)
+    c.new_object([
+        c.new_property("kind", c.new_string_literal(kind)),
+        c.new_property("name", name_value),
+        c.new_property("static", is_static_value),
+        c.new_property("private", is_private_value),
+        c.new_property("access", access),
+        c.new_property("metadata", metadata),
+    ])
+}
+
+/// `obj.name`, or `obj[name]`
+priv fn EmitContext.new_obj_access(mut c: EmitContext, is_computed: bool, name: Node) -> Node {
+    let object = c.new_identifier("obj")
+    if is_computed { c.a.new_element_access_expression(object, NIL, name, NodeFlagsNone) } else { c.new_property_access(object, name) }
+}
+
+priv fn EmitContext.new_bool(mut c: EmitContext, value: bool) -> Node {
+    if value { c.new_true_expression() } else { c.new_false_expression() }
+}
+
+priv fn EmitContext.new_parameter(mut c: EmitContext, name: str) -> Node {
+    c.a.new_parameter_declaration(NIL_LIST, NIL, c.new_identifier(name), NIL, NIL, NIL)
+}
+
+// ---- Methods and accessors
+
+priv fn ESDecoratorTransformer.visit_method_or_accessor(mut tx: ESDecoratorTransformer, mut c: EmitContext, n: Node) -> Node {
+    tx.enter_class_element(c, n)
+    let element = tx.undecorate(mut c, n)
+    if element.descriptor_name.some() {
+        tx.exit_scope(.ClassElement)
+        let forwarder = c.new_descriptor_forwarder(c.a.kind(n), element.modifiers, element.name, element.descriptor_name)
+        return c.finish_undecorated_element(forwarder, n)
+    }
+    let parameters = visit_nodes(mut tx, mut c, .Visit, c.a.parameters(n))
+    let body = visit_node(mut tx, mut c, .Visit, c.a.body(n))
+    tx.exit_scope(.ClassElement)
+    let asterisk_token = c.function_parts(n).asterisk_token
+    let candidate = match c.a.kind(n) {
+        .GetAccessor => c.a.new_get_accessor_declaration(element.modifiers, element.name, NIL_LIST, parameters, NIL, NIL, body),
+        .SetAccessor => c.a.new_set_accessor_declaration(element.modifiers, element.name, NIL_LIST, parameters, NIL, NIL, body),
+        _ => c.a.new_method_declaration(element.modifiers, asterisk_token, element.name, NIL, NIL_LIST, parameters, NIL, NIL, body),
+    }
+    c.finish_undecorated_element(c.update(n, candidate), n)
+}
+
+/// The object that `__esDecorate` gets in the place of a private element, as it can't read the element from the class:
+/// `{ value: __setFunctionName(function () { ... }, "#x") }`, or with `get` and `set`.
+priv fn ESDecoratorTransformer.create_descriptor_object(
+    mut tx: ESDecoratorTransformer, mut c: EmitContext, member: Node, modifiers: NodeList,
+) -> Node {
+    if c.a.is_property_declaration(member) {
+        // { get() { return this.#x_accessor_storage; }, set(value) { this.#x_accessor_storage = value; } }
+        let storage = c.new_accessor_storage_name(member)
+        let read = c.a.new_return_statement(c.new_property_access(c.new_this_expression(), storage))
+        let get_body = c.a.new_block(c.new_node_list([read]), false)
+        let get = c.new_descriptor_method(member, NIL_LIST, NIL, "get", c.new_node_list([]), get_body)
+        let write = c.new_assignment_expression(c.new_property_access(c.new_this_expression(), storage), c.new_identifier("value"))
+        let set_body = c.a.new_block(c.new_node_list([c.a.new_expression_statement(write)]), false)
+        let set = c.new_descriptor_method(member, NIL_LIST, NIL, "set", c.new_node_list([c.new_parameter("value")]), set_body)
+        return c.new_object([get, set])
+    }
+    let async_only = c.extract_modifiers(modifiers, ModifierFlagsAsync)
+    let parameters = if c.a.kind(member) is .GetAccessor { c.new_node_list([]) } else {
+        visit_nodes(mut tx, mut c, .Visit, c.a.parameters(member))
+    }
+    let body = visit_node(mut tx, mut c, .Visit, c.a.body(member))
+    let kind = match c.a.kind(member) {
+        .GetAccessor => "get",
+        .SetAccessor => "set",
+        _ => "value",
+    }
+    c.new_object([c.new_descriptor_method(member, async_only, c.function_parts(member).asterisk_token, kind, parameters, body)])
+}
+
+/// `kind: __setFunctionName(function (parameters) { body }, "#x")`
+priv fn EmitContext.new_descriptor_method(
+    mut c: EmitContext, member: Node, modifiers: NodeList, asterisk_token: Node, kind: str, parameters: NodeList, body: Node,
+) -> Node {
+    let function_body = if body.some() { body } else { c.a.new_block(c.new_node_list([]), false) }
+    let function = c.a.new_function_expression(modifiers, asterisk_token, NIL, NIL_LIST, parameters, NIL, NIL, function_body)
+    c.stands_for_member(function, member)
+    let arguments: Vec<Node> = [function, c.new_string_literal_from_node(c.a.name(member))]
+    if kind != "value" { arguments.push(c.new_string_literal(kind)) }
+    let method = c.new_property(kind, c.new_helper_call(.SetFunctionName, arguments))
+    c.stands_for_member(method, member)
+    method
+}
+
+priv fn EmitContext.stands_for_member(mut c: EmitContext, n: Node, member: Node) {
+    c.set_original(n, member)
+    c.set_source_map_range(n, c.move_range_past_decorators(member))
+    c.set_emit_flags(n, EFNoComments)
+}
+
+/// What stays in the class of a private element. It uses the function that decorators may have replaced:
+///
+///     get #x() { return _descriptor.value; }                 for a method
+///     get #x() { return _descriptor.get.call(this); }        for a getter
+///     set #x(value) { return _descriptor.set.call(this, value); }
+priv fn EmitContext.new_descriptor_forwarder(mut c: EmitContext, kind: Kind, modifiers: NodeList, name: Node, descriptor_name: Node) -> Node {
+    let static_only = c.extract_modifiers(modifiers, ModifierFlagsStatic)
+    let is_setter = kind is .SetAccessor
+    let result = if kind is .MethodDeclaration { c.new_property_access(descriptor_name, c.new_identifier("value")) } else {
+        let function = c.new_property_access(descriptor_name, c.new_identifier(if is_setter { "set" } else { "get" }))
+        let arguments: Vec<Node> = []
+        if is_setter { arguments.push(c.new_identifier("value")) }
+        c.new_function_call_call(function, c.new_this_expression(), arguments)
+    }
+    let parameters: Vec<Node> = []
+    if is_setter { parameters.push(c.new_parameter("value")) }
+    let list = c.new_node_list(parameters)
+    let body = c.a.new_block(c.new_node_list([c.a.new_return_statement(result)]), false)
+    if is_setter { c.a.new_set_accessor_declaration(static_only, name, NIL_LIST, list, NIL, NIL, body) }
+    else { c.a.new_get_accessor_declaration(static_only, name, NIL_LIST, list, NIL, NIL, body) }
+}
+
+// ---- Static blocks and properties
+
+priv fn ESDecoratorTransformer.visit_class_static_block_declaration(mut tx: ESDecoratorTransformer, mut c: EmitContext, n: Node) -> Node {
+    tx.enter_class_element(c, n)
+    let result = n
+    if c.is_class_named_evaluation_helper_block(n) {
+        result = visit_each_child(mut tx, mut c, .Visit, n)
+        // The new block is still one that names the class.
+        if result != n { c.e.set_assigned_name(result, c.e.assigned_name(n)) }
+    } else if c.is_class_this_assignment_block(n) {
+        let class_this = tx.class_this
+        tx.class_this = NIL
+        result = visit_each_child(mut tx, mut c, .Visit, n)
+        tx.class_this = class_this
+    } else {
+        c.start_variable_environment()
+        result = visit_each_child(mut tx, mut c, .Visit, n)
+        let statements = c.end_variable_environment()
+        if !statements.is_empty() {
+            let body = c.a.body(result)
+            push_nodes(mut statements, c.a.nodes(c.a.statements(body)))
+            result = c.a.new_class_static_block_declaration(NIL_LIST, c.a.new_block(c.new_node_list(statements), c.a.multi_line(body)))
+        }
+        if tx.class != 0 {
+            // Waiting initializers get a block of their own before this one, as names in it could hide what they use.
+            let pending = std.mem.take(mut tx.classes[tx.class].pending_static_initializers)
+            if !pending.is_empty() {
+                let block = c.new_static_block(c.new_initializer_statements(pending))
+                result = c.new_syntax_list([block, result])
+            }
+        }
+    }
+    tx.exit_scope(.ClassElement)
+    result
+}
+
+priv fn ESDecoratorTransformer.visit_property_declaration(mut tx: ESDecoratorTransformer, mut c: EmitContext, property: Node) -> Node {
+    let n = c.name_decorated_class(property)
+    tx.enter_class_element(c, n)
+    assert !c.a.has_syntactic_modifier(n, ModifierFlagsAmbient)
+    let element = tx.undecorate(mut c, n)
+    let class = tx.class
+    let is_static = c.a.is_static(n)
+    let class_this = if is_static { tx.classes[class].class_this } else { NIL }
+
+    c.start_variable_environment()
+    let initializer = visit_node(mut tx, mut c, .Visit, c.a.initializer(n))
+    if element.initializers_name.some() {
+        let this_arg = if class_this.some() { class_this } else { c.new_this_expression() }
+        if initializer.nil() { initializer = c.new_void_zero_expression() }
+        initializer = c.new_helper_call(.RunInitializers, [this_arg, element.initializers_name, initializer])
+    }
+    let declarations = c.end_variable_environment()
+    if !declarations.is_empty() {
+        declarations.push(c.a.new_return_statement(initializer))
+        initializer = c.new_immediately_invoked_arrow_function(declarations)
+    }
+    if class != 0 {
+        // Initializers that wait run before this one, and those that this property adds wait for the next.
+        let pending = if is_static { std.mem.take(mut tx.classes[class].pending_static_initializers) }
+            else { std.mem.take(mut tx.classes[class].pending_instance_initializers) }
+        initializer = c.prepend_expressions(pending, initializer)
+        if element.extra_initializers_name.some() {
+            let this_arg = if class_this.some() { class_this } else { c.new_this_expression() }
+            let extra = c.new_run_initializers(this_arg, element.extra_initializers_name)
+            if is_static { tx.classes[class].pending_static_initializers.push(extra) }
+            else { tx.classes[class].pending_instance_initializers.push(extra) }
+        }
+    }
+    tx.exit_scope(.ClassElement)
+
+    if element.descriptor_name.some() { return c.new_descriptor_accessor(n, element, initializer) }
+    let updated = c.update(n, c.a.new_property_declaration(element.modifiers, element.name, NIL, NIL, initializer))
+    c.finish_undecorated_element(updated, n)
+}
+
+/// The three elements that stand for `accessor #x = 1` once decorators got its functions:
+///
+///     #x_accessor_storage = 1;
+///     get #x() { return _private_x_descriptor.get.call(this); }
+///     set #x(value) { return _private_x_descriptor.set.call(this, value); }
+priv fn EmitContext.new_descriptor_accessor(mut c: EmitContext, n: Node, element: UndecoratedElement, initializer: Node) -> Node {
+    let comment_range = c.comment_range(n)
+    let source_map_range = c.source_map_range(n)
+    let modifiers = c.extract_modifiers(element.modifiers, ~ModifierFlagsAccessor)
+    let name = c.new_accessor_storage_name(n)
+    let field = c.update(n, c.a.new_property_declaration(modifiers, name, NIL, NIL, initializer))
+    c.set_original(field, n)
+    c.set_emit_flags(field, EFNoComments)
+    c.set_source_map_range(field, source_map_range)
+    c.set_source_map_range(name, c.source_map_range(c.a.name(n)))
+
+    // Only private names get here, so there is no computed name to evaluate just once.
+    let getter = c.new_descriptor_forwarder(.GetAccessor, modifiers, element.name, element.descriptor_name)
+    c.set_original(getter, n)
+    c.set_comment_range(getter, comment_range)
+    c.set_source_map_range(getter, source_map_range)
+
+    let setter = c.new_descriptor_forwarder(.SetAccessor, modifiers, element.name, element.descriptor_name)
+    c.set_original(setter, n)
+    c.set_emit_flags(setter, EFNoComments)
+    c.set_source_map_range(setter, source_map_range)
+    c.new_syntax_list([field, getter, setter])
+}
+
+// ---- Names and expressions that wait
+
+priv fn ESDecoratorTransformer.visit_member_name(mut tx: ESDecoratorTransformer, mut c: EmitContext, member: Node) -> Node {
+    tx.enter_name()
+    let old = c.a.name(member)
+    // `visit` would leave a computed name alone in which nothing changes, but it still has to evaluate what waits.
+    let name = if c.a.is_computed_property_name(old) { tx.visit_computed_property_name(mut c, old) }
+        else { visit_node(mut tx, mut c, .Visit, old) }
+    tx.exit_scope(.Name)
+    name
+}
+
+fn ESDecoratorTransformer.visit_computed_property_name(mut tx: ESDecoratorTransformer, mut c: EmitContext, n: Node) -> Node {
+    let expression = visit_node(mut tx, mut c, .Visit, c.a.expression(n))
+    if !c.a.is_simple_inlineable_expression(expression) { expression = tx.inject_pending_expressions(mut c, expression) }
+    c.update(n, c.a.new_computed_property_name(expression))
+}
+
+priv fn ESDecoratorTransformer.inject_pending_expressions(mut tx: ESDecoratorTransformer, mut c: EmitContext, expression: Node) -> Node {
+    let pending = std.mem.take(mut tx.pending_expressions)
+    c.prepend_expressions(pending, expression)
+}
+
+/// `pending, expression`, within the parentheses if `expression` has any.
+priv fn EmitContext.prepend_expressions(mut c: EmitContext, pending: [Node], expression: Node) -> Node {
+    if pending.is_empty() { return expression }
+    let all = pending.to_vec()
+    if expression.nil() { return c.inline_expressions(all) }
+    if !c.a.is_parenthesized_expression(expression) {
+        all.push(expression)
+        return c.inline_expressions(all)
+    }
+    all.push(c.a.expression(expression))
+    c.update(expression, c.a.new_parenthesized_expression(c.inline_expressions(all)))
+}

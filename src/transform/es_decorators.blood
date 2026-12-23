@@ -1,0 +1,690 @@
+namespace ts
+
+/// Writes the standard's decorators with the helpers `__esDecorate` and `__runInitializers` (estransforms/esdecorator.go).
+/// A decorated class becomes a function that evaluates the decorators, applies them in a static block and returns the class.
+/// Class elements are in es_decorators_members.blood, `this`, `super` and assignments in es_decorators_super.blood.
+///
+/// The order in which a class with decorators is evaluated; comments refer to these steps:
+///
+///  1. Class decorators are evaluated, outside of the class's private names.
+///  2. The `extends` clause is evaluated, outside of them too.
+///  3. The class gets its name.
+///  4. For each member, its decorators (a) and its computed name (b) are evaluated.
+///  5. Decorators of static methods and accessors are applied,
+///  6. then those of instance methods and accessors,
+///  7. those of static fields,
+///  8. and those of instance fields.
+///  9. Class decorators are applied.
+/// 10. The variable with the class is initialized.
+/// 11. Extra initializers of static methods run.
+/// 12. Static fields are initialized, each followed by its extra initializers, and static blocks run.
+/// 13. Extra initializers of the class run.
+///
+/// A constructor first runs the extra initializers of the instance methods, and then initializes each field and runs its
+/// extra initializers.
+pub struct ESDecoratorTransformer {
+    /// The scopes that the visited node is in, innermost last.
+    scopes: Vec<DecoratorScope> = []
+    /// The decorated classes met so far; the first stands for none.
+    classes: Vec<DecoratedClass> = [DecoratedClass {}]
+    /// What the scopes say: the decorated class whose element is visited, or 0, and the variables that stand for `this` and
+    /// `super` there, or nil.
+    class: u64 = 0
+    class_this: Node = NIL
+    class_super: Node = NIL
+    /// Decorators and computed names to be evaluated at the next chance.
+    pending_expressions: Vec<Node> = []
+    /// The variable with the `this` around the class, once something needs it.
+    outer_this: Node = NIL
+    lowers_private_static_in_file: bool = false
+}
+
+@derive(Copy, Eq)
+enum DecoratorScopeKind { Class, ClassElement, Name, Other }
+
+struct DecoratorScope {
+    kind: DecoratorScopeKind
+    /// For a class, its place in `classes`.
+    class: u64 = 0
+    /// The pending expressions of the scope around this one.
+    saved_pending_expressions: Vec<Node> = []
+    class_this: Node = NIL
+    class_super: Node = NIL
+    /// How many functions are nested directly in the one that made an `Other`.
+    depth: u32 = 0
+}
+
+/// The variables with what the decorators of one element are and add.
+@derive(Copy)
+struct DecoratedMember {
+    member: Node
+    decorators_name: Node = NIL
+    initializers_name: Node = NIL
+    extra_initializers_name: Node = NIL
+    descriptor_name: Node = NIL
+}
+
+struct DecoratedClass {
+    /// `_classThis`, when the class itself is decorated.
+    class_this: Node = NIL
+    /// `_classSuper`, when it extends something.
+    class_super: Node = NIL
+    metadata_reference: Node = NIL
+    members: Vec<DecoratedMember> = []
+    instance_method_extra_initializers_name: Node = NIL
+    static_method_extra_initializers_name: Node = NIL
+    /// The calls of `__esDecorate` for steps 5 to 8.
+    static_non_field_decorations: Vec<Node> = []
+    instance_non_field_decorations: Vec<Node> = []
+    static_field_decorations: Vec<Node> = []
+    instance_field_decorations: Vec<Node> = []
+    has_static_initializers: bool = false
+    has_static_private_class_elements: bool = false
+    /// Initializers that wait for the next field to run before its own.
+    pending_static_initializers: Vec<Node> = []
+    pending_instance_initializers: Vec<Node> = []
+}
+
+/// The transform for these options, or none when it would change nothing.
+pub fn ESDecoratorTransformer.new(options: CompilerOptions) -> Option<ESDecoratorTransformer> from {} {
+    if options.experimental_decorators.is_true() { return .None }
+    let is_native = options.get_emit_script_target().value() >= ScriptTarget.ESNext.value()
+    if is_native && options.get_use_define_for_class_fields() { return .None }
+    .Some(ESDecoratorTransformer {})
+}
+
+impl Visitor for ESDecoratorTransformer {
+    fn visit_as(mut tx: Self, mut c: EmitContext, how: VisitorKind, n: Node) -> Node {
+        match how {
+            .DiscardedValue => match c.a.kind(n) {
+                .PrefixUnaryExpression | .PostfixUnaryExpression => tx.visit_pre_or_postfix_unary_expression(mut c, n, true),
+                .BinaryExpression => tx.visit_binary_expression(mut c, n, true),
+                .ParenthesizedExpression | .PartiallyEmittedExpression => visit_each_child(mut tx, mut c, .DiscardedValue, n),
+                _ => tx.visit(mut c, n),
+            },
+            .Modifier => if c.a.is_decorator(n) { NIL } else { n },
+            .ClassElement => tx.visit_class_element(mut c, n),
+            .NonConstructorClassElement => if c.a.is_constructor_declaration(n) { n } else { tx.visit_class_element(mut c, n) },
+            .ConstructorClassElement => if c.a.is_constructor_declaration(n) { tx.visit_class_element(mut c, n) } else { n },
+            .ArrayAssignmentElement => tx.visit_array_assignment_element(mut c, n),
+            .ObjectAssignmentElement => tx.visit_object_assignment_element(mut c, n),
+            .OuterThis => tx.visit_for_outer_this(mut c, n),
+            _ => tx.visit(mut c, n),
+        }
+    }
+}
+
+priv fn ESDecoratorTransformer.should_visit(tx: ESDecoratorTransformer, mut c: EmitContext, n: Node) -> bool {
+    let wanted = SubtreeContainsDecorators
+    if tx.class_this.some() {
+        wanted |= SubtreeContainsLexicalThis
+        if tx.class_super.some() { wanted |= SubtreeContainsLexicalSuper }
+    }
+    c.subtree_facts(n) & wanted != 0
+}
+
+priv fn ESDecoratorTransformer.visit(mut tx: ESDecoratorTransformer, mut c: EmitContext, n: Node) -> Node {
+    if c.a.is_source_file(n) { return tx.visit_source_file(mut c, n) }
+    if !tx.should_visit(mut c, n) { return n }
+    match c.a.kind(n) {
+        .Decorator => NIL,
+        .ClassDeclaration => tx.visit_class_declaration(mut c, n),
+        .ClassExpression => tx.visit_class_expression(mut c, n),
+        .Constructor | .PropertyDeclaration | .ClassStaticBlockDeclaration => unreachable("a class element is visited as one"),
+        .Parameter => tx.visit_parameter_declaration(mut c, n),
+        .BinaryExpression => tx.visit_binary_expression(mut c, n, false),
+        .PropertyAssignment | .VariableDeclaration | .BindingElement | .ExportAssignment => {
+            let named = c.name_decorated_class(n)
+            visit_each_child(mut tx, mut c, .Visit, named)
+        }
+        .ThisKeyword => if tx.class_this.some() { tx.class_this } else { n },
+        .ForStatement => {
+            let initializer = visit_node(mut tx, mut c, .DiscardedValue, c.a.initializer(n))
+            let condition = visit_node(mut tx, mut c, .Visit, c.a.condition(n))
+            let incrementor = visit_node(mut tx, mut c, .DiscardedValue, c.a.incrementor(n))
+            let body = visit_iteration_body(mut tx, mut c, .Visit, c.a.statement(n))
+            c.update(n, c.a.new_for_statement(initializer, condition, incrementor, body))
+        }
+        .ExpressionStatement => visit_each_child(mut tx, mut c, .DiscardedValue, n),
+        .CallExpression => tx.visit_call_expression(mut c, n),
+        .TaggedTemplateExpression => tx.visit_tagged_template_expression(mut c, n),
+        .PrefixUnaryExpression | .PostfixUnaryExpression => tx.visit_pre_or_postfix_unary_expression(mut c, n, false),
+        .PropertyAccessExpression | .ElementAccessExpression => tx.visit_property_or_element_access_expression(mut c, n),
+        .ComputedPropertyName => tx.visit_computed_property_name(mut c, n),
+        .MethodDeclaration | .SetAccessor | .GetAccessor | .FunctionExpression | .FunctionDeclaration => {
+            // These have a `this` of their own.
+            tx.enter_other()
+            let out = visit_each_child(mut tx, mut c, .Visit, n)
+            tx.exit_other()
+            out
+        }
+        _ => visit_each_child(mut tx, mut c, .Visit, n),
+    }
+}
+
+priv fn ESDecoratorTransformer.visit_source_file(mut tx: ESDecoratorTransformer, mut c: EmitContext, n: Node) -> Node {
+    let visited = visit_each_child(mut tx, mut c, .Visit, n)
+    let helpers = c.read_emit_helpers()
+    c.e.add_emit_helper(visited, helpers)
+    if tx.lowers_private_static_in_file { c.add_emit_flags(visited, EFTransformPrivateStaticElements) }
+    visited
+}
+
+/// Puts `_outerThis` in the place of `this`.
+priv fn ESDecoratorTransformer.visit_for_outer_this(mut tx: ESDecoratorTransformer, mut c: EmitContext, n: Node) -> Node {
+    if c.a.kind(n) is .ThisKeyword {
+        if tx.outer_this.nil() {
+            tx.outer_this = c.new_unique_name_ex("_outerThis", AutoGenerateOptions { flags: GeneratedIdentifierFlagsOptimistic })
+        }
+        return tx.outer_this
+    }
+    if c.subtree_facts(n) & SubtreeContainsLexicalThis == 0 { return n }
+    visit_each_child(mut tx, mut c, .OuterThis, n)
+}
+
+// ---- Scopes
+
+priv fn ESDecoratorTransformer.update_state(mut tx: ESDecoratorTransformer) {
+    tx.class = 0
+    tx.class_this = NIL
+    tx.class_super = NIL
+    let len = tx.scopes.len()
+    if len == 0 { return }
+    match tx.scopes[len - 1].kind {
+        .Class => tx.class = tx.scopes[len - 1].class,
+        .ClassElement => tx.use_class_element(len - 1),
+        // A name belongs to the element around the class. Under it are its own element, the class, and then that one.
+        .Name => if len >= 4 && tx.scopes[len - 4].kind == .ClassElement { tx.use_class_element(len - 4) },
+        .Other => {}
+    }
+}
+
+priv fn ESDecoratorTransformer.use_class_element(mut tx: ESDecoratorTransformer, at: u64) {
+    tx.class = tx.scopes[at - 1].class
+    tx.class_this = tx.scopes[at].class_this
+    tx.class_super = tx.scopes[at].class_super
+}
+
+priv fn ESDecoratorTransformer.enter_class(mut tx: ESDecoratorTransformer, class: u64) {
+    let saved = std.mem.take(mut tx.pending_expressions)
+    tx.scopes.push(DecoratorScope { kind: .Class, class, saved_pending_expressions: move saved })
+    tx.update_state()
+}
+
+fn ESDecoratorTransformer.enter_class_element(mut tx: ESDecoratorTransformer, c: EmitContext, n: Node) {
+    let class = tx.scopes[tx.scopes.len() - 1].class
+    let class_this = NIL
+    let class_super = NIL
+    if c.a.is_class_static_block_declaration(n) || c.a.is_property_declaration(n) && c.a.has_static_modifier(n) {
+        class_this = tx.classes[class].class_this
+        class_super = tx.classes[class].class_super
+    }
+    tx.scopes.push(DecoratorScope { kind: .ClassElement, class_this, class_super })
+    tx.update_state()
+}
+
+fn ESDecoratorTransformer.enter_name(mut tx: ESDecoratorTransformer) {
+    tx.scopes.push(DecoratorScope { kind: .Name })
+    tx.update_state()
+}
+
+priv fn ESDecoratorTransformer.enter_other(mut tx: ESDecoratorTransformer) {
+    let len = tx.scopes.len()
+    if len != 0 && tx.scopes[len - 1].kind == .Other {
+        assert tx.pending_expressions.is_empty()
+        tx.scopes[len - 1].depth += 1
+        return
+    }
+    let saved = std.mem.take(mut tx.pending_expressions)
+    tx.scopes.push(DecoratorScope { kind: .Other, saved_pending_expressions: move saved })
+    tx.update_state()
+}
+
+priv fn ESDecoratorTransformer.exit_other(mut tx: ESDecoratorTransformer) {
+    let at = tx.scopes.len() - 1
+    assert tx.scopes[at].kind == .Other
+    if tx.scopes[at].depth > 0 {
+        assert tx.pending_expressions.is_empty()
+        tx.scopes[at].depth -= 1
+        return
+    }
+    tx.exit_with_pending_expressions(.Other)
+}
+
+/// Leaves a class or function, and goes back to the pending expressions around it.
+priv fn ESDecoratorTransformer.exit_with_pending_expressions(mut tx: ESDecoratorTransformer, kind: DecoratorScopeKind) {
+    let at = tx.scopes.len() - 1
+    let saved = std.mem.take(mut tx.scopes[at].saved_pending_expressions)
+    tx.exit_scope(kind)
+    tx.pending_expressions = move saved
+}
+
+/// Leaves an element or a name, whose pending expressions are those of the class.
+fn ESDecoratorTransformer.exit_scope(mut tx: ESDecoratorTransformer, kind: DecoratorScopeKind) {
+    let at = tx.scopes.len() - 1
+    assert tx.scopes[at].kind == kind
+    tx.scopes.truncate(at)
+    tx.update_state()
+}
+
+// ---- Small nodes
+
+/// A variable of the function around the class, such as `_classDecorators`.
+priv fn EmitContext.new_file_level_name(mut c: EmitContext, text: str) -> Node {
+    c.new_unique_name_ex(text, AutoGenerateOptions { flags: GeneratedIdentifierFlagsOptimistic | GeneratedIdentifierFlagsFileLevel })
+}
+
+/// `let name = initializer;`
+priv fn EmitContext.new_let(mut c: EmitContext, name: Node, initializer: Node) -> Node {
+    c.new_variables([c.a.new_variable_declaration(name, NIL, NIL, initializer)], NodeFlagsLet)
+}
+
+/// `let name = [];`
+priv fn EmitContext.new_let_empty_array(mut c: EmitContext, name: Node) -> Node {
+    c.new_let(name, c.a.new_array_literal_expression(c.new_node_list([]), false))
+}
+
+/// An object literal on one line.
+fn EmitContext.new_object(mut c: EmitContext, properties: [Node]) -> Node {
+    c.a.new_object_literal_expression(c.new_node_list(properties), false)
+}
+
+/// `__runInitializers(this_arg, initializers)`
+fn EmitContext.new_run_initializers(mut c: EmitContext, this_arg: Node, initializers: Node) -> Node {
+    c.new_helper_call(.RunInitializers, [this_arg, initializers])
+}
+
+/// The initializers as statements that keep their places in the source map.
+fn EmitContext.new_initializer_statements(mut c: EmitContext, initializers: [Node]) -> Vec<Node> {
+    let out: Vec<Node> = []
+    for initializer in initializers {
+        let statement = c.a.new_expression_statement(initializer)
+        c.set_source_map_range(statement, c.source_map_range(initializer))
+        out.push(statement)
+    }
+    out
+}
+
+/// `static { ...statements }`
+fn EmitContext.new_static_block(mut c: EmitContext, statements: [Node]) -> Node {
+    c.a.new_class_static_block_declaration(NIL_LIST, c.a.new_block(c.new_node_list(statements), true))
+}
+
+priv fn EmitContext.new_symbol_metadata(mut c: EmitContext) -> Node {
+    c.new_property_access(c.new_identifier("Symbol"), c.new_identifier("metadata"))
+}
+
+/// `const _metadata = typeof Symbol === "function" && Symbol.metadata ? Object.create(_classSuper[Symbol.metadata] ?? null) : void 0;`
+priv fn EmitContext.create_metadata(mut c: EmitContext, name: Node, class_super: Node) -> Node {
+    let super_metadata = c.a.new_keyword_expression(.NullKeyword)
+    if class_super.some() {
+        let access = c.a.new_element_access_expression(class_super, NIL, c.new_symbol_metadata(), NodeFlagsNone)
+        super_metadata = c.new_binary(access, .QuestionQuestionToken, super_metadata)
+    }
+    let object = c.new_global_method_call("Object", "create", [super_metadata])
+    let is_function = c.new_type_check(c.new_identifier("Symbol"), "function")
+    let condition = c.new_logical_and_expression(is_function, c.new_symbol_metadata())
+    let value = c.a.new_conditional_expression(
+        condition, c.a.new_token(.QuestionToken), object, c.a.new_token(.ColonToken), c.new_void_zero_expression(),
+    )
+    c.new_variables([c.a.new_variable_declaration(name, NIL, NIL, value)], NodeFlagsConst)
+}
+
+/// `if (_metadata) Object.defineProperty(target, Symbol.metadata, { ..., value: _metadata });`
+priv fn EmitContext.create_symbol_metadata(mut c: EmitContext, target: Node, value: Node) -> Node {
+    let properties: Vec<Node> = []
+    for name in ["enumerable", "configurable", "writable"] { properties.push(c.new_property(name, c.new_true_expression())) }
+    properties.push(c.new_property("value", value))
+    let descriptor = c.new_object(properties)
+    let define = c.new_object_define_property_call(target, c.new_symbol_metadata(), descriptor)
+    let statement = c.a.new_if_statement(value, c.a.new_expression_statement(define), NIL)
+    c.set_emit_flags(statement, EFSingleLine)
+    statement
+}
+
+// ---- Classes
+
+fn is_decorated_class_like(a: Ast, n: Node) -> bool {
+    class_or_constructor_parameter_is_decorated(a, false, n) || child_is_decorated(a, false, n, NIL)
+}
+
+/// Gives the anonymous class with decorators that `n` assigns the name it would get from that.
+fn EmitContext.name_decorated_class(mut c: EmitContext, n: Node) -> Node {
+    let class = c.named_evaluation_value(n)
+    if class.nil() || !c.a.is_class_expression(class) || !is_decorated_class_like(c.a, class) { return n }
+    // `(@dec class {})` ends up in a variable, which would name it, so the empty name matters. `(class { @dec x; })` doesn't.
+    let ignores_empty_name = !class_or_constructor_parameter_is_decorated(c.a, false, class)
+    c.transform_named_evaluation(n, ignores_empty_name, "")
+}
+
+priv fn Ast.is_static_private_element(a: Ast, n: Node) -> bool {
+    (a.is_private_identifier_class_element_declaration(n) || a.is_auto_accessor_property_declaration(n)) && a.has_static_modifier(n)
+}
+
+/// Collects what has to be known about a class before its elements are visited, and answers its place in `classes`.
+priv fn ESDecoratorTransformer.create_class_info(mut tx: ESDecoratorTransformer, mut c: EmitContext, n: Node) -> u64 {
+    let info = DecoratedClass { metadata_reference: c.new_file_level_name("_metadata") }
+    let members = c.a.nodes(c.a.members(n))
+    for m in members { if c.a.is_static_private_element(m) { info.has_static_private_class_elements = true } }
+    if node_is_decorated(c.a, false, n, NIL, NIL) {
+        // Private static elements reach the `_classThis` of outer classes, so then the name can't be used again inside.
+        info.class_this = if info.has_static_private_class_elements {
+            let flags = GeneratedIdentifierFlagsOptimistic | GeneratedIdentifierFlagsReservedInNestedScopes
+            c.new_unique_name_ex("_classThis", AutoGenerateOptions { flags })
+        } else { c.new_file_level_name("_classThis") }
+    }
+    let range = if c.a.name(n).some() { c.loc(c.a.name(n)) } else { c.move_range_past_decorators(n) }
+    for m in members {
+        if c.a.is_method_or_accessor(m) && node_or_child_is_decorated(c.a, false, m, n, NIL) {
+            if c.a.has_static_modifier(m) {
+                if info.static_method_extra_initializers_name.nil() {
+                    info.static_method_extra_initializers_name = c.new_file_level_name("_staticExtraInitializers")
+                    let class_this = if info.class_this.some() { info.class_this } else { c.new_this_expression() }
+                    let initializer = c.new_run_initializers(class_this, info.static_method_extra_initializers_name)
+                    c.set_source_map_range(initializer, range)
+                    info.pending_static_initializers.push(initializer)
+                }
+            } else if info.instance_method_extra_initializers_name.nil() {
+                info.instance_method_extra_initializers_name = c.new_file_level_name("_instanceExtraInitializers")
+                let initializer = c.new_run_initializers(c.new_this_expression(), info.instance_method_extra_initializers_name)
+                c.set_source_map_range(initializer, range)
+                info.pending_instance_initializers.push(initializer)
+            }
+        }
+        if c.a.is_class_static_block_declaration(m) {
+            if !c.is_class_named_evaluation_helper_block(m) { info.has_static_initializers = true }
+        } else if c.a.is_property_declaration(m) && c.a.has_static_modifier(m) {
+            if c.a.initializer(m).some() || c.a.has_decorators(m) { info.has_static_initializers = true }
+        }
+    }
+    tx.classes.push(move info)
+    tx.classes.len() - 1
+}
+
+/// The call of the function that makes the class.
+priv fn ESDecoratorTransformer.transform_class_like(mut tx: ESDecoratorTransformer, mut c: EmitContext, class: Node) -> Node {
+    c.start_variable_environment()
+    let n = class
+    // The class goes into a variable, which would name it. If it has no name, it keeps having none.
+    if c.a.name(n).nil() && !c.class_has_explicitly_assigned_name(n) && class_or_constructor_parameter_is_decorated(c.a, false, n) {
+        let empty = c.new_string_literal("")
+        n = c.inject_class_named_evaluation_helper_block_if_missing(n, empty, NIL)
+    }
+    let class_reference = c.get_local_name(n)
+    let info = tx.create_class_info(mut c, n)
+    let class_this = tx.classes[info].class_this
+    let metadata = tx.classes[info].metadata_reference
+    let definitions: Vec<Node> = []
+
+    // Step 1. A decorator can replace the class and add initializers, so there are variables for both.
+    let decorators = tx.transform_decorators(mut c, n)
+    let is_decorated = !decorators.is_empty()
+    let decorators_name = NIL
+    let descriptor_name = NIL
+    let extra_initializers_name = NIL
+    let lowers_private_static = is_decorated && tx.classes[info].has_static_private_class_elements
+    if is_decorated {
+        assert class_this.some()
+        decorators_name = c.new_file_level_name("_classDecorators")
+        descriptor_name = c.new_file_level_name("_classDescriptor")
+        extra_initializers_name = c.new_file_level_name("_classExtraInitializers")
+        let array = c.a.new_array_literal_expression(c.new_node_list(decorators), false)
+        definitions.push(c.new_let(decorators_name, array))
+        definitions.push(c.new_let(descriptor_name, NIL))
+        definitions.push(c.new_let_empty_array(extra_initializers_name))
+        definitions.push(c.new_let(class_this, NIL))
+        if lowers_private_static { tx.lowers_private_static_in_file = true }
+    }
+
+    // Step 2.
+    let heritage_clauses = NIL_LIST
+    let extends_element = c.a.get_extends_element(n)
+    if extends_element.some() {
+        let base = visit_node(mut tx, mut c, .Visit, c.a.expression(extends_element))
+        // `super` in static initializers needs the base class, to pass the right `this`.
+        let class_super = c.new_file_level_name("_classSuper")
+        tx.classes[info].class_super = class_super
+        // The variable must not name an anonymous class or function: `0, class {}`.
+        let inner = c.a.skip_outer_expressions(base, OEKAll)
+        let takes_name = c.a.kind(inner) is .ArrowFunction
+            || c.a.kind(inner) is .ClassExpression | .FunctionExpression && c.a.name(inner).nil()
+        if takes_name { base = c.new_comma_expression(c.new_numeric_literal("0"), base) }
+        definitions.push(c.new_let(class_super, base))
+        let element = c.update(extends_element, c.a.new_expression_with_type_arguments(class_super, NIL_LIST))
+        let clause = c.a.get_heritage_clause(n, .ExtendsKeyword)
+        let updated_clause = c.update(clause, c.a.new_heritage_clause(.ExtendsKeyword, c.new_node_list([element])))
+        heritage_clauses = c.new_node_list([updated_clause])
+    }
+
+    // Step 4. What the constructor has to do depends on the other elements, so it's visited after them.
+    tx.enter_class(info)
+    let leading: Vec<Node> = [c.create_metadata(metadata, tx.classes[info].class_super)]
+    let members = visit_nodes(mut tx, mut c, .NonConstructorClassElement, c.a.members(n))
+    members = visit_nodes(mut tx, mut c, .ConstructorClassElement, members)
+    // The pending expressions move into a static block, where `this` is another one.
+    tx.outer_this = NIL
+    let pending = std.mem.take(mut tx.pending_expressions)
+    for expression in pending {
+        let visited = visit_node(mut tx, mut c, .OuterThis, expression)
+        leading.push(c.a.new_expression_statement(visited))
+    }
+    if tx.outer_this.some() {
+        let first: Vec<Node> = [c.new_let(tx.outer_this, c.new_this_expression())]
+        push_nodes(mut first, definitions)
+        definitions = move first
+    }
+    tx.exit_with_pending_expressions(.Class)
+
+    let constructor = tx.create_synthetic_constructor(mut c, n, info, extends_element)
+    if tx.classes[info].static_method_extra_initializers_name.some() {
+        definitions.push(c.new_let_empty_array(tx.classes[info].static_method_extra_initializers_name))
+    }
+    if tx.classes[info].instance_method_extra_initializers_name.some() {
+        definitions.push(c.new_let_empty_array(tx.classes[info].instance_method_extra_initializers_name))
+    }
+    for is_static in [true, false] {
+        for m in tx.classes[info].members { if c.a.is_static(m.member) == is_static { c.declare_member_variables(m, mut definitions) } }
+    }
+
+    // Steps 5 to 8.
+    push_nodes(mut leading, tx.classes[info].static_non_field_decorations)
+    push_nodes(mut leading, tx.classes[info].instance_non_field_decorations)
+    push_nodes(mut leading, tx.classes[info].static_field_decorations)
+    push_nodes(mut leading, tx.classes[info].instance_field_decorations)
+
+    let renamed_class_this = if class_this.some() { class_this } else { c.new_this_expression() }
+    if is_decorated {
+        // Step 9.
+        //   __esDecorate(null, _classDescriptor = { value: _classThis }, _classDecorators, { kind: "class", name: _classThis.name, metadata: _metadata }, null, _classExtraInitializers);
+        let descriptor = c.new_object([c.new_property("value", renamed_class_this)])
+        let context = c.new_object([
+            c.new_property("kind", c.new_string_literal("class")),
+            c.new_property("name", c.new_property_access(renamed_class_this, c.new_identifier("name"))),
+            c.new_property("metadata", metadata),
+        ])
+        let null = c.a.new_keyword_expression(.NullKeyword)
+        let descriptor_argument = c.new_assignment_expression(descriptor_name, descriptor)
+        let call = c.new_helper_call(.EsDecorate, [null, descriptor_argument, decorators_name, context, null, extra_initializers_name])
+        let statement = c.a.new_expression_statement(call)
+        c.set_source_map_range(statement, c.move_range_past_decorators(n))
+        leading.push(statement)
+        // Step 10.
+        //   C = _classThis = _classDescriptor.value;
+        let value = c.new_property_access(descriptor_name, c.new_identifier("value"))
+        let assignment = c.new_assignment_expression(class_reference, c.new_assignment_expression(class_this, value))
+        leading.push(c.a.new_expression_statement(assignment))
+    }
+    leading.push(c.create_symbol_metadata(renamed_class_this, metadata))
+
+    // Steps 11 and 12, as far as no field has taken the initializers along.
+    let initializers = std.mem.take(mut tx.classes[info].pending_static_initializers)
+    let trailing = c.new_initializer_statements(initializers)
+    // Step 13.
+    if is_decorated {
+        let statement = c.a.new_expression_statement(c.new_run_initializers(renamed_class_this, extra_initializers_name))
+        c.set_source_map_range(statement, if c.a.name(n).some() { c.loc(c.a.name(n)) } else { c.move_range_past_decorators(n) })
+        trailing.push(statement)
+    }
+    // One block is enough when no other initializers stand between the two.
+    if !tx.classes[info].has_static_initializers {
+        push_nodes(mut leading, trailing)
+        trailing = []
+    }
+
+    let leading_block = c.new_static_block(leading)
+    // Tells the class fields transform not to rename `this` in this block.
+    if lowers_private_static { c.set_emit_flags(leading_block, EFTransformPrivateStaticElements) }
+    let old = c.a.nodes(members)
+    let at: u64 = 0
+    for i in 0..old.len() { if c.is_class_named_evaluation_helper_block(old[i]) { at = i + 1; break } }
+    let new_members = old[..at].to_vec()
+    new_members.push(leading_block)
+    push_nodes(mut new_members, old[at..])
+    if constructor.some() { new_members.push(constructor) }
+    if !trailing.is_empty() { new_members.push(c.new_static_block(trailing)) }
+    members = c.new_node_list_like(new_members, members)
+
+    let declarations = c.end_variable_environment()
+    let class_expression = c.a.new_class_expression(
+        NIL_LIST, if is_decorated { NIL } else { c.a.name(n) }, NIL_LIST, heritage_clauses, members,
+    )
+    c.set_original(class_expression, n)
+    if is_decorated {
+        // A `var` names the class, and has it by the time the static blocks run.
+        //   var C = class { ... };
+        //   return C = _classThis;
+        class_expression = c.inject_class_this_assignment_if_missing(class_expression, class_this)
+        let declaration = c.a.new_variable_declaration(class_reference, NIL, NIL, class_expression)
+        definitions.push(c.new_variables([declaration], NodeFlagsNone))
+        definitions.push(c.a.new_return_statement(c.new_assignment_expression(class_reference, class_this)))
+    } else {
+        definitions.push(c.a.new_return_statement(class_expression))
+    }
+    if lowers_private_static {
+        c.add_emit_flags(class_expression, EFTransformPrivateStaticElements)
+        for m in c.a.nodes(c.a.members(class_expression)) {
+            if c.a.is_static_private_element(m) { c.add_emit_flags(m, EFTransformPrivateStaticElements) }
+        }
+    }
+    let merged = c.merge_environment(definitions, declarations)
+    c.new_immediately_invoked_arrow_function(merged)
+}
+
+/// The `B<T>` in `extends B<T>`, or nil.
+priv fn Ast.get_extends_element(a: Ast, class: Node) -> Node {
+    let clause = a.get_heritage_clause(class, .ExtendsKeyword)
+    if clause.nil() || a.len(a.types(clause)) == 0 { NIL } else { a.at(a.types(clause), 0) }
+}
+
+/// The variables that a decorated element needs around the class.
+priv fn EmitContext.declare_member_variables(mut c: EmitContext, m: DecoratedMember, mut out: Vec<Node>) {
+    out.push(c.new_let(m.decorators_name, NIL))
+    if m.initializers_name.some() { out.push(c.new_let_empty_array(m.initializers_name)) }
+    if m.extra_initializers_name.some() { out.push(c.new_let_empty_array(m.extra_initializers_name)) }
+    if m.descriptor_name.some() { out.push(c.new_let(m.descriptor_name, NIL)) }
+}
+
+/// A constructor that runs the initializers no field has taken along; nil when there are none, or the class has one.
+priv fn ESDecoratorTransformer.create_synthetic_constructor(
+    mut tx: ESDecoratorTransformer, mut c: EmitContext, n: Node, info: u64, extends_element: Node,
+) -> Node {
+    if c.a.get_first_constructor_with_body(n).some() { return NIL }
+    let initializers = tx.prepare_constructor(mut c, info)
+    if initializers.is_empty() { return NIL }
+    let statements: Vec<Node> = []
+    if extends_element.some() && !(c.a.kind(c.a.skip_outer_expressions(c.a.expression(extends_element), OEKAll)) is .NullKeyword) {
+        let arguments = c.a.new_spread_element(c.new_identifier("arguments"))
+        statements.push(c.a.new_expression_statement(c.new_call(c.a.new_keyword_expression(.SuperKeyword), [arguments])))
+    }
+    push_nodes(mut statements, initializers)
+    let body = c.a.new_block(c.new_node_list(statements), true)
+    c.a.new_constructor_declaration(NIL_LIST, NIL_LIST, c.new_node_list([]), NIL, NIL, body)
+}
+
+/// Puts `static { _classThis = this; }` first in the class, unless it has such a block.
+priv fn EmitContext.inject_class_this_assignment_if_missing(mut c: EmitContext, class: Node, class_this: Node) -> Node {
+    let old = c.a.nodes(c.a.members(class))
+    for m in old { if c.is_class_this_assignment_block(m) { return class } }
+    let statement = c.a.new_expression_statement(c.new_assignment_expression(class_this, c.new_this_expression()))
+    let block = c.a.new_class_static_block_declaration(NIL_LIST, c.a.new_block(c.new_node_list([statement]), false))
+    c.e.set_class_this(block, class_this)
+    if c.a.name(class).some() { c.set_source_map_range(statement, c.loc(c.a.name(class))) }
+    let members: Vec<Node> = [block]
+    push_nodes(mut members, old)
+    let list = c.new_node_list_like(members, c.a.members(class))
+    let result = c.update_class(class, c.a.modifiers(class), c.a.name(class), c.a.heritage_clauses(class), list)
+    c.e.set_class_this(result, class_this)
+    result
+}
+
+/// A class without decorators; there may be some deeper in it.
+priv fn ESDecoratorTransformer.visit_undecorated_class(mut tx: ESDecoratorTransformer, mut c: EmitContext, n: Node) -> Node {
+    let modifiers = visit_modifiers(mut tx, mut c, .Modifier, c.a.modifiers(n))
+    let heritage_clauses = visit_nodes(mut tx, mut c, .Visit, c.a.heritage_clauses(n))
+    tx.enter_class(0)
+    let members = visit_nodes(mut tx, mut c, .ClassElement, c.a.members(n))
+    tx.exit_with_pending_expressions(.Class)
+    c.update_class(n, modifiers, c.a.name(n), heritage_clauses, members)
+}
+
+priv fn ESDecoratorTransformer.visit_class_expression(mut tx: ESDecoratorTransformer, mut c: EmitContext, n: Node) -> Node {
+    if !is_decorated_class_like(c.a, n) { return tx.visit_undecorated_class(mut c, n) }
+    let call = tx.transform_class_like(mut c, n)
+    c.set_original(call, n)
+    call
+}
+
+priv fn ESDecoratorTransformer.visit_class_declaration(mut tx: ESDecoratorTransformer, mut c: EmitContext, n: Node) -> Node {
+    if !is_decorated_class_like(c.a, n) { return tx.visit_undecorated_class(mut c, n) }
+    let is_export = c.a.has_syntactic_modifier(n, ModifierFlagsExport)
+    let is_default = c.a.has_syntactic_modifier(n, ModifierFlagsDefault)
+    let class = n
+    if c.a.name(n).nil() {
+        let original = c.most_original(n)
+        if !c.a.is_class_like(original) { original = n }
+        let name = c.a.name(original)
+        let class_name = if name.some() { c.new_string_literal_from_node(name) } else { c.new_string_literal("default") }
+        class = c.inject_class_named_evaluation_helper_block_if_missing(n, class_name, NIL)
+    }
+    if is_export && is_default {
+        let call = tx.transform_class_like(mut c, class)
+        if c.a.name(class).nil() {
+            // export default (() => { ... })();
+            return c.export_decorated_class(class, call)
+        }
+        // let C = (() => { ... })();
+        // export default C;
+        let declaration = c.a.new_variable_declaration(c.get_local_name(class), NIL, NIL, call)
+        c.set_original(declaration, class)
+        let statement = c.new_variables([declaration], NodeFlagsLet)
+        let export = c.export_decorated_class(class, c.get_declaration_name(class))
+        return c.new_syntax_list([statement, export])
+    }
+
+    // let C = (() => { ... })();
+    assert c.a.name(class).some()
+    let call = tx.transform_class_like(mut c, class)
+    let modifiers = visit_modifiers(mut tx, mut c, .Modifier, c.a.modifiers(class))
+    modifiers = c.extract_modifiers(modifiers, ~ModifierFlagsExport)
+    let name = c.get_local_name_ex(class, NameOptions { allow_source_maps: true })
+    let declaration = c.a.new_variable_declaration(name, NIL, NIL, call)
+    c.set_original(declaration, class)
+    let list = c.a.new_variable_declaration_list(c.new_node_list([declaration]), NodeFlagsLet)
+    let statement = c.a.new_variable_statement(modifiers, list)
+    c.set_original(statement, class)
+    c.assign_comment_range(statement, class)
+    if !is_export { return statement }
+    // export { C };
+    let export = c.new_external_module_export(name)
+    c.set_original(export, class)
+    c.new_syntax_list([statement, export])
+}
+
+/// `export default expression;` in the place of the class.
+priv fn EmitContext.export_decorated_class(mut c: EmitContext, class: Node, expression: Node) -> Node {
+    let statement = c.new_export_default(expression)
+    c.set_original(statement, class)
+    c.assign_comment_range(statement, class)
+    c.set_source_map_range(statement, c.move_range_past_decorators(class))
+    statement
+}

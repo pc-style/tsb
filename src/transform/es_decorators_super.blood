@@ -1,0 +1,186 @@
+namespace ts
+
+// `super` in the static elements of a class with decorators, and names for the classes that are assigned; see
+// es_decorators.blood. Static initializers have the undecorated class as `this`, but decorators may replace it, so there
+// `super.x` becomes `Reflect.get(_classSuper, "x", _classThis)`.
+
+/// The `"x"` in `super.x`, or the `x` in `super[x]`; nil when `n` is something else or `super` can stay.
+priv fn ESDecoratorTransformer.visit_super_property_name(mut tx: ESDecoratorTransformer, mut c: EmitContext, n: Node) -> Node {
+    if !c.a.is_super_property(n) || tx.class_this.nil() || tx.class_super.nil() { return NIL }
+    if c.a.is_element_access_expression(n) { return visit_node(mut tx, mut c, .Visit, c.a.argument_expression(n)) }
+    if c.a.is_identifier(c.a.name(n)) { c.new_string_literal_from_node(c.a.name(n)) } else { NIL }
+}
+
+/// The name to read a property with and the name to write it with after that. The first evaluation keeps the value.
+priv fn EmitContext.names_to_read_and_write(mut c: EmitContext, name: Node) -> (Node, Node) {
+    if c.a.is_simple_inlineable_expression(name) { return (name, name) }
+    let temp = c.new_temp_variable()
+    c.add_variable_declaration(temp)
+    (temp, c.new_assignment_expression(temp, name))
+}
+
+fn ESDecoratorTransformer.visit_property_or_element_access_expression(mut tx: ESDecoratorTransformer, mut c: EmitContext, n: Node) -> Node {
+    let name = tx.visit_super_property_name(mut c, n)
+    if name.nil() { return visit_each_child(mut tx, mut c, .Visit, n) }
+    let get = c.new_reflect_get_call(tx.class_super, name, tx.class_this)
+    c.set_original(get, c.a.expression(n))
+    c.set_loc(get, c.loc(c.a.expression(n)))
+    get
+}
+
+/// `super.x(a)` becomes `Reflect.get(_classSuper, "x", _classThis).call(_classThis, a)`.
+fn ESDecoratorTransformer.visit_call_expression(mut tx: ESDecoratorTransformer, mut c: EmitContext, n: Node) -> Node {
+    if !c.a.is_super_property(c.a.expression(n)) || tx.class_this.nil() { return visit_each_child(mut tx, mut c, .Visit, n) }
+    let callee = visit_node(mut tx, mut c, .Visit, c.a.expression(n))
+    let arguments = visit_nodes(mut tx, mut c, .Visit, c.a.arguments(n))
+    let call = c.new_function_call_call(callee, tx.class_this, c.a.nodes(arguments))
+    c.set_original(call, n)
+    c.set_loc(call, c.loc(n))
+    call
+}
+
+fn ESDecoratorTransformer.visit_tagged_template_expression(mut tx: ESDecoratorTransformer, mut c: EmitContext, n: Node) -> Node {
+    if !c.a.is_super_property(c.a.tag(n)) || tx.class_this.nil() { return visit_each_child(mut tx, mut c, .Visit, n) }
+    let tag = visit_node(mut tx, mut c, .Visit, c.a.tag(n))
+    let bound = c.new_function_bind_call(tag, tx.class_this, [])
+    c.set_original(bound, n)
+    c.set_loc(bound, c.loc(n))
+    let template = visit_node(mut tx, mut c, .Visit, c.a.template(n))
+    c.update(n, c.a.new_tagged_template_expression(bound, NIL, NIL_LIST, template, c.a.node_flags(n)))
+}
+
+fn ESDecoratorTransformer.visit_parameter_declaration(mut tx: ESDecoratorTransformer, mut c: EmitContext, parameter: Node) -> Node {
+    let n = c.name_decorated_class(parameter)
+    let name = visit_node(mut tx, mut c, .Visit, c.a.name(n))
+    let initializer = visit_node(mut tx, mut c, .Visit, c.a.initializer(n))
+    let updated = c.update(n, c.a.new_parameter_declaration(NIL_LIST, c.a.dot_dot_dot_token(n), name, NIL, NIL, initializer))
+    c.finish_undecorated_parameter(updated, n)
+    updated
+}
+
+// ---- Assignments. `discarded` tells that nobody uses the value.
+
+fn ESDecoratorTransformer.visit_binary_expression(
+    mut tx: ESDecoratorTransformer, mut c: EmitContext, n: Node, discarded: bool,
+) -> Node {
+    if c.a.is_destructuring_assignment(n) {
+        let left = tx.visit_assignment_pattern(mut c, c.a.left(n))
+        let right = visit_node(mut tx, mut c, .Visit, c.a.right(n))
+        return c.update(n, c.a.new_binary_expression(NIL_LIST, left, NIL, c.a.operator_token(n), right))
+    }
+    let operator = c.a.kind(c.a.operator_token(n))
+    if operator is .CommaToken {
+        let left = visit_node(mut tx, mut c, .DiscardedValue, c.a.left(n))
+        let right = visit_node(mut tx, mut c, if discarded { .DiscardedValue } else { .Visit }, c.a.right(n))
+        return c.update(n, c.a.new_binary_expression(NIL_LIST, left, NIL, c.a.operator_token(n), right))
+    }
+    if !c.a.is_assignment_expression(n, false) { return visit_each_child(mut tx, mut c, .Visit, n) }
+    let named = c.name_decorated_class(n)
+    let write_name = if named == n { tx.visit_super_property_name(mut c, c.a.left(n)) } else { NIL }
+    if write_name.nil() { return visit_each_child(mut tx, mut c, .Visit, named) }
+
+    // super.x = a        Reflect.set(_classSuper, "x", a, _classThis)
+    // super[x] += a      Reflect.set(_classSuper, _a = x, Reflect.get(_classSuper, _a, _classThis) + a, _classThis)
+    let value = visit_node(mut tx, mut c, .Visit, c.a.right(n))
+    if is_compound_assignment(operator) {
+        let (read_name, first_name) = c.names_to_read_and_write(write_name)
+        // Arguments are evaluated from left to right, so the name is written first.
+        write_name = first_name
+        let get = c.new_reflect_get_call(tx.class_super, read_name, tx.class_this)
+        c.set_original(get, c.a.left(n))
+        c.set_loc(get, c.loc(c.a.left(n)))
+        value = c.new_binary(get, get_non_assignment_operator_for_compound_assignment(operator), value)
+        c.set_loc(value, c.loc(n))
+    }
+    let result = NIL
+    if !discarded {
+        result = c.new_temp_variable()
+        c.add_variable_declaration(result)
+        value = c.new_assignment_expression(result, value)
+        c.set_loc(value, c.loc(n))
+    }
+    c.finish_assignment(n, c.new_reflect_set_call(tx.class_super, write_name, value, tx.class_this), result)
+}
+
+/// `super.x++` becomes `Reflect.set(_classSuper, "x", (_a = Reflect.get(_classSuper, "x", _classThis), _a++, _a), _classThis)`.
+fn ESDecoratorTransformer.visit_pre_or_postfix_unary_expression(
+    mut tx: ESDecoratorTransformer, mut c: EmitContext, n: Node, discarded: bool,
+) -> Node {
+    if !(c.a.operator(n) is .PlusPlusToken | .MinusMinusToken) { return visit_each_child(mut tx, mut c, .Visit, n) }
+    let name = tx.visit_super_property_name(mut c, c.a.skip_parentheses(c.a.operand(n)))
+    if name.nil() { return visit_each_child(mut tx, mut c, .Visit, n) }
+    let (read_name, write_name) = c.names_to_read_and_write(name)
+    let get = c.new_reflect_get_call(tx.class_super, read_name, tx.class_this)
+    c.set_original(get, n)
+    c.set_loc(get, c.loc(n))
+    let result = NIL
+    if !discarded {
+        result = c.new_temp_variable()
+        c.add_variable_declaration(result)
+    }
+    let value = c.expand_pre_or_postfix_increment_or_decrement_expression(n, get, result)
+    c.finish_assignment(n, c.new_reflect_set_call(tx.class_super, write_name, value, tx.class_this), result)
+}
+
+// ---- Destructuring assignments: `[super.x] = a` becomes `[({ set value(_a) { Reflect.set(...); } }).value] = a`
+
+priv fn ESDecoratorTransformer.visit_assignment_pattern(mut tx: ESDecoratorTransformer, mut c: EmitContext, n: Node) -> Node {
+    if c.a.is_array_literal_expression(n) {
+        let elements = visit_nodes(mut tx, mut c, .ArrayAssignmentElement, c.a.elements(n))
+        return c.update(n, c.a.new_array_literal_expression(elements, c.a.multi_line(n)))
+    }
+    let properties = visit_nodes(mut tx, mut c, .ObjectAssignmentElement, c.a.properties(n))
+    c.update(n, c.a.new_object_literal_expression(properties, c.a.multi_line(n)))
+}
+
+fn ESDecoratorTransformer.visit_array_assignment_element(mut tx: ESDecoratorTransformer, mut c: EmitContext, n: Node) -> Node {
+    if c.a.is_omitted_expression(n) { return n }
+    if !c.a.is_spread_element(n) { return tx.visit_assignment_element(mut c, n) }
+    if !c.a.is_left_hand_side_expression(c.a.expression(n)) { return visit_each_child(mut tx, mut c, .Visit, n) }
+    let target = tx.visit_destructuring_assignment_target(mut c, c.a.expression(n))
+    c.update(n, c.a.new_spread_element(target))
+}
+
+fn ESDecoratorTransformer.visit_object_assignment_element(mut tx: ESDecoratorTransformer, mut c: EmitContext, n: Node) -> Node {
+    match c.a.kind(n) {
+        .SpreadAssignment if c.a.is_left_hand_side_expression(c.a.expression(n)) => {
+            let target = tx.visit_destructuring_assignment_target(mut c, c.a.expression(n))
+            c.update(n, c.a.new_spread_assignment(target))
+        }
+        .ShorthandPropertyAssignment => {
+            let named = c.name_decorated_class(n)
+            visit_each_child(mut tx, mut c, .Visit, named)
+        }
+        .PropertyAssignment => {
+            let value = c.a.initializer(n)
+            if !c.a.is_assignment_expression(value, true) && !c.a.is_left_hand_side_expression(value) {
+                return visit_each_child(mut tx, mut c, .Visit, n)
+            }
+            let name = visit_node(mut tx, mut c, .Visit, c.a.name(n))
+            let element = tx.visit_assignment_element(mut c, value)
+            c.update(n, c.a.new_property_assignment(NIL_LIST, name, NIL, NIL, element))
+        }
+        _ => visit_each_child(mut tx, mut c, .Visit, n),
+    }
+}
+
+/// `target` or `target = default`
+priv fn ESDecoratorTransformer.visit_assignment_element(mut tx: ESDecoratorTransformer, mut c: EmitContext, element: Node) -> Node {
+    if !c.a.is_assignment_expression(element, true) { return tx.visit_destructuring_assignment_target(mut c, element) }
+    let n = c.name_decorated_class(element)
+    let left = tx.visit_destructuring_assignment_target(mut c, c.a.left(n))
+    let right = visit_node(mut tx, mut c, .Visit, c.a.right(n))
+    c.update(n, c.a.new_binary_expression(NIL_LIST, left, NIL, c.a.operator_token(n), right))
+}
+
+priv fn ESDecoratorTransformer.visit_destructuring_assignment_target(mut tx: ESDecoratorTransformer, mut c: EmitContext, n: Node) -> Node {
+    if c.a.kind(n) is .ObjectLiteralExpression | .ArrayLiteralExpression { return tx.visit_assignment_pattern(mut c, n) }
+    let name = tx.visit_super_property_name(mut c, n)
+    if name.nil() { return visit_each_child(mut tx, mut c, .Visit, n) }
+    let parameter = c.new_temp_variable()
+    let set = c.new_reflect_set_call(tx.class_super, name, parameter, tx.class_this)
+    let target = c.new_assignment_target_wrapper(parameter, set)
+    c.set_original(target, n)
+    c.set_loc(target, c.loc(n))
+    target
+}
