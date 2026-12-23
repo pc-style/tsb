@@ -29,6 +29,9 @@ fast, honest about what fails. `ARCHITECTURE.md` holds the contracts and `PORTIN
   change you need, or make a purely additive change yourself and tell the lead.
 - Commit small and often, then run `tools/swarm/land.sh`, which rebases, runs `blood check` and pushes to `main`. Land at
   least every 30 to 40 minutes. A tree that doesn't check never lands.
+- After your last rebase, and before you land, run the kinds of `build/tsb-test check` that your change touches. The merge queue
+  runs all of them only after landing, at most twice an hour. When `land.sh` says that main is red and lists a commit of yours,
+  find out first of all whether it broke those cases.
 - Generated files say so in their first line and name their generator in `tools/gen/`.
 - Keep reference checkouts, corpora and build output outside the repository (`~/ref`, `/tmp`): `blood` loads every file under
   the package directory and refuses symlinks.
@@ -49,5 +52,8 @@ DRAFTS=1 tools/port/stubs.sh     # run programs early: unreviewed drafts stand i
 tools/swarm/lower.sh FILE...     # lower every function of these files: finds ownership errors that check misses and build skips
 blood test src/scan             # tests under a path
 blood build -o build/tsb        # release binary; add --dev for a fast unoptimized one
+blood build tsb_test.main -o build/tsb-test --dev --opt 2     # the test runner; tests/conformance/README.md has its commands
+build/tsb-test check --kind errors,types,symbols              # exit 1 when a case stopped passing. This is for the checker;
+                                # js,dts,map for written files, tsc,tsbuild for the command line, fourslash,project for the editor
 tools/swarm/land.sh             # rebase, check, push to main
 ```

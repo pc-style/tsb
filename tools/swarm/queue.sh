@@ -2,6 +2,8 @@
 # The merge queue: takes refs/heads/queue/ID from the shared repository, checks them on top of main in batches, and lands them.
 # Runs on the lead's orb as the service `swarm-queue`. The answer for ID is a blob at refs/results/ID, whose first line starts
 # with "landed" or "failed"; land.sh waits for it.
+# When nothing waits, it also runs every test on main, at most twice an hour. The result is a blob at refs/results/main, whose first
+# line starts with "passed", "failed" or "stopped"; land.sh shows the last two. refs/results/good is the last commit that passed.
 # usage: tools/swarm/queue.sh BARE_REPOSITORY
 set -uo pipefail
 bare=$1
@@ -75,8 +77,53 @@ attempt() {
   attempt "${ids[@]:half}"
 }
 
+# Builds the test runner and runs every case of passing.txt. An old database can make a build hang.
+run_tests() {
+  tests/conformance/editor/build.sh && tools/port/stubs.sh && rm -rf /tmp/queue-test-db || return 2
+  timeout 900 blood --db /tmp/queue-test-db build tsb_test.main -o build/tsb-test --dev --opt 2 || return 2
+  timeout 1800 build/tsb-test check --scratch /tmp/queue-tests
+}
+
+next_test=0 tested=""
+test_main() {
+  [ $SECONDS -ge $next_test ] && [ "$(git -C "$bare" rev-parse main)" != "$tested" ] || return 0
+  # Whoever holds the lock may take long, and landings that come in the meantime go first.
+  exec 9>/tmp/machine.lock; flock -n 9 || return 0
+  stack
+  tested=$(git rev-parse HEAD) next_test=$((SECONDS + 1800))
+  local start=$SECONDS log=/tmp/queue-tests.log at good word
+  at="main at $(git rev-parse --short HEAD), $(date -u +%H:%MZ)"
+  run_tests >$log 2>&1 9>&-
+  local code=$?
+  exec 9>&-
+  good=$(git -C "$bare" rev-parse -q --verify --short refs/results/good)
+  if [ $code = 0 ]; then
+    word=passed
+    git -C "$bare" update-ref refs/results/good "$tested"
+    echo "passed: every case of passing.txt, on $at"
+  else
+    if grep -aq '^REGRESSED ' $log; then
+      word=failed
+      echo "failed: $(grep -ac '^REGRESSED ' $log) cases stopped passing, on $at"
+      grep -a '^REGRESSED ' $log | cut -c11-200 | sed 's/^/  /' | head -20
+    else
+      word=stopped
+      echo "stopped: the tests could not run (exit $code), on $at. Last lines:"
+      tail -15 $log | cut -c1-200 | sed 's/^/  /'
+    fi
+    if [ -n "$good" ]; then
+      echo "$(git rev-list --count "$good..HEAD") commits since the last good run, at $good:"
+      git log --format='  %h %s' "$good..HEAD" | cut -c1-120 | head -40
+    else
+      echo "no good run is recorded yet"
+    fi
+  fi >/tmp/queue-tests.result
+  git -C "$bare" update-ref refs/results/main "$(git -C "$bare" hash-object -w /tmp/queue-tests.result)"
+  echo "$(date -u +%T) tests $word on $at in $((SECONDS - start)) s"
+}
+
 while true; do
   mapfile -t ids < <(git -C "$bare" for-each-ref --sort=creatordate --format='%(refname:lstrip=3)' refs/heads/queue/ | head -6)
-  if [ ${#ids[@]} = 0 ]; then sleep 1; continue; fi
+  if [ ${#ids[@]} = 0 ]; then test_main; sleep 1; continue; fi
   attempt "${ids[@]}"
 done
