@@ -245,11 +245,6 @@ def play(at, files, links, steps):
 def references_case(r):
     files, links, projects = random_folder(r)
     last = len(projects) - 1
-    config = json.loads(files[f"p{last}/tsconfig.json"])
-    # tsb doesn't emit declarations yet, so the project that it compiles isn't composite.
-    for option in ("composite", "declarationDir", "declarationMap"):
-        config["compilerOptions"].pop(option, None)
-    files[f"p{last}/tsconfig.json"] = json.dumps(config, indent=2)
     steps = [("tsc", ["-p", f"p{p}"]) for p in range(last) if r.random() < 0.8]
     args = ["-p", f"p{last}"]
     for option, chance in [("--listFiles", 0.2), ("--explainFiles", 0.5), ("--traceResolution", 0.4), ("--noEmit", 0.2),
@@ -302,7 +297,7 @@ def without_composite(r, files, chance):
 
 def build_case(r):
     files, links, projects = random_folder(r)
-    without_composite(r, files, r.choice([0.2, 1]))
+    without_composite(r, files, r.choice([0, 0, 0.2, 1]))
     steps = []
     for i in range(r.choice([1, 2, 3, 4])):
         if i and (edits := random_edits(r, files, projects)):
