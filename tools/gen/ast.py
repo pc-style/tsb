@@ -221,10 +221,16 @@ with open(f"{OUT}/node_gen.blood", "w") as o:
     o.write("/// One letter per slot: N node, L list, M modifiers, P node that is not a child, A atom, B bool, K kind,\n"
             "/// V value, S symbol, T symbol table, F flow node.\n")
     o.write(table("SLOT_CLASS", "u8", flat))
+    o.write("/// What `Ast.absorb` adds to each slot, as a place in its table of shifts: 0 nothing, 1 nodes, 2 lists, 3 symbols,\n"
+            "/// 4 symbol tables, 5 flow nodes; 6 is an atom, which gets another number.\n")
+    shifts = {"N": 1, "P": 1, "L": 2, "M": 2, "S": 3, "T": 4, "F": 5, "A": 6}
+    o.write(table("SLOT_SHIFT", "u8", [shifts.get(chr(c), 0) for c in flat]))
     o.write("/// How a visitor treats each child slot: N node, K token, L list, M modifiers, P parameters, F function body,\n"
             "/// I iteration body, E embedded statement, S top-level statements, - not a child.\n")
     o.write(table("SLOT_ROLE", "u8", role_flat))
     o.write(table("CHILD_SLOTS", "u8", [sum(1 for _, c in layouts.get(k, []) if c in CHILD) for k in kinds]))
+    o.write("/// A bit for each child slot that holds a list.\n")
+    o.write(table("LIST_SLOTS", "u16", [sum(1 << i for i, (_, c) in enumerate(layouts.get(k, [])) if c in "LM") for k in kinds]))
     o.write("""/// How many slots a node of this kind has.
 @inline
 pub fn slot_count(k: Kind) -> u32 { (SLOT_START[k.ix() + 1] - SLOT_START[k.ix()]).to_u32() }
@@ -233,9 +239,21 @@ pub fn slot_count(k: Kind) -> u32 { (SLOT_START[k.ix() + 1] - SLOT_START[k.ix()]
 @inline
 pub fn child_slot_count(k: Kind) -> u32 { CHILD_SLOTS[k.ix()].to_u32() }
 
+/// Which of its child slots hold lists: bit `s` stands for slot `s`.
+@inline
+pub fn list_slots(k: Kind) -> u32 { LIST_SLOTS[k.ix()].to_u32() }
+
 /// The visitor role letter of one slot (see `SLOT_ROLE`).
 @inline
 pub fn slot_role(k: Kind, slot: u32) -> u8 { SLOT_ROLE[SLOT_START[k.ix()].to_u32() + slot] }
+
+/// Where the slots of a kind start in the tables that have a row for each slot.
+@inline
+pub fn first_slot(k: Kind) -> u32 { SLOT_START[k.ix()].to_u32() }
+
+/// See `SLOT_SHIFT`; `slot` counts from `first_slot`.
+@inline
+pub fn slot_shift(slot: u32) -> u8 { SLOT_SHIFT[slot] }
 
 /// The class letter of one slot.
 @inline
@@ -268,13 +286,12 @@ pub fn slot_class(k: Kind, slot: u32) -> u8 { SLOT_CLASS[SLOT_START[k.ix()].to_u
             ps.append("flags: u32")
         o.write(f"pub fn Ast.new_{snake(name)}(mut a: Ast{''.join(', ' + p for p in ps)}) -> Node {{\n")
         kexpr = "kind" if needs_kind else f".{ks[0]}"
-        o.write(f"    let n = a.new_node({kexpr})\n")
+        o.write(f"    let n = a.new_row({kexpr})\n")
         order = [f for f, _ in layouts[ks[0]]]
-        if params:
-            o.write("    let d = a.data[n.i - a.lo]\n")
-        for f, c in params:
-            mask_bits = f" & {field_masks[(name, f)]}" if (name, f) in field_masks else ""
-            o.write(f"    a.extra[d + {order.index(f)}] = {STORE[c][2].format(ident(f))}{mask_bits}\n")
+        given = {f: STORE[c][2].format(ident(f)) + (f" & {field_masks[(name, f)]}" if (name, f) in field_masks else "")
+                 for f, c in params}
+        for f in order:
+            o.write(f"    a.extra.push({given.get(f, '0')})\n")
         if mask == "all":
             o.write("    a.flags[n.i - a.lo] = flags\n")
         elif mask:

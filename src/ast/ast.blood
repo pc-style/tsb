@@ -232,6 +232,14 @@ pub fn Ast.set_slot(mut a: Ast, n: Node, s: u8, v: u32) {
 /// Adds a node with every field zero. A node of an overlay stands at no position until it gets one, so that
 /// `node_is_synthesized` holds for it; the parser sets the range of each node it makes.
 pub fn Ast.new_node(mut a: Ast, kind: Kind) -> Node {
+    let n = a.new_row(kind)
+    for _ in 0..slot_count(kind) { a.extra.push(0) }
+    n
+}
+
+/// A node without its field slots; the caller pushes exactly `slot_count(kind)` of them to `extra`.
+@inline
+fn Ast.new_row(mut a: Ast, kind: Kind) -> Node {
     let n = Node { i: a.lo + a.kinds.len().to_u32() }
     let at: u32 = if a.up.is_some() { NO_POS } else { 0 }
     a.kinds.push(kind)
@@ -240,7 +248,6 @@ pub fn Ast.new_node(mut a: Ast, kind: Kind) -> Node {
     a.ends.push(at)
     a.parents.push(NIL)
     a.data.push(a.extra.len().to_u32())
-    for _ in 0..slot_count(kind) { a.extra.push(0) }
     n
 }
 
@@ -267,21 +274,52 @@ pub fn Ast.set_range(mut a: Ast, n: Node, pos: u32, end: u32) {
 
 /// Makes `n` the parent of each of its immediate children.
 pub fn Ast.adopt_children(mut a: Ast, n: Node) {
-    let it = a.child_cursor(n)
-    loop {
-        let c = a.next_child(mut it)
-        if c.nil() { break }
-        if a.owns(c) { a.set_parent(c, n) }
+    let kind = a.kinds[n.i - a.lo]
+    let count = child_slot_count(kind)
+    if count == 0 { return }
+    let lists = list_slots(kind)
+    let at = a.data[n.i - a.lo]
+    for s in 0..count {
+        let v = a.extra[at + s]
+        if v == 0 { continue }
+        if lists >> s & 1 == 0 {
+            if v >= a.lo { a.parents[v - a.lo] = n }
+        } else if v >= a.list_lo {
+            let list = v - a.list_lo
+            for i in 0..a.lists[list + 1] {
+                let c = a.lists[list + LIST_HEAD + i]
+                if c >= a.lo { a.parents[c - a.lo] = n }
+            }
+        }
     }
 }
 
 /// A cursor over a node's children in visit order: `let it = a.child_cursor(n)`, then `a.next_child(mut it)` until nil.
 /// It holds no borrow, so the loop body may change the store or the checker.
 @derive(Copy)
-pub struct Children { pub node: Node, pub slot: u32 = 0, pub count: u32 = 0, pub list: NodeList = NIL_LIST, pub at: u32 = 0 }
+pub struct Children {
+    /// Where the node's slots start in `extra`, of the store underneath if `below`.
+    fields: u32
+    below: bool = false
+    /// Whether the second and third child change places (see `visit_slot`).
+    swapped: bool = false
+    /// The next child slot, how many there are, and a bit for each that holds a list.
+    slot: u32 = 0
+    count: u32
+    lists: u32 = 0
+    /// The handles in `lists` still to visit of the list that the cursor is in.
+    item: u32 = 0
+    items_end: u32 = 0
+}
 
-@inline
-pub fn Ast.child_cursor(a: Ast, n: Node) -> Children { Children { node: n, count: child_slot_count(a.kind(n)) } }
+pub fn Ast.child_cursor(a: Ast, n: Node) -> Children {
+    let k = a.kind(n)
+    let count = child_slot_count(k)
+    if count == 0 { return Children { fields: 0, count } }
+    let below = n.i < a.lo
+    let fields = if !below { a.data[n.i - a.lo] } else if a.up is .Some(u) { u.data[n.i] } else { 0 }
+    Children { fields, below, swapped: a.visit_slot(n, k, 1) != 1, count, lists: list_slots(k) }
+}
 
 /// The slot that a visitor of `n`, a node of kind `k`, goes to after `i` others: slot `i`, except that a JSDoc parameter or
 /// property tag shows its type before its name unless the name is written first.
@@ -291,27 +329,22 @@ pub fn Ast.visit_slot(a: Ast, n: Node, k: Kind, i: u32) -> u32 {
 }
 
 pub fn Ast.next_child(a: Ast, mut it: Children) -> Node {
-    if it.list.some() {
-        if it.at < a.len(it.list) {
-            it.at += 1
-            return a.at(it.list, it.at - 1)
-        }
-        it.list = NIL_LIST
+    if it.item != it.items_end {
+        it.item += 1
+        return Node { i: a.list_word(it.item - 1) }
     }
-    let k = a.kind(it.node)
     while it.slot < it.count {
-        let s = a.visit_slot(it.node, k, it.slot)
+        let s = it.slot
         it.slot += 1
-        let v = a.slot(it.node, s.to_u8())
+        let at = it.fields + if it.swapped && (s == 1 || s == 2) { 3 - s } else { s }
+        let v = if !it.below { a.extra[at] } else if a.up is .Some(u) { u.extra[at] } else { 0 }
         if v == 0 { continue }
-        if slot_class(k, s) == 'N' { return Node { i: v } }
-        it.list = NodeList { i: v }
-        it.at = 0
-        if a.len(it.list) > 0 {
-            it.at = 1
-            return a.at(it.list, 0)
-        }
-        it.list = NIL_LIST
+        if it.lists >> s & 1 == 0 { return Node { i: v } }
+        let len = a.list_word(v + 1)
+        if len == 0 { continue }
+        it.item = v + LIST_HEAD + 1
+        it.items_end = v + LIST_HEAD + len
+        return Node { i: a.list_word(v + LIST_HEAD) }
     }
     NIL
 }
@@ -757,6 +790,49 @@ pub fn Ast.from_parts(move p: AstParts) -> Ast from {} {
     }
 }
 
+/// How long the columns of one or more stores are.
+@derive(Copy, Default)
+pub struct StoreSize {
+    nodes: u64 = 0, extra: u64 = 0, lists: u64 = 0, jsdoc: u64 = 0, syms: u64 = 0, sym_data: u64 = 0, tables: u64 = 0,
+    entries: u64 = 0, index: u64 = 0, flows: u64 = 0, cells: u64 = 0,
+}
+
+pub fn StoreSize.add(mut s: StoreSize, p: AstParts) {
+    s.nodes += p.kinds.len()
+    s.extra += p.extra.len()
+    s.lists += p.lists.len()
+    s.jsdoc += p.jsdoc_hosts.len()
+    s.syms += p.syms.len()
+    s.sym_data += p.sym_data.len()
+    s.tables += p.tables.len()
+    s.entries += p.entry_names.len()
+    s.index += p.table_index.len()
+    s.flows += p.flows.len()
+    s.cells += p.flow_cells.len()
+}
+
+/// Makes room for stores that `absorb` will append, so that no column grows and moves on the way.
+pub fn Ast.reserve_stores(mut a: Ast, s: StoreSize) {
+    a.kinds.reserve(s.nodes)
+    a.flags.reserve(s.nodes)
+    a.starts.reserve(s.nodes)
+    a.ends.reserve(s.nodes)
+    a.parents.reserve(s.nodes)
+    a.data.reserve(s.nodes)
+    a.extra.reserve(s.extra)
+    a.lists.reserve(s.lists)
+    a.jsdoc_hosts.reserve(s.jsdoc)
+    a.jsdoc_lists.reserve(s.jsdoc)
+    a.syms.reserve(s.syms)
+    a.sym_data.reserve(s.sym_data)
+    a.tables.reserve(s.tables)
+    a.entry_names.reserve(s.entries)
+    a.entry_syms.reserve(s.entries)
+    a.table_index.reserve(s.index)
+    a.flows.reserve(s.flows)
+    a.flow_cells.reserve(s.cells)
+}
+
 /// Appends a file's root store to a program's root store. Returns the shift and the atom remap table.
 /// Loop over stores by index: Blood builds `for k in 0..v.len() { a.absorb(v[k]) }` and refuses `for f in v`.
 pub fn Ast.absorb(mut a: Ast, f: Ast) -> (Shift, Vec<u32>) {
@@ -776,38 +852,28 @@ pub fn Ast.absorb(mut a: Ast, f: Ast) -> (Shift, Vec<u32>) {
     a.flags.append_copy(f.flags)
     a.starts.append_copy(f.starts)
     a.ends.append_copy(f.ends)
-    for i in 0..f.kinds.len() {
-        a.parents.push(Node { i: moved(f.parents[i].i, node) })
-        a.data.push(f.data[i] + extra)
-    }
-    a.extra.append_copy(f.extra)
-    for i in 0..f.kinds.len() {
-        let k = f.kinds[i]
-        let at = extra + f.data[i]
+    for p in f.parents { a.parents.push(Node { i: moved(p.i, node) }) }
+    for d in f.data { a.data.push(d + extra) }
+    // The slots of a file's nodes follow each other in the order of the nodes.
+    let shifts: [u32; 6] = [0, node, list, sym, table, flow]
+    let at: u64 = 0
+    for k in f.kinds {
+        let first = first_slot(k)
         for s in 0..slot_count(k) {
-            let v = a.extra[at + s]
-            if v == 0 { continue }
-            let c = slot_class(k, s)
-            a.extra[at + s] = if c == 'N' || c == 'P' { v + node }
-                else if c == 'L' || c == 'M' { v + list }
-                else if c == 'A' { atoms[v] }
-                else if c == 'S' { v + sym }
-                else if c == 'T' { v + table }
-                else if c == 'F' { v + flow }
-                else { v }
+            let v = f.extra[at]
+            at += 1
+            let by = slot_shift(first + s)
+            a.extra.push(if v == 0 { 0 } else if by == 6 { atoms[v] } else { v + shifts[by] })
         }
     }
+    assert at == f.extra.len()
     a.lists.push(0)
-    let at: u64 = 1
+    at = 1
     while at < f.lists.len() {
-        let cap = f.lists[at]
-        let len = f.lists[at + 1]
-        a.lists.push(cap)
-        a.lists.push(len)
-        a.lists.push(f.lists[at + 2])
-        a.lists.push(f.lists[at + 3])
-        for i in 0..cap.to_u64() { a.lists.push(moved(f.lists[at + LIST_HEAD.to_u64() + i], node)) }
-        at += (LIST_HEAD + cap).to_u64()
+        let cap = f.lists[at].to_u64()
+        for i in 0..LIST_HEAD.to_u64() { a.lists.push(f.lists[at + i]) }
+        for i in 0..cap { a.lists.push(moved(f.lists[at + LIST_HEAD.to_u64() + i], node)) }
+        at += LIST_HEAD.to_u64() + cap
     }
     for i in 0..f.jsdoc_hosts.len() {
         a.jsdoc_hosts.push(Node { i: moved(f.jsdoc_hosts[i].i, node) })
