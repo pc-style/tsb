@@ -19,6 +19,14 @@ pub struct Compilation {
 @derive(Copy, Default)
 pub struct CheckerCounts { pub symbols: u64 = 0, pub types: u64 = 0, pub instantiations: u64 = 0 }
 
+/// What checkers made in each of their steps.
+@derive(Copy, Default)
+struct StepCounts {
+    checking: CheckerCounts = CheckerCounts {}
+    declarations: CheckerCounts = CheckerCounts {}
+    output: CheckerCounts = CheckerCounts {}
+}
+
 /// The work of one checker, each list in the program's order.
 struct CheckerJob {
     /// The checker's number, for the trace.
@@ -51,7 +59,7 @@ struct CheckerResult {
     outputs: Vec<(FileId, FileOutput)> = []
     /// Whether it knows of errors that belong to no file.
     has_global_errors: bool = false
-    counts: CheckerCounts = CheckerCounts {}
+    counts: StepCounts = StepCounts {}
     checked_at: u64 = 0
     package_json_lookups: Vec<str> = []
     /// With a trace: what the checker noted, and the text of its `types_N.json`.
@@ -84,7 +92,7 @@ pub fn LoadedProgram.check_and_emit<F: DiagFiles>(p: LoadedProgram, files: F, mu
 
     let found: Vec<Diagnostic> = []
     let declarations: Vec<Diagnostic> = []
-    let counts = CheckerCounts {}
+    let steps = StepCounts {}
     let checked_at: u64 = 0
     let outputs: Vec<Option<FileOutput>> = []
     for _ in 0..program.files.len() { outputs.push(.None) }
@@ -94,9 +102,10 @@ pub fn LoadedProgram.check_and_emit<F: DiagFiles>(p: LoadedProgram, files: F, mu
         found.append_move(move diagnostics)
         for (_, errors) in move undeclared { declarations.append_move(move errors) }
         for (file, output) in move printed { outputs[file.i] = .Some(move output) }
-        counts.add(made)
+        steps.add(made)
         if at > checked_at { checked_at = at }
     }
+    let counts = steps.until_errors(!found.is_empty(), !declarations.is_empty(), stops_at_errors)
     let diagnostics = finish_diagnostics(files, move early, move found, move declarations, stops_at_errors && !options.list_files_only.is_true())
     // A checker that found nothing has printed its files, but another one may have found an error.
     if stops_at_errors && !diagnostics.is_empty() { skips_emit = true }
@@ -114,7 +123,10 @@ pub struct FileWork {
     /// What was printed and isn't written yet.
     pub outputs: Vec<Option<FileOutput>>
     pub has_global_errors: bool = false
+    /// What the program's checkers made, when there are several.
     pub counts: CheckerCounts = CheckerCounts {}
+    /// What the checker for the whole program had made when it was ready.
+    pub at_start: CheckerCounts = CheckerCounts {}
     /// Where the checkers looked for a package.json to name modules.
     pub package_json_lookups: Set<str> = Set.new()
     /// When the last checker had checked its files. 0 when nothing was asked for yet.
@@ -146,19 +158,29 @@ pub fn LoadedProgram.work_on_files(
     }
     let tasks = CheckerTasks { stops_at_errors: program.options.no_emit_on_error.is_true(), traced_from: work.tracing.log.start }
     let is_shared = jobs.len() > 1
+    let steps = StepCounts {}
+    let has_errors = false
+    let has_declaration_errors = false
     let results: Vec<CheckerResult> = if is_shared { p.run_jobs(jobs, tasks) } else { [p.run_checker(jobs[0], tasks, mut c)] }
     for r in move results {
         let CheckerResult { checked, declarations: undeclared, outputs, has_global_errors, counts, checked_at, package_json_lookups, trace, types, .. } = move r
         for directory in move package_json_lookups { work.package_json_lookups.insert(directory) }
         work.tracing.add_checker(move trace, move types)
-        for (file, errors) in move checked { work.checked[file.i] = .Some(move errors) }
-        for (file, errors) in move undeclared { work.declarations[file.i] = .Some(move errors) }
+        for (file, errors) in move checked {
+            if !errors.is_empty() { has_errors = true }
+            work.checked[file.i] = .Some(move errors)
+        }
+        for (file, errors) in move undeclared {
+            if !errors.is_empty() { has_declaration_errors = true }
+            work.declarations[file.i] = .Some(move errors)
+        }
         for (file, output) in move outputs { work.outputs[file.i] = .Some(move output) }
         if has_global_errors { work.has_global_errors = true }
-        // The caller counts what `c` made.
-        if is_shared { work.counts.add(counts) }
+        steps.add(counts)
         if checked_at > work.checked_at { work.checked_at = checked_at }
     }
+    // The caller counts what `c` made.
+    if is_shared { work.counts.add(steps.until_errors(has_errors, has_declaration_errors, tasks.stops_at_errors)) }
 }
 
 /// One job for each checker, with those of the files that belong to it.
@@ -212,6 +234,7 @@ fn LoadedProgram.run_checker(p: LoadedProgram, job: CheckerJob, tasks: CheckerTa
             out.checked.push((file, found))
         }
     }
+    out.counts.checking = c.check.counts()
     // From the last file to the first, as the reference goes. The checker's answers can depend on the order.
     if !has_errors {
         for i in 0..job.declarations.len() {
@@ -224,6 +247,8 @@ fn LoadedProgram.run_checker(p: LoadedProgram, job: CheckerJob, tasks: CheckerTa
     }
     out.checked_at = std.sys.Clock.now()
     if !job.check.is_empty() { c.check.trace.checked = std.perf.now_ns() }
+    let declared = c.check.counts()
+    out.counts.declarations = declared.since(out.counts.checking)
     if !(tasks.stops_at_errors && has_errors) {
         for i in 0..job.print.len() {
             let (file, only) = job.print[job.print.len() - 1 - i]
@@ -231,7 +256,7 @@ fn LoadedProgram.run_checker(p: LoadedProgram, job: CheckerJob, tasks: CheckerTa
         }
     }
     out.has_global_errors = !c.check.get_global_diagnostics().is_empty()
-    out.counts = c.check.counts()
+    out.counts.output = c.check.counts().since(declared)
     out.package_json_lookups = c.check.take_package_json_lookups()
     if tasks.traced_from != 0 { out.types = c.check.dump_types() }
     out.trace = std.mem.replace(mut c.check.trace, move own_trace)
@@ -242,6 +267,27 @@ pub fn CheckerCounts.add(mut a: CheckerCounts, b: CheckerCounts) {
     a.symbols += b.symbols
     a.types += b.types
     a.instantiations += b.instantiations
+}
+
+/// What was made since `before` was counted.
+pub fn CheckerCounts.since(a: CheckerCounts, before: CheckerCounts) -> CheckerCounts {
+    CheckerCounts { symbols: a.symbols - before.symbols, types: a.types - before.types, instantiations: a.instantiations - before.instantiations }
+}
+
+fn StepCounts.add(mut a: StepCounts, b: StepCounts) {
+    a.checking.add(b.checking)
+    a.declarations.add(b.declarations)
+    a.output.add(b.output)
+}
+
+/// What the reference's checkers would have made. It begins a step only when all checkers are done with the one before, and not
+/// at all after errors. Here a checker goes on as long as it has found none itself, instead of waiting for the others, and what it
+/// made is dropped when another one found some.
+fn StepCounts.until_errors(s: StepCounts, has_errors: bool, has_declaration_errors: bool, stops_at_errors: bool) -> CheckerCounts {
+    let out = s.checking
+    if !has_errors { out.add(s.declarations) }
+    if !(stops_at_errors && (has_errors || has_declaration_errors)) { out.add(s.output) }
+    out
 }
 
 /// The directories from which naming modules looked for a package.json since the last call.
