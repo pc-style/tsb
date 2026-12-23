@@ -132,18 +132,17 @@ fn SpecifierRequest.each_file_name(x: SpecifierRequest, module_file_name: str) -
     let filter_ignored = false
     for t in targets { if !ts.contains_ignored_path(t) { filter_ignored = true } }
     let out: Vec<ModulePath> = []
-    let links = x.directory_links()
     let directory = ts.get_directory_path(module_file_name)
-    while !links.is_empty() {
+    while !x.p.directory_links.is_empty() {
         let key = x.key(directory)
         let is_linked = false
-        for link in links { if link.real_path == key { is_linked = true } }
+        for link in x.p.directory_links { if link.real_path == key { is_linked = true } }
         if is_linked {
             // Don't want to a package to globally import from itself
             if x.contains(directory, x.file_name()) { break }
             for t in targets {
                 let .Some(rest) = ts.relative_path_within_directory(directory, t, x.p.case_sensitive) else { continue }
-                for link in links {
+                for link in x.p.directory_links {
                     if link.real_path != key { continue }
                     push_new_path(mut out, ts.resolve_in_directory(link.symlink, owned(rest)))
                     filter_ignored = true // We found a non-ignored path in symlinks, so we can reject ignored-path realpaths
@@ -166,40 +165,70 @@ fn push_new_path(mut out: Vec<ModulePath>, move file_name: str) {
 
 // ---- Links (symlinks/knownsymlinks.go)
 
-/// A directory that a resolution reached through a link.
-struct DirectoryLink { symlink: str, real_path: str }
+/// A directory that a resolution reached through a link, and the path key of what it leads to.
+pub struct DirectoryLink { pub symlink: str, pub real_path: str }
 
-/// The linked directories behind the program's resolutions: `DirectoriesByRealpath`.
-fn SpecifierRequest.directory_links(x: SpecifierRequest) -> Vec<DirectoryLink> from {} {
+/// The program's `GetSymlinkCache`: the linked directories behind its resolutions, and behind the dependencies in the
+/// package.json files of the files it emits. Looking for those takes the disk, so loading the program does it.
+pub fn find_directory_links(p: ts.Program, resolver: Resolver) -> Vec<DirectoryLink> from {} needs { ts.vfs.Fs, Cache } {
     let out: Vec<DirectoryLink> = []
-    for r in x.p.resolved_modules { x.add_directory_link(r.original_path, r.resolved_file_name, mut out) }
-    for f in x.p.facts { for r in f.type_references { x.add_directory_link(r.resolved.original_path, r.resolved.resolved_file_name, mut out) } }
+    for r in p.resolved_modules { add_directory_link(r.original_path, r.resolved_file_name, p.case_sensitive, mut out) }
+    for f in p.facts {
+        for r in f.type_references { add_directory_link(r.resolved.original_path, r.resolved.resolved_file_name, p.case_sensitive, mut out) }
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0..p.files.len() {
+        let directory = p.facts[i].meta.package_json_directory.clone()
+        if directory.is_empty() || !p.source_file_may_be_emitted(ts.FileId { i: i.to_u32() }) { continue }
+        let key = ts.path_key(directory, p.case_sensitive)
+        if !seen.insert(key.clone()) { continue }
+        let .Some(json) = p.package_jsons.get_view(key) else { continue }
+        let node_modules = ts.resolve_in_directory(directory, "node_modules")
+        for name in json.get_runtime_dependency_names() {
+            // Skip work in common case: we already saved a symlink for this package directory
+            // in the node_modules adjacent to this package.json
+            if is_linked(out, ts.resolve_in_directory(node_modules, name), p.case_sensitive)
+                || !name.starts_with("@types")
+                    && is_linked(out, ts.resolve_in_directory(node_modules, get_types_package_name(name)), p.case_sensitive) { continue }
+            let package_json = ts.resolve_in_directory(directory, "package.json")
+            let .Some(found) = resolver.resolve_package_directory(name, package_json, .CommonJS, .None) else { continue }
+            if found.original_path.is_empty() || found.resolved_file_name.is_empty() { continue }
+            let original = ts.resolve_in_directory(found.original_path, "package.json")
+            let resolved = ts.resolve_in_directory(found.resolved_file_name, "package.json")
+            add_directory_link(original, resolved, p.case_sensitive, mut out)
+        }
+    }
     out
 }
 
+fn is_linked(links: [DirectoryLink], directory: str, case_sensitive: bool) -> bool {
+    let key = ts.path_key(directory, case_sensitive)
+    for known in links { if ts.path_key(known.symlink, case_sensitive) == key { return true } }
+    false
+}
+
 /// `ProcessResolution` and `guessDirectorySymlinkFromFilePaths`: the paths without the last names they share.
-fn SpecifierRequest.add_directory_link(x: SpecifierRequest, original: str, resolved: str, mut out: Vec<DirectoryLink>) {
+fn add_directory_link(original: str, resolved: str, case_sensitive: bool, mut out: Vec<DirectoryLink>) {
     if original.is_empty() || resolved.is_empty() { return }
     let (real, link): (str, str) = (resolved.clone(), original.clone())
     let is_directory = false
     loop {
         let real_parent = ts.get_directory_path(real)
         let link_parent = ts.get_directory_path(link)
-        if real_parent == real || link_parent == link || x.is_node_modules_or_scope(real_parent) || x.is_node_modules_or_scope(link_parent)
-            || ts.canonicalize(ts.get_base_file_name(real), x.p.case_sensitive) != ts.canonicalize(ts.get_base_file_name(link), x.p.case_sensitive) { break }
+        if real_parent == real || link_parent == link || is_node_modules_or_scope(real_parent, case_sensitive)
+            || is_node_modules_or_scope(link_parent, case_sensitive)
+            || ts.canonicalize(ts.get_base_file_name(real), case_sensitive) != ts.canonicalize(ts.get_base_file_name(link), case_sensitive) { break }
         real = real_parent
         link = link_parent
         is_directory = true
     }
-    if !is_directory || ts.contains_ignored_path(x.key(link)) { return }
-    let key = x.key(link)
-    for known in out { if x.key(known.symlink) == key { return } }
-    out.push(DirectoryLink { real_path: x.key(real), symlink: link })
+    if !is_directory || ts.contains_ignored_path(ts.path_key(link, case_sensitive)) || is_linked(out, link, case_sensitive) { return }
+    out.push(DirectoryLink { real_path: ts.path_key(real, case_sensitive), symlink: link })
 }
 
-fn SpecifierRequest.is_node_modules_or_scope(x: SpecifierRequest, directory: str) -> bool {
+fn is_node_modules_or_scope(directory: str, case_sensitive: bool) -> bool {
     let name = ts.get_base_file_name(directory)
-    name.starts_with("@") || ts.canonicalize(name, x.p.case_sensitive) == "node_modules"
+    name.starts_with("@") || ts.canonicalize(name, case_sensitive) == "node_modules"
 }
 
 // ---- Endings (preferences.go)
