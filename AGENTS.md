@@ -22,8 +22,8 @@ fast, honest about what fails. `ARCHITECTURE.md` holds the contracts and `PORTIN
 
 ## Working in the swarm
 
-- `main` on the private server is the integration branch, and the lead thread owns it. Nothing goes to any other remote:
-  no pushes to GitHub, no publishing.
+- `main` on the private server is the integration branch, and the lead thread owns it. Only the lead
+  copies it to the private GitHub repository `pc-style/tsb`. Nothing goes to any other remote, and nothing is published.
 - You own the files your brief names. Edit others' files only for a small fix that unblocks you, and say so in the
   commit message. Files marked "contract" in `ARCHITECTURE.md` belong to the lead: send the lead a message with the exact
   change you need, or make a purely additive change yourself and tell the lead.

@@ -30,7 +30,8 @@ ROADMAP.md has the order of the remaining work, and COMPATIBILITY.md has the mea
 
 The lead thread is [T-01a2a00f](https://ampcode.com/threads/T-01a2a00f-d1e6-76c5-ba66-ae925edaeb8e). Only the lead creates
 threads. Every engineer is an Amp thread on its own orb, running Claude Opus 5.6, and lands on `main` of a private git server
-that runs on the lead's orb (service `swarm-git`, bare repository `/home/user/git/ts.git`). Nothing is pushed anywhere else.
+that runs on the lead's orb (service `swarm-git`, bare repository `/home/user/git/ts.git`). The lead copies `main`
+to the private GitHub repository `pc-style/tsb`. Nothing is pushed anywhere else.
 AGENTS.md has the rules, PORTING.md says how Go becomes Blood, and ARCHITECTURE.md explains the design.
 
 To take over: check `amp orb service status swarm-git` and `swarm-queue`, read the last commits, run the three checks under
