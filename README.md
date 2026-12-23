@@ -48,3 +48,8 @@ times slower than a fresh one.
 
 The compiler's own code is Blood only. The Go and Python under `tools/` and `benchmarks/` generate tables, draft ports and
 run comparisons. The reference compilers are used to test `tsb`, never to do its work.
+
+## License
+
+Apache License 2.0; see [LICENSE](LICENSE). Most of `src/` is a port of TypeScript's Go code, Copyright (c) Microsoft Corporation;
+[NOTICE](NOTICE) says what comes from where.
