@@ -1,0 +1,1282 @@
+// Overload resolution, type arguments and the errors for a call that fits no signature (checker.go).
+namespace ts
+
+/// What the attempts at one call share.
+pub struct CallState {
+    pub node: Node
+    pub type_arguments: List<Node>
+    pub args: List<Node>
+    pub candidates: List<Signature>
+    pub arg_check_mode: u32 = CheckModeNormal
+    pub is_single_non_generic_candidate: bool = false
+    pub signature_help_trailing_comma: bool = false
+    pub recursive_resolution: bool = false
+    pub candidates_for_argument_error: Vec<Signature> = []
+    pub candidate_for_argument_arity_error: Signature = NIL_SIGNATURE
+    pub candidate_for_type_argument_error: Signature = NIL_SIGNATURE
+}
+
+pub fn Checker.resolve_call(mut c: Checker, node: Node, signatures: List<Signature>, candidates_out_array: List<Signature>, check_mode: u32, call_chain_flags: u32, head_message: Msg) -> Signature {
+    let head_message = head_message
+    let is_tagged_template = c.a.kind(node) is .TaggedTemplateExpression
+    let is_decorator = c.a.kind(node) is .Decorator
+    let is_jsx_opening_or_self_closing_element = c.a.is_jsx_opening_like_element(node)
+    let is_instanceof = c.a.kind(node) is .BinaryExpression
+    let report_errors = !c.is_inference_partially_blocked && candidates_out_array.nil()
+    let s = CallState { node, type_arguments: List { i: 0 }, args: List { i: 0 }, candidates: List { i: 0 } }
+    if !is_decorator && !is_instanceof && !c.is_super_call(node) && !c.a.is_jsx_opening_fragment(node) {
+        s.type_arguments = c.list(c.a.nodes(c.a.type_arguments(node)))
+        // We already perform checking on the type arguments on the class declaration itself.
+        if is_tagged_template || is_jsx_opening_or_self_closing_element || !(c.a.kind(c.a.expression(node)) is .SuperKeyword) {
+            c.check_source_elements(c.a.type_arguments(node))
+        }
+    }
+    s.candidates = c.reorder_candidates(signatures, call_chain_flags)
+    if c.len(s.candidates) == 0 {
+        // In Strada we would error here, but no known repro doesn't have at least
+        // one other error in this codepath. Just return instead. See #54442
+        return c.unknown_signature
+    }
+    s.args = c.get_effective_call_arguments(node)
+    // The excludeArgument array contains true for each context sensitive argument (an argument
+    // is context sensitive it is susceptible to a one-time permanent contextual typing).
+    //
+    // The idea is that we will perform type argument inference & assignability checking once
+    // without using the susceptible parameters that are functions, and once more for those
+    // parameters, contextually typing each as we go along.
+    //
+    // For a tagged template, then the first argument be 'undefined' if necessary because it
+    // represents a TemplateStringsArray.
+    //
+    // For a decorator, no arguments are susceptible to contextual typing due to the fact
+    // decorators are applied to a declaration by the emitter, and not to an expression.
+    s.is_single_non_generic_candidate = c.len(s.candidates) == 1 && c.len(c.signature_type_parameters(c.at(s.candidates, 0))) == 0
+    if !is_decorator && !s.is_single_non_generic_candidate && c.some_context_sensitive(s.args) {
+        s.arg_check_mode = CheckModeSkipContextSensitive
+    } else {
+        s.arg_check_mode = CheckModeNormal
+    }
+    // The following variables are captured and modified by calls to chooseOverload.
+    // If overload resolution or type argument inference fails, we want to report the
+    // best error possible. The best error is one which says that an argument was not
+    // assignable to a parameter. This implies that everything else about the overload
+    // was fine. So if there is any overload that is only incorrect because of an
+    // argument, we will report an error on that one.
+    //
+    //     function foo(s: string): void;
+    //     function foo(n: number): void; // Report argument error on this overload
+    //     function foo(): void;
+    //     foo(true);
+    //
+    // If none of the overloads even made it that far, there are two possibilities.
+    // There was a problem with type arguments for some overload, in which case
+    // report an error on that. Or none of the overloads even had correct arity,
+    // in which case give an arity error.
+    //
+    //     function foo<T extends string>(x: T): void; // Report type argument error
+    //     function foo(): void;
+    //     foo<number>(0);
+    //
+    // If we are in signature help, a trailing comma indicates that we intend to provide another argument,
+    // so we will only accept overloads with arity at least 1 higher than the current number of provided arguments.
+    s.signature_help_trailing_comma = check_mode & CheckModeIsForSignatureHelp != 0 && c.a.is_call_expression(node) && c.has_trailing_comma(c.a.arguments(node))
+    // Section 4.12.1:
+    // if the candidate list contains one or more signatures for which the type of each argument
+    // expression is a subtype of each corresponding parameter type, the return type of the first
+    // of those signatures becomes the return type of the function call.
+    // Otherwise, the return type of the first signature in the candidate list becomes the return
+    // type of the function call.
+    //
+    // Whether the call is an error is determined by assignability of the arguments. The subtype pass
+    // is just important for choosing the best signature. So in the case where there is only one
+    // signature, the subtype pass is useless. So skipping it is an optimization.
+    let result: Signature = NIL_SIGNATURE
+    s.recursive_resolution = c.call_resolution_stack.contains(s.node)
+    c.call_resolution_stack.push(s.node)
+    if c.len(s.candidates) > 1 {
+        result = c.choose_overload(mut s, .Subtype)
+    }
+    if result.nil() {
+        result = c.choose_overload(mut s, .Assignable)
+    }
+    c.call_resolution_stack.truncate(c.call_resolution_stack.len() - 1)
+    if result.some() {
+        return result
+    }
+    result = c.get_candidate_for_overload_failure(s.node, s.candidates, s.args, candidates_out_array.some(), check_mode)
+    // Preemptively cache the result; getResolvedSignature will do this after we return, but
+    // we need to ensure that the result is present for the error checks below so that if
+    // this signature is encountered again, we handle the circularity (rather than producing a
+    // different result which may produce no errors and assert). Callers of getResolvedSignature
+    // don't hit this issue because they only observe this result after it's had a chance to
+    // be cached, but the error reporting code below executes before getResolvedSignature sets
+    // resolvedSignature.
+    let links = c.signature_links.at(node.i)
+    c.signature_links.rows[links].resolved_signature = result
+    // No signatures were applicable. Now report errors based on the last applicable signature with
+    // no arguments excluded from assignability checks.
+    // If candidate is undefined, it means that no candidates had a suitable arity. In that case,
+    // skip the checkApplicableSignature check.
+    if report_errors {
+        // If the call expression is a synthetic call to a `[Symbol.hasInstance]` method then we will produce a head
+        // message when reporting diagnostics that explains how we got to `right[Symbol.hasInstance](left)` from
+        // `left instanceof right`, as it pertains to "Argument" related messages reported for the call.
+        if head_message == Msg.None && is_instanceof {
+            head_message = .The_left_hand_side_of_an_instanceof_expression_must_be_assignable_to_the_first_argument_of_the_right_2860
+        }
+        c.report_call_resolution_errors(node, s, signatures, head_message)
+    }
+    result
+}
+
+priv fn Checker.some_context_sensitive(mut c: Checker, args: List<Node>) -> bool {
+    for i in 0..c.len(args) { if c.is_context_sensitive(c.at(args, i)) { return true } }
+    false
+}
+
+/// `NodeList.HasTrailingComma`: the list ends after its last node.
+priv fn Checker.has_trailing_comma(c: Checker, l: NodeList) -> bool { c.a.len(l) != 0 && c.a.end(c.a.at(l, c.a.len(l) - 1)) < c.a.list_end(l) }
+
+pub fn Checker.reorder_candidates(mut c: Checker, signatures: List<Signature>, call_chain_flags: u32) -> List<Signature> {
+    let last_parent: Node = NIL
+    let last_symbol: Symbol = NIL_SYMBOL
+    let index = 0u64
+    let cutoff_index = 0u64
+    let splice_index = 0u64
+    // The number of specialized signatures so far, one more than the reference's `specializedIndex`.
+    let specialized_count = 0u64
+    let result: Vec<Signature> = []
+    for i in 0..c.len(signatures) {
+        let signature = c.at(signatures, i)
+        let symbol: Symbol = NIL_SYMBOL
+        let parent: Node = NIL
+        if c.signature_declaration(signature).some() {
+            symbol = c.get_symbol_of_declaration(c.signature_declaration(signature))
+            parent = c.a.parent(c.signature_declaration(signature))
+        }
+        if last_symbol.nil() || symbol == last_symbol {
+            if last_parent.some() && parent == last_parent {
+                index = index + 1
+            } else {
+                last_parent = parent
+                index = cutoff_index
+            }
+        } else {
+            // current declaration belongs to a different symbol
+            // set cutoffIndex so re-orderings in the future won't change result set from 0 to cutoffIndex
+            index = result.len()
+            cutoff_index = result.len()
+            last_parent = parent
+        }
+        last_symbol = symbol
+        // specialized signatures always need to be placed before non-specialized signatures regardless
+        // of the cutoff position; see GH#1133
+        if c.signature_has_literal_types(signature) {
+            splice_index = specialized_count
+            specialized_count += 1
+            // The cutoff index always needs to be greater than or equal to the specialized signature index
+            // in order to prevent non-specialized signatures from being added before a specialized
+            // signature.
+            cutoff_index += 1
+        } else {
+            splice_index = index
+        }
+        if call_chain_flags != 0 {
+            signature = c.get_optional_call_signature(signature, call_chain_flags)
+        }
+        result.push(signature)
+        let at = result.len() - 1
+        while at > splice_index { result.swap(at, at - 1); at -= 1 }
+    }
+    c.list(result)
+}
+
+pub fn Checker.signature_has_literal_types(c: Checker, s: Signature) -> bool {
+    c.signature_flags(s) & SignatureFlagsHasLiteralTypes != 0
+}
+
+pub fn Checker.get_optional_call_signature(mut c: Checker, signature: Signature, call_chain_flags: u32) -> Signature {
+    if c.signature_flags(signature) & SignatureFlagsCallChainFlags == call_chain_flags {
+        return signature
+    }
+    let key = pair(signature.i, if call_chain_flags == SignatureFlagsIsInnerCallChain { SIGNATURE_KEY_INNER } else { SIGNATURE_KEY_OUTER })
+    let cached = Signature { i: c.cached_signatures.get(key) }
+    if cached.some() {
+        return cached
+    }
+    let result = c.clone_signature(signature)
+    c.set_signature_flags(result, c.signature_flags(result) | call_chain_flags)
+    c.cached_signatures.set(key, result.i)
+    result
+}
+
+pub fn Checker.choose_overload(mut c: Checker, mut s: CallState, relation: Relation) -> Signature {
+    s.candidates_for_argument_error.clear()
+    s.candidate_for_argument_arity_error = NIL_SIGNATURE
+    s.candidate_for_type_argument_error = NIL_SIGNATURE
+    if s.is_single_non_generic_candidate {
+        let candidate = c.at(s.candidates, 0)
+        if c.len(s.type_arguments) != 0 || !c.has_correct_arity(s.node, s.args, candidate, s.signature_help_trailing_comma) {
+            return NIL_SIGNATURE
+        }
+        if !c.is_signature_applicable(s.node, s.args, candidate, relation, CheckModeNormal, false, NO_OUT) {
+            s.candidates_for_argument_error.push(candidate)
+            return NIL_SIGNATURE
+        }
+        return candidate
+    }
+    for candidate_index in 0..c.len(s.candidates) {
+        let candidate = c.at(s.candidates, candidate_index)
+        if !c.has_correct_type_argument_arity(candidate, s.type_arguments) || !c.has_correct_arity(s.node, s.args, candidate, s.signature_help_trailing_comma) {
+            continue
+        }
+        let check_candidate: Signature = NIL_SIGNATURE
+        let inference_context: InferenceContext = NIL_INFERENCE
+        if c.len(c.signature_type_parameters(candidate)) != 0 {
+            let type_argument_types: List<Type> = List { i: 0 }
+            if c.len(s.type_arguments) != 0 {
+                type_argument_types = c.check_type_arguments(candidate, s.type_arguments, false, .None)
+                if type_argument_types.nil() {
+                    s.candidate_for_type_argument_error = candidate
+                    continue
+                }
+            } else {
+                // When we are recursively resolving a call with a single candidate, we skip constraints checks during
+                // type inference to avoid circularity errors. For example, see #64192.
+                let inference_flags = (if s.recursive_resolution && c.len(s.candidates) == 1 { InferenceFlagsNoConstraintChecks } else { InferenceFlagsNone }) |
+                    (if c.a.is_in_js_file(s.node) { InferenceFlagsAnyDefault } else { InferenceFlagsNone })
+                inference_context = c.new_inference_context(c.signature_type_parameters(candidate), candidate, inference_flags, .Assignable)
+                type_argument_types = c.infer_type_arguments(s.node, candidate, s.args, s.arg_check_mode | CheckModeSkipGenericFunctions, inference_context)
+                if c.context_flags(inference_context) & InferenceFlagsSkippedGenericFunction != 0 {
+                    s.arg_check_mode |= CheckModeSkipGenericFunctions
+                }
+            }
+            let inferred_type_parameters: List<Type> = List { i: 0 }
+            if inference_context.some() {
+                inferred_type_parameters = c.context_inferred_type_parameters(inference_context)
+            }
+            check_candidate = c.get_signature_instantiation(candidate, type_argument_types, c.a.is_in_js_file(c.signature_declaration(candidate)), inferred_type_parameters)
+            // If the original signature has a generic rest type, instantiation may produce a
+            // signature with different arity and we need to perform another arity check.
+            if c.get_non_array_rest_type(candidate).some() && !c.has_correct_arity(s.node, s.args, check_candidate, s.signature_help_trailing_comma) {
+                s.candidate_for_argument_arity_error = check_candidate
+                continue
+            }
+        } else {
+            check_candidate = candidate
+        }
+        if !c.is_signature_applicable(s.node, s.args, check_candidate, relation, s.arg_check_mode, false, NO_OUT) {
+            // Give preference to error candidates that have no rest parameters (as they are more specific)
+            s.candidates_for_argument_error.push(check_candidate)
+            continue
+        }
+        if s.arg_check_mode != 0 {
+            // If one or more context sensitive arguments were excluded, we start including
+            // them now (and keeping do so for any subsequent candidates) and perform a second
+            // round of type inference and applicability checking for this particular candidate.
+            s.arg_check_mode = CheckModeNormal
+            if inference_context.some() {
+                let type_argument_types = c.infer_type_arguments(s.node, candidate, s.args, s.arg_check_mode, inference_context)
+                check_candidate = c.get_signature_instantiation(candidate, type_argument_types, c.a.is_in_js_file(c.signature_declaration(candidate)), c.context_inferred_type_parameters(inference_context))
+                // If the original signature has a generic rest type, instantiation may produce a
+                // signature with different arity and we need to perform another arity check.
+                if c.get_non_array_rest_type(candidate).some() && !c.has_correct_arity(s.node, s.args, check_candidate, s.signature_help_trailing_comma) {
+                    s.candidate_for_argument_arity_error = check_candidate
+                    continue
+                }
+            }
+            if !c.is_signature_applicable(s.node, s.args, check_candidate, relation, s.arg_check_mode, false, NO_OUT) {
+                // Give preference to error candidates that have no rest parameters (as they are more specific)
+                s.candidates_for_argument_error.push(check_candidate)
+                continue
+            }
+        }
+        // The reference also puts the instantiated candidate in `s.candidates`, for signature help.
+        return check_candidate
+    }
+    NIL_SIGNATURE
+}
+
+pub fn Checker.has_correct_arity(mut c: Checker, node: Node, args: List<Node>, signature: Signature, signature_help_trailing_comma: bool) -> bool {
+    if c.a.is_jsx_opening_fragment(node) {
+        return true
+    }
+    let arg_count: i32 = 0
+    let call_is_incomplete = false
+    // In incomplete call we want to be lenient when we have too few arguments
+    let effective_parameter_count = c.get_parameter_count(signature)
+    let effective_minimum_arguments = c.get_min_argument_count(signature)
+    if c.a.is_tagged_template_expression(node) {
+        arg_count = c.len(args).to_i32()
+        let template = c.a.template(node)
+        if c.a.is_template_expression(template) {
+            // If a tagged template expression lacks a tail literal, the call is incomplete.
+            // Specifically, a template only can end in a TemplateTail or a Missing literal.
+            let spans = c.a.template_spans(template)
+            let last_span = c.a.at(spans, c.a.len(spans) - 1)
+            // we should always have at least one span.
+            call_is_incomplete = c.a.node_is_missing(c.a.literal(last_span)) || c.a.is_unterminated_literal(c.a.literal(last_span))
+        } else {
+            // If the template didn't end in a backtick, or its beginning occurred right prior to EOF,
+            // then this might actually turn out to be a TemplateHead in the future;
+            // so we consider the call to be incomplete.
+            call_is_incomplete = c.a.is_unterminated_literal(template)
+        }
+    } else if c.a.is_decorator(node) {
+        arg_count = c.get_decorator_argument_count(node, signature)
+    } else if c.a.is_binary_expression(node) {
+        arg_count = 1
+    } else if c.a.is_jsx_opening_like_element(node) {
+        call_is_incomplete = c.a.end(c.a.attributes(node)) == c.a.end(node)
+        if call_is_incomplete {
+            return true
+        }
+        arg_count = (if effective_minimum_arguments == 0 { c.len(args).to_i32() } else { 1 })
+        effective_parameter_count = (if c.len(args) == 0 { effective_parameter_count } else { 1 })
+        effective_minimum_arguments = std.num.min(effective_minimum_arguments, 1)
+    } else if c.a.is_new_expression(node) && c.a.arguments(node).nil() {
+        // This only happens when we have something of the form: 'new C'
+        return c.get_min_argument_count(signature) == 0
+    } else {
+        if signature_help_trailing_comma {
+            arg_count = (c.len(args) + 1).to_i32()
+        } else {
+            arg_count = c.len(args).to_i32()
+        }
+        // If we are missing the close parenthesis, the call is incomplete.
+        call_is_incomplete = c.a.list_end(c.a.arguments(node)) == c.a.end(node)
+        // If a spread argument is present, check that it corresponds to a rest parameter or at least that it's in the valid range.
+        let spread_arg_index = c.get_spread_argument_index(args)
+        if spread_arg_index >= 0 {
+            return spread_arg_index >= c.get_min_argument_count(signature) && (c.has_effective_rest_parameter(signature) || spread_arg_index < c.get_parameter_count(signature))
+        }
+    }
+    // Too many arguments implies incorrect arity.
+    if !c.has_effective_rest_parameter(signature) && arg_count > effective_parameter_count {
+        return false
+    }
+    // If the call is incomplete, we should skip the lower bound check.
+    // JSX signatures can have extra parameters provided by the library which we don't check
+    if call_is_incomplete || arg_count >= effective_minimum_arguments {
+        return true
+    }
+    let i = arg_count
+    while i < effective_minimum_arguments {
+        let t = c.get_type_at_position(signature, i)
+        let accepting = c.filter_type(t, { mut c, u => c.accepts_void(u) })
+        if c.type_flags(accepting) & TypeFlagsNever != 0 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn Checker.accepts_void(c: Checker, t: Type) -> bool {
+    c.type_flags(t) & TypeFlagsVoid != 0
+}
+
+pub fn Checker.get_decorator_argument_count(mut c: Checker, node: Node, signature: Signature) -> i32 {
+    if c.options.experimental_decorators.is_true() {
+        return c.get_legacy_decorator_argument_count(node, signature)
+    }
+    std.num.min(std.num.max(c.get_parameter_count(signature), 1), 2)
+}
+
+// Returns the argument count for a decorator node that works like a function invocation.
+pub fn Checker.get_legacy_decorator_argument_count(mut c: Checker, node: Node, signature: Signature) -> i32 {
+    match c.a.kind(c.a.parent(node)) {
+        .ClassDeclaration | .ClassExpression => 1,
+        .PropertyDeclaration => {
+            if c.a.has_accessor_modifier(c.a.parent(node)) {
+                return 3
+            }
+            return 2
+        }
+        .MethodDeclaration | .GetAccessor | .SetAccessor => {
+            // For decorators with only two parameters we supply only two arguments
+            if c.get_parameter_count(signature) <= 2 {
+                return 2
+            }
+            return 3
+        }
+        .Parameter => 3,
+        _ => unreachable("Unhandled case in getLegacyDecoratorArgumentCount"),
+    }
+}
+
+pub fn Checker.has_correct_type_argument_arity(mut c: Checker, signature: Signature, type_arguments: List<Node>) -> bool {
+    // If the user supplied type arguments, but the number of type arguments does not match
+    // the declared number of type parameters, the call has an incorrect arity.
+    let num_type_parameters = c.len(c.signature_type_parameters(signature)).to_i32()
+    let min_type_argument_count = c.get_min_type_argument_count(c.signature_type_parameters(signature))
+    c.len(type_arguments) == 0 || c.len(type_arguments).to_i32() >= min_type_argument_count && c.len(type_arguments).to_i32() <= num_type_parameters
+}
+
+pub fn Checker.check_type_arguments(mut c: Checker, signature: Signature, type_argument_nodes: List<Node>, report_errors: bool, head_message: Msg) -> List<Type> {
+    let is_java_script = c.a.is_in_js_file(c.signature_declaration(signature))
+    let type_parameters = c.signature_type_parameters(signature)
+    let type_argument_types = c.fill_missing_type_arguments(c.types_from_type_nodes(type_argument_nodes), type_parameters, c.get_min_type_argument_count(type_parameters), is_java_script)
+    let mapper: TypeMapper = NIL_MAPPER
+    for i in 0..c.len(type_argument_nodes) {
+        assert c.at(type_parameters, i).some()
+        let constraint = c.get_constraint_of_type_parameter(c.at(type_parameters, i))
+        if constraint.some() {
+            let type_argument_head_message = if head_message == Msg.None { Msg.Type_0_does_not_satisfy_the_constraint_1 } else { head_message }
+            if mapper.nil() {
+                mapper = c.new_type_mapper(type_parameters, type_argument_types)
+            }
+            let type_argument = c.at(type_argument_types, i)
+            let error_node: Node = NIL
+            if report_errors {
+                error_node = c.at(type_argument_nodes, i)
+            }
+            let out = c.new_out()
+            let instantiated_constraint = c.get_type_with_this_argument(c.instantiate_type(constraint, mapper), type_argument, false)
+            let ok = c.check_type_assignable_to_ex(type_argument, instantiated_constraint, error_node, type_argument_head_message, out)
+            let diags = c.take_out(out)
+            if !ok {
+                if !diags.is_empty() {
+                    let diagnostic = diags[0]
+                    if head_message != Msg.None {
+                        diagnostic = c.new_diagnostic_chain(diagnostic, .Type_0_does_not_satisfy_the_constraint_1, [c.type_to_string(type_argument), c.type_to_string(instantiated_constraint)])
+                    }
+                    let _ = c.add_diagnostic(diagnostic)
+                }
+                return List { i: 0 }
+            }
+        }
+    }
+    type_argument_types
+}
+
+/// `core.Map(nodes, c.getTypeFromTypeNode)`
+priv fn Checker.types_from_type_nodes(mut c: Checker, nodes: List<Node>) -> List<Type> {
+    let types: Vec<Type> = []
+    for i in 0..c.len(nodes) { types.push(c.get_type_from_type_node(c.at(nodes, i))) }
+    c.list(types)
+}
+
+pub fn Checker.is_signature_applicable(mut c: Checker, node: Node, args: List<Node>, signature: Signature, relation: Relation, check_mode: u32, report_errors: bool, diagnostic_output: DiagOut) -> bool {
+    if c.a.is_jsx_call_like(node) {
+        return c.check_applicable_signature_for_jsx_call_like_element(node, signature, relation, check_mode, report_errors, diagnostic_output)
+    }
+    let this_type = c.get_this_type_of_signature(signature)
+    if this_type.some() && this_type != c.void_type && !(c.a.is_new_expression(node) || c.a.is_call_expression(node) && c.a.is_super_property(c.a.expression(node))) {
+        // If the called expression is not of the form `x.f` or `x["f"]`, then sourceType = voidType
+        // If the signature's 'this' type is voidType, then the check is skipped -- anything is compatible.
+        // If the expression is a new expression or super call expression, then the check is skipped.
+        let this_argument_node = c.get_this_argument_of_call(node)
+        let this_argument_type = c.get_this_argument_type(this_argument_node)
+        let error_node: Node = NIL
+        if report_errors {
+            error_node = this_argument_node
+            if error_node.nil() {
+                error_node = node
+            }
+        }
+        let head_message = Msg.The_this_context_of_type_0_is_not_assignable_to_method_s_this_of_type_1
+        if !c.check_type_related_to_ex(this_argument_type, this_type, relation, error_node, head_message, diagnostic_output) {
+            return false
+        }
+    }
+    let head_message = Msg.Argument_of_type_0_is_not_assignable_to_parameter_of_type_1
+    let rest_type = c.get_non_array_rest_type(signature)
+    let arg_count: i32 = 0
+    if rest_type.some() {
+        arg_count = std.num.min(c.get_parameter_count(signature) - 1, c.len(args).to_i32())
+    } else {
+        arg_count = c.len(args).to_i32()
+    }
+    for i in 0..arg_count {
+        let arg = c.at(args, i.to_u32())
+        if !c.a.is_omitted_expression(arg) {
+            let param_type = c.get_type_at_position(signature, i)
+            let arg_type = c.check_expression_with_contextual_type(arg, param_type, NIL_INFERENCE, check_mode)
+            // If one or more arguments are still excluded (as indicated by CheckMode.SkipContextSensitive),
+            // we obtain the regular type of any object literal arguments because we may not have inferred complete
+            // parameter types yet and therefore excess property checks may yield false positives (see #17041).
+            let check_arg_type: Type = NIL_TYPE
+            if check_mode & CheckModeSkipContextSensitive != 0 {
+                check_arg_type = c.get_regular_type_of_object_literal(arg_type)
+            } else {
+                check_arg_type = arg_type
+            }
+            let effective_check_argument_node = c.get_effective_check_node(arg)
+            if !c.check_type_related_to_and_optionally_elaborate(check_arg_type, param_type, relation, (if report_errors { effective_check_argument_node } else { NIL }), effective_check_argument_node, head_message, diagnostic_output) {
+                c.maybe_add_missing_await_info(arg, check_arg_type, param_type, relation, report_errors, diagnostic_output)
+                return false
+            }
+        }
+    }
+    if rest_type.some() {
+        let spread_type = c.get_spread_argument_type(args, arg_count, c.len(args).to_i32(), rest_type, NIL_INFERENCE, check_mode)
+        let rest_arg_count = c.len(args).to_i32() - arg_count
+        let error_node: Node = NIL
+        if report_errors {
+            if rest_arg_count == 0 {
+                error_node = node
+            } else if rest_arg_count == 1 {
+                error_node = c.get_effective_check_node(c.at(args, arg_count.to_u32()))
+            } else {
+                error_node = c.create_synthetic_expression(node, spread_type, false, NIL)
+                c.a.set_range(error_node, c.a.pos(c.at(args, arg_count.to_u32())), c.a.end(c.at(args, c.len(args) - 1)))
+            }
+        }
+        if !c.check_type_related_to_ex(spread_type, rest_type, relation, error_node, head_message, diagnostic_output) {
+            c.maybe_add_missing_await_info(error_node, spread_type, rest_type, relation, report_errors, diagnostic_output)
+            return false
+        }
+    }
+    true
+}
+
+pub fn Checker.maybe_add_missing_await_info(mut c: Checker, error_node: Node, source: Type, target: Type, relation: Relation, report_errors: bool, diagnostic_output: DiagOut) {
+    if error_node.some() && report_errors && diagnostic_output.some() && !c.diag_outs[diagnostic_output.i].is_empty() {
+        // Bail if target is Promise-like---something else is wrong
+        if c.get_awaited_type_of_promise(target).some() {
+            return
+        }
+        let awaited_type_of_source = c.get_awaited_type_of_promise(source)
+        if awaited_type_of_source.some() && c.is_type_related_to(awaited_type_of_source, target, relation) {
+            c.diag_add_related_info(c.diag_outs[diagnostic_output.i][0], c.new_diagnostic_for_node(error_node, .Did_you_forget_to_use_await, []))
+        }
+    }
+}
+
+/// Returns the `this` argument node in calls like `x.f(...)` and `x[f](...)`. `nil` otherwise.
+pub fn Checker.get_this_argument_of_call(mut c: Checker, node: Node) -> Node {
+    if c.a.is_binary_expression(node) {
+        return c.a.right(node)
+    }
+    let expression: Node = NIL
+    if c.a.is_call_expression(node) {
+        expression = c.a.expression(node)
+    } else if c.a.is_tagged_template_expression(node) {
+        expression = c.a.tag(node)
+    } else if c.a.is_decorator(node) && !c.legacy_decorators {
+        expression = c.a.expression(node)
+    }
+    if expression.some() {
+        let callee = c.a.skip_outer_expressions(expression, OEKAll)
+        if c.a.is_access_expression(callee) {
+            return c.a.expression(callee)
+        }
+    }
+    NIL
+}
+
+pub fn Checker.get_this_argument_type(mut c: Checker, node: Node) -> Type {
+    if node.nil() {
+        return c.void_type
+    }
+    let this_argument_type = c.check_expression(node)
+    if c.a.is_optional_chain_root(c.a.parent(node)) {
+        return c.get_non_nullable_type(this_argument_type)
+    } else if c.a.is_optional_chain(c.a.parent(node)) {
+        return c.remove_optional_type_marker(this_argument_type)
+    }
+    this_argument_type
+}
+
+pub fn Checker.get_effective_check_node(mut c: Checker, argument: Node) -> Node {
+    let flags = (if c.a.is_in_js_file(argument) { OEKParentheses | OEKSatisfies | OEKExcludeJSDocTypeAssertion } else { OEKParentheses | OEKSatisfies })
+    c.a.skip_outer_expressions(argument, flags)
+}
+
+/// `core.Every(typeParameters, p => c.getDefaultFromTypeParameter(p) != nil)`
+priv fn Checker.every_has_default(mut c: Checker, type_parameters: List<Type>) -> bool {
+    for i in 0..c.len(type_parameters) { if c.get_default_from_type_parameter(c.at(type_parameters, i)).nil() { return false } }
+    true
+}
+
+pub fn Checker.infer_type_arguments(mut c: Checker, node: Node, signature: Signature, args: List<Node>, check_mode: u32, context: InferenceContext) -> List<Type> {
+    if c.a.is_jsx_opening_like_element(node) {
+        return c.infer_jsx_type_arguments(node, signature, check_mode, context)
+    }
+    // If a contextual type is available, infer from that type to the return type of the call expression. For
+    // example, given a 'function wrap<T, U>(cb: (x: T) => U): (x: T) => U' and a call expression
+    // 'let f: (x: string) => number = wrap(s => s.length)', we infer from the declared type of 'f' to the
+    // return type of 'wrap'.
+    if !c.a.is_decorator(node) && !c.a.is_binary_expression(node) {
+        let skip_binding_patterns = c.every_has_default(c.signature_type_parameters(signature))
+        let contextual_type = c.get_contextual_type(node, (if skip_binding_patterns { ContextFlagsSkipBindingPatterns } else { ContextFlagsNone }))
+        if contextual_type.some() {
+            let inference_target_type = c.get_return_type_of_signature(signature)
+            if c.could_contain_type_variables_worker(inference_target_type) {
+                let outer_context = c.get_inference_context(node)
+                let is_from_binding_pattern = !skip_binding_patterns && c.get_contextual_type(node, ContextFlagsSkipBindingPatterns) != contextual_type
+                // A return type inference from a binding pattern can be used in instantiating the contextual
+                // type of an argument later in inference, but cannot stand on its own as the final return type.
+                // It is incorporated into `context.returnMapper` which is used in `instantiateContextualType`,
+                // but doesn't need to go into `context.inferences`. This allows a an array binding pattern to
+                // produce a tuple for `T` in
+                //   declare function f<T>(cb: () => T): T;
+                //   const [e1, e2, e3] = f(() => [1, "hi", true]);
+                // but does not produce any inference for `T` in
+                //   declare function f<T>(): T;
+                //   const [e1, e2, e3] = f();
+                if !is_from_binding_pattern {
+                    // We clone the inference context to avoid disturbing a resolution in progress for an
+                    // outer call expression. Effectively we just want a snapshot of whatever has been
+                    // inferred for any outer call expression so far.
+                    let outer_mapper = c.get_mapper_from_context(c.clone_inference_context(outer_context, InferenceFlagsNoDefault))
+                    let instantiated_type = c.instantiate_type(contextual_type, outer_mapper)
+                    // If the contextual type is a generic function type with a single call signature, we
+                    // instantiate the type with its own type parameters and type arguments. This ensures that
+                    // the type parameters are not erased to type any during type inference such that they can
+                    // be inferred as actual types from the contextual type. For example:
+                    //   declare function arrayMap<T, U>(f: (x: T) => U): (a: T[]) => U[];
+                    //   const boxElements: <A>(a: A[]) => { value: A }[] = arrayMap(value => ({ value }));
+                    // Above, the type of the 'value' parameter is inferred to be 'A'.
+                    let contextual_signature = c.get_single_call_signature(instantiated_type)
+                    let inference_source_type: Type = NIL_TYPE
+                    if contextual_signature.some() && c.len(c.signature_type_parameters(contextual_signature)) != 0 {
+                        inference_source_type = c.get_or_create_type_from_signature(c.get_signature_instantiation_without_filling_in_type_arguments(contextual_signature, c.signature_type_parameters(contextual_signature)))
+                    } else {
+                        inference_source_type = instantiated_type
+                    }
+                    // Inferences made from return types have lower priority than all other inferences.
+                    c.infer_types(c.context_inferences(context), inference_source_type, inference_target_type, InferencePriorityReturnType, false)
+                }
+                // Create a type mapper for instantiating generic contextual types using the inferences made
+                // from the return type. We need a separate inference pass here because (a) instantiation of
+                // the source type uses the outer context's return mapper (which excludes inferences made from
+                // outer arguments), and (b) we don't want any further inferences going into this context.
+                // We use `createOuterReturnMapper` to ensure that all occurrences of outer type parameters are
+                // replaced with inferences produced from the outer return type or preceding outer arguments.
+                // This protects against circular inferences, i.e. avoiding situations where inferences reference
+                // type parameters for which the inferences are being made.
+                let return_context = c.new_inference_context(c.signature_type_parameters(signature), signature, c.context_flags(context), .Assignable)
+                let outer_return_mapper: TypeMapper = NIL_MAPPER
+                if outer_context.some() {
+                    outer_return_mapper = c.create_outer_return_mapper(outer_context)
+                }
+                let return_source_type = c.instantiate_type(contextual_type, outer_return_mapper)
+                c.infer_types(c.context_inferences(return_context), return_source_type, inference_target_type, InferencePriorityReturnType, false)
+                if c.some_has_inference_candidates(c.context_inferences(return_context)) {
+                    c.set_context_return_mapper(context, c.get_mapper_from_context(c.clone_inferred_part_of_context(return_context)))
+                } else {
+                    c.set_context_return_mapper(context, NIL_MAPPER)
+                }
+            }
+        }
+    }
+    let rest_type = c.get_non_array_rest_type(signature)
+    let arg_count = c.len(args).to_i32()
+    if rest_type.some() {
+        arg_count = std.num.min(c.get_parameter_count(signature) - 1, arg_count)
+    }
+    if rest_type.some() && c.type_flags(rest_type) & TypeFlagsTypeParameter != 0 {
+        let infos = c.context_inferences(context)
+        for i in 0..c.len(infos) {
+            let info = c.at(infos, i)
+            if c.inference_type_parameter(info) != rest_type { continue }
+            let has_spread = false
+            for j in arg_count.to_u32()..c.len(args) { has_spread = has_spread || c.is_spread_argument(c.at(args, j)) }
+            if !has_spread { c.set_inference_implied_arity(info, c.len(args).to_i32() - arg_count) }
+            break
+        }
+    }
+    let this_type = c.get_this_type_of_signature(signature)
+    if this_type.some() && c.could_contain_type_variables_worker(this_type) {
+        let this_argument_node = c.get_this_argument_of_call(node)
+        c.infer_types(c.context_inferences(context), c.get_this_argument_type(this_argument_node), this_type, InferencePriorityNone, false)
+    }
+    for i in 0..arg_count {
+        let arg = c.at(args, i.to_u32())
+        if !(c.a.kind(arg) is .OmittedExpression) {
+            let param_type = c.get_type_at_position(signature, i)
+            if c.could_contain_type_variables_worker(param_type) {
+                let arg_type = c.check_expression_with_contextual_type(arg, param_type, context, check_mode)
+                c.infer_types(c.context_inferences(context), arg_type, param_type, InferencePriorityNone, false)
+            }
+        }
+    }
+    if rest_type.some() && c.could_contain_type_variables_worker(rest_type) {
+        let spread_type = c.get_spread_argument_type(args, arg_count, c.len(args).to_i32(), rest_type, context, check_mode)
+        c.infer_types(c.context_inferences(context), spread_type, rest_type, InferencePriorityNone, false)
+    }
+    c.get_inferred_types(context)
+}
+
+/// No signature was applicable. We have already reported the errors for the invalid signature.
+pub fn Checker.get_candidate_for_overload_failure(mut c: Checker, node: Node, candidates: List<Signature>, args: List<Node>, has_candidates_out_array: bool, check_mode: u32) -> Signature {
+    // Else should not have called this.
+    c.check_node_deferred(node)
+    // Normally we will combine overloads. Skip this if they have type parameters since that's hard to combine.
+    // Don't do this if there is a `candidatesOutArray`,
+    // because then we want the chosen best candidate to be one of the overloads, not a combination.
+    if has_candidates_out_array || c.len(candidates) == 1 || c.some_generic(candidates) {
+        return c.pick_longest_candidate_signature(node, candidates, args, check_mode)
+    }
+    c.create_union_of_signatures_for_overload_failure(candidates)
+}
+
+priv fn Checker.some_generic(c: Checker, signatures: List<Signature>) -> bool {
+    for i in 0..c.len(signatures) { if c.len(c.signature_type_parameters(c.at(signatures, i))) != 0 { return true } }
+    false
+}
+
+pub fn Checker.pick_longest_candidate_signature(mut c: Checker, node: Node, candidates: List<Signature>, args: List<Node>, check_mode: u32) -> Signature {
+    // Pick the longest signature. This way we can get a contextual type for cases like:
+    //     declare function f(a: { xa: number; xb: number; }, b: number);
+    //     f({ |
+    // Also, use explicitly-supplied type arguments if they are provided, so we can get a contextual signature in cases like:
+    //     declare function f<T>(k: keyof T);
+    //     f<Foo>("
+    let arg_count = c.len(args).to_i32()
+    if c.apparent_argument_count >= 0 {
+        arg_count = c.apparent_argument_count
+    }
+    let best_index = c.get_longest_candidate_index(candidates, arg_count)
+    let candidate = c.at(candidates, best_index.to_u32())
+    let type_parameters = c.signature_type_parameters(candidate)
+    if c.len(type_parameters) == 0 {
+        return candidate
+    }
+    let type_argument_nodes: List<Node> = List { i: 0 }
+    if c.call_like_expression_may_have_type_arguments(node) {
+        type_argument_nodes = c.list(c.a.nodes(c.a.type_arguments(node)))
+    }
+    let instantiated: Signature = NIL_SIGNATURE
+    if c.len(type_argument_nodes) != 0 {
+        instantiated = c.create_signature_instantiation(candidate, c.get_type_arguments_from_nodes(type_argument_nodes, type_parameters))
+    } else {
+        instantiated = c.infer_signature_instantiation_for_overload_failure(node, type_parameters, candidate, args, check_mode)
+    }
+    // The reference also puts the result in `candidates`, for signature help.
+    instantiated
+}
+
+pub fn Checker.get_longest_candidate_index(mut c: Checker, candidates: List<Signature>, args_count: i32) -> i32 {
+    let max_params_index: i32 = -1
+    let max_params: i32 = -1
+    for i in 0..c.len(candidates) {
+        let candidate = c.at(candidates, i)
+        let param_count = c.get_parameter_count(candidate)
+        if c.has_effective_rest_parameter(candidate) || param_count >= args_count {
+            return i.to_i32()
+        }
+        if param_count > max_params {
+            max_params = param_count
+            max_params_index = i.to_i32()
+        }
+    }
+    max_params_index
+}
+
+pub fn Checker.get_type_arguments_from_nodes(mut c: Checker, type_argument_nodes: List<Node>, type_parameters: List<Type>) -> List<Type> {
+    let type_arguments: Vec<Type> = []
+    for i in 0..c.len(type_parameters) {
+        if i >= c.len(type_argument_nodes) { break }
+        type_arguments.push(c.get_type_from_type_node(c.at(type_argument_nodes, i)))
+    }
+    for i in type_arguments.len().to_u32()..c.len(type_parameters) {
+        let type_parameter = c.at(type_parameters, i)
+        let t = c.get_default_from_type_parameter(type_parameter)
+        if t.nil() {
+            t = c.get_constraint_of_type_parameter(type_parameter)
+            if t.nil() { t = c.unknown_type }
+        }
+        type_arguments.push(t)
+    }
+    c.list(type_arguments)
+}
+
+pub fn Checker.infer_signature_instantiation_for_overload_failure(mut c: Checker, node: Node, type_parameters: List<Type>, candidate: Signature, args: List<Node>, check_mode: u32) -> Signature {
+    let inference_context = c.new_inference_context(type_parameters, candidate, (if c.a.is_in_js_file(node) { InferenceFlagsAnyDefault } else { InferenceFlagsNone }), .Assignable)
+    let type_argument_types = c.infer_type_arguments(node, candidate, args, check_mode | CheckModeSkipContextSensitive | CheckModeSkipGenericFunctions, inference_context)
+    c.create_signature_instantiation(candidate, type_argument_types)
+}
+
+pub fn Checker.create_union_of_signatures_for_overload_failure(mut c: Checker, candidates: List<Signature>) -> Signature {
+    let this_parameters: Vec<Symbol> = []
+    for i in 0..c.len(candidates) {
+        let p = c.signature_this_parameter(c.at(candidates, i))
+        if p.some() { this_parameters.push(p) }
+    }
+    let this_parameter = NIL_SYMBOL
+    if !this_parameters.is_empty() {
+        let types: Vec<Type> = []
+        for i in 0..this_parameters.len() { types.push(c.get_type_of_parameter(this_parameters[i])) }
+        this_parameter = c.create_combined_symbol_from_types(c.list(this_parameters), c.list(types))
+    }
+    let min_argument_count = 0i32
+    let max_non_rest_param = 0i32
+    for i in 0..c.len(candidates) {
+        let count = c.get_non_rest_parameter_count(c.at(candidates, i))
+        if i == 0 || count < min_argument_count { min_argument_count = count }
+        if i == 0 || count > max_non_rest_param { max_non_rest_param = count }
+    }
+    let parameters: Vec<Symbol> = []
+    for i in 0..max_non_rest_param {
+        let symbols: Vec<Symbol> = []
+        for j in 0..c.len(candidates) {
+            let s = c.at(candidates, j)
+            let ps = c.signature_parameters(s)
+            let count = c.len(ps).to_i32()
+            let symbol = if c.signature_has_rest_parameter(s) {
+                if i < count - 1 { c.at(ps, i.to_u32()) } else { c.last(ps) }
+            } else if i < count {
+                c.at(ps, i.to_u32())
+            } else {
+                NIL_SYMBOL
+            }
+            if symbol.some() { symbols.push(symbol) }
+        }
+        let types: Vec<Type> = []
+        for j in 0..c.len(candidates) {
+            let t = c.try_get_type_at_position(c.at(candidates, j), i)
+            if t.some() { types.push(t) }
+        }
+        parameters.push(c.create_combined_symbol_from_types(c.list(symbols), c.list(types)))
+    }
+    let rest_parameter_symbols: Vec<Symbol> = []
+    for i in 0..c.len(candidates) {
+        let s = c.at(candidates, i)
+        if c.signature_has_rest_parameter(s) { rest_parameter_symbols.push(c.last(c.signature_parameters(s))) }
+    }
+    let flags = SignatureFlagsIsSignatureCandidateForOverloadFailure
+    if !rest_parameter_symbols.is_empty() {
+        let types: Vec<Type> = []
+        for i in 0..c.len(candidates) {
+            let t = c.try_get_rest_type_of_signature(c.at(candidates, i))
+            if t.some() { types.push(t) }
+        }
+        let t = c.create_array_type(c.get_union_type_ex(c.list(types), UnionReductionSubtype, NIL_ALIAS, NIL_TYPE))
+        parameters.push(c.create_combined_symbol_for_overload_failure(c.list(rest_parameter_symbols), t))
+        flags |= SignatureFlagsHasRestParameter
+    }
+    for i in 0..c.len(candidates) {
+        if c.signature_has_literal_types(c.at(candidates, i)) { flags |= SignatureFlagsHasLiteralTypes }
+    }
+    let return_types: Vec<Type> = []
+    for i in 0..c.len(candidates) { return_types.push(c.get_return_type_of_signature(c.at(candidates, i))) }
+    let return_type = c.get_intersection_type(c.list(return_types))
+    let declaration = c.signature_declaration(c.at(candidates, 0))
+    c.new_signature(flags, declaration, List { i: 0 }, this_parameter, c.list(parameters), return_type, NIL_PREDICATE, min_argument_count.to_u32())
+}
+
+pub fn Checker.create_combined_symbol_from_types(mut c: Checker, sources: List<Symbol>, types: List<Type>) -> Symbol {
+    c.create_combined_symbol_for_overload_failure(sources, c.get_union_type_ex(types, UnionReductionSubtype, NIL_ALIAS, NIL_TYPE))
+}
+
+pub fn Checker.create_combined_symbol_for_overload_failure(mut c: Checker, sources: List<Symbol>, t: Type) -> Symbol {
+    // This function is currently only used for erroneous overloads, so it's good enough to just use the first source.
+    c.create_symbol_with_type(c.first(sources), t)
+}
+
+pub fn Checker.get_rest_type_of_signature(mut c: Checker, signature: Signature) -> Type {
+    or_else(c.try_get_rest_type_of_signature(signature), c.any_type)
+}
+
+pub fn Checker.try_get_rest_type_of_signature(mut c: Checker, signature: Signature) -> Type {
+    if !c.signature_has_rest_parameter(signature) {
+        return NIL_TYPE
+    }
+    let rest_type = c.get_type_of_symbol(c.at(c.signature_parameters(signature), c.len(c.signature_parameters(signature)) - 1))
+    if c.is_tuple_type(rest_type) {
+        rest_type = c.get_rest_type_of_tuple_type(rest_type)
+        if rest_type.nil() {
+            return NIL_TYPE
+        }
+    }
+    c.get_index_type_of_type(rest_type, c.number_type)
+}
+
+pub fn Checker.report_call_resolution_errors(mut c: Checker, node: Node, s: CallState, signatures: List<Signature>, head_message: Msg) {
+    if s.candidates_for_argument_error.len() != 0 {
+        let last = s.candidates_for_argument_error[s.candidates_for_argument_error.len() - 1]
+        let out = c.new_out()
+        let _ = c.is_signature_applicable(s.node, s.args, last, .Assignable, CheckModeNormal, true, out)
+        let diags = c.take_out(out)
+        for i in 0..diags.len() {
+            let diagnostic = diags[i]
+            if s.candidates_for_argument_error.len() > 1 {
+                diagnostic = c.new_diagnostic_chain(diagnostic, .The_last_overload_gave_the_following_error, [])
+                diagnostic = c.new_diagnostic_chain(diagnostic, .No_overload_matches_this_call, [])
+            }
+            if head_message != Msg.None {
+                diagnostic = c.new_diagnostic_chain(diagnostic, head_message, [])
+            }
+            if c.signature_declaration(last).some() && s.candidates_for_argument_error.len() > 1 {
+                c.diag_add_related_info(diagnostic, c.new_diagnostic_for_node(c.signature_declaration(last), .The_last_overload_is_declared_here, []))
+            }
+            c.add_implementation_success_elaboration(s, last, diagnostic)
+            let _ = c.add_diagnostic(diagnostic)
+        }
+    } else if s.candidate_for_argument_arity_error.some() {
+        let _ = c.add_diagnostic(c.get_argument_arity_error(s.node, c.list([s.candidate_for_argument_arity_error]), s.args, head_message))
+    } else if s.candidate_for_type_argument_error.some() {
+        let _ = c.check_type_arguments(s.candidate_for_type_argument_error, c.list(c.a.nodes(c.a.type_arguments(s.node))), true, head_message)
+    } else if !c.a.is_jsx_opening_fragment(node) {
+        let signatures_with_correct_type_argument_arity: Vec<Signature> = []
+        for i in 0..c.len(signatures) {
+            let sig = c.at(signatures, i)
+            if c.has_correct_type_argument_arity(sig, s.type_arguments) { signatures_with_correct_type_argument_arity.push(sig) }
+        }
+        if signatures_with_correct_type_argument_arity.is_empty() {
+            let _ = c.add_diagnostic(c.get_type_argument_arity_error(s.node, signatures, s.type_arguments, head_message))
+        } else {
+            let _ = c.add_diagnostic(c.get_argument_arity_error(s.node, c.list(signatures_with_correct_type_argument_arity), s.args, head_message))
+        }
+    }
+}
+
+pub fn Checker.add_implementation_success_elaboration(mut c: Checker, s: CallState, failed: Signature, diagnostic: Diag) {
+    if c.signature_declaration(failed).some() && c.a.symbol(c.signature_declaration(failed)).some() {
+        let declarations = c.a.sym_declarations(c.a.symbol(c.signature_declaration(failed)))
+        if c.a.len(declarations) > 1 {
+            let implementation = NIL
+            for i in 0..c.a.len(declarations) {
+                let d = c.a.at(declarations, i)
+                if c.a.is_function_like_declaration(d) && c.a.node_is_present(c.a.body(d)) { implementation = d; break }
+            }
+            if implementation.some() {
+                let candidate = c.get_signature_from_declaration(implementation)
+                let local_state = CallState {
+                    node: s.node, type_arguments: s.type_arguments, args: s.args, candidates: c.list([candidate]),
+                    arg_check_mode: s.arg_check_mode, signature_help_trailing_comma: s.signature_help_trailing_comma,
+                    recursive_resolution: s.recursive_resolution,
+                    is_single_non_generic_candidate: c.len(c.signature_type_parameters(candidate)) == 0,
+                }
+                if c.choose_overload(mut local_state, .Assignable).some() {
+                    c.diag_add_related_info(diagnostic, c.new_diagnostic_for_node(implementation, .The_call_would_have_succeeded_against_this_implementation_but_implementation_signatures_of_overloads_are_not_externally_visible, []))
+                }
+            }
+        }
+    }
+}
+
+priv fn Checker.some_has_effective_rest_parameter(mut c: Checker, signatures: List<Signature>) -> bool {
+    for i in 0..c.len(signatures) { if c.has_effective_rest_parameter(c.at(signatures, i)) { return true } }
+    false
+}
+
+pub fn Checker.get_argument_arity_error(mut c: Checker, node: Node, signatures: List<Signature>, args: List<Node>, head_message: Msg) -> Diag {
+    let spread_index = c.get_spread_argument_index(args)
+    if spread_index > -1 {
+        return c.new_diagnostic_for_node(c.at(args, spread_index.to_u32()), .A_spread_argument_must_either_have_a_tuple_type_or_be_passed_to_a_rest_parameter, [])
+    }
+    let min_count: i32 = std.i32.MAX
+    let max_count: i32 = std.i32.MIN
+    let max_below: i32 = std.i32.MIN
+    let min_above: i32 = std.i32.MAX
+    let closest_signature: Signature = NIL_SIGNATURE
+    for i in 0..c.len(signatures) {
+        let sig = c.at(signatures, i)
+        let min_parameter = c.get_min_argument_count(sig)
+        let max_parameter = c.get_parameter_count(sig)
+        // smallest/largest parameter counts
+        if min_parameter < min_count {
+            min_count = min_parameter
+            closest_signature = sig
+        }
+        max_count = std.num.max(max_count, max_parameter)
+        // shortest parameter count *longer than the call*/longest parameter count *shorter than the call*
+        if min_parameter < c.len(args).to_i32() && min_parameter > max_below {
+            max_below = min_parameter
+        }
+        if c.len(args).to_i32() < max_parameter && max_parameter < min_above {
+            min_above = max_parameter
+        }
+    }
+    let has_rest_parameter = c.some_has_effective_rest_parameter(signatures)
+    let parameter_range: str = ""
+    if has_rest_parameter {
+        parameter_range = "${min_count}"
+    } else if min_count < max_count {
+        parameter_range = "${min_count}-${max_count}"
+    } else {
+        parameter_range = "${min_count}"
+    }
+    let is_void_promise_error = !has_rest_parameter && parameter_range == "1" && c.len(args) == 0 && c.is_promise_resolve_arity_error(node)
+    let error_node = c.get_error_node_for_call_node(node)
+    if is_void_promise_error && c.a.is_in_js_file(node) {
+        return c.new_diagnostic_for_node(error_node, .Expected_1_argument_but_got_0_new_Promise_needs_a_JSDoc_hint_to_produce_a_resolve_that_can_be_called_without_arguments, [])
+    }
+    let message = Msg.None
+    if c.a.is_decorator(node) {
+        if has_rest_parameter {
+            message = .The_runtime_will_invoke_the_decorator_with_1_arguments_but_the_decorator_expects_at_least_0
+        } else {
+            message = .The_runtime_will_invoke_the_decorator_with_1_arguments_but_the_decorator_expects_0
+        }
+    } else if has_rest_parameter {
+        message = .Expected_at_least_0_arguments_but_got_1
+    } else if is_void_promise_error {
+        message = .Expected_0_arguments_but_got_1_Did_you_forget_to_include_void_in_your_type_argument_to_Promise
+    } else {
+        message = .Expected_0_arguments_but_got_1
+    }
+    if min_count < c.len(args).to_i32() && c.len(args).to_i32() < max_count {
+        // between min and max, but with no matching overload
+        let diagnostic = c.new_diagnostic_for_node(error_node, .No_overload_expects_0_arguments_but_overloads_do_exist_that_expect_either_1_or_2_arguments, ["${c.len(args).to_i32()}", "${max_below}", "${min_above}"])
+        if head_message != Msg.None {
+            diagnostic = c.new_diagnostic_chain(diagnostic, head_message, [])
+        }
+        diagnostic
+    } else if c.len(args).to_i32() < min_count {
+        // too short: put the error span on the call expression, not any of the args
+        let diagnostic = c.new_diagnostic_for_node(error_node, message, [parameter_range, "${c.len(args).to_i32()}"])
+        if head_message != Msg.None {
+            diagnostic = c.new_diagnostic_chain(diagnostic, head_message, [])
+        }
+        let parameter: Node = NIL
+        if closest_signature.some() && c.signature_declaration(closest_signature).some() {
+            let parameters = c.a.parameters(c.signature_declaration(closest_signature))
+            let index = c.len(args) + (if c.signature_this_parameter(closest_signature).some() { 1 } else { 0 })
+            if index < c.a.len(parameters) { parameter = c.a.at(parameters, index) }
+        }
+        if parameter.some() {
+            let related: Diag = NIL_DIAG
+            if c.a.is_binding_pattern(c.a.name(parameter)) {
+                related = c.new_diagnostic_for_node(parameter, .An_argument_matching_this_binding_pattern_was_not_provided, [])
+            } else if c.is_rest_parameter(parameter) {
+                related = c.new_diagnostic_for_node(parameter, .Arguments_for_the_rest_parameter_0_were_not_provided, [c.str(c.a.text(c.a.name(parameter)))])
+            } else {
+                related = c.new_diagnostic_for_node(parameter, .An_argument_for_0_was_not_provided, [c.str(c.a.text(c.a.name(parameter)))])
+            }
+            c.diag_add_related_info(diagnostic, related)
+        }
+        diagnostic
+    } else {
+        // Guard against out-of-bounds access when maxCount >= len(args).
+        // This can happen when we reach this fallback error path but the argument
+        // count actually matches the parameter count (e.g., due to trailing commas
+        // causing signature resolution to fail for other reasons).
+        if max_count >= c.len(args).to_i32() {
+            let diagnostic = c.new_diagnostic_for_node(error_node, message, [parameter_range, "${c.len(args).to_i32()}"])
+            if head_message != Msg.None {
+                diagnostic = c.new_diagnostic_chain(diagnostic, head_message, [])
+            }
+            return diagnostic
+        }
+        let source_file = c.a.get_source_file_of_node(node)
+        let pos = c.a.pos(c.at(args, max_count.to_u32()))
+        let end = c.a.end(c.at(args, c.len(args) - 1))
+        if end == pos {
+            end += 1
+        }
+        pos = skip_trivia(c.file(source_file).text, pos)
+        if end < pos {
+            end = pos
+        }
+        let diagnostic = c.new_diagnostic(source_file, pos, end, message, [parameter_range, "${c.len(args).to_i32()}"])
+        if head_message != Msg.None {
+            diagnostic = c.new_diagnostic_chain(diagnostic, head_message, [])
+        }
+        diagnostic
+    }
+}
+
+pub fn Checker.is_promise_resolve_arity_error(mut c: Checker, node: Node) -> bool {
+    if !c.a.is_call_expression(node) || !c.a.is_identifier(c.a.expression(node)) {
+        return false
+    }
+    let symbol = c.resolve_name(c.a.expression(node), c.a.text(c.a.expression(node)), SymbolFlagsValue, .None, false, false)
+    if symbol.nil() {
+        return false
+    }
+    let decl = c.a.sym_value_declaration(symbol)
+    if decl.nil() || !c.a.is_parameter_declaration(decl) || !c.a.is_function_expression_or_arrow_function(c.a.parent(decl)) || !c.a.is_new_expression(c.a.parent(c.a.parent(decl))) || !c.a.is_identifier(c.a.expression(c.a.parent(c.a.parent(decl)))) {
+        return false
+    }
+    let global_promise_symbol = c.get_global_promise_constructor_symbol_or_nil()
+    if global_promise_symbol.nil() {
+        return false
+    }
+    let constructor_symbol = c.get_resolved_symbol(c.a.expression(c.a.parent(c.a.parent(decl))))
+    constructor_symbol == global_promise_symbol
+}
+
+pub fn Checker.get_error_node_for_call_node(c: Checker, node: Node) -> Node {
+    let node = node
+    if c.a.is_call_expression(node) {
+        node = c.a.expression(node)
+        if c.a.is_property_access_expression(node) {
+            node = c.a.name(node)
+        }
+    }
+    node
+}
+
+pub fn Checker.get_type_argument_arity_error(mut c: Checker, node: Node, signatures: List<Signature>, type_arguments: List<Node>, head_message: Msg) -> Diag {
+    let diagnostic: Diag = NIL_DIAG
+    let arg_count = c.len(type_arguments).to_i32()
+    let source_file = c.a.get_source_file_of_node(node)
+    let type_argument_list = c.a.type_arguments(node)
+    let pos = skip_trivia(c.file(source_file).text, c.a.list_pos(type_argument_list))
+    let end = c.a.list_end(type_argument_list)
+    if c.len(signatures) == 1 {
+        // No overloads exist
+        let sig = c.at(signatures, 0)
+        let min_count = c.get_min_type_argument_count(c.signature_type_parameters(sig))
+        let max_count = c.len(c.signature_type_parameters(sig)).to_i32()
+        let expected = "${min_count}"
+        if min_count < max_count {
+            expected = "${min_count}-${max_count}"
+        }
+        diagnostic = c.new_diagnostic(source_file, pos, end, .Expected_0_type_arguments_but_got_1, [expected, "${arg_count}"])
+    } else {
+        // Overloads exist
+        let below_arg_count: i32 = std.i32.MIN
+        let above_arg_count: i32 = std.i32.MAX
+        for i in 0..c.len(signatures) {
+            let sig = c.at(signatures, i)
+            let min_count = c.get_min_type_argument_count(c.signature_type_parameters(sig))
+            let max_count = c.len(c.signature_type_parameters(sig)).to_i32()
+            if min_count > arg_count {
+                above_arg_count = std.num.min(above_arg_count, min_count)
+            } else if max_count < arg_count {
+                below_arg_count = std.num.max(below_arg_count, max_count)
+            }
+        }
+        if below_arg_count != std.i32.MIN && above_arg_count != std.i32.MAX {
+            diagnostic = c.new_diagnostic(source_file, pos, end, .No_overload_expects_0_type_arguments_but_overloads_do_exist_that_expect_either_1_or_2_type_arguments, ["${arg_count}", "${below_arg_count}", "${above_arg_count}"])
+        } else {
+            let expected = if below_arg_count == std.i32.MIN { above_arg_count } else { below_arg_count }
+            diagnostic = c.new_diagnostic(source_file, pos, end, .Expected_0_type_arguments_but_got_1, ["${expected}", "${arg_count}"])
+        }
+    }
+    if head_message != Msg.None {
+        diagnostic = c.new_diagnostic_chain(diagnostic, head_message, [])
+    }
+    diagnostic
+}
+
+pub fn Checker.report_cannot_invoke_possibly_null_or_undefined_error(mut c: Checker, node: Node, facts: u32) {
+    let _ = c.error(node, (if facts & TypeFactsIsUndefined != 0 { (if facts & TypeFactsIsNull != 0 { .Cannot_invoke_an_object_which_is_possibly_null_or_undefined } else { .Cannot_invoke_an_object_which_is_possibly_undefined }) } else { .Cannot_invoke_an_object_which_is_possibly_null }), [])
+}
+
+pub fn Checker.resolve_untyped_call(mut c: Checker, node: Node) -> Signature {
+    if c.call_like_expression_may_have_type_arguments(node) {
+        // Check type arguments even though we will give an error that untyped calls may not accept type arguments.
+        // This gets us diagnostics for the type arguments and marks them as referenced.
+        c.check_source_elements(c.a.type_arguments(node))
+    }
+    match c.a.kind(node) {
+        .TaggedTemplateExpression => { let _ = c.check_expression(c.a.template(node)) }
+        .JsxOpeningElement | .JsxSelfClosingElement => { let _ = c.check_expression(c.a.attributes(node)) }
+        .BinaryExpression => { let _ = c.check_expression(c.a.left(node)) }
+        .CallExpression | .NewExpression => {
+            let nodes = c.a.arguments(node)
+            for i in 0..c.a.len(nodes) {
+                let argument = c.a.at(nodes, i)
+                let _ = c.check_expression(argument)
+            }
+        }
+        _ => {}
+    }
+    c.any_signature
+}
+
+pub fn Checker.resolve_error_call(mut c: Checker, node: Node) -> Signature {
+    let _ = c.resolve_untyped_call(node)
+    c.unknown_signature
+}
+
+// TS 1.0 spec: 4.12
+// If FuncExpr is of type Any, or of an object type that has no call or construct signatures
+// but is a subtype of the Function interface, the call is an untyped function call.
+pub fn Checker.is_untyped_function_call(mut c: Checker, func_type: Type, apparent_func_type: Type, num_call_signatures: i32, num_construct_signatures: i32) -> bool {
+    // We exclude union types because we may have a union of function types that happen to have no common signatures.
+    c.is_type_any(func_type) || c.is_type_any(apparent_func_type) && c.type_flags(func_type) & TypeFlagsTypeParameter != 0 || num_call_signatures == 0 && num_construct_signatures == 0 && c.type_flags(apparent_func_type) & TypeFlagsUnion == 0 && c.type_flags(c.get_reduced_type(apparent_func_type)) & TypeFlagsNever == 0 && c.is_type_assignable_to(func_type, c.global_function_type)
+}
+
+pub fn Checker.invocation_error_details(mut c: Checker, error_target: Node, apparent_type: Type, kind: u32) -> Diag {
+    let diagnostic: Diag = NIL_DIAG
+    let is_call = kind == SignatureKindCall
+    let awaited_type = c.get_awaited_type(apparent_type)
+    let maybe_missing_await = awaited_type.some() && c.len(c.get_signatures_of_type(awaited_type, kind)) > 0
+    let target = error_target
+    if c.a.is_property_access_expression(error_target) && c.a.is_call_expression(c.a.parent(error_target)) {
+        target = c.a.name(error_target)
+    }
+    if c.type_flags(apparent_type) & TypeFlagsUnion != 0 {
+        let types = c.type_types(apparent_type)
+        let has_signatures = false
+        for i in 0..c.len(types) {
+            let constituent = c.at(types, i)
+            let signatures = c.get_signatures_of_type(constituent, kind)
+            if c.len(signatures) != 0 {
+                has_signatures = true
+                if diagnostic.some() {
+                    // Bail early if we already have an error, no chance of "No constituent of type is callable"
+                    break
+                }
+            } else {
+                // Error on the first non callable constituent only
+                if diagnostic.nil() {
+                    diagnostic = c.new_diagnostic_for_node(target, if is_call { .Type_0_has_no_call_signatures } else { .Type_0_has_no_construct_signatures }, [c.type_to_string(constituent)])
+                    diagnostic = c.new_diagnostic_chain_for_node(diagnostic, target, if is_call { .Not_all_constituents_of_type_0_are_callable } else { .Not_all_constituents_of_type_0_are_constructable }, [c.type_to_string(apparent_type)])
+                }
+                if has_signatures {
+                    // Bail early if we already found a signature, no chance of "No constituent of type is callable"
+                    break
+                }
+            }
+        }
+        if !has_signatures {
+            diagnostic = c.new_diagnostic_for_node(target, if is_call { .No_constituent_of_type_0_is_callable } else { .No_constituent_of_type_0_is_constructable }, [c.type_to_string(apparent_type)])
+        }
+        if diagnostic.nil() {
+            diagnostic = c.new_diagnostic_for_node(target, if is_call { .Each_member_of_the_union_type_0_has_signatures_but_none_of_those_signatures_are_compatible_with_each_other } else { .Each_member_of_the_union_type_0_has_construct_signatures_but_none_of_those_signatures_are_compatible_with_each_other }, [c.type_to_string(apparent_type)])
+        }
+    } else {
+        diagnostic = c.new_diagnostic_chain_for_node(diagnostic, target, if is_call { .Type_0_has_no_call_signatures } else { .Type_0_has_no_construct_signatures }, [c.type_to_string(apparent_type)])
+    }
+    let head_message: Msg = if is_call { .This_expression_is_not_callable } else { .This_expression_is_not_constructable }
+    // Diagnose get accessors incorrectly called as functions
+    if c.a.is_call_expression(c.a.parent(error_target)) && c.a.len(c.a.arguments(c.a.parent(error_target))) == 0 {
+        let resolved_symbol = c.get_resolved_symbol_or_nil(error_target)
+        if resolved_symbol.some() && c.a.sym_flags(resolved_symbol) & SymbolFlagsGetAccessor != 0 {
+            head_message = .This_expression_is_not_callable_because_it_is_a_get_accessor_Did_you_mean_to_use_it_without
+        }
+    }
+    diagnostic = c.new_diagnostic_chain_for_node(diagnostic, target, head_message, [])
+    if maybe_missing_await {
+        c.diag_add_related_info(diagnostic, c.new_diagnostic_for_node(error_target, .Did_you_forget_to_use_await, []))
+    }
+    diagnostic
+}
+
+pub fn Checker.invocation_error(mut c: Checker, error_target: Node, apparent_type: Type, kind: u32, related_information: Diag) {
+    let diagnostic = c.invocation_error_details(error_target, apparent_type, kind)
+    if related_information.some() {
+        c.diag_add_related_info(diagnostic, related_information)
+    }
+    diagnostic = c.add_diagnostic(diagnostic)
+    c.invocation_error_recovery(apparent_type, kind, diagnostic)
+}
+
+pub fn Checker.invocation_error_recovery(mut c: Checker, apparent_type: Type, kind: u32, diagnostic: Diag) {
+    if c.type_symbol(apparent_type).nil() {
+        return
+    }
+    let links = c.export_type_links.peek(c.type_symbol(apparent_type).i)
+    let import_node = c.export_type_links.rows[links].originating_import
+    // Create a diagnostic on the originating import if possible onto which we can attach a quickfix
+    //  An import call expression cannot be rewritten into another form to correct the error - the only solution is to use `.default` at the use-site
+    if import_node.some() && !c.a.is_import_call(import_node) {
+        let sigs = c.get_signatures_of_type(c.get_type_of_symbol(c.export_type_links.rows[links].target), kind)
+        if c.len(sigs) == 0 {
+            return
+        }
+        c.diag_add_related_info(diagnostic, c.new_diagnostic_for_node(import_node, .Type_originates_at_this_import_A_namespace_style_import_cannot_be_called_or_constructed_and_will_7038, []))
+    }
+}
+
+pub fn Checker.is_generic_function_returning_function(mut c: Checker, signature: Signature) -> bool {
+    c.len(c.signature_type_parameters(signature)) != 0 && c.is_function_type(c.get_return_type_of_signature(signature))
+}
+
+pub fn Checker.skipped_generic_function(mut c: Checker, node: Node, check_mode: u32) {
+    if check_mode & CheckModeInferential != 0 {
+        // We have skipped a generic function during inferential typing. Obtain the inference context and
+        // indicate this has occurred such that we know a second pass of inference is be needed.
+        let context = c.get_inference_context(node)
+        c.set_context_flags(context, c.context_flags(context) | InferenceFlagsSkippedGenericFunction)
+    }
+}
