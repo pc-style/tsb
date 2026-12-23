@@ -24,7 +24,7 @@ examples/mistakes/orders.ts:10:55 - error TS2551: Property 'prize' does not exis
 You need Blood 0.0.19 and nothing else.
 
 ```
-blood --db /tmp/tsb-db build -o build/tsb
+blood --db /tmp/tsb-db build --release --lto thin -o build/tsb
 ```
 
 Then `build/tsb` takes the same command line as `tsc`: `build/tsb -p PROJECT`, or `build/tsb FILE.ts`. [examples/](examples)

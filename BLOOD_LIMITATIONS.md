@@ -296,3 +296,23 @@ fn main() {
 ```
 
 `blood build` answers `BIR ownership rule BorrowedWrite: mutating or dropping a borrowed or lending slot`. Write `r.0.clone()`.
+
+## Indexing or passing a field of a call's result copies the field
+
+```blood
+// `c.file(node)` returns `view SourceFile`, whose `text` is a `str`.
+contains_line_break(c.file(node).text[start..end])              // copies the whole text, then slices the copy
+skip_trivia(c.file(node).text, c.a.end(node))                   // the same, in a function that has `mut c`
+
+let file = c.file(node)
+contains_line_break(file.text[start..end])                      // borrows
+```
+
+Nothing warns. The first form in the check of every arrow function cost 12% of the time to check the TypeScript compiler, whose
+largest file has 3 MB. To find such copies, build with `--release --symbols` and look for calls to `__blood_retain_t_Str` and
+`__blood_retain_t_Vec_*` in `objdump -d`, or for `memcpy` near the top of `perf report`.
+
+## Link-time optimization is off by default
+
+`blood build --release --lto thin` takes 64 s instead of 43 s on 16 cores and makes `tsb` 15 to 20% faster on one thread.
+`--lto full` takes 156 s and gains no more.
