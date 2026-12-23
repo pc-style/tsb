@@ -1,0 +1,306 @@
+// What else changes when a file or directory is renamed: internal/ls/file_rename.go. And renaming the file that an import path leads
+// to, from internal/ls/rename.go.
+namespace ts.ls
+
+/// What goes with the rename.
+pub struct FileRenameEdits {
+    /// By file, in the order of the text.
+    pub edits: Vec<RenameEdit> = []
+    /// Other files to rename, each from one name to another.
+    pub renames: Vec<(str, str)> = []
+}
+
+struct PathMove { old: str, new: str, case_sensitive: bool }
+
+/// Where a path is afterwards, if the rename changes it: `createPathUpdater`.
+fn PathMove.apply(m: PathMove, path: str) -> Option<str> from {} {
+    if ts.compare_rooted_paths(path, m.old, m.case_sensitive) == .Equal { return .Some(m.new.clone()) }
+    let .Some(rest) = ts.relative_path_within_directory(m.old, path, m.case_sensitive) else { return .None }
+    .Some(ts.resolve_in_directory(m.new, rest.to_owned()))
+}
+
+/// A relative specifier of the file `old_name`, for when that file is `new_name`: `updateRelativePath`.
+fn PathMove.update_relative_path(m: PathMove, old_name: str, new_name: str, specifier: str) -> str from {} {
+    let target = ts.resolve_in_directory(ts.get_directory_path(old_name), specifier)
+    if m.apply(target) is .Some(moved) { target = moved }
+    match ts.relative_path_from_directory(ts.get_directory_path(new_name), target, m.case_sensitive) {
+        .Some(relative) => ts.ensure_path_is_non_module_name(relative),
+        .None => target,
+    }
+}
+
+/// `GetEditsForFileRename`. `config_text` is the text of the project's config file.
+pub fn get_edits_for_file_rename(p: ts.LoadedProgram, mut c: ts.Checker, config_text: [u8], old_path: str, new_path: str) -> FileRenameEdits
+    needs { ts.vfs.Fs }
+{
+    let m = PathMove { old: old_path.clone(), new: new_path.clone(), case_sensitive: p.program.case_sensitive }
+    let out = FileRenameEdits {}
+    update_config_file(p.config, config_text, m, mut out.edits)
+    update_imports(p, mut c, m, mut out.edits)
+    out.edits.sort_by { a, b => a.place.file.i.cmp(b.place.file.i).then(a.place.pos.cmp(b.place.pos)) }
+    // When renaming e.g. `foo.d.css.ts` -> `bar.d.css.ts`, also rename `foo.css` -> `bar.css` if it exists.
+    if ts.is_declaration_file_name(old_path) && ts.is_declaration_file_name(new_path) {
+        let new_extensions = ts.get_possible_original_input_extension_for_extension(ts.get_declaration_file_extension(new_path))
+        for extension in ts.get_possible_original_input_extension_for_extension(ts.get_declaration_file_extension(old_path)) {
+            let original = ts.change_full_extension(old_path, extension)
+            if new_extensions.contains(extension) && ts.vfs.Fs.file_exists(original) {
+                out.renames.push((original, ts.change_full_extension(new_path, extension)))
+            }
+        }
+    }
+    out
+}
+
+// ---- The config file
+
+/// `updateTsconfigFiles`
+fn update_config_file(config: ts.ParsedCommandLine, text: [u8], m: PathMove, mut edits: Vec<RenameEdit>) {
+    let .Some(file) = config.config_file else { return }
+    if file.syntax.is_empty() || file.syntax[0].kind != .Object { return }
+    for i in rows_in(file, 0) {
+        match file.syntax[i].key {
+            "files" | "include" | "exclude" => {
+                let found = update_config_paths(file, text, i, m, mut edits)
+                if found || file.syntax[i].key != "include" || file.syntax[i].kind != .Array { continue }
+                let (old_spec, is_default) = config.get_matched_include_spec(m.old)
+                if old_spec == "" || is_default || config.get_matched_include_spec(m.new).0 != "" { continue }
+                let elements = rows_in(file, i)
+                if elements.is_empty() { continue }
+                let last = elements[elements.len() - 1]
+                // The file is found by its name from now on. As in the reference, that goes on the next line when nothing follows the
+                // last element on its own.
+                let separator = ", "
+                let end = file.syntax[last].value.end
+                let after = ts.skip_trivia_ex(text, end, ts.SkipTriviaOptions { stop_after_line_break: true })
+                if after != end && text[after.to_u64() - 1] is '\n' | '\r' {
+                    end = after
+                    for _ in 0..get_indentation_after(file, text, i, elements) { separator = "$separator " }
+                }
+                let directory = ts.get_directory_path(file.file_name)
+                let name = ts.relative_path_from_directory(directory, m.new, m.case_sensitive) ?? m.new.clone()
+                edits.push(RenameEdit { place: FileRange { file: file.id, pos: end, end }, text: "$separator\"${ts.escape_string(name, '"')}\"" })
+            }
+            "compilerOptions" => {
+                if file.syntax[i].kind == .Object { for option in rows_in(file, i) { update_config_option(file, text, option, m, mut edits) } }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The column that the formatter gives to a line after the last element of an array: `getActualIndentationForListItem` in
+/// internal/format/indent.go, with the default sizes.
+fn get_indentation_after(file: ts.ConfigFile, text: [u8], array: u64, elements: [u64]) -> u64 {
+    let i = elements.len()
+    let line = start_of_line(text, file.syntax[elements[i - 1]].value.pos)
+    while i > 0 {
+        i -= 1
+        let at = file.syntax[elements[i]].value
+        if start_of_line(text, at.end) != line { return get_indentation_of_line(text, line) }
+        line = start_of_line(text, at.pos)
+    }
+    get_indentation_of_line(text, start_of_line(text, file.syntax[array].value.pos)) + 4
+}
+
+fn start_of_line(text: [u8], pos: u32) -> u64 {
+    let at = pos.to_u64()
+    while at > 0 && !(text[at - 1] is '\n' | '\r') { at -= 1 }
+    at
+}
+
+fn get_indentation_of_line(text: [u8], start: u64) -> u64 {
+    let column = 0u64
+    for i in start..text.len() {
+        match text[i] {
+            ' ' => column += 1,
+            '\t' => column += 4 + column % 4,
+            _ => break,
+        }
+    }
+    column
+}
+
+fn update_config_option(file: ts.ConfigFile, text: [u8], row: u64, m: PathMove, mut edits: Vec<RenameEdit>) {
+    let name: view str = file.syntax[row].key
+    if ts.OptionSet.Compiler.get(name) is .Some(id) {
+        let option = id.decl()
+        let is_path = option.path_kind.is_rooted()
+        if option.kind == .List && option.element is .Some(element) && element.decl().path_kind.is_rooted() { is_path = true }
+        if is_path {
+            update_config_paths(file, text, row, m, mut edits)
+            return
+        }
+    }
+    if name != "paths" || file.syntax[row].kind != .Object { return }
+    for pattern in rows_in(file, row) {
+        if file.syntax[pattern].kind != .Array { continue }
+        for element in rows_in(file, pattern) { update_config_string(file, text, element, m, mut edits) }
+    }
+}
+
+/// The properties or elements of an object or array.
+fn rows_in(file: ts.ConfigFile, parent: u64) -> Vec<u64> from {} {
+    let out: Vec<u64> = []
+    for i in parent + 1..file.syntax.len() { if file.syntax[i].parent == parent { out.push(i) } }
+    out
+}
+
+/// Updates a path, or each in a list. Says whether one was changed: `updatePathsProperty`.
+fn update_config_paths(file: ts.ConfigFile, text: [u8], row: u64, m: PathMove, mut edits: Vec<RenameEdit>) -> bool {
+    let found = false
+    let rows: Vec<u64> = if file.syntax[row].kind == .Array { rows_in(file, row) } else { [row] }
+    for i in rows { if update_config_string(file, text, i, m, mut edits) { found = true } }
+    found
+}
+
+/// `tryUpdateConfigString`
+fn update_config_string(file: ts.ConfigFile, text: [u8], row: u64, m: PathMove, mut edits: Vec<RenameEdit>) -> bool {
+    if file.syntax[row].kind != .Text { return false }
+    let directory = ts.get_directory_path(file.file_name)
+    let .Some(updated) = m.apply(ts.resolve_in_directory(directory, file.syntax[row].text)) else { return false }
+    let at = file.syntax[row].value
+    let name = ts.relative_path_from_directory(directory, updated, m.case_sensitive) ?? updated
+    let place = FileRange { file: file.id, pos: at.pos + 1, end: at.end - 1 }
+    edits.push(RenameEdit { place, text: escape_json_string(name, text[at.pos.to_u64()]) })
+    true
+}
+
+/// `escapeJSONString`
+fn escape_json_string(text: str, quote_char: u8) -> str {
+    let quoted = std.bytes.Bytes.new()
+    ts.push_json_string(mut quoted, text)
+    let json = quoted.into_str_lossy()
+    let inside: view str = json[1..json.len() - 1]
+    let escaped = inside.to_owned()
+    escaped = escaped.replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029")
+    if quote_char == '\'' { escaped.replace("'", "\\'").replace("\\\"", "\"") } else { escaped }
+}
+
+// ---- Imports and references
+
+/// `updateImportsForFileRename`
+fn update_imports(p: ts.LoadedProgram, mut c: ts.Checker, m: PathMove, mut edits: Vec<RenameEdit>) needs { ts.vfs.Fs } {
+    let moved_files: Vec<(str, str)> = []
+    for f in p.program.files { if m.apply(f.file_name) is .Some(name) { moved_files.push((f.file_name.clone(), name)) } }
+    for i in 0..p.program.files.len() {
+        let file = ts.FileId { i: i.to_u32() }
+        let source: view ts.SourceFile = p.program.files[i]
+        let new_name = m.apply(source.file_name) ?? source.file_name.clone()
+        for r in source.referenced_files {
+            if !ts.is_external_module_name_relative(r.file_name) { continue }
+            let updated = m.update_relative_path(source.file_name, new_name, r.file_name)
+            if updated == r.file_name { continue }
+            if reference_path_edit(source, file, r, updated) is .Some(edit) { edits.push(edit) }
+        }
+        for literal in source.imports {
+            let text = c.a.str(c.a.text(literal)).to_owned()
+            let updated = get_updated_import_specifier(p, mut c, file, literal, text, m, moved_files, new_name)
+            if updated == "" || updated == text { continue }
+            let start = c.a.get_token_pos_of_node(source, literal, false)
+            let own: [u8] = source.text
+            let place = FileRange { file, pos: start + 1, end: c.a.end(literal) - 1 }
+            edits.push(RenameEdit { place, text: escape_string(updated, own[start.to_u64()]) })
+        }
+    }
+}
+
+/// What an import has to say afterwards, or "" when it can stay. The files are assumed not to move to a different program.
+fn get_updated_import_specifier(
+    p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, literal: ts.Node, text: str, m: PathMove, moved_files: [(str, str)], new_name: str,
+) -> str needs { ts.vfs.Fs } {
+    let old_name: view str = p.program.files[file.i.to_u64()].file_name
+    let is_relative = ts.is_external_module_name_relative(text)
+    let target = ""
+    let target_moves = false
+    if p.program.get_resolved_module_from_module_specifier(file, literal) is .Some(row) { target = p.program.resolved_modules[row].resolved_file_name.clone() }
+    if target != "" && m.apply(target) is .Some(moved) {
+        target = moved
+        target_moves = true
+    }
+    // Optimization: neither the importing or imported file changed. The reference looks for an ambient module first, with the same result.
+    if target != "" && !target_moves && !(new_name != old_name && is_relative) { return "" }
+    if target == "" && moved_files.is_empty() && !is_relative { return "" }
+    let symbol = c.get_symbol_at_location(literal, true)
+    if symbol.some() {
+        for d in c.a.nodes(c.a.sym_declarations(symbol)) { if c.a.is_module_with_string_literal_name(d) { return "" } }
+    }
+    let x = ts.module.SpecifierRequest {
+        p: p.program, file, override_mode: p.program.get_mode_for_usage_location(file, literal), new_file_name: new_name.clone(),
+        old_specifier: text.clone(), directory_beside_file: ts.module.get_directory_beside_file(target),
+    }
+    if target != "" { return x.updated_specifier(target) }
+    // As a fall back for unresolved modules, we'll check every file affected by the rename to see if any of them would match
+    // the import specifier, and if so, we'll obtain the updated specifier for that file.
+    for (before, after) in moved_files {
+        if x.updated_specifier(before) != text { continue }
+        x.directory_beside_file = ts.module.get_directory_beside_file(after)
+        let updated = x.updated_specifier(after)
+        if updated != "" && updated != text { return updated }
+        break
+    }
+    // Fall back to a regular path update for unresolved module.
+    if is_relative { m.update_relative_path(old_name.to_owned(), new_name, text) } else { "" }
+}
+
+/// Reference directive paths have no escape syntax. A path containing the directive's quote is written with the other quote
+/// character instead, and a path containing both quotes or a line terminator cannot be written at all.
+fn reference_path_edit(source: ts.SourceFile, file: ts.FileId, r: ts.FileReference, path: str) -> Option<RenameEdit> {
+    if ts.contains_line_break(path) { return .None }
+    let text: [u8] = source.text
+    let quote_char = text[r.pos.to_u64() - 1]
+    if !contains_byte(path, quote_char) { return .Some(RenameEdit { place: FileRange { file, pos: r.pos, end: r.end }, text: path.clone() }) }
+    let other: u8 = if quote_char == '"' { '\'' } else { '"' }
+    if contains_byte(path, other) || r.end.to_u64() >= text.len() || text[r.end.to_u64()] != quote_char { return .None }
+    let mark = if other == '"' { "\"" } else { "'" }
+    .Some(RenameEdit { place: FileRange { file, pos: r.pos - 1, end: r.end + 1 }, text: "$mark$path$mark" })
+}
+
+fn contains_byte(text: [u8], b: u8) -> bool {
+    for ch in text { if ch == b { return true } }
+    false
+}
+
+// ---- Renaming the file that an import path leads to
+
+/// `getRenameInfoForModule`
+fn get_rename_target_of_module(
+    p: ts.LoadedProgram, c: ts.Checker, file: ts.FileId, node: ts.Node, module_symbol: ts.Symbol, specifier: str, new_name: str,
+) -> Result<RenameTarget, ts.Msg> {
+    let file_name = ""
+    for d in c.a.nodes(c.a.sym_declarations(module_symbol)) {
+        if c.a.kind(d) == .SourceFile {
+            file_name = p.program.files[p.program.file_of(d).i.to_u64()].file_name.clone()
+            break
+        }
+    }
+    if file_name == "" { return .Err(.You_cannot_rename_this_element) }
+    // An import of an index file by its directory renames the directory.
+    let old_path = file_name.clone()
+    if !specifier.ends_with("/index") && !specifier.ends_with("/index.js") && ts.remove_file_extension(ts.get_base_file_name(file_name)) == "index" {
+        let directory = ts.get_directory_path(file_name)
+        if directory != "/" { old_path = directory }
+    }
+    // Span should only be the last component of the path. + 1 to account for the quote character.
+    let last = 0u64
+    let bytes: [u8] = specifier
+    for i in 0..bytes.len() { if bytes[i] == '/' { last = i + 1 } }
+    let pos = c.a.get_token_pos_of_node(p.program.files[file.i.to_u64()], node, false) + 1 + last.to_u32()
+    let name: view str = specifier[last..]
+    .Ok(RenameTarget {
+        name: name.to_owned(), pos, end: pos + (specifier.len() - last).to_u32(),
+        file: .Some((old_path.clone(), get_new_file_name(old_path, specifier, new_name, p.program.case_sensitive))),
+    })
+}
+
+/// Adjust the new name based on the old path that an import specifier resolves to. For example, if specifier "a.js" resolves to
+/// file a.ts, renaming "a.js" -> "b.js" should mean file rename a.ts -> b.ts: `getNewFileNameForModuleRename`.
+fn get_new_file_name(old_path: str, specifier: str, new_name: str, case_sensitive: bool) -> str {
+    let new_path = ts.resolve_in_directory(ts.get_directory_path(old_path), new_name)
+    let extension = ts.get_declaration_file_extension(old_path)
+    if extension == "" { extension = ts.get_any_extension_from_path(old_path, [], case_sensitive) }
+    if !ts.has_extension(new_path) { return "$new_path$extension" }
+    if ts.get_any_extension_from_path(new_path, [], case_sensitive) == ts.get_any_extension_from_path(specifier, [], case_sensitive) {
+        return ts.change_any_extension(new_path, extension, [], case_sensitive)
+    }
+    new_path
+}
