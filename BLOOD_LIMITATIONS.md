@@ -2,21 +2,23 @@
 
 What tsb ran into in Blood 0.0.19, each with the smallest program that shows it and what tsb does instead.
 
-## `@derive(Eq)` fails on an enum of about 2,200 variants
+## `@derive(Eq)` fails on an enum of about 2,100 variants
 
 ```blood
 @derive(Copy, Eq)
-pub enum E { V0, V1, V2 }  // and so on to V2199
+pub enum E { V0, V1, V2 }  // and so on to V2099
 ```
 
-`rejected derive_attr: step_budget_exceeded: after 500001 steps`, although the variants have no fields. 1,800 variants
-pass. The hint to raise `@budget(max_steps: ..)` doesn't say where a derive would take it. `Msg` implements `Eq` by
-comparing indexes.
+`rejected derive_attr: step_budget_exceeded: after 500001 steps`, although the variants have no fields. 2,050 variants
+pass. `Show` fails at 2,200 as well; `Hash` and `std.arena.Ordinal` don't. The hint to raise `@budget(max_steps: ..)`
+doesn't say where a derive would take it. `Msg` implements `Eq` by comparing indexes.
 
-## No conversion between an enum and its tag
+## An enum's tag is only reachable through a trait in `std.arena`
 
-`@repr(u16)` fixes an enum's tag, but there is no way to read it or to build a variant from a number. `Msg.ix` and `Msg.at` are
-generated matches with 2,248 arms.
+`@repr(u16)` fixes an enum's tag, but no cast or method on the enum reads it. `@derive(std.arena.Ordinal)` does it, which the
+guide doesn't mention: `k.index()` is the variant's position as a `u64`, and `std.arena.Ordinal.of(n)` is the variant at a
+position, or a trap. It works at 6,000 variants. In a release build `index()` and a generated `match` that returns the same
+numbers both compile to one `movzwl`, so `Kind.ix`, `Msg.ix` and `Msg.at` cost nothing as they are.
 
 ## A function can't lend from a `const`
 
@@ -109,3 +111,118 @@ fn main() {
 
 `rejected cannot_mutate_immutable_borrow: cannot mutate read parameter p`, at `f(mut p)`, although `p` is `mut`. It passes with
 `text: Vec<u8>`, so the scanner owns a copy of the source text and `Parser` has no view field.
+
+Not every such closure fails: with a `mut C` struct receiver, three forms built and ran (a closure that captures locals, one that
+doesn't, and two functions that recurse through each other's closures). We don't know what sets this one apart.
+
+## An incremental build of mutually recursive code is slower than a build from nothing
+
+`tools/repro/recursive_package.py /tmp/rec` writes 2,500 small methods that call each other at random (48,000 lines). On a
+4-vCPU orb, one or two runs each:
+
+| Command | Empty store | After editing one function |
+|---|---|---|
+| `blood check` | 3.3 to 3.8 s | 2.8 to 3.8 s |
+| `blood build --dev` | 5.6 s | 32 to 34 s |
+| `blood build` | 11 s | 38 s |
+
+`--self-profile` puts 22 s of the 32 in `proof` and 6 in `replay`, both under `query check`. With 1,250 methods the dev build
+after an edit takes 8 s, a quarter, so the time grows with the square of the group. The checker is one such group.
+
+Build from an empty store: `rm -rf /tmp/bdb; blood --db /tmp/bdb build ...`. `blood check` and `blood test` don't need it.
+
+## A struct that holds a view can't be passed `mut` beside a closure that captures
+
+```blood
+pub struct P { pub n: u32 }
+pub struct C { pub p: view P, pub n: u32 }
+pub fn C.each(mut c: C, f: (mut C, u32) -> bool) -> bool { f(mut c, 1) }
+pub fn C.f(mut c: C) -> bool {
+    let want: u32 = 4
+    c.each { c, k => c.n + k > want }
+}
+```
+
+`view_escapes: c holds a view of local want past its scope`. Blood has no lifetimes, so it assumes that the callback may store a
+view of the capture in `c`. Without the `p` field the program checks. A capture that the closure changes is refused the same
+way (`live_view`).
+
+Give the function a context parameter with a concrete type that holds no view: `f: (mut C, Type, Type) -> bool`, or
+`(mut C, mut Vec<Type>, Type) -> ()`. A generic context `x: X` is refused, because `X` could hold a view. A generic
+context that travels by value works: `f: (mut C, move X, Type) -> X`.
+
+## A loan through a view field ends at the next `mut` call
+
+```blood
+pub struct P { pub lists: Vec<Vec<u32>> }
+pub struct C { pub p: view P, pub n: u32, pub log: Vec<u32> }
+pub fn C.bump(mut c: C, x: u32) { c.n = c.n.wrapping_add(x) }
+pub fn C.f(mut c: C, i: u64) { for x in c.p.lists[i] { c.bump(x) } }
+```
+
+`unsupported ownership: BIR ownership rule LenderKilled`, reported by lowering after the ownership check accepted the program.
+It passes without the `log` field, and it passes when `P` is a parameter of `f` and not a field of `C`. Copying the view out first
+(`let p = c.p`) fails with `UseUninit: reading from an uninitialized or already-moved slot` in the same struct.
+
+Read through `c.p` again after each call: loop by index, and compare atoms where the reference holds a string.
+
+## A slice returned beside another parameter counts as borrowed from both
+
+```blood
+pub struct P { pub list: Vec<u32>, pub name: str }
+pub struct C { pub n: u32 }
+pub fn C.bump(mut c: C, x: u32) { c.n = c.n.wrapping_add(x) }
+pub fn C.list(c: C, p: P) -> [u32] from { p } { p.list }
+pub fn C.f(mut c: C, p: P) { for x in c.list(p) { c.bump(x) } }
+```
+
+`LenderKilled` again, although `from { p }` says where the slice comes from. The same function returning `view str from { p }`
+works. Write the accessor on `P`.
+
+## A function pointer in a field can't be called in place
+
+`(m.f)(1)` is `construct: malformed`, and `m.f(1)` looks for a method. Write `let f = m.f` and then `f(1)`.
+
+## A view of a number isn't a number
+
+```blood
+pub fn first(v: Vec<u32>) -> u32 { if v.get_view(0) is .Some(x) { x } else { 0 } }
+```
+
+`expected view u32, found u32`. Use `v.get_cloned(0) ?? 0`, or an index.
+
+## An `@inline` function can call its closure in one place only
+
+`block_expand: remove @inline to pass a multi-site stack closure`. Drop `@inline`, or call the closure once.
+
+## There is no unchecked index
+
+An index in a hot loop always has its compare and branch. It costs little: 0.5 ns for a random read from a `Vec<u32>`, the same as
+an index masked to the length, which has no branch. But it keeps the loop from being vectorized. `for x in v` and
+`for i in 0..v.len()` have no check. `std.ffi.Ptr` reads without one, but every caller up to `main` then needs
+`needs { std.Unsafe }`.
+
+## Worker threads have 8 MiB of stack, and nothing changes that
+
+`WORKER_STACK_BYTES` in `std/rt/sync.blood` is a constant, and no option or environment variable reads it. The main thread follows
+`ulimit -s`, and can raise its own limit from Blood, which gave it 3 GiB when it was the first thing `main` did:
+
+```blood
+@derive(Copy) @repr(C) pub struct RLimit { pub cur: u64, pub max: u64 }
+extern service StackSys { fn setrlimit(resource: i32, lim: RLimit) -> i32 = "setrlimit"; }
+// in main: provide { StackSys } { StackSys.setrlimit(3, RLimit { cur: 4294967296, max: std.u64.MAX }) }
+```
+
+The manifest needs `ffi: Ffi { symbols: ["setrlimit"] }`. For workers, replacing `pthread_attr_setstacksize` works only from C: an
+`@export` with that name is refused (`export symbol collides with a global the unit route's own writers own`), and `--wrap` isn't
+an allowed linker flag. A 10-line C file in `c_sources` that maps 1 GiB per worker and calls `pthread_attr_setstack` did work
+(recursion used 256 MiB). tsb does neither yet. `par_map` also runs work on the calling thread, so both limits matter.
+
+## Many small heap blocks don't scale over threads
+
+Four workers that each keep 4 million `Vec<u32>`s of 1 to 16 items take 1,609 ms; one takes 360 ms for the same work per worker.
+Appending the same items to one `Vec` per worker takes 128 and 103 ms. A worker also keeps only 512 KiB of freed small blocks
+(`SLAB_KEEP_WORKER`) and returns the rest to the kernel, so freeing in bursts costs an `madvise` for every 16 KiB.
+
+Keep lists as ranges in one pool (`ListPool`, `Ast.lists`), and reuse a scratch `Vec` with `clear()`, which is 5 times faster than a
+new one even on one thread.
