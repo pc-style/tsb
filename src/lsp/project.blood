@@ -30,10 +30,12 @@ pub struct Project {
     published: str = ""
     /// Something changed since the program was loaded, so that it must be loaded again.
     stale: bool = false
-    /// The config file, or the list of files that it includes, may have changed as well.
+    /// The config file, or anything else on disk, may have changed as well.
     config_is_stale: bool = false
-    /// The config file may include new files. Nobody looked for them before, so imports lead where they did.
-    has_new_files: bool = false
+    /// Imports may lead elsewhere.
+    imports_are_stale: bool = false
+    /// Files that weren't there before or aren't there any more, which the config file may include.
+    come_or_gone: Vec<str> = []
     /// The files of the program that only got another text.
     edited: Vec<ts.FileId> = []
 }
@@ -80,10 +82,11 @@ fn Project.answer_messages(mut p: Project, libs: view ts.ParsedLibs, messages: v
     needs { std.os.Libc, ts.vfs.Fs, std.tasks.Tasks, ts.contentmapper.Tools }
 {
     p.translation = ts.Translation.for_locale(p.client.locale)
-    // As in the reference, the files that a config file includes are listed when its project is opened, and again only when some
-    // may have come or gone. Their order depends on which of them are open at that time.
+    // As in the reference, the files that a config file includes are listed when its project is opened, and again only when one
+    // that it may include has come or gone. Their order depends on which of them are open at that time.
     let config_files = ts.DiagFileList {}
     let config = p.parse_config(mut config_files)
+    p.documents.were_listed = true
     let next = p.next_request(messages, interrupt, .None) ?? return
     let kept = ts.KeptProgram { is_wanted: true }
     loop {
@@ -91,14 +94,14 @@ fn Project.answer_messages(mut p: Project, libs: view ts.ParsedLibs, messages: v
             config_files = ts.DiagFileList {}
             let new = p.parse_config(mut config_files)
             // The options of a referenced project hold for the files that belong to it.
-            kept.look_again(new.options == config.options && new.base_directory == config.base_directory && new.project_references.is_none())
+            kept.read_again(new.options == config.options && new.base_directory == config.base_directory && new.project_references.is_none())
             config = move new
             p.config_is_stale = false
-            p.has_new_files = false
+            p.imports_are_stale = false
+            p.come_or_gone = []
         }
-        // What imports lead to holds as long as the list of files.
         let goes_on = provide { ts.module.Cache.Live } {
-            p.serve(libs, mut config, mut config_files, mut kept, mut next, messages, interrupt, output)
+            p.serve(libs, mut config, config_files, mut kept, mut next, messages, interrupt, output)
         }
         if !goes_on { return }
     }
@@ -106,19 +109,26 @@ fn Project.answer_messages(mut p: Project, libs: view ts.ParsedLibs, messages: v
 
 /// Answers requests until the config file must be read again. Returns false when there are no more.
 fn Project.serve(
-    mut p: Project, libs: view ts.ParsedLibs, mut config: ts.ParsedCommandLine, mut config_files: ts.DiagFileList,
+    mut p: Project, libs: view ts.ParsedLibs, mut config: ts.ParsedCommandLine, config_files: ts.DiagFileList,
     mut kept: ts.KeptProgram, mut next: Message, messages: view std.sync.Channel<Message>,
     interrupt: view ts.Interrupt, output: i32,
 ) -> bool needs { std.os.Libc, ts.vfs.Fs, std.tasks.Tasks, ts.module.Cache, ts.contentmapper.Tools } {
     loop {
-        if p.has_new_files {
-            config_files = ts.DiagFileList {}
-            config = p.parse_config(mut config_files)
-            p.has_new_files = false
+        let open = p.documents.open_files()
+        let come_or_gone = std.mem.take(mut p.come_or_gone)
+        if come_or_gone.any({ name => config.possibly_matches_file_name(name) }) {
+            let listed_with = p.documents.open_files()
+            provide { ts.vfs.Fs.Editor(listed_with) } { config.reload_file_names() }
+        }
+        if p.imports_are_stale {
+            // A package can lead to the sources of a referenced project.
+            let but_in_packages = config.project_references.is_none() && !come_or_gone.any({ name => name.contains("/node_modules/") })
+            kept.resolve_again(but_in_packages)
+            ts.module.Cache.forget_modules(but_in_packages)
+            p.imports_are_stale = false
         }
         p.stale = false
         p.edited = []
-        let open = p.documents.open_files()
         let files = config_files.clone()
         let loaded = provide { ts.vfs.Fs.Editor(open) } {
             ts.new_program(
@@ -145,7 +155,8 @@ fn Project.serve(
             if !p.replace_edited_files(mut loaded) { break }
         }
         kept = ts.LoadedProgram.into_kept(move loaded, p.edited)
-        if p.has_new_files && config.project_references.is_some() { p.config_is_stale = true }
+        // The output of a referenced project counts as there when its source is.
+        if !p.come_or_gone.is_empty() && config.project_references.is_some() { p.imports_are_stale = true }
         if p.config_is_stale { return true }
     }
 }
@@ -201,14 +212,23 @@ fn Project.notice(mut p: Project, m: Message, program: Option<view ts.Program>) 
         }
         _ => {
             let file_name = file_name_of_uri(string_at(m.params(), "textDocument.uri") ?? "")
+            // Nothing that was found out so far depends on a file that nobody looked for.
+            let is_new_to_all = ts.vfs.Fs.use_case_sensitive_file_names() && !file_name.contains("/node_modules/")
+                && !ts.vfs.Fs.may_have_looked_at(file_name)
             let event = p.documents.apply(m.method, m.params())
-            if event is .None | .Saved || p.stale && p.config_is_stale { return }
             let path = ts.path_key(file_name, p.documents.case_sensitive)
+            if event == .Opened {
+                let is_known = if program is .Some(known) { known.get_source_file_by_path(path).is_some() } else { true }
+                p.documents.open[p.documents.open.len() - 1].was_read = is_known && ts.vfs.Fs.file_exists(file_name)
+            }
+            if event is .None | .Saved || p.stale && p.config_is_stale { return }
             if program is .Some(known) && known.get_source_file_by_path(path) is .Some(file) {
                 // Opening or closing a file changes nothing when the program has the same text.
-                if p.text_of(path, file_name) is .Some(text) {
-                    if text == known.files[file.i.to_u64()].text { return }
-                    if !p.edited.contains(file) { p.edited.push(file) }
+                let text = p.text_of(path, file_name)
+                if text is .Some(now) && now == known.files[file.i.to_u64()].text { return }
+                // One that is gone must not be taken for the file it was.
+                if !p.edited.contains(file) { p.edited.push(file) }
+                if text.is_some() {
                     // A module of the program that says what the imports of others lead to.
                     if path.ends_with("/package.json") { p.config_is_stale = true }
                     return
@@ -216,26 +236,20 @@ fn Project.notice(mut p: Project, m: Message, program: Option<view ts.Program>) 
             } else if event == .Changed && is_script(file_name) {
                 // Its text matters once something leads to it. That it is there was noticed when it was opened.
                 return
-            } else if event == .Opened && is_new_to_all(file_name) {
-                p.stale = true
-                p.has_new_files = true
-                return
             } else if event != .Changed && ts.vfs.Fs.file_exists(file_name) { return }
-            // The file is gone or new, or it could be a config file, or the target of an import that led nowhere.
             p.stale = true
-            p.config_is_stale = true
+            // It could be a config file, or the first file in its directory.
+            if !is_script(file_name) || !ts.vfs.Fs.directory_exists(ts.get_directory_path(file_name)) {
+                p.config_is_stale = true
+                return
+            }
+            if event == .Closed || !is_new_to_all { p.imports_are_stale = true }
+            p.come_or_gone.push(file_name)
         }
     }
 }
 
 fn is_script(file_name: str) -> bool { ts.has_ts_file_extension(file_name) || ts.has_js_file_extension(file_name) }
-
-/// Whether nothing that was found out so far can depend on a file that only the client has.
-fn is_new_to_all(file_name: str) -> bool needs { ts.vfs.Fs } {
-    ts.vfs.Fs.use_case_sensitive_file_names() && is_script(file_name) && !file_name.contains("/node_modules/")
-        && !ts.vfs.Fs.may_have_looked_at(file_name) && !ts.vfs.Fs.file_exists(file_name)
-        && ts.vfs.Fs.directory_exists(ts.get_directory_path(file_name))
-}
 
 fn Project.parse_config(p: Project, mut files: ts.DiagFileList) -> ts.ParsedCommandLine needs { ts.vfs.Fs } {
     let open = p.documents.open_files()
