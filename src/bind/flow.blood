@@ -180,7 +180,11 @@ pub fn Binder.bind_control_flow_container(mut b: Binder, node: Node, kind: Kind,
 }
 
 /// Binds a node's children in the order they run, building the flow graph on the way.
-pub fn Binder.bind_children(mut b: Binder, node: Node, kind: Kind) {
+pub fn Binder.bind_children(mut b: Binder, node: Node, kind: Kind) { b.bind_children_inline(node, kind) }
+
+/// `bind_children` for `bind_parent`, which most nodes go through: one call for each level of the tree instead of two.
+@inline(always)
+pub fn Binder.bind_children_inline(mut b: Binder, node: Node, kind: Kind) {
     let save_in_assignment_pattern = b.in_assignment_pattern
     // Most nodes aren't valid in an assignment pattern, so we clear the value here
     // and set it before we descend into nodes that could actually be part of an assignment pattern.
@@ -262,7 +266,8 @@ pub fn Binder.bind_children(mut b: Binder, node: Node, kind: Kind) {
             b.bind(b.a.name(node))
         }
         .Parameter => {
-            b.bind_node_list(b.a.modifiers(node))
+            let modifiers = b.a.modifiers(node)
+            if modifiers.some() { b.bind_node_list(modifiers) }
             b.bind(b.a.dot_dot_dot_token(node))
             b.bind(b.a.question_token(node))
             b.bind(b.a.ty(node))
@@ -273,14 +278,17 @@ pub fn Binder.bind_children(mut b: Binder, node: Node, kind: Kind) {
             b.in_assignment_pattern = save_in_assignment_pattern
             b.bind_each_child(node, kind)
         }
-        _ => b.bind_each_child(node, kind),
+        _ => b.bind_each_child_inline(node, kind),
     }
     b.in_assignment_pattern = save_in_assignment_pattern
 }
 
 /// Binds the children of a node of the kind `kind` in source order. This is `Ast.for_each_child`, but it reads the slots of
 /// a file's own store itself: the walk visits every node, and here that is most of its work.
-priv fn Binder.bind_each_child(mut b: Binder, node: Node, kind: Kind) {
+priv fn Binder.bind_each_child(mut b: Binder, node: Node, kind: Kind) { b.bind_each_child_inline(node, kind) }
+
+@inline(always)
+priv fn Binder.bind_each_child_inline(mut b: Binder, node: Node, kind: Kind) {
     if kind is .JSDocParameterTag | .JSDocPropertyTag {
         b.bind_each_child_of_tag(node)
         return
@@ -305,14 +313,22 @@ priv fn Binder.bind_each_child_of_tag(mut b: Binder, node: Node) {
 }
 
 priv fn Binder.bind_node_list(mut b: Binder, l: NodeList) {
-    for i in 0..b.a.len(l) { b.bind_child(b.a.at(l, i)) }
+    for i in 0..b.a.len(l) { b.bind_child(Node { i: b.a.lists[l.i + LIST_HEAD + i - b.a.list_lo] }) }
 }
 
 priv fn Binder.bind_each_statement_functions_first(mut b: Binder, statements: NodeList) {
     let n = b.a.len(statements)
+    let functions = 0u32
     for i in 0..n {
         let s = b.a.at(statements, i)
-        if b.a.is_function_declaration(s) { b.bind(s) }
+        if b.a.is_function_declaration(s) {
+            b.bind(s)
+            functions += 1
+        }
+    }
+    if functions == 0 {
+        b.bind_node_list(statements)
+        return
     }
     for i in 0..n {
         let s = b.a.at(statements, i)
@@ -912,10 +928,12 @@ priv fn Binder.bind_optional_chain(mut b: Binder, node: Node, true_target: FlowN
 }
 
 priv fn Binder.bind_call_expression_flow(mut b: Binder, node: Node) {
-    let callee = b.a.expression(node)
-    if b.a.is_optional_chain(node) {
+    let callee = b.a.callee(node)
+    let callee_kind = b.a.kind(callee)
+    if b.a.node_flags(node) & NodeFlagsOptionalChain != 0 {
         b.bind_optional_chain_flow(node)
-    } else if b.a.kind(b.a.skip_parentheses(callee)) is .FunctionExpression | .ArrowFunction {
+    } else if (callee_kind is .FunctionExpression | .ArrowFunction)
+        || callee_kind is .ParenthesizedExpression && (b.a.kind(b.a.skip_parentheses(callee)) is .FunctionExpression | .ArrowFunction) {
         // If the target of the call expression is a function expression or arrow function we have
         // an immediately invoked function expression (IIFE). Initialize the flowNode property to
         // the current control flow (which includes evaluation of the IIFE arguments).
@@ -924,10 +942,10 @@ priv fn Binder.bind_call_expression_flow(mut b: Binder, node: Node) {
         b.bind(callee)
     } else {
         b.bind_each_child(node, .CallExpression)
-        if b.a.kind(callee) is .SuperKeyword { b.current_flow = b.create_flow_call(b.current_flow, node) }
+        if callee_kind is .SuperKeyword { b.current_flow = b.create_flow_call(b.current_flow, node) }
     }
-    if b.a.is_property_access_expression(callee) {
-        let name = b.a.name(callee)
+    if callee_kind is .PropertyAccessExpression {
+        let name = b.a.access_name(callee)
         if b.a.is_identifier(name) && b.a.is_push_or_unshift_identifier(name) && b.a.is_narrowable_operand(b.a.expression(callee)) {
             b.current_flow = b.create_flow_mutation(FlowFlagsArrayMutation, b.current_flow, node)
         }
@@ -956,20 +974,27 @@ priv fn Ast.contains_narrowable_reference(a: Ast, expr: Node) -> bool {
 }
 
 pub fn Ast.is_narrowable_reference(a: Ast, node: Node) -> bool {
-    match a.kind(node) {
-        .Identifier | .ThisKeyword | .SuperKeyword | .MetaProperty => true,
-        .PropertyAccessExpression | .ParenthesizedExpression | .NonNullExpression => a.is_narrowable_reference(a.expression(node)),
-        .ElementAccessExpression => {
-            let argument = a.argument_expression(node)
-            a.is_string_or_numeric_literal_like(argument)
-                || a.is_entity_name_expression(argument) && a.is_narrowable_reference(a.expression(node))
+    let node = node
+    loop {
+        match a.kind(node) {
+            .PropertyAccessExpression => { node = a.access_expression(node) }
+            .Identifier | .ThisKeyword | .SuperKeyword | .MetaProperty => { return true }
+            .ParenthesizedExpression | .NonNullExpression => { node = a.expression(node) }
+            .ElementAccessExpression => {
+                let argument = a.argument_expression(node)
+                if a.is_string_or_numeric_literal_like(argument) { return true }
+                if !a.is_entity_name_expression(argument) { return false }
+                node = a.expression(node)
+            }
+            .BinaryExpression => {
+                let operator = a.kind(a.operator_token(node))
+                if !(operator is .CommaToken) {
+                    return is_assignment_operator(operator) && a.is_left_hand_side_expression(a.left(node))
+                }
+                node = a.right(node)
+            }
+            _ => { return false }
         }
-        .BinaryExpression => {
-            let operator = a.kind(a.operator_token(node))
-            operator is .CommaToken && a.is_narrowable_reference(a.right(node))
-                || is_assignment_operator(operator) && a.is_left_hand_side_expression(a.left(node))
-        }
-        _ => false,
     }
 }
 

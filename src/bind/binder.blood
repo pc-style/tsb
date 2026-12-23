@@ -44,6 +44,8 @@ pub struct Binder {
     pub has_flow_effects: bool = false
     pub in_assignment_pattern: bool = false
     pub seen_parse_error: bool = false
+    /// Whether a node can have `NodeFlagsThisNodeHasError`: the parser reports an error whenever it sets that.
+    priv has_parse_errors: bool
     pub seen_commonjs_module_indicator: bool = false
     pub symbol_count: u32 = 0
     priv not_const_enum_only_modules: Vec<Symbol> = []
@@ -55,7 +57,8 @@ pub fn bind_source_file(move f: ParsedFile) -> ParsedFile from {} {
     assert !f.file.is_bound
     let ParsedFile { ast, file } = move f
     let root = file.node
-    let b = Binder { a: move ast, file: move file, root }
+    let has_parse_errors = file.diagnostics.len() != 0 || file.jsdoc_diagnostics.len() != 0 || ast.is_in_js_file(root)
+    let b = Binder { a: move ast, file: move file, root, has_parse_errors }
     b.a.set_external_module_indicator(root, b.file.external_module_indicator)
     b.a.set_commonjs_module_indicator(root, b.file.common_js_module_indicator)
     b.a.set_file_path(root, b.a.intern(b.file.path))
@@ -75,6 +78,7 @@ pub fn Binder.new_symbol(mut b: Binder, flags: u32, name: Atom) -> Symbol {
 }
 
 /// A new symbol that `node` declares.
+@inline(always)
 priv fn Binder.new_declared_symbol(mut b: Binder, flags: u32, name: Atom, parent: Symbol, node: Node) -> Symbol {
     b.symbol_count += 1
     let symbol = b.a.new_declared_symbol(flags, name, parent, node)
@@ -134,11 +138,9 @@ pub fn Binder.declare_symbol_ex(
     mut b: Binder, table: SymbolTable, parent: Symbol, node: Node, includes: u32, excludes: u32,
     is_replaceable_by_method: bool, is_computed_name: bool
 ) -> Symbol {
-    let is_default_export = b.a.has_syntactic_modifier(node, ModifierFlagsDefault)
-        || b.a.is_export_specifier(node) && b.a.module_export_name_is_default(b.a.name(node))
     // The exported symbol for an export default function/class node is always named "default"
     let name = if is_computed_name { Atom.INTERNAL_COMPUTED }
-        else if is_default_export && parent.some() { Atom.KW_DEFAULT }
+        else if parent.some() && b.a.is_default_export(node) { Atom.KW_DEFAULT }
         else { b.get_declaration_name(node) }
     if name == Atom.INTERNAL_MISSING { return b.new_declared_symbol(includes, name, parent, node) }
     // Take the symbol the table already has under this name, or add a new one. When an existing symbol conflicts with
@@ -167,7 +169,7 @@ pub fn Binder.declare_symbol_ex(
         } else if !(includes & SymbolFlagsVariable != 0 && existing & SymbolFlagsAssignment != 0
             || includes & SymbolFlagsAssignment != 0 && existing & SymbolFlagsVariable != 0) {
             // Assignment declarations are allowed to merge with variables, no matter what other flags they have.
-            b.report_duplicate(symbol, node, includes, is_default_export)
+            b.report_duplicate(symbol, node, includes)
             // An accessor that conflicts with anything but its counterpart becomes a full accessor, so that every
             // later declaration conflicts too: a getter, a property and a setter of one name are all duplicates.
             if existing & SymbolFlagsAccessor != 0 && existing & SymbolFlagsAccessor != includes & SymbolFlagsAccessor {
@@ -185,9 +187,14 @@ pub fn Binder.declare_symbol_ex(
     symbol
 }
 
+priv fn Ast.is_default_export(a: Ast, node: Node) -> bool {
+    a.has_syntactic_modifier(node, ModifierFlagsDefault)
+        || a.is_export_specifier(node) && a.module_export_name_is_default(a.name(node))
+}
+
 /// Reports that `node` can't share a name with `symbol`, on the node and on every declaration the symbol has.
 @cold
-priv fn Binder.report_duplicate(mut b: Binder, symbol: Symbol, node: Node, includes: u32, is_default_export: bool) {
+priv fn Binder.report_duplicate(mut b: Binder, symbol: Symbol, node: Node, includes: u32) {
     let flags = b.a.sym_flags(symbol)
     let declarations = b.a.nodes(b.a.sym_declarations(symbol))
     let message: Msg = if flags & SymbolFlagsBlockScopedVariable != 0 { .Cannot_redeclare_block_scoped_variable_0 }
@@ -199,7 +206,7 @@ priv fn Binder.report_duplicate(mut b: Binder, symbol: Symbol, node: Node, inclu
     }
     // `export default { }` after an exported default class or function has no `default` modifier of its own.
     let multiple_default_exports = declarations.len() != 0
-        && (is_default_export || b.a.is_export_assignment(node) && !b.a.is_export_equals(node))
+        && (b.a.is_default_export(node) || b.a.is_export_assignment(node) && !b.a.is_export_equals(node))
     if multiple_default_exports {
         message = .A_module_cannot_have_multiple_default_exports
         needs_name = false
@@ -236,9 +243,9 @@ priv fn Binder.report_duplicate(mut b: Binder, symbol: Symbol, node: Node, inclu
 /// The name a declaration's symbol gets. A computed name must be a literal.
 pub fn Binder.get_declaration_name(mut b: Binder, node: Node) -> Atom {
     // Nearly every declaration has an identifier for a name.
-    let name = b.a.name(node)
-    let is_plain = b.a.is_identifier(name)
-        && !(b.a.kind(node) is .ModuleDeclaration | .ExportAssignment | .BinaryExpression | .CallExpression)
+    let kind = b.a.kind(node)
+    let name = Node { i: b.a.known(node, kind, SLOT_name) }
+    let is_plain = b.a.is_identifier(name) && !(kind is .ModuleDeclaration | .ExportAssignment | .BinaryExpression | .CallExpression)
     if is_plain { b.a.identifier_text(name) } else { b.get_unusual_declaration_name(node) }
 }
 
@@ -331,20 +338,29 @@ priv fn Binder.declare_in_locals(mut b: Binder, container: Node, node: Node, fla
 }
 
 priv fn Binder.declare_in_exports(mut b: Binder, container: Symbol, node: Node, flags: u32, excludes: u32) -> Symbol {
-    if b.a.sym_exports(container).nil() { b.a.set_sym_exports(container, b.a.new_table_for(b.container)) }
-    b.declare_symbol(b.a.get_exports(container), container, node, flags, excludes)
+    let exports = b.a.sym_exports(container)
+    if exports.nil() {
+        exports = b.a.new_table_for(b.container)
+        b.a.set_sym_exports(container, exports)
+    }
+    b.declare_symbol(exports, container, node, flags, excludes)
 }
 
 priv fn Binder.declare_in_members(mut b: Binder, container: Symbol, node: Node, flags: u32, excludes: u32) -> Symbol {
-    if b.a.sym_members(container).nil() { b.a.set_sym_members(container, b.a.new_table_for(b.container)) }
-    b.declare_symbol(b.a.get_members(container), container, node, flags, excludes)
+    let members = b.a.sym_members(container)
+    if members.nil() {
+        members = b.a.new_table_for(b.container)
+        b.a.set_sym_members(container, members)
+    }
+    b.declare_symbol(members, container, node, flags, excludes)
 }
 
 pub fn Binder.declare_module_member(mut b: Binder, node: Node, symbol_flags: u32, symbol_excludes: u32) -> Symbol {
     let container = b.container
     let module = b.a.symbol(container)
-    let has_export_modifier = b.a.get_combined_modifier_flags(node) & ModifierFlagsExport != 0
-        || b.a.is_implicitly_exported_jsdoc_declaration(node)
+    let modifiers = b.a.get_combined_modifier_flags(node)
+    let has_export_modifier = modifiers & ModifierFlagsExport != 0
+        || (b.a.kind(node) is .JSTypeAliasDeclaration | .ModuleDeclaration) && b.a.is_implicitly_exported_jsdoc_declaration(node)
     if symbol_flags & SymbolFlagsAlias != 0 {
         return if b.a.is_export_specifier(node) || b.a.is_import_equals_declaration(node) && has_export_modifier {
             b.declare_in_exports(module, node, symbol_flags, symbol_excludes)
@@ -366,7 +382,8 @@ pub fn Binder.declare_module_member(mut b: Binder, node: Node, symbol_flags: u32
     // permitted inside another module are module augmentations, and those merge with the original module alone.
     if !b.a.is_ambient_module(node) && (has_export_modifier || b.a.node_flags(container) & NodeFlagsExportContext != 0) {
         // No local symbol for an unnamed default!
-        if !b.a.is_locals_container(container) || b.a.has_syntactic_modifier(node, ModifierFlagsDefault)
+        if !b.a.is_locals_container(container)
+            || modifiers & ModifierFlagsDefault != 0 && b.a.has_syntactic_modifier(node, ModifierFlagsDefault)
             && b.get_declaration_name(node) == Atom.INTERNAL_MISSING {
             return b.declare_in_exports(module, node, symbol_flags, symbol_excludes)
         }
@@ -398,13 +415,14 @@ pub fn Binder.declare_symbol_and_add_to_symbol_table(
     mut b: Binder, node: Node, symbol_flags: u32, symbol_excludes: u32
 ) -> Symbol {
     let container = b.container
-    match b.a.kind(container) {
+    let kind = b.a.kind(container)
+    match kind {
         .ModuleDeclaration => b.declare_module_member(node, symbol_flags, symbol_excludes),
         .SourceFile => b.declare_source_file_member(node, symbol_flags, symbol_excludes),
         .ClassExpression | .ClassDeclaration => b.declare_class_member(node, symbol_flags, symbol_excludes),
         .EnumDeclaration => b.declare_in_exports(b.a.symbol(container), node, symbol_flags, symbol_excludes),
         .TypeLiteral | .ObjectLiteralExpression | .InterfaceDeclaration | .JsxAttributes => {
-            b.declare_in_members(b.a.symbol(container), node, symbol_flags, symbol_excludes)
+            b.declare_in_members(Symbol { i: b.a.known(container, kind, SLOT_symbol) }, node, symbol_flags, symbol_excludes)
         }
         .FunctionType | .ConstructorType | .CallSignature | .ConstructSignature | .IndexSignature | .MethodDeclaration
         | .MethodSignature | .Constructor | .GetAccessor | .SetAccessor | .FunctionDeclaration | .FunctionExpression
@@ -421,18 +439,21 @@ pub fn Binder.declare_symbol_and_add_to_symbol_table(
 // ---- The walk
 
 /// Declares what `node` declares, then binds its children.
-pub fn Binder.bind(mut b: Binder, node: Node) { if node.some() { b.bind_child(node) } }
+@inline(always)
+pub fn Binder.bind(mut b: Binder, node: Node) { if node.some() { b.bind_some(node) } }
 
-/// `bind` for a node that isn't nil. A third of them are identifiers, and half of the rest are other tokens.
-@inline
+@inline(never)
+priv fn Binder.bind_some(mut b: Binder, node: Node) { b.bind_child(node) }
+
+/// `bind` for a node that isn't nil. A third of them are identifiers, which are bound without a call.
+@inline(always)
 pub fn Binder.bind_child(mut b: Binder, node: Node) {
-    let kind = b.a.kind(node)
+    let NodeHead { data: fields, kind } = b.a.heads[node.i - b.a.lo]
     if kind is .Identifier {
-        let text = b.a.identifier_text(node)
-        let has_error = b.a.node_flags(node) & NodeFlagsThisNodeHasError != 0
-        b.a.set_identifier_flow_node(node, b.current_flow)
+        let text = Atom { i: b.a.extra[fields + SLOT_text[Kind.Identifier.ix()].to_u32()] }
+        b.a.extra[fields + SLOT_flow_node[Kind.Identifier.ix()].to_u32()] = b.current_flow.i
         if text.is_keyword() { b.check_contextual_identifier(node) }
-        if has_error { b.note_error(node) }
+        if b.has_parse_errors && b.a.node_flags(node) & NodeFlagsThisNodeHasError != 0 { b.note_error(node) }
     } else if kind.ix() <= KindLastToken {
         b.bind_token(node, kind)
     } else {
@@ -440,6 +461,7 @@ pub fn Binder.bind_child(mut b: Binder, node: Node) {
     }
 }
 
+@inline(never)
 priv fn Binder.bind_token(mut b: Binder, node: Node, kind: Kind) {
     match kind {
         .ThisKeyword => {
@@ -450,7 +472,7 @@ priv fn Binder.bind_token(mut b: Binder, node: Node, kind: Kind) {
         .PrivateIdentifier => b.check_private_identifier(node),
         _ => {}
     }
-    if b.a.node_flags(node) & NodeFlagsThisNodeHasError != 0 { b.note_error(node) }
+    if b.has_parse_errors && b.a.node_flags(node) & NodeFlagsThisNodeHasError != 0 { b.note_error(node) }
 }
 
 /// Marks `node` as having an error inside, and tells its parent.
@@ -461,6 +483,7 @@ priv fn Binder.note_error(mut b: Binder, node: Node) {
 }
 
 /// Binds a node of a kind that has children.
+@inline(never)
 priv fn Binder.bind_parent(mut b: Binder, node: Node, kind: Kind) {
     // A declaration's symbol goes into the exports or members of the container's symbol, or into the container's locals.
     // Anonymous symbols, such as a type literal's, go into no table.
@@ -521,12 +544,15 @@ priv fn Binder.bind_parent(mut b: Binder, node: Node, kind: Kind) {
         .ClassExpression | .ClassDeclaration => b.bind_class_like_declaration(node),
         .InterfaceDeclaration => b.bind_block_scoped_declaration(node, SymbolFlagsInterface, SymbolFlagsInterfaceExcludes),
         .CallExpression => {
-            match b.a.get_assignment_declaration_kind(node) {
-                JSDeclarationKindObjectDefinePropertyValue => b.bind_expando_property_assignment(node),
-                JSDeclarationKindObjectDefinePropertyExports => b.bind_exports_or_object_define_property(node),
-                _ => {}
+            // In TypeScript no call declares anything.
+            if b.a.is_in_js_file(node) {
+                match b.a.get_assignment_declaration_kind(node) {
+                    JSDeclarationKindObjectDefinePropertyValue => b.bind_expando_property_assignment(node),
+                    JSDeclarationKindObjectDefinePropertyExports => b.bind_exports_or_object_define_property(node),
+                    _ => {}
+                }
+                b.bind_call_expression(node)
             }
-            if b.a.is_in_js_file(node) { b.bind_call_expression(node) }
         }
         .TypeAliasDeclaration => b.bind_block_scoped_declaration(node, SymbolFlagsTypeAlias, SymbolFlagsTypeAliasExcludes),
         .JSTypeAliasDeclaration => {
@@ -558,7 +584,8 @@ priv fn Binder.bind_parent(mut b: Binder, node: Node, kind: Kind) {
     let save_seen_parse_error = b.seen_parse_error
     b.seen_parse_error = false
     let container_flags = b.a.get_container_flags(node, kind)
-    if container_flags == 0 { b.bind_children(node, kind) } else { b.bind_container(node, kind, container_flags) }
+    if container_flags == 0 { b.bind_children_inline(node, kind) } else { b.bind_container(node, kind, container_flags) }
+    if !b.has_parse_errors { return }
     let has_error = b.seen_parse_error || b.a.node_flags(node) & NodeFlagsThisNodeHasError != 0
     b.seen_parse_error = save_seen_parse_error
     if has_error { b.note_error(node) }
@@ -799,7 +826,8 @@ priv fn Binder.bind_property_or_method_or_accessor(mut b: Binder, node: Node, sy
     if b.current_flow.some() && b.a.is_object_literal_or_class_expression_method_or_accessor(node) {
         b.a.set_flow_node(node, b.current_flow)
     }
-    if b.a.has_dynamic_name(node) {
+    // Nearly every name is an identifier, and that is never computed.
+    if !b.a.is_identifier(b.a.name(node)) && b.a.has_dynamic_name(node) {
         b.bind_anonymous_declaration(node, symbol_flags, Atom.INTERNAL_COMPUTED)
     } else {
         let _ = b.declare_symbol_and_add_to_symbol_table(node, symbol_flags, symbol_excludes)
@@ -1155,9 +1183,14 @@ priv fn Binder.declare_commonjs_variable(mut b: Binder, name: Atom) {
 /// - `IsBlockScopedContainer` makes it the block scope container only.
 /// - `IsControlFlowContainer` gives it a control flow of its own.
 /// - `PropagatesThisKeyword` lets a `this` inside it count for what is around it.
+@inline(always)
 pub fn Ast.get_container_flags(a: Ast, node: Node, kind: Kind) -> u32 {
     let flags = CONTAINER_FLAGS[kind.ix()]
-    if flags & DEPENDS_ON_NODE == 0 { return flags }
+    if flags & DEPENDS_ON_NODE == 0 { flags } else { a.find_container_flags(node, kind) }
+}
+
+@inline(never)
+priv fn Ast.find_container_flags(a: Ast, node: Node, kind: Kind) -> u32 {
     match kind {
         .PropertyDeclaration => {
             if a.initializer(node).some() { ContainerFlagsIsControlFlowContainer | ContainerFlagsIsThisContainer } else { 0 }

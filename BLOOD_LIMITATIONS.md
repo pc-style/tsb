@@ -501,7 +501,11 @@ fn forget(m: view Mutex<Rows>, owner: str) { m.with { mut s => s.rows.retain { _
 `if c.len(c.get_index_infos_of_type(t)) != 0` is refused (`live_view`), because the inner call changes `c`. In a function that nothing
 called yet, `blood check` said so at 3.4 GB. Once the functions of the checker that call each other called it too, `blood check` grew
 until it was killed at 6 GB and printed nothing. Without that line it is back at 3.4 GB. When a check of a change dies like that, look for a
-refused line in the new functions: check them before anything calls them. We have no small program that shows it.
+refused line in the new functions: check them before anything calls them.
+
+A wrong type does it too. `1 << (x & 63)` with a `u32` count where a `u64` is expected is a `type_mismatch`, but in a function that the
+control flow analysis calls, `blood check` ran for more than 200 s without an answer. `1u64 << (x & 63)` is right, and the check then takes
+80 s. We have no small program that shows either: with 1,200 functions that call each other at random the error is reported in 1 s.
 
 ## A `move` parameter that can hold a view can't be returned inside another struct
 
