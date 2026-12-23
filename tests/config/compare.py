@@ -133,8 +133,11 @@ def against_oracle(cases):
         if "panic" in want:
             skipped.append(f"{json.dumps(case)}: reference panics: {want['panic']}")
             continue
-        # Go writes a nil list as an empty one. `--showConfig` isn't ported.
-        want = {key: value for key, value in want.items() if key != "showConfig"}
+        for side in (want, got):
+            if "showConfig" in side:
+                # As text, because the order counts here.
+                side["showConfig"] = json.dumps(side["showConfig"])
+        # Go writes a nil list as an empty one.
         if "references" in want:
             want["references"], got["references"] = want["references"] or [], got.get("references") or []
         results.append((json.dumps(case), want, {key: got.get(key) for key in want}))
