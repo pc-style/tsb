@@ -1,0 +1,1141 @@
+namespace ts
+
+/// Writes class fields, private elements, static blocks and `accessor` with what the target has
+/// (estransforms/classfields.go). Private names and `super` are in class_private_names.blood.
+pub struct ClassFieldsTransformer {
+    /// Fields are defined (`useDefineForClassFields`), not assigned.
+    uses_define: bool
+    /// The target has no private elements or static blocks. Then static initializers move out of the class, and `this` and
+    /// `super` in them have to be written differently.
+    lowers_private: bool
+    /// Initializers move into the constructor, and static ones out of the class or into static blocks.
+    lowers_initializers: bool
+    lowers_accessors: bool
+    lowers_private_static_in_file: bool = false
+    legacy_decorators: bool
+
+    /// The classes that the transform is in, and earlier ones; the first stands for being in none.
+    environments: Vec<ClassLexicalEnvironment> = [ClassLexicalEnvironment {}]
+    /// The private names of each of them.
+    private_names: Vec<Map<u64, PrivateIdentifierInfo>> = [Map.new()]
+    /// The index of the innermost class whose scope the visited node is in.
+    environment: u64 = 0
+
+    /// Expressions of computed names whose element is gone, to be evaluated at the next chance.
+    pending_expressions: Vec<Node> = []
+    /// The same and static initializers, as statements that go after the variable statement with a decorated class.
+    pending_statements: Vec<Node> = []
+    current_class_container: Node = NIL
+    current_class_element: Node = NIL
+    /// What to write for the name of a class inside it.
+    class_aliases: Map<Node, Node> = Map.new()
+    enclosing_class_declarations: Vec<Node> = []
+    in_iteration_statement: bool = false
+    inside_computed_property_name: bool = false
+    parent_node: Node = NIL
+    current_node: Node = NIL
+}
+
+pub const ClassFactsNone: u32 = 0
+pub const ClassFactsClassWasDecorated: u32 = 1
+pub const ClassFactsNeedsClassConstructorReference: u32 = 2
+pub const ClassFactsNeedsClassSuperReference: u32 = 4
+pub const ClassFactsNeedsSubstitutionForThisInClassStaticField: u32 = 8
+pub const ClassFactsWillHoistInitializersToConstructor: u32 = 16
+
+/// The transform for these options, or none when it would change nothing.
+pub fn ClassFieldsTransformer.new(options: CompilerOptions) -> Option<ClassFieldsTransformer> from {} {
+    let target = options.get_emit_script_target().value()
+    let uses_define = options.get_use_define_for_class_fields()
+    if target >= ScriptTarget.ESNext.value() && uses_define { return .None }
+    let lowers_private = target < ScriptTarget.ES2022.value()
+    .Some(ClassFieldsTransformer {
+        uses_define, lowers_private,
+        lowers_initializers: !uses_define || lowers_private,
+        lowers_accessors: target < ScriptTarget.ESNext.value(),
+        legacy_decorators: options.experimental_decorators.is_true(),
+    })
+}
+
+impl Visitor for ClassFieldsTransformer {
+    fn visit_as(mut tx: Self, mut c: EmitContext, how: VisitorKind, n: Node) -> Node {
+        match how {
+            .DiscardedValue => match c.a.kind(n) {
+                .PrefixUnaryExpression | .PostfixUnaryExpression => tx.visit_pre_or_postfix_unary_expression(mut c, n, true),
+                .BinaryExpression => tx.visit_binary_expression(mut c, n, true),
+                .ParenthesizedExpression => {
+                    let expression = visit_node(mut tx, mut c, .DiscardedValue, c.a.expression(n))
+                    c.update(n, c.a.new_parenthesized_expression(expression))
+                }
+                _ => tx.visit(mut c, n),
+            },
+            .Modifier => tx.visit_modifier(c, n),
+            .HeritageClause => match c.a.kind(n) {
+                .HeritageClause => visit_each_child(mut tx, mut c, .HeritageClause, n),
+                .ExpressionWithTypeArguments => tx.visit_expression_with_type_arguments_in_heritage_clause(mut c, n),
+                _ => tx.visit(mut c, n),
+            },
+            .ClassElement => tx.visit_class_element(mut c, n),
+            .AccessorFieldResult =>
+                if c.a.is_property_declaration(n) { tx.transform_field_initializer(mut c, n) } else { tx.visit_class_element(mut c, n) },
+            .AssignmentTarget => match c.a.kind(n) {
+                .ObjectLiteralExpression | .ArrayLiteralExpression => tx.visit_assignment_pattern(mut c, n),
+                _ => tx.visit(mut c, n),
+            },
+            .ArrayAssignmentElement => tx.visit_array_assignment_element(mut c, n),
+            .ObjectAssignmentElement => tx.visit_object_assignment_element(mut c, n),
+            .Substitution => tx.visit_for_substitution(mut c, n),
+            _ => tx.visit(mut c, n),
+        }
+    }
+}
+
+priv fn ClassFieldsTransformer.visit(mut tx: ClassFieldsTransformer, mut c: EmitContext, n: Node) -> Node {
+    let grandparent = tx.parent_node
+    tx.parent_node = tx.current_node
+    tx.current_node = n
+    let out = tx.visit_worker(mut c, n)
+    tx.current_node = tx.parent_node
+    tx.parent_node = grandparent
+    out
+}
+
+priv fn ClassFieldsTransformer.visit_worker(mut tx: ClassFieldsTransformer, mut c: EmitContext, n: Node) -> Node {
+    if c.subtree_facts(n) & (SubtreeContainsClassFields | SubtreeContainsLexicalThisOrSuper) == 0 {
+        // The name of a class may still have to be replaced in it.
+        let may_have_alias = tx.current_class_container.some() && tx.class_aliases.len() > 0
+        return if may_have_alias { tx.visit_for_substitution(mut c, n) } else { n }
+    }
+    match c.a.kind(n) {
+        .SourceFile => {
+            if c.source().is_declaration_file { return n }
+            tx.lowers_private_static_in_file = c.emit_flags(n) & EFTransformPrivateStaticElements != 0
+            let result = visit_each_child(mut tx, mut c, .Visit, n)
+            let helpers = c.read_emit_helpers()
+            c.e.add_emit_helper(result, helpers)
+            result
+        }
+        .ClassDeclaration | .ClassExpression => tx.visit_class(mut c, n),
+        .ClassStaticBlockDeclaration | .PropertyDeclaration => return unreachable("a class element is visited as one"),
+        .VariableStatement => {
+            let saved = std.mem.take(mut tx.pending_statements)
+            let statement = visit_each_child(mut tx, mut c, .Visit, n)
+            let after = std.mem.take(mut tx.pending_statements)
+            tx.pending_statements = move saved
+            if after.is_empty() { return statement }
+            let statements: Vec<Node> = [statement]
+            push_nodes(mut statements, after)
+            c.new_syntax_list(statements)
+        }
+        .PropertyAssignment | .VariableDeclaration | .Parameter | .BindingElement | .ExportAssignment => {
+            let named = tx.name_anonymous_class(mut c, n)
+            visit_each_child(mut tx, mut c, .Visit, named)
+        }
+        .PrivateIdentifier => {
+            // The name isn't declared, which is an error. `#;` as a statement stays, so that running it fails too.
+            if !tx.lowers_private || c.a.is_statement(tx.parent_node) { return n }
+            let empty = c.new_identifier("")
+            c.set_original(empty, n)
+            empty
+        }
+        .PropertyAccessExpression | .ElementAccessExpression => tx.visit_property_or_element_access_expression(mut c, n),
+        .PrefixUnaryExpression | .PostfixUnaryExpression => tx.visit_pre_or_postfix_unary_expression(mut c, n, false),
+        .BinaryExpression => tx.visit_binary_expression(mut c, n, false),
+        .CallExpression => tx.visit_call_expression(mut c, n),
+        .TaggedTemplateExpression => tx.visit_tagged_template_expression(mut c, n),
+        .ExpressionStatement => {
+            if c.a.is_private_identifier(c.a.expression(n)) && tx.lowers_private { return n }
+            let expression = visit_node(mut tx, mut c, .DiscardedValue, c.a.expression(n))
+            c.update(n, c.a.new_expression_statement(expression))
+        }
+        .ForStatement => {
+            let initializer = visit_node(mut tx, mut c, .DiscardedValue, c.a.initializer(n))
+            let condition = visit_node(mut tx, mut c, .Visit, c.a.condition(n))
+            let incrementor = visit_node(mut tx, mut c, .DiscardedValue, c.a.incrementor(n))
+            let was_in_iteration = tx.in_iteration_statement
+            tx.in_iteration_statement = true
+            let body = visit_iteration_body(mut tx, mut c, .Visit, c.a.statement(n))
+            tx.in_iteration_statement = was_in_iteration
+            c.update(n, c.a.new_for_statement(initializer, condition, incrementor, body))
+        }
+        .ForInStatement | .ForOfStatement | .DoStatement | .WhileStatement => {
+            let element = tx.current_class_element
+            tx.visit_children_in(mut c, n, true, element)
+        }
+        .ThisKeyword => tx.visit_this_expression(mut c, n),
+        .FunctionDeclaration | .FunctionExpression => {
+            // A function has its own `this`. One that stands for a static element, made by the decorators transform, has not.
+            let element = if tx.stands_for_static_element(c, n) { tx.current_class_element } else { NIL }
+            tx.visit_children_in(mut c, n, false, element)
+        }
+        .Constructor | .MethodDeclaration | .GetAccessor | .SetAccessor => tx.visit_children_in(mut c, n, false, n),
+        _ => visit_each_child(mut tx, mut c, .Visit, n),
+    }
+}
+
+priv fn ClassFieldsTransformer.visit_children_in(
+    mut tx: ClassFieldsTransformer, mut c: EmitContext, n: Node, in_iteration: bool, class_element: Node,
+) -> Node {
+    let was_in_iteration = tx.in_iteration_statement
+    let saved_element = tx.current_class_element
+    tx.in_iteration_statement = in_iteration
+    tx.current_class_element = class_element
+    let out = visit_each_child(mut tx, mut c, .Visit, n)
+    tx.in_iteration_statement = was_in_iteration
+    tx.current_class_element = saved_element
+    out
+}
+
+priv fn ClassFieldsTransformer.stands_for_static_element(tx: ClassFieldsTransformer, c: EmitContext, n: Node) -> bool {
+    if tx.current_class_element.nil() || tx.current_class_container.nil() { return false }
+    let original = c.most_original(n)
+    if original == n { return false }
+    for m in c.a.nodes(c.a.members(tx.current_class_container)) { if c.most_original(m) == original && c.a.is_static(m) { return true } }
+    false
+}
+
+priv fn ClassFieldsTransformer.visit_modifier(tx: ClassFieldsTransformer, c: EmitContext, n: Node) -> Node {
+    if c.a.kind(n) is .AccessorKeyword { return if tx.lowers_accessors_in_class() { NIL } else { n } }
+    if c.a.is_modifier(n) { n } else { NIL }
+}
+
+/// Names the class that `n` gives a name, if that class loses its place as the one assigned.
+fn ClassFieldsTransformer.name_anonymous_class(mut tx: ClassFieldsTransformer, mut c: EmitContext, n: Node) -> Node {
+    let class = c.named_evaluation_value(n)
+    if !c.a.is_class_expression(class) || !tx.has_transformable_statics(c, class) { return n }
+    c.transform_named_evaluation(n, false, "")
+}
+
+/// Whether static elements move out of the class.
+priv fn ClassFieldsTransformer.has_transformable_statics(tx: ClassFieldsTransformer, c: EmitContext, class: Node) -> bool {
+    if !tx.lowers_private && c.emit_flags(class) & EFTransformPrivateStaticElements == 0 { return false }
+    for m in c.a.static_properties_and_blocks(class) {
+        if c.a.is_class_static_block_declaration(m) || c.a.is_private_identifier_class_element_declaration(m)
+            || tx.lowers_initializers && c.a.is_initialized_property(m) { return true }
+    }
+    false
+}
+
+priv fn Ast.static_properties_and_blocks(a: Ast, class: Node) -> Vec<Node> {
+    let out: Vec<Node> = []
+    for m in a.nodes(a.members(class)) { if a.is_static_property_declaration_or_class_static_block(m) { out.push(m) } }
+    out
+}
+
+// ---- Names of classes, and `this`
+
+priv fn ClassFieldsTransformer.visit_for_substitution(mut tx: ClassFieldsTransformer, mut c: EmitContext, n: Node) -> Node {
+    if c.a.is_identifier(n) { return tx.visit_identifier(mut c, n) }
+    if c.a.is_property_access_expression(n) && c.a.is_identifier(c.a.name(n)) {
+        return tx.visit_object_of_property_access(mut c, n, .Substitution)
+    }
+    visit_each_child(mut tx, mut c, .Substitution, n)
+}
+
+/// The alias of a class in the place of its name.
+priv fn ClassFieldsTransformer.visit_identifier(tx: ClassFieldsTransformer, mut c: EmitContext, n: Node) -> Node {
+    let declaration = c.get_referenced_value_declaration(n)
+    if declaration.nil() || !tx.enclosing_class_declarations.contains(declaration) { return n }
+    let alias = tx.class_aliases.get_cloned(declaration) ?? NIL
+    if alias.nil() { return n }
+    let clone = c.clone_node(alias)
+    c.set_source_map_range(clone, c.loc(n))
+    c.set_comment_range(clone, c.loc(n))
+    clone
+}
+
+/// `this` in a static initializer that moves out of the class.
+priv fn ClassFieldsTransformer.visit_this_expression(tx: ClassFieldsTransformer, mut c: EmitContext, n: Node) -> Node {
+    if !tx.lowers_private || tx.environment == 0 { return n }
+    let is_decorated = tx.environments[tx.environment].facts & ClassFactsClassWasDecorated != 0
+    let class = tx.get_class_this()
+    // The decorators transform puts computed names into an arrow function, where `this` is the right one.
+    if tx.inside_computed_property_name && (!is_decorated || tx.legacy_decorators) && class.some() { return class }
+    if !c.a.is_static_property_declaration_or_class_static_block(tx.current_class_element) { return n }
+    if class.some() { return class }
+    // The decorator may have replaced the class.
+    if is_decorated && tx.legacy_decorators { c.a.new_parenthesized_expression(c.new_void_zero_expression()) } else { n }
+}
+
+/// The variable with the class, or nil.
+priv fn ClassFieldsTransformer.get_class_this(tx: ClassFieldsTransformer) -> Node {
+    let class = tx.environments[tx.environment]
+    if class.class_this.some() { class.class_this } else { class.class_constructor }
+}
+
+/// Whether an identifier under `n` refers to the class.
+priv fn EmitContext.contains_reference_to_class(mut c: EmitContext, n: Node, class: Node, name: Atom) -> bool {
+    if n.nil() { return false }
+    let k = c.a.kind(n)
+    if k is .Identifier { return c.a.text(n) == name && c.get_referenced_value_declaration(n) == class }
+    if k is .PropertyAccessExpression { return c.contains_reference_to_class(c.a.expression(n), class, name) }
+    for s in 0..child_slot_count(k) {
+        let v = c.a.slot(n, s.to_u8())
+        if v == 0 { continue }
+        if slot_class(k, s) == 'N' {
+            if c.contains_reference_to_class(Node { i: v }, class, name) { return true }
+        } else {
+            for child in c.a.nodes(NodeList { i: v }) { if c.contains_reference_to_class(child, class, name) { return true } }
+        }
+    }
+    false
+}
+
+/// Whether the body or initializer of a member refers to its class by name.
+priv fn EmitContext.member_contains_constructor_reference(mut c: EmitContext, member: Node, class: Node) -> bool {
+    let name = c.a.get_name_of_declaration(class)
+    if name.nil() { return false }
+    let text = c.a.text(name)
+    let original = c.most_original(class)
+    let value = if c.a.is_property_declaration(member) { c.a.initializer(member) } else { c.a.body(member) }
+    c.contains_reference_to_class(value, original, text)
+}
+
+// ---- Classes
+
+/// Private fields need a variable for each round of a loop, if the class is an expression in it.
+fn ClassFieldsTransformer.requires_block_scoped_var(tx: ClassFieldsTransformer, c: EmitContext) -> bool {
+    tx.in_iteration_statement && c.a.is_class_expression(tx.current_class_container)
+}
+
+/// Declares the variable with the class itself, which each round needs only if the names of its fields differ.
+priv fn ClassFieldsTransformer.declare_class_temp(tx: ClassFieldsTransformer, mut c: EmitContext, temp: Node) {
+    let is_per_round = false
+    if tx.requires_block_scoped_var(c) {
+        for m in c.a.nodes(c.a.members(tx.current_class_container)) {
+            if c.a.is_property_declaration(m) && !c.a.has_static_modifier(m) && c.a.is_computed_property_name(c.a.name(m)) { is_per_round = true }
+        }
+    }
+    if is_per_round { c.add_lexical_declaration(temp) } else { c.add_variable_declaration(temp) }
+}
+
+priv fn EmitContext.new_class_temp(mut c: EmitContext) -> Node {
+    c.new_temp_variable_ex(AutoGenerateOptions { flags: GeneratedIdentifierFlagsReservedInNestedScopes })
+}
+
+priv fn ClassFieldsTransformer.visit_class(mut tx: ClassFieldsTransformer, mut c: EmitContext, n: Node) -> Node {
+    let saved_container = tx.current_class_container
+    let saved_expressions = std.mem.take(mut tx.pending_expressions)
+    let saved_environment = tx.environment
+    tx.current_class_container = n
+    tx.environments.push(ClassLexicalEnvironment { previous: saved_environment, class_this: c.e.class_this(n) })
+    tx.private_names.push(Map.new())
+    let environment = tx.environments.len() - 1
+    tx.environment = environment
+    tx.enclosing_class_declarations.push(c.most_original(n))
+
+    if tx.lowers_private || c.emit_flags(n) & EFTransformPrivateStaticElements != 0 {
+        tx.environments[environment].class_name = c.get_class_name_prefix(n)
+    }
+    if tx.lowers_private {
+        for m in c.a.nodes(c.a.members(n)) {
+            if c.a.is_non_static_method_or_accessor_with_private_name(m) {
+                let weak_set = tx.create_hoisted_variable_for_class(mut c, "instances", "")
+                tx.environments[environment].weak_set_name = weak_set
+                break
+            }
+        }
+    }
+    let facts = tx.get_class_facts(mut c, n)
+    tx.environments[environment].facts = facts
+    let result = if c.a.is_class_declaration(n) { tx.visit_class_declaration(mut c, n, facts) } else { tx.visit_class_expression(mut c, n, facts) }
+
+    tx.enclosing_class_declarations.truncate(tx.enclosing_class_declarations.len() - 1)
+    tx.environment = saved_environment
+    tx.current_class_container = saved_container
+    tx.pending_expressions = move saved_expressions
+    result
+}
+
+/// The class's name for generated names, or nil.
+priv fn EmitContext.get_class_name_prefix(mut c: EmitContext, class: Node) -> Node {
+    let name = c.a.get_name_of_declaration(class)
+    if c.a.is_identifier(name) { return name }
+    let assigned = c.e.assigned_name(class)
+    if !c.a.is_string_literal(assigned) { return NIL }
+    let source = c.e.text_source(assigned)
+    if c.a.is_identifier(source) { return source }
+    if is_identifier_text(c.a.atoms.bytes(c.a.text(assigned)), false) { c.a.new_identifier(c.a.text(assigned)) } else { NIL }
+}
+
+priv fn Ast.is_non_static_method_or_accessor_with_private_name(a: Ast, m: Node) -> bool {
+    (a.is_method_or_accessor(m) || a.is_auto_accessor_property_declaration(m)) && a.is_private_identifier(a.name(m)) && !a.is_static(m)
+}
+
+priv fn ClassFieldsTransformer.get_class_facts(tx: ClassFieldsTransformer, mut c: EmitContext, n: Node) -> u32 {
+    let facts = ClassFactsNone
+    let original = c.most_original(n)
+    if c.a.is_class_like(original) && class_or_constructor_parameter_is_decorated(c.a, tx.legacy_decorators, original) {
+        facts |= ClassFactsClassWasDecorated
+    }
+    let is_decorated = facts != 0
+    let has_public_fields = false
+    let has_initialized_public_fields = false
+    let has_private_elements = false
+    let has_auto_accessors = false
+    if tx.lowers_private && c.class_has_explicitly_assigned_name(n) { facts |= ClassFactsNeedsClassConstructorReference }
+    for m in c.a.nodes(c.a.members(n)) {
+        if tx.lowers_private && c.is_class_this_assignment_block(m) { facts |= ClassFactsNeedsClassConstructorReference }
+        let is_auto_accessor = c.a.is_auto_accessor_property_declaration(m)
+        if c.a.is_static(m) {
+            let is_private = c.a.is_private_identifier(c.a.name(m)) || is_auto_accessor
+            let is_anonymous_accessor = is_auto_accessor && tx.lowers_accessors && c.a.name(n).nil() && c.e.class_this(n).nil()
+            if is_private && tx.lowers_private || is_anonymous_accessor { facts |= ClassFactsNeedsClassConstructorReference }
+            if tx.lowers_private && (c.a.is_property_declaration(m) || c.a.is_class_static_block_declaration(m)) {
+                let inside = c.subtree_facts(m)
+                if inside & SubtreeContainsLexicalThis != 0 {
+                    facts |= ClassFactsNeedsSubstitutionForThisInClassStaticField
+                    if !is_decorated { facts |= ClassFactsNeedsClassConstructorReference }
+                }
+                if inside & SubtreeContainsLexicalSuper != 0 && !is_decorated {
+                    facts |= ClassFactsNeedsClassConstructorReference | ClassFactsNeedsClassSuperReference
+                }
+            }
+        } else if !c.a.has_abstract_modifier(c.most_original(m)) {
+            if is_auto_accessor {
+                has_auto_accessors = true
+                if c.a.is_private_identifier_class_element_declaration(m) { has_private_elements = true }
+            } else if c.a.is_private_identifier_class_element_declaration(m) {
+                has_private_elements = true
+                if c.member_contains_constructor_reference(m, n) { facts |= ClassFactsNeedsClassConstructorReference }
+            } else if c.a.is_property_declaration(m) {
+                has_public_fields = true
+                if c.a.initializer(m).some() { has_initialized_public_fields = true }
+            }
+        }
+    }
+    let moves_fields = if tx.uses_define { tx.lowers_private && has_public_fields } else { has_initialized_public_fields }
+    if moves_fields || tx.lowers_private && (has_private_elements || has_auto_accessors) {
+        facts |= ClassFactsWillHoistInitializersToConstructor
+    }
+    facts
+}
+
+priv fn ClassFieldsTransformer.visit_expression_with_type_arguments_in_heritage_clause(
+    mut tx: ClassFieldsTransformer, mut c: EmitContext, n: Node,
+) -> Node {
+    if tx.environments[tx.environment].facts & ClassFactsNeedsClassSuperReference == 0 { return visit_each_child(mut tx, mut c, .HeritageClause, n) }
+    let temp = c.new_class_temp()
+    c.add_variable_declaration(temp)
+    tx.environments[tx.environment].super_class_reference = temp
+    let base = visit_node(mut tx, mut c, .Visit, c.a.expression(n))
+    c.update(n, c.a.new_expression_with_type_arguments(c.new_assignment_expression(temp, base), NIL_LIST))
+}
+
+/// Whether a member refers to the class by name, so that the name is replaced in it.
+priv fn EmitContext.class_contains_constructor_reference(mut c: EmitContext, class: Node) -> bool {
+    for m in c.a.nodes(c.a.members(class)) { if c.member_contains_constructor_reference(m, class) { return true } }
+    false
+}
+
+priv fn ClassFieldsTransformer.visit_class_declaration(mut tx: ClassFieldsTransformer, mut c: EmitContext, n: Node, facts: u32) -> Node {
+    let environment = tx.environment
+    let reference_assignment = NIL
+    if facts & ClassFactsNeedsClassConstructorReference != 0 {
+        // `_classThis` will do if static blocks move out of the class too. Otherwise the assignment after the class would undo
+        // what a class decorator assigned in a static block.
+        let class_this = c.e.class_this(n)
+        let target = class_this
+        if !tx.lowers_private || class_this.nil() {
+            target = c.new_class_temp()
+            c.add_variable_declaration(target)
+        }
+        tx.environments[environment].class_constructor = if target == class_this { class_this } else { c.clone_node(target) }
+        reference_assignment = c.new_assignment_expression(target, c.get_local_name(n))
+    }
+    let alias = tx.environments[environment].class_constructor
+    if alias.some() && c.class_contains_constructor_reference(n) { tx.class_aliases.insert(c.most_original(n), alias) }
+
+    let modifiers = visit_modifiers(mut tx, mut c, .Modifier, c.a.modifiers(n))
+    let heritage_clauses = visit_nodes(mut tx, mut c, .HeritageClause, c.a.heritage_clauses(n))
+    let (members, prologue) = tx.transform_class_members(mut c, n)
+
+    let after: Vec<Node> = []
+    let expressions: Vec<Node> = []
+    if reference_assignment.some() { expressions.push(reference_assignment) }
+    push_nodes(mut expressions, tx.pending_expressions)
+    if !expressions.is_empty() { after.push(c.a.new_expression_statement(c.inline_expressions(expressions))) }
+    // A nameless class needs a name when initializers that move out of it refer to it.
+    let name = c.a.name(n)
+    if !tx.uses_define || tx.lowers_private {
+        let statics = c.a.static_properties_and_blocks(n)
+        if !statics.is_empty() {
+            if name.nil() { name = c.new_generated_name_for_node(n) }
+            let receiver = c.get_local_name(n)
+            tx.add_property_or_class_static_block_statements(mut c, mut after, statics, receiver)
+        }
+    }
+    if !after.is_empty() && c.a.has_syntactic_modifier(n, ModifierFlagsExport) && c.a.has_syntactic_modifier(n, ModifierFlagsDefault) {
+        modifiers = c.extract_modifiers(modifiers, ~ModifierFlagsExportDefault)
+        after.push(c.a.new_export_assignment(NIL_LIST, false, NIL, c.get_local_name(n)))
+    }
+    let class = c.update_class(n, modifiers, name, heritage_clauses, members)
+    let statements: Vec<Node> = []
+    if prologue.some() { statements.push(c.a.new_expression_statement(prologue)) }
+    statements.push(class)
+    push_nodes(mut statements, after)
+    c.new_syntax_list(statements)
+}
+
+priv fn ClassFieldsTransformer.visit_class_expression(mut tx: ClassFieldsTransformer, mut c: EmitContext, n: Node, facts: u32) -> Node {
+    let environment = tx.environment
+    // This was the declaration of a decorated class. What moves out of it goes after the variable statement it is in now.
+    let is_decorated_declaration = facts & ClassFactsClassWasDecorated != 0
+    let class_this = c.e.class_this(n)
+    let temp = NIL
+    if facts & ClassFactsNeedsClassConstructorReference != 0 {
+        if class_this.some() && (tx.lowers_private || c.emit_flags(n) & EFTransformPrivateStaticElements != 0) {
+            temp = class_this
+            tx.environments[environment].class_constructor = class_this
+        } else {
+            temp = c.new_class_temp()
+            tx.declare_class_temp(mut c, temp)
+            tx.environments[environment].class_constructor = c.clone_node(temp)
+        }
+    }
+    let statics = c.a.static_properties_and_blocks(n)
+    let has_transformable_statics = tx.has_transformable_statics(c, n)
+
+    let has_reference = !is_decorated_declaration && c.class_contains_constructor_reference(n)
+    let declares_temp_later = false
+    if has_reference {
+        // Whether the class gets a variable has to be known before its members are visited.
+        let needs_temp = has_transformable_statics
+        for m in c.a.nodes(c.a.members(n)) {
+            if tx.lowers_private && c.a.is_private_identifier_class_element_declaration(m) && !c.a.has_static_modifier(m) { needs_temp = true }
+        }
+        if needs_temp && tx.environments[environment].class_constructor.nil() {
+            temp = c.new_class_temp()
+            declares_temp_later = true
+            tx.environments[environment].class_constructor = c.clone_node(temp)
+        }
+        let alias = tx.environments[environment].class_constructor
+        if needs_temp && alias.some() { tx.class_aliases.insert(c.most_original(n), alias) }
+    }
+
+    let modifiers = visit_modifiers(mut tx, mut c, .Modifier, c.a.modifiers(n))
+    let heritage_clauses = visit_nodes(mut tx, mut c, .HeritageClause, c.a.heritage_clauses(n))
+    let (members, prologue) = tx.transform_class_members(mut c, n)
+    if declares_temp_later { tx.declare_class_temp(mut c, temp) }
+    let class = c.update_class(n, modifiers, c.a.name(n), heritage_clauses, members)
+
+    let expressions: Vec<Node> = []
+    if prologue.some() { expressions.push(prologue) }
+    let moves_something = has_transformable_statics || !tx.pending_expressions.is_empty()
+    if !moves_something {
+        expressions.push(class)
+    } else if !is_decorated_declaration {
+        // `(_a = class { ... }, _a.x = 1, _a)`
+        if temp.nil() {
+            temp = c.new_class_temp()
+            tx.declare_class_temp(mut c, temp)
+            let clone = c.clone_node(temp)
+            tx.environments[environment].class_constructor = clone
+            if has_reference { tx.class_aliases.insert(c.most_original(n), clone) }
+        }
+        expressions.push(c.new_assignment_expression(temp, class))
+        push_nodes(mut expressions, tx.pending_expressions)
+        for m in statics {
+            let expression = tx.transform_property_or_class_static_block_expression(mut c, m, temp)
+            if expression.nil() { continue }
+            c.e.set_original_ex(expression, m, true)
+            c.assign_comment_and_source_map_ranges(expression, m)
+            expressions.push(expression)
+        }
+        expressions.push(c.clone_node(temp))
+    } else {
+        for e in tx.pending_expressions { tx.pending_statements.push(c.a.new_expression_statement(e)) }
+        if !statics.is_empty() {
+            let receiver = if class_this.some() { class_this } else { c.get_local_name(n) }
+            let statements: Vec<Node> = []
+            tx.add_property_or_class_static_block_statements(mut c, mut statements, statics, receiver)
+            push_nodes(mut tx.pending_statements, statements)
+        }
+        let target = if temp.some() { temp } else if tx.lowers_private { class_this } else { NIL }
+        expressions.push(if target.some() { c.new_assignment_expression(target, class) } else { class })
+    }
+    if expressions.len() > 1 {
+        c.add_emit_flags(class, EFIndented)
+        for e in expressions { c.add_emit_flags(e, EFStartOnNewLine) }
+    }
+    c.inline_expressions(expressions)
+}
+
+/// The members, and an expression to evaluate before the class, or nil.
+priv fn ClassFieldsTransformer.transform_class_members(mut tx: ClassFieldsTransformer, mut c: EmitContext, n: Node) -> (NodeList, Node) {
+    let old = c.a.nodes(c.a.members(n))
+    if tx.lowers_private || tx.lowers_private_static_in_file {
+        let lowers_static = c.emit_flags(n) & EFTransformPrivateStaticElements != 0
+        for m in old {
+            if !c.a.is_private_identifier_class_element_declaration(m) { continue }
+            let name = c.a.name(m)
+            if tx.lowers_element(c, m) { tx.add_private_identifier_to_environment(mut c, m, name, false) }
+                else { tx.set_private_identifier(c, name, PrivateIdentifierInfo { kind: .Untransformed }) }
+        }
+        let weak_set = tx.environments[tx.environment].weak_set_name
+        if weak_set.some() { tx.pending_expressions.push(c.new_assignment_expression(weak_set, c.new_empty_collection("WeakSet"))) }
+        if tx.lowers_accessors_in_class() {
+            for m in old {
+                if !c.a.is_auto_accessor_property_declaration(m) { continue }
+                let storage = c.new_accessor_storage_name(m)
+                if tx.lowers_private || lowers_static && c.a.has_static_modifier(m) {
+                    tx.add_private_identifier_to_environment(mut c, m, storage, true)
+                } else if tx.get_private_identifier(c, storage).is_none() {
+                    // The decorators transform may have made the field already.
+                    tx.set_private_identifier(c, storage, PrivateIdentifierInfo { kind: .Untransformed })
+                }
+            }
+        }
+    }
+
+    let members = visit_nodes(mut tx, mut c, .ClassElement, c.a.members(n))
+    let has_constructor = false
+    for m in c.a.nodes(members) { if c.a.is_constructor_declaration(m) { has_constructor = true } }
+    let added: Vec<Node> = []
+    if !has_constructor {
+        let constructor = tx.transform_constructor(mut c, NIL, n)
+        if constructor.some() { added.push(constructor) }
+    }
+    // Pending expressions run in a static block at the top, before the other static initializers.
+    let prologue = NIL
+    if !tx.lowers_private && !tx.pending_expressions.is_empty() {
+        let statement = c.a.new_expression_statement(c.inline_expressions(tx.pending_expressions))
+        if c.subtree_facts(statement) & SubtreeContainsLexicalThisOrSuper != 0 {
+            // `this` in a computed name is the one outside of the class.
+            let temp = c.new_temp_variable()
+            c.add_variable_declaration(temp)
+            prologue = c.new_assignment_expression(temp, c.new_arrow([], c.a.new_block(c.new_node_list([statement]), false)))
+            statement = c.a.new_expression_statement(c.new_call(temp, []))
+        }
+        added.push(c.a.new_class_static_block_declaration(NIL_LIST, c.a.new_block(c.new_node_list([statement]), false)))
+        tx.pending_expressions = []
+    }
+    if added.is_empty() { return (members, prologue) }
+
+    // The blocks that name the class and assign `_classThis` stay first.
+    let first: Vec<Node> = []
+    let rest: Vec<Node> = []
+    let this_block = NIL
+    let name_block = NIL
+    for m in c.a.nodes(members) {
+        if this_block.nil() && c.is_class_this_assignment_block(m) { this_block = m }
+            else if name_block.nil() && c.is_class_named_evaluation_helper_block(m) { name_block = m }
+            else { rest.push(m) }
+    }
+    if this_block.some() { first.push(this_block) }
+    if name_block.some() { first.push(name_block) }
+    push_nodes(mut first, added)
+    push_nodes(mut first, rest)
+    (c.new_node_list_like(first, c.a.members(n)), prologue)
+}
+
+// ---- Class elements
+
+/// Whether the private element becomes an entry of a `WeakMap` or a variable.
+priv fn ClassFieldsTransformer.lowers_element(tx: ClassFieldsTransformer, c: EmitContext, n: Node) -> bool {
+    tx.lowers_private || c.a.has_static_modifier(n) && c.emit_flags(n) & EFTransformPrivateStaticElements != 0
+}
+
+priv fn ClassFieldsTransformer.lowers_accessors_in_class(tx: ClassFieldsTransformer) -> bool {
+    tx.lowers_accessors || tx.environments[tx.environment].facts & ClassFactsWillHoistInitializersToConstructor != 0
+}
+
+priv fn ClassFieldsTransformer.visit_class_element(mut tx: ClassFieldsTransformer, mut c: EmitContext, n: Node) -> Node {
+    let saved_element = tx.current_class_element
+    match c.a.kind(n) {
+        .Constructor | .GetAccessor | .SetAccessor | .MethodDeclaration | .PropertyDeclaration | .ClassStaticBlockDeclaration =>
+            tx.current_class_element = n,
+        .ComputedPropertyName => return tx.visit_computed_property_name(mut c, n),
+        .SemicolonClassElement => return n,
+        _ => return if c.a.is_modifier_like(n) { tx.visit_modifier(c, n) } else { tx.visit(mut c, n) },
+    }
+    let out = match c.a.kind(n) {
+        .Constructor => {
+            let container = tx.current_class_container
+            if container.some() { tx.transform_constructor(mut c, n, container) } else { visit_each_child(mut tx, mut c, .Visit, n) }
+        }
+        .PropertyDeclaration => {
+            let is_lowered_accessor = c.a.is_auto_accessor_property_declaration(n) && (tx.lowers_accessors_in_class()
+                || c.a.has_static_modifier(n) && c.emit_flags(n) & EFTransformPrivateStaticElements != 0)
+            if is_lowered_accessor { tx.transform_auto_accessor(mut c, n) } else { tx.transform_field_initializer(mut c, n) }
+        }
+        // When static blocks move out of the class, `visit_class_declaration` and `visit_class_expression` do that.
+        .ClassStaticBlockDeclaration => if tx.lowers_private { NIL } else { visit_each_child(mut tx, mut c, .Visit, n) },
+        _ => tx.visit_method_or_accessor_declaration(mut c, n),
+    }
+    tx.current_class_element = saved_element
+    out
+}
+
+priv fn ClassFieldsTransformer.visit_method_or_accessor_declaration(mut tx: ClassFieldsTransformer, mut c: EmitContext, n: Node) -> Node {
+    if !c.a.is_private_identifier_class_element_declaration(n) || !tx.lowers_element(c, n) { return visit_each_child(mut tx, mut c, .ClassElement, n) }
+    let .Some(info) = tx.get_private_identifier(c, c.a.name(n)) else { return unreachable("a private element is declared before it is visited") }
+    if info.kind == .Untransformed || !info.is_valid { return n }
+    // The method becomes a function in a variable.
+    let variable = match c.a.kind(n) {
+        .GetAccessor => info.getter,
+        .SetAccessor => info.setter,
+        _ => info.storage,
+    }
+    if variable.some() {
+        let modifiers = c.extract_modifiers(c.a.modifiers(n), ~(ModifierFlagsStatic | ModifierFlagsAccessor))
+        c.start_variable_environment()
+        let was_in_iteration = tx.in_iteration_statement
+        tx.in_iteration_statement = false
+        let body = visit_function_body(mut tx, mut c, .Visit, c.a.body(n))
+        let parameters = visit_nodes(mut tx, mut c, .Visit, c.a.parameters(n))
+        tx.in_iteration_statement = was_in_iteration
+        let function = c.a.new_function_expression(modifiers, c.a.asterisk_token(n), variable, NIL_LIST, parameters, NIL, NIL, body)
+        tx.pending_expressions.push(c.new_assignment_expression(variable, function))
+    }
+    NIL
+}
+
+/// Visits the expression of a computed name, which belongs to the scope around the class.
+priv fn ClassFieldsTransformer.visit_expression_of_computed_name(mut tx: ClassFieldsTransformer, mut c: EmitContext, name: Node) -> Node {
+    let saved_environment = tx.environment
+    let was_inside = tx.inside_computed_property_name
+    tx.inside_computed_property_name = true
+    let previous = tx.environments[tx.environment].previous
+    if previous != 0 { tx.environment = previous }
+    let expression = visit_node(mut tx, mut c, .Visit, c.a.expression(name))
+    tx.environment = saved_environment
+    tx.inside_computed_property_name = was_inside
+    expression
+}
+
+/// The pending expressions join the name: `[(_a = f(), _b)]`.
+priv fn ClassFieldsTransformer.visit_computed_property_name(mut tx: ClassFieldsTransformer, mut c: EmitContext, n: Node) -> Node {
+    let expression = tx.visit_expression_of_computed_name(mut c, n)
+    if !tx.pending_expressions.is_empty() {
+        let is_parenthesized = c.a.is_parenthesized_expression(expression)
+        tx.pending_expressions.push(if is_parenthesized { c.a.expression(expression) } else { expression })
+        let all = c.inline_expressions(tx.pending_expressions)
+        expression = if is_parenthesized { c.update(expression, c.a.new_parenthesized_expression(all)) } else { all }
+        tx.pending_expressions = []
+    }
+    c.update(n, c.a.new_computed_property_name(expression))
+}
+
+/// The assignment of a computed name to a variable, made by an earlier transform: `[_a = f()]`.
+priv fn Ast.find_computed_property_name_cache_assignment(a: Ast, name: Node) -> Node {
+    let n = a.expression(name)
+    loop {
+        n = a.skip_outer_expressions(n, 0)
+        if !a.is_comma_expression(n) { break }
+        n = a.right(n)
+    }
+    if a.is_assignment_expression(n, true) && a.is_identifier(a.left(n)) { n } else { NIL }
+}
+
+/// What to evaluate for the computed name of a field that leaves the class, or nil. With `should_hoist` the name is needed
+/// later and goes into a variable.
+priv fn ClassFieldsTransformer.get_property_name_expression_if_needed(
+    mut tx: ClassFieldsTransformer, mut c: EmitContext, name: Node, should_hoist: bool,
+) -> Node {
+    if !c.a.is_computed_property_name(name) { return NIL }
+    let cache = c.a.find_computed_property_name_cache_assignment(name)
+    let expression = tx.visit_expression_of_computed_name(mut c, name)
+    let inner = c.a.skip_partially_emitted_expressions(expression)
+    let is_inlineable = c.a.is_simple_inlineable_expression(inner)
+    let is_cached = cache.some()
+        || c.a.is_assignment_expression(inner, true) && c.a.is_identifier(c.a.left(inner)) && c.is_generated_identifier(c.a.left(inner))
+    if !is_cached && !is_inlineable && should_hoist {
+        let variable = c.new_generated_name_for_node(name)
+        tx.declare_for_class(mut c, variable)
+        return c.new_assignment_expression(variable, expression)
+    }
+    if is_inlineable || c.a.is_identifier(inner) { NIL } else { expression }
+}
+
+priv fn EmitContext.new_accessor_storage_name(mut c: EmitContext, n: Node) -> Node {
+    let suffix = c.a.intern("_accessor_storage")
+    c.new_generated_private_name_for_node_ex(c.a.name(n), AutoGenerateOptions { suffix })
+}
+
+/// `accessor x = 1` as `#x_accessor_storage = 1; get x() { ... } set x(value) { ... }`.
+priv fn ClassFieldsTransformer.transform_auto_accessor(mut tx: ClassFieldsTransformer, mut c: EmitContext, n: Node) -> Node {
+    let comment_range = c.comment_range(n)
+    let source_map_range = c.source_map_range(n)
+    // The name is needed twice but evaluated once.
+    let name = c.a.name(n)
+    let getter_name = name
+    let setter_name = name
+    if c.a.is_computed_property_name(name) && !c.a.is_simple_inlineable_expression(c.a.expression(name)) {
+        let cache = c.a.find_computed_property_name_cache_assignment(name)
+        let variable = c.a.left(cache)
+        if cache.nil() {
+            variable = c.new_temp_variable()
+            c.set_source_map_range(variable, c.loc(c.a.expression(name)))
+            c.add_variable_declaration(variable)
+        }
+        let expression = visit_node(mut tx, mut c, .Visit, c.a.expression(name))
+        if cache.nil() {
+            expression = c.new_assignment_expression(variable, expression)
+            c.set_source_map_range(expression, c.loc(c.a.expression(name)))
+        }
+        getter_name = c.update(name, c.a.new_computed_property_name(expression))
+        setter_name = c.update(name, c.a.new_computed_property_name(variable))
+    }
+    let modifiers = visit_modifiers(mut tx, mut c, .Modifier, c.a.modifiers(n))
+    let field = c.update(n, c.a.new_property_declaration(modifiers, c.new_accessor_storage_name(n), NIL, NIL, c.a.initializer(n)))
+    c.set_original(field, n)
+    c.add_emit_flags(field, EFNoComments)
+    c.set_source_map_range(field, source_map_range)
+
+    let receiver = NIL
+    if c.a.is_static(n) {
+        receiver = tx.get_class_this()
+        if receiver.nil() { receiver = c.a.name(tx.current_class_container) }
+    }
+    if receiver.nil() { receiver = c.new_this_expression() }
+
+    let read = c.new_property_access(receiver, c.new_accessor_storage_name(n))
+    let getter_body = c.a.new_block(c.new_node_list([c.a.new_return_statement(read)]), false)
+    let getter = c.a.new_get_accessor_declaration(modifiers, getter_name, NIL_LIST, c.new_node_list([]), NIL, NIL, getter_body)
+    c.set_original(getter, n)
+    c.set_comment_range(getter, comment_range)
+    c.set_source_map_range(getter, source_map_range)
+
+    // New modifiers, so that comments aren't printed twice.
+    let flags: u32 = 0
+    for m in c.a.nodes(modifiers) { flags |= modifier_to_flag(c.a.kind(m)) }
+    let parameter = c.a.new_parameter_declaration(NIL_LIST, NIL, c.new_identifier("value"), NIL, NIL, NIL)
+    let write = c.new_assignment_expression(c.new_property_access(receiver, c.new_accessor_storage_name(n)), c.new_identifier("value"))
+    let setter_body = c.a.new_block(c.new_node_list([c.a.new_expression_statement(write)]), false)
+    let setter = c.a.new_set_accessor_declaration(
+        c.a.create_modifiers_from_modifier_flags(flags), setter_name, NIL_LIST, c.new_node_list([parameter]), NIL, NIL, setter_body,
+    )
+    c.set_original(setter, n)
+    c.add_emit_flags(setter, EFNoComments)
+    c.set_source_map_range(setter, source_map_range)
+    c.new_syntax_list(visit_slice(mut tx, mut c, .AccessorFieldResult, [field, getter, setter]))
+}
+
+priv fn ClassFieldsTransformer.transform_field_initializer(mut tx: ClassFieldsTransformer, mut c: EmitContext, n: Node) -> Node {
+    if c.a.is_private_identifier_class_element_declaration(n) { return tx.transform_private_field_initializer(mut c, n) }
+    if !tx.lowers_initializers || c.a.is_auto_accessor_property_declaration(n) { return tx.visit_field(mut c, n) }
+    let should_hoist = c.a.initializer(n).some() || tx.uses_define
+    let expression = tx.get_property_name_expression_if_needed(mut c, c.a.name(n), should_hoist)
+    if expression.some() { c.flatten_comma_list(expression, mut tx.pending_expressions) }
+    if !c.a.is_static(n) || tx.lowers_private { return NIL }
+    // `static x = 1` becomes `static { this.x = 1; }`.
+    let this_expression = c.new_this_expression()
+    let statement = tx.transform_property_or_class_static_block(mut c, n, this_expression)
+    if statement.nil() { return NIL }
+    let block = c.a.new_class_static_block_declaration(NIL_LIST, c.a.new_block(c.new_node_list([statement]), false))
+    c.set_original(block, n)
+    c.set_comment_range(block, c.loc(n))
+    c.add_emit_flags(statement, EFNoComments)
+    block
+}
+
+/// The field as a field.
+priv fn ClassFieldsTransformer.visit_field(mut tx: ClassFieldsTransformer, mut c: EmitContext, n: Node) -> Node {
+    let modifiers = visit_modifiers(mut tx, mut c, .Modifier, c.a.modifiers(n))
+    let name = c.a.name(n)
+    name = if c.a.is_computed_property_name(name) { tx.visit_computed_property_name(mut c, name) } else { visit_node(mut tx, mut c, .Visit, name) }
+    let initializer = visit_node(mut tx, mut c, .Visit, c.a.initializer(n))
+    c.update(n, c.a.new_property_declaration(modifiers, name, NIL, NIL, initializer))
+}
+
+priv fn ClassFieldsTransformer.transform_private_field_initializer(mut tx: ClassFieldsTransformer, mut c: EmitContext, n: Node) -> Node {
+    if tx.lowers_element(c, n) {
+        let .Some(info) = tx.get_private_identifier(c, c.a.name(n)) else { return unreachable("a private element is declared before it is visited") }
+        if info.kind == .Untransformed || !info.is_valid { return n }
+        if info.is_static && !tx.lowers_private {
+            let this_expression = c.new_this_expression()
+            let statement = tx.transform_property_or_class_static_block(mut c, n, this_expression)
+            if statement.some() { return c.a.new_class_static_block_declaration(NIL_LIST, c.a.new_block(c.new_node_list([statement]), true)) }
+        }
+        return NIL
+    }
+    let moves_initializer = !tx.uses_define && !c.a.has_static_modifier(n)
+        && tx.environments[tx.environment].facts & ClassFactsWillHoistInitializersToConstructor != 0
+    if moves_initializer {
+        let modifiers = visit_modifiers(mut tx, mut c, .Visit, c.a.modifiers(n))
+        return c.update(n, c.a.new_property_declaration(modifiers, c.a.name(n), NIL, NIL, NIL))
+    }
+    let named = tx.name_anonymous_class(mut c, n)
+    tx.visit_field(mut c, named)
+}
+
+/// The expressions between the commas.
+priv fn EmitContext.flatten_comma_list(c: EmitContext, n: Node, mut out: Vec<Node>) {
+    if c.a.is_parenthesized_expression(n) && c.a.node_is_synthesized(n) {
+        c.flatten_comma_list(c.a.expression(n), mut out)
+    } else if c.a.is_comma_expression(n) {
+        c.flatten_comma_list(c.a.left(n), mut out)
+        c.flatten_comma_list(c.a.right(n), mut out)
+    } else { out.push(n) }
+}
+
+// ---- Constructors
+
+priv fn ClassFieldsTransformer.transform_constructor(mut tx: ClassFieldsTransformer, mut c: EmitContext, constructor: Node, class: Node) -> Node {
+    if tx.environments[tx.environment].facts & ClassFactsWillHoistInitializersToConstructor == 0 {
+        return visit_each_child(mut tx, mut c, .Visit, constructor)
+    }
+    let base = c.a.get_class_extends_heritage_element(class)
+    let is_derived = base.some() && !(c.a.kind(c.a.skip_outer_expressions(c.a.expression(base), OEKAll)) is .NullKeyword)
+    let parameters = visit_nodes(mut tx, mut c, .Visit, c.a.parameters(constructor))
+    let body = tx.transform_constructor_body(mut c, class, constructor, is_derived)
+    if body.nil() { return visit_each_child(mut tx, mut c, .Visit, constructor) }
+    if constructor.some() { return c.update(constructor, c.a.new_constructor_declaration(NIL_LIST, NIL_LIST, parameters, NIL, NIL, body)) }
+    let result = c.a.new_constructor_declaration(NIL_LIST, NIL_LIST, c.new_node_list([]), NIL, NIL, body)
+    c.set_loc(result, c.loc(class))
+    result
+}
+
+priv fn ClassFieldsTransformer.transform_constructor_body(
+    mut tx: ClassFieldsTransformer, mut c: EmitContext, class: Node, constructor: Node, is_derived: bool,
+) -> Node {
+    let from_parameters: Vec<Node> = []
+    let properties: Vec<Node> = []
+    let has_private_methods = false
+    for m in c.a.nodes(c.a.members(class)) {
+        if c.a.is_non_static_method_or_accessor_with_private_name(m) { has_private_methods = true }
+        if !c.a.is_property_declaration(m) || c.a.has_static_modifier(m) { continue }
+        if constructor.some() && c.a.is_parameter_property_declaration(c.most_original(m), constructor) {
+            from_parameters.push(m)
+        } else if tx.uses_define || c.a.initializer(m).some() || c.a.is_private_identifier(c.a.name(m)) || c.a.has_accessor_modifier(m) {
+            properties.push(m)
+        }
+    }
+    if constructor.nil() && properties.is_empty() && !has_private_methods { return visit_function_body(mut tx, mut c, .Visit, NIL) }
+
+    c.start_variable_environment()
+    let receiver = c.new_this_expression()
+    let initializers: Vec<Node> = []
+    // Initializers may call private methods, so these come first.
+    if tx.lowers_private && has_private_methods {
+        let weak_set = tx.environments[tx.environment].weak_set_name
+        initializers.push(c.a.new_expression_statement(c.new_method_call(weak_set, c.new_identifier("add"), [receiver])))
+    }
+    tx.add_property_or_class_static_block_statements(mut c, mut initializers, from_parameters, receiver)
+    tx.add_property_or_class_static_block_statements(mut c, mut initializers, properties, receiver)
+
+    let statements: Vec<Node> = []
+    let old_body = c.a.body(constructor)
+    let old = c.a.nodes(c.a.statements(old_body))
+    if old_body.some() {
+        let offset = c.standard_prologue_len(old)
+        push_nodes(mut statements, old[..offset])
+        let super_path = c.a.find_super_statement_index_path(old, offset)
+        if super_path.is_empty() {
+            push_nodes(mut statements, initializers)
+            let rest = visit_slice(mut tx, mut c, .Visit, old[c.skip_parameter_properties(old, offset, constructor)..])
+            push_nodes(mut statements, rest)
+        } else {
+            tx.transform_constructor_body_worker(mut c, mut statements, old, offset, super_path, initializers, constructor)
+        }
+    } else {
+        if constructor.nil() && is_derived {
+            let arguments = c.a.new_spread_element(c.new_identifier("arguments"))
+            statements.push(c.a.new_expression_statement(c.new_call(c.a.new_keyword_expression(.SuperKeyword), [arguments])))
+        }
+        push_nodes(mut statements, initializers)
+    }
+    statements = c.end_and_merge_variable_environment(statements)
+    if statements.is_empty() && constructor.nil() { return NIL }
+
+    let multi_line = if old_body.some() && old.len() >= statements.len() { c.a.multi_line(old_body) } else { !statements.is_empty() }
+    let list = c.new_node_list_like(statements, if old_body.some() { c.a.statements(old_body) } else { c.a.members(class) })
+    let block = c.a.new_block(list, multi_line)
+    if old_body.some() { c.set_loc(block, c.loc(old_body)) }
+    block
+}
+
+/// The index of the first statement from `at` on that isn't the assignment of a parameter property.
+priv fn EmitContext.skip_parameter_properties(c: EmitContext, statements: [Node], at: u64, constructor: Node) -> u64 {
+    let at = at
+    while at < statements.len() && c.a.is_parameter_property_declaration(c.most_original(statements[at]), constructor) { at += 1 }
+    at
+}
+
+/// Puts the initializers right after the call of `super`, which may be in `try` blocks.
+priv fn ClassFieldsTransformer.transform_constructor_body_worker(
+    mut tx: ClassFieldsTransformer, mut c: EmitContext, mut out: Vec<Node>, statements: [Node], offset: u64, super_path: [u64],
+    initializers: [Node], constructor: Node,
+) {
+    let at = super_path[0]
+    push_nodes(mut out, visit_slice(mut tx, mut c, .Visit, statements[offset..at]))
+    let statement = statements[at]
+    let next = at + 1
+    if c.a.is_try_statement(statement) {
+        let try_block = c.a.try_block(statement)
+        let inner: Vec<Node> = []
+        let old = c.a.nodes(c.a.statements(try_block))
+        tx.transform_constructor_body_worker(mut c, mut inner, old, 0, super_path[1..], initializers, constructor)
+        let list = c.new_node_list_like(inner, c.a.statements(try_block))
+        let catch_clause = visit_node(mut tx, mut c, .Visit, c.a.catch_clause(statement))
+        let finally_block = visit_node(mut tx, mut c, .Visit, c.a.finally_block(statement))
+        let block = c.update(try_block, c.a.new_block(list, c.a.multi_line(try_block)))
+        out.push(c.update(statement, c.a.new_try_statement(block, catch_clause, finally_block)))
+    } else {
+        push_nodes(mut out, visit_slice(mut tx, mut c, .Visit, [statement]))
+        next = c.skip_parameter_properties(statements, next, constructor)
+        push_nodes(mut out, initializers)
+    }
+    push_nodes(mut out, visit_slice(mut tx, mut c, .Visit, statements[next..]))
+}
+
+// ---- Initializers
+
+priv fn ClassFieldsTransformer.add_property_or_class_static_block_statements(
+    mut tx: ClassFieldsTransformer, mut c: EmitContext, mut statements: Vec<Node>, properties: [Node], receiver: Node,
+) {
+    for p in properties {
+        if c.a.is_static(p) && !tx.lowers_private { continue }
+        let statement = tx.transform_property_or_class_static_block(mut c, p, receiver)
+        if statement.some() { statements.push(statement) }
+    }
+}
+
+/// The statement for a field's initializer or for a static block, or nil when there's nothing to run.
+priv fn ClassFieldsTransformer.transform_property_or_class_static_block(
+    mut tx: ClassFieldsTransformer, mut c: EmitContext, n: Node, receiver: Node,
+) -> Node {
+    let expression = tx.transform_property_or_class_static_block_expression(mut c, n, receiver)
+    if expression.nil() { return NIL }
+    let statement = c.a.new_expression_statement(expression)
+    c.set_original(statement, n)
+    c.add_emit_flags(statement, c.emit_flags(n) & EFNoComments)
+    c.set_comment_range(statement, c.loc(n))
+    let original = c.most_original(n)
+    if c.a.is_parameter_declaration(original) {
+        c.set_source_map_range(statement, c.loc(original))
+        c.add_emit_flags(statement, EFNoComments)
+    } else {
+        c.set_source_map_range(statement, c.move_range_past_modifiers(n))
+    }
+    // The statement has them.
+    c.e.set_synthetic_leading_comments(expression, [])
+    c.e.set_synthetic_trailing_comments(expression, [])
+    // The getter has the comments of an `accessor`.
+    if c.a.has_accessor_modifier(original) { c.add_emit_flags(statement, EFNoComments) }
+    statement
+}
+
+priv fn ClassFieldsTransformer.transform_property_or_class_static_block_expression(
+    mut tx: ClassFieldsTransformer, mut c: EmitContext, n: Node, receiver: Node,
+) -> Node {
+    let saved_element = tx.current_class_element
+    if c.a.is_class_static_block_declaration(n) {
+        tx.current_class_element = n
+        let out = tx.transform_class_static_block_declaration(mut c, n)
+        tx.current_class_element = saved_element
+        return out
+    }
+    let out = tx.transform_property(mut c, n, receiver)
+    if out.some() && c.a.has_static_modifier(n) {
+        c.add_emit_flags(out, EFNoLexicalThis)
+        if tx.environments[tx.environment].facts != 0 {
+            c.set_original(out, n)
+            c.set_source_map_range(out, c.source_map_range(c.a.name(n)))
+        }
+    }
+    tx.current_class_element = saved_element
+    out
+}
+
+/// `static { ... }` as `(() => { ... })()`
+priv fn ClassFieldsTransformer.transform_class_static_block_declaration(mut tx: ClassFieldsTransformer, mut c: EmitContext, n: Node) -> Node {
+    if !tx.lowers_private { return NIL }
+    if c.is_class_this_assignment_block(n) || c.is_class_named_evaluation_helper_block(n) {
+        let expression = visit_node(mut tx, mut c, .Visit, c.a.get_only_expression_of_static_block(n))
+        // `_classThis = _classThis` does nothing.
+        let is_noop = c.a.is_assignment_expression(expression, true) && c.a.left(expression) == c.a.right(expression)
+        return if is_noop { NIL } else { expression }
+    }
+    c.start_variable_environment()
+    let old = c.a.statements(c.a.body(n))
+    let statements = visit_slice(mut tx, mut c, .Visit, c.a.nodes(old))
+    statements = c.end_and_merge_variable_environment(statements)
+    let call = c.new_immediately_invoked_arrow_function(statements)
+    let arrow = c.a.skip_parentheses(c.a.expression(call))
+    c.set_original(arrow, n)
+    c.add_emit_flags(arrow, EFNoLexicalArguments | EFNoLexicalThis)
+    // With the range of the statements, comments in an empty block are printed.
+    c.set_list_loc(c.a.statements(c.a.body(arrow)), c.list_loc(old))
+    c.set_original(call, n)
+    c.assign_source_map_range(call, n)
+    call
+}
+
+/// The expression that gives a field its value, or nil when there's nothing to run.
+priv fn ClassFieldsTransformer.transform_property(mut tx: ClassFieldsTransformer, mut c: EmitContext, n: Node, receiver: Node) -> Node {
+    let n = tx.name_anonymous_class(mut c, n)
+    let name = c.a.name(n)
+    let is_static = c.a.has_static_modifier(n)
+    if c.a.has_accessor_modifier(n) {
+        name = c.new_accessor_storage_name(n)
+    } else if c.a.is_computed_property_name(name) && !c.a.is_simple_inlineable_expression(c.a.expression(name)) {
+        // The variable that `get_property_name_expression_if_needed` made.
+        name = c.update(name, c.a.new_computed_property_name(c.new_generated_name_for_node(name)))
+    }
+    if is_static { tx.current_class_element = n }
+
+    if c.a.is_private_identifier(name) && tx.lowers_element(c, n) {
+        let .Some(info) = tx.access_private_identifier(c, name) else { return unreachable("a private element is declared before it is visited") }
+        if info.kind != .Field { return NIL }
+        let value = visit_node(mut tx, mut c, .Visit, c.a.initializer(n))
+        if value.nil() { value = c.new_void_zero_expression() }
+        if !info.is_static { return c.new_method_call(info.brand_check_identifier, c.new_identifier("set"), [receiver, value]) }
+        let object = c.a.new_object_literal_expression(c.new_node_list([c.new_property("value", value)]), false)
+        return c.new_assignment_expression(info.storage, object)
+    }
+    if (c.a.is_private_identifier(name) || is_static) && c.a.initializer(n).nil() { return NIL }
+    let original = c.most_original(n)
+    if c.a.has_abstract_modifier(original) { return NIL }
+
+    let value = visit_node(mut tx, mut c, .Visit, c.a.initializer(n))
+    if c.a.is_parameter_property_declaration(original, c.a.parent(original)) && c.a.is_identifier(name) {
+        // The parameter gives the value. Only decorators add an initializer, which runs before.
+        let local_name = c.clone_node(name)
+        value = if value.some() { c.inline_expressions([c.unwrap_run_initializers(value), local_name]) } else { local_name }
+        c.add_emit_flags(name, EFNoComments | EFNoSourceMap)
+        c.set_source_map_range(local_name, c.loc(c.a.name(original)))
+        c.add_emit_flags(local_name, EFNoComments)
+    } else if value.nil() {
+        value = c.new_void_zero_expression()
+    }
+
+    if !tx.uses_define || c.a.is_private_identifier(name) {
+        let member = c.create_member_access_for_property_name(receiver, name)
+        c.add_emit_flags(member, EFNoLeadingComments)
+        return c.new_assignment_expression(member, value)
+    }
+    let key = if c.a.is_computed_property_name(name) { c.a.expression(name) }
+        else if c.a.is_identifier(name) { c.a.new_string_literal(c.a.text(name), TokenFlagsNone) } else { name }
+    let properties: Vec<Node> = [
+        c.new_property("enumerable", c.new_true_expression()), c.new_property("configurable", c.new_true_expression()),
+        c.new_property("writable", c.new_true_expression()), c.new_property("value", value),
+    ]
+    let descriptor = c.a.new_object_literal_expression(c.new_node_list(properties), true)
+    c.new_object_define_property_call(receiver, key, descriptor)
+}
+
+/// The call in `(__runInitializers(this, _instanceExtraInitializers), void 0)`; any other expression is itself.
+priv fn EmitContext.unwrap_run_initializers(c: EmitContext, n: Node) -> Node {
+    if !c.a.is_parenthesized_expression(n) || !c.a.is_comma_expression(c.a.expression(n)) { return n }
+    let call = c.a.left(c.a.expression(n))
+    let zero = c.a.right(c.a.expression(n))
+    let is_wrapped = c.is_call_to_helper(call, "__runInitializers") && c.a.is_void_expression(zero) && c.a.is_numeric_literal(c.a.expression(zero))
+    if is_wrapped { call } else { n }
+}
+
+/// `receiver.name` or `receiver[name]`
+pub fn EmitContext.create_member_access_for_property_name(mut c: EmitContext, receiver: Node, name: Node) -> Node {
+    if c.a.is_computed_property_name(name) {
+        let access = c.a.new_element_access_expression(receiver, NIL, c.a.expression(name), NodeFlagsNone)
+        c.set_loc(access, c.loc(name))
+        return access
+    }
+    let access = if c.a.is_identifier(name) || c.a.is_private_identifier(name) { c.new_property_access(receiver, name) }
+        else { c.a.new_element_access_expression(receiver, NIL, name, NodeFlagsNone) }
+    c.set_comment_range(access, c.loc(name))
+    c.set_source_map_range(access, c.loc(name))
+    c.add_emit_flags(access, EFNoNestedSourceMaps)
+    access
+}

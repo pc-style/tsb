@@ -1,0 +1,159 @@
+namespace ts
+
+// Anonymous classes and functions take their name from where they are assigned, as in `x = class {}`. A transform that moves
+// them gives the name with `__setFunctionName` (estransforms/namedevaluation.go, classthis.go).
+
+/// The anonymous class or function that `n` gives a name, or nil.
+pub fn EmitContext.named_evaluation_value(c: EmitContext, n: Node) -> Node {
+    if !c.a.is_named_evaluation_source(n) { return NIL }
+    let value = c.a.skip_outer_expressions(match c.a.kind(n) {
+        .ShorthandPropertyAssignment => c.a.object_assignment_initializer(n),
+        .BinaryExpression => c.a.right(n),
+        .ExportAssignment => c.a.expression(n),
+        _ => c.a.initializer(n),
+    }, OEKAll)
+    let is_anonymous = match c.a.kind(value) {
+        .ClassExpression => c.a.name(value).nil() && !c.class_has_explicitly_assigned_name(value),
+        .FunctionExpression => c.a.name(value).nil(),
+        .ArrowFunction => true,
+        _ => false,
+    }
+    if is_anonymous { value } else { NIL }
+}
+
+/// The only expression in a `static {}` block with a single statement, or nil.
+pub fn Ast.get_only_expression_of_static_block(a: Ast, n: Node) -> Node {
+    if !a.is_class_static_block_declaration(n) { return NIL }
+    let statements = a.statements(a.body(n))
+    if a.len(statements) != 1 || !a.is_expression_statement(a.at(statements, 0)) { return NIL }
+    a.expression(a.at(statements, 0))
+}
+
+/// Whether the node is `static { __setFunctionName(this, "name"); }`, as made below.
+pub fn EmitContext.is_class_named_evaluation_helper_block(c: EmitContext, n: Node) -> bool {
+    let call = c.a.get_only_expression_of_static_block(n)
+    if call.nil() || !c.is_call_to_helper(call, "__setFunctionName") { return false }
+    let arguments = c.a.arguments(call)
+    c.a.len(arguments) >= 2 && c.a.at(arguments, 1) == c.e.assigned_name(n)
+}
+
+pub fn EmitContext.class_has_explicitly_assigned_name(c: EmitContext, class: Node) -> bool {
+    if c.e.assigned_name(class).nil() { return false }
+    for m in c.a.nodes(c.a.members(class)) { if c.is_class_named_evaluation_helper_block(m) { return true } }
+    false
+}
+
+/// Whether the node is `static { _classThis = this; }`, where `_classThis` is what the block's `class_this` note says.
+pub fn EmitContext.is_class_this_assignment_block(c: EmitContext, n: Node) -> bool {
+    let assignment = c.a.get_only_expression_of_static_block(n)
+    c.a.is_assignment_expression(assignment, true) && c.a.is_identifier(c.a.left(assignment)) && c.e.class_this(n) == c.a.left(assignment)
+        && c.a.kind(c.a.right(assignment)) is .ThisKeyword
+}
+
+/// `static { __setFunctionName(this, "name"); }`. `this_expression` stands for `this` unless it is nil.
+pub fn EmitContext.create_class_named_evaluation_helper_block(mut c: EmitContext, assigned_name: Node, this_expression: Node) -> Node {
+    let class = if this_expression.some() { this_expression } else { c.new_this_expression() }
+    let statement = c.a.new_expression_statement(c.new_helper_call(.SetFunctionName, [class, assigned_name]))
+    let block = c.a.new_class_static_block_declaration(NIL_LIST, c.a.new_block(c.new_node_list([statement]), false))
+    c.e.set_assigned_name(block, assigned_name)
+    block
+}
+
+/// Gives a class such a block, after the one that assigns `_classThis`, unless it has one.
+pub fn EmitContext.inject_class_named_evaluation_helper_block_if_missing(
+    mut c: EmitContext, class: Node, assigned_name: Node, this_expression: Node,
+) -> Node {
+    if c.class_has_explicitly_assigned_name(class) { return class }
+    let block = c.create_class_named_evaluation_helper_block(assigned_name, this_expression)
+    if c.a.name(class).some() { c.set_source_map_range(c.a.at(c.a.statements(c.a.body(block)), 0), c.loc(c.a.name(class))) }
+    let old = c.a.nodes(c.a.members(class))
+    let at: u64 = 0
+    for i in 0..old.len() { if c.is_class_this_assignment_block(old[i]) { at = i + 1; break } }
+    let members = old[..at].to_vec()
+    members.push(block)
+    push_nodes(mut members, old[at..])
+    let list = c.new_node_list_like(members, c.a.members(class))
+    let result = c.update_class(class, c.a.modifiers(class), c.a.name(class), c.a.heritage_clauses(class), list)
+    c.e.set_assigned_name(result, assigned_name)
+    let class_this = c.e.class_this(class)
+    if class_this.some() { c.e.set_class_this(result, class_this) }
+    result
+}
+
+pub fn EmitContext.update_class(
+    mut c: EmitContext, n: Node, modifiers: NodeList, name: Node, heritage_clauses: NodeList, members: NodeList,
+) -> Node {
+    let candidate = if c.a.is_class_declaration(n) { c.a.new_class_declaration(modifiers, name, NIL_LIST, heritage_clauses, members) }
+        else { c.a.new_class_expression(modifiers, name, NIL_LIST, heritage_clauses, members) }
+    c.update(n, candidate)
+}
+
+/// The string to name an anonymous function after an identifier.
+priv fn EmitContext.get_assigned_name_of_identifier(mut c: EmitContext, name: Node, expression: Node) -> Node {
+    let original = c.most_original(c.a.skip_outer_expressions(expression, OEKAll))
+    if c.a.kind(original) is .ClassDeclaration | .FunctionDeclaration && c.a.name(original).nil()
+        && c.a.has_syntactic_modifier(original, ModifierFlagsDefault) { return c.new_string_literal("default") }
+    c.new_string_literal_from_node(name)
+}
+
+/// The string to name an anonymous function after a property, and the property's name. A computed name is kept in a variable.
+pub fn EmitContext.get_assigned_name_of_property_name(mut c: EmitContext, name: Node) -> (Node, Node) {
+    if c.a.is_property_name_literal(name) || c.a.is_private_identifier(name) { return (c.new_string_literal_from_node(name), name) }
+    let expression = c.a.expression(name)
+    if c.a.is_property_name_literal(expression) && !c.a.is_identifier(expression) {
+        return (c.new_string_literal_from_node(expression), name)
+    }
+    let assigned_name = c.new_generated_name_for_node(name)
+    c.add_variable_declaration(assigned_name)
+    let assignment = c.new_assignment_expression(assigned_name, c.new_helper_call(.PropKey, [expression]))
+    (assigned_name, c.update(name, c.a.new_computed_property_name(assignment)))
+}
+
+priv fn EmitContext.finish_transform_named_evaluation(
+    mut c: EmitContext, expression: Node, assigned_name: Node, ignore_empty_string_literal: bool,
+) -> Node {
+    if ignore_empty_string_literal && c.a.is_string_literal(assigned_name) && c.a.text(assigned_name) == Atom.EMPTY { return expression }
+    let inner = c.a.skip_outer_expressions(expression, OEKAll)
+    let updated = if c.a.is_class_expression(inner) { c.inject_class_named_evaluation_helper_block_if_missing(inner, assigned_name, NIL) }
+        else { c.new_helper_call(.SetFunctionName, [inner, assigned_name]) }
+    c.restore_outer_expressions(expression, updated, OEKAll)
+}
+
+/// Names the anonymous class or function that `n`, for which `named_evaluation_value` has an answer, assigns. The name is
+/// `assigned_name_text`, or, when that is empty, what `n` assigns to.
+pub fn EmitContext.transform_named_evaluation(
+    mut c: EmitContext, n: Node, ignore_empty_string_literal: bool, assigned_name_text: str,
+) -> Node {
+    let k = c.a.kind(n)
+    let value = match k {
+        .ShorthandPropertyAssignment => c.a.object_assignment_initializer(n),
+        .BinaryExpression => c.a.right(n),
+        .ExportAssignment => c.a.expression(n),
+        _ => c.a.initializer(n),
+    }
+    let name = if k is .BinaryExpression { c.a.left(n) } else if k is .ExportAssignment { NIL } else { c.a.name(n) }
+    let assigned_name = NIL
+    if !assigned_name_text.is_empty() || k is .ExportAssignment {
+        let default_text = if k is .ExportAssignment && !c.a.is_export_equals(n) { "default" } else { "" }
+        assigned_name = c.new_string_literal(if assigned_name_text.is_empty() { default_text } else { assigned_name_text })
+    } else if k is .PropertyAssignment | .PropertyDeclaration {
+        let (text, updated_name) = c.get_assigned_name_of_property_name(name)
+        assigned_name = text
+        name = updated_name
+    } else {
+        assigned_name = c.get_assigned_name_of_identifier(name, value)
+    }
+    value = c.finish_transform_named_evaluation(value, assigned_name, ignore_empty_string_literal)
+    let candidate = match k {
+        .PropertyAssignment => c.a.new_property_assignment(NIL_LIST, name, NIL, NIL, value),
+        .ShorthandPropertyAssignment => c.a.new_shorthand_property_assignment(NIL_LIST, name, NIL, NIL, c.a.equals_token(n), value),
+        .VariableDeclaration => c.a.new_variable_declaration(name, NIL, NIL, value),
+        .Parameter => c.a.new_parameter_declaration(NIL_LIST, c.a.dot_dot_dot_token(n), name, NIL, NIL, value),
+        .BindingElement => c.a.new_binding_element(c.a.dot_dot_dot_token(n), c.a.property_name(n), name, value),
+        .PropertyDeclaration => c.a.new_property_declaration(c.a.modifiers(n), name, NIL, NIL, value),
+        .BinaryExpression => c.a.new_binary_expression(NIL_LIST, name, NIL, c.a.operator_token(n), value),
+        .ExportAssignment => c.a.new_export_assignment(NIL_LIST, c.a.is_export_equals(n), NIL, value),
+        _ => unreachable("EmitContext.transform_named_evaluation"),
+    }
+    c.update(n, candidate)
+}
