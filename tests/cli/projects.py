@@ -409,6 +409,37 @@ def with_options(**more):
     return json.dumps({"compilerOptions": {"target": "es2015", "module": "esnext", "moduleResolution": "bundler", "jsx": "preserve", **more}})
 
 
+# A content mapper that hands each file back as it is, and answers the request `argv[1]` wrongly.
+MAPPER = """import json, sys
+def send(message):
+    text = json.dumps(message).encode()
+    sys.stdout.buffer.write(b"Content-Length: %d\\r\\n\\r\\n" % len(text) + text)
+    sys.stdout.buffer.flush()
+while header := sys.stdin.buffer.readline():
+    sys.stdin.buffer.readline()
+    request = json.loads(sys.stdin.buffer.read(int(header.split(b":")[1])))
+    method, text = request["method"], request["params"].get("content", "")
+    answer = {"jsonrpc": "2.0", "id": request["id"], "result": {
+        "initialize": {"positionEncoding": "utf-8", "diagnosticSource": "fake"},
+        "transform": {"text": text, "extension": ".ts", "mappings": [[0, len(text), 0, len(text), 0]]}}.get(method, {})}
+    if method == sys.argv[1]:
+        if sys.argv[2] == "null first": send(None)
+        elif sys.argv[2] == "array": answer = [answer]
+        elif sys.argv[2] == "error": answer["error"] = {"code": 1, "message": "no"}
+        else: del answer["result"]
+    send(answer)
+"""
+
+
+def mapped(*wrong):
+    """A folder with a content mapper that does `wrong`, and the steps for it."""
+    mapper = {"name": "mapper", "version": "1.0.0", "typescript": {"contentMapper": {"exec": ["python3", "tool.py", *wrong], "extensions": [".vue"]}}}
+    return ({"tsconfig.json": '{"compilerOptions": {"composite": true}, "contentMappers": [{"package": "mapper", "extensions": [".vue"]}]}',
+             "node_modules/mapper/package.json": json.dumps(mapper), "node_modules/mapper/tool.py": MAPPER,
+             "a.vue": "export let a: number = 1;", "b.ts": "import { a } from './a.vue'; export let b = a;"}, [],
+            [("both", ["-b", "--runExternalCode", "--singleThreaded"])] * 2)
+
+
 # The files, the links and the steps of each case.
 FIXED = [
     # b.ts is outside of rootDir, so its output isn't where --clean looks.
@@ -445,6 +476,8 @@ FIXED = [
       "node_modules/tslib/package.json": '{"name": "tslib", "types": "i.d.ts"}', "node_modules/tslib/i.d.ts": "export {};"}, [],
      [("both", ["-p", ".", "-w"]), *(("change", [("write", "tsconfig.json", with_options(**more))]) for more in (
          {"importHelpers": True}, {"importHelpers": True, "jsx": "react-jsx"}, {"jsx": "react-jsx", "jsxImportSource": "b"}, {}))]),
+    # Tools that don't keep to the protocol. A build that couldn't start its tool isn't up to date.
+    *(mapped(*wrong) for wrong in (("none", ""), ("initialize", "error"), ("transform", "array"), ("transform", "no result"), ("transform", "null first"))),
 ]
 
 
@@ -514,6 +547,78 @@ def misses_edits():
     return None
 
 
+def held_up(at, args, then):
+    """Runs tsb until it writes out/a.js, calls `then` with the process and lets it go on. The pipe in the place of a.js holds it up,
+    since it has no room for all of the text."""
+    pipe = at / "out/a.js"
+    pipe.unlink(missing_ok=True)
+    pipe.parent.mkdir(exist_ok=True)
+    os.mkfifo(pipe)
+    p = subprocess.Popen([TSB, *args], cwd=at, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    # Opening the other end waits for tsb, which goes on writing into the pipe when its name is gone.
+    with open(pipe, "rb") as f:
+        pipe.unlink()
+        then(p)
+        f.read()
+    return p
+
+
+def notices_edits():
+    """Says where tsb keeps an old output after an edit during a build, or a build that is killed. tsc keeps it, so this is about
+    tsb alone: see COMPATIBILITY.md."""
+    at = WORK / "during"
+    old, new = (f"export const a = {value};\n// {'x' * 100_000}\n" for value in (1, 2))
+
+    def start(options):
+        write_folder(at, {"tsconfig.json": json.dumps({"compilerOptions": {"outDir": "out", **options}}), "a.ts": old}, [])
+
+    def edit(_=None):
+        (at / "a.ts").write_text(new)
+
+    def output():
+        return (at / "out/a.js").read_text() if (at / "out/a.js").is_file() else "nothing"
+
+    for args in (["-p", "."], ["-b"]):
+        start({"incremental": True})
+        run(TSB, args, at)
+        edit()
+        held_up(at, args, lambda p: p.kill()).communicate(timeout=60)
+        (at / "a.ts").write_text(old)
+        run(TSB, args, at)
+        if output() != old:
+            return f"{args}: killed and the edit taken back, then a.js has {output()[:20]}"
+    for options in ({"incremental": True}, {}):
+        start(options)
+        held_up(at, ["-b"], edit).communicate(timeout=60)
+        run(TSB, ["-b"], at)
+        if output() != new:
+            return f"-b {options}: edited during a build, then a.js has {output()[:20]}"
+    for args in (["-w"], ["-b", "-w"]):
+        start({})
+        p = held_up(at, args, edit)
+        end = time.time() + 20
+        while output() != new and time.time() < end:
+            time.sleep(0.05)
+        p.kill()
+        p.communicate()
+        if output() != new:
+            return f"{args}: edited during the first build, and a.js has {output()[:20]}"
+    return None
+
+
+def updates_enums():
+    """Says where the JavaScript of another file keeps the value of an enum that isn't constant any more, as it does with tsc."""
+    at = WORK / "enums"
+    write_folder(at, {"tsconfig.json": '{"compilerOptions": {"incremental": true, "declaration": true, "outDir": "out", "module": "esnext"}}',
+                      "a.ts": "export const enum E { A = 1 }", "b.ts": "export { E } from './a';",
+                      "c.ts": "import { E } from './b';\nexport const c = E.A;"}, [])
+    run(TSB, ["-p", "."], at)
+    (at / "a.ts").write_text("export enum E { A = 2 }")
+    run(TSB, ["-p", "."], at)
+    text = (at / "out/c.js").read_text()
+    return None if "c = E.A;" in text else text
+
+
 def main():
     parser = argparse.ArgumentParser(usage=__doc__.split("usage: ")[1].splitlines()[0])
     parser.add_argument("-v", action="store_true")
@@ -534,10 +639,9 @@ def main():
 
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
             results = list(pool.map(one, range(o.seed, o.seed + count)))
-        if group == "fixed" and (wrong := writes_again()):
-            print(f"after a failed write: {wrong}")
-        if group == "fixed" and (wrong := misses_edits()):
-            print(f"after quick edits: {wrong}")
+        for check in (writes_again, misses_edits, notices_edits, updates_enums) if group == "fixed" else ():
+            if wrong := check():
+                print(f"{check.__name__}: {wrong}")
         kinds = collections.Counter(kind for _, kind, _ in results)
         compared = count - kinds["stopped"] - kinds["varies"]
         print(f"{group}: {kinds['same']} of {compared} the same, {kinds['stopped']} unanswered, {kinds['varies']} where tsc varies")
