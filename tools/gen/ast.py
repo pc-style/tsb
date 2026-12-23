@@ -102,6 +102,7 @@ layouts = {}  # kind -> [(field, class)]
 RENAMED = {("SyntheticExpression", "Type"): "SyntheticType", ("ImportAttributes", "Attributes"): "AttributeList"}
 kind_roles = {}  # kind -> one role letter per child slot
 factories = []  # (def name, [kinds], params, needs_kind, flags_mask)
+field_masks = {}  # (definition, field) -> the bits of the argument that its factory keeps
 for name, d in defs.items():
     inherited = base_fields(d.get("extends", []))
     listed, flags_mask, own_kinds = [], None, None
@@ -120,6 +121,8 @@ for name, d in defs.items():
         field = RENAMED.get((name, m["name"]), m["name"])
         listed.append((field, slot_class(spec), not spec.get("goOnly") and not spec.get("noFactory")))
         roles[(name, field)] = role(spec)
+        if "bitmask" in m:
+            field_masks[(name, field)] = m["bitmask"]
     names = {n for n, _, _ in listed}
     rest = [(n, slot_class(s), False) for n, s in inherited.items()
             if n not in names and n not in SKIP and (s.get("goOnly") or slot_class(s) not in CHILD)]
@@ -267,7 +270,8 @@ pub fn slot_class(k: Kind, slot: u32) -> u8 { SLOT_CLASS[SLOT_START[k.ix()].to_u
         if params:
             o.write("    let d = a.data[n.i - a.lo]\n")
         for f, c in params:
-            o.write(f"    a.extra[d + {order.index(f)}] = {STORE[c][2].format(ident(f))}\n")
+            mask_bits = f" & {field_masks[(name, f)]}" if (name, f) in field_masks else ""
+            o.write(f"    a.extra[d + {order.index(f)}] = {STORE[c][2].format(ident(f))}{mask_bits}\n")
         if mask == "all":
             o.write("    a.flags[n.i - a.lo] = flags\n")
         elif mask:
