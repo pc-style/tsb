@@ -3,8 +3,9 @@
 //
 // An edit that changes the imports of a file changes which files the program has and their order, so `new_program` goes through all
 // of them again. But it only loads the files that aren't current. Their trees go to the end of the store, and trees that nothing
-// needs any more stay where they are until they take up too much of it. So the store isn't in the order of the files, which
-// `Program.tree_starts` makes up for.
+// needs any more stay where they are until they take up too much of it. Then nothing is kept, and the next program begins with an
+// empty store. So there is never a second copy of a tree, which in a big program would take a gigabyte. The store isn't in the order
+// of the files, which `Program.tree_starts` makes up for.
 namespace ts
 
 @derive(Default)
@@ -19,13 +20,28 @@ pub struct KeptProgram {
     is_current: bool = false
     /// The row of `loaded` for each file of the program.
     rows: Vec<u64> = []
-    lib_end: Option<LibEnd> = .None
     last_tree: Option<LastTree> = .None
+    /// How many nodes of the store never belonged to a file of a program, such as those of a package's other copies.
+    left_out: u64 = 0
+    tree_options: TreeOptions = TreeOptions {}
 }
 
-/// Where the lib files end in the store. They come first and are most of a small program. `atoms` has the names of all files that the
-/// first program had.
-struct LibEnd { size: StoreSize, atoms: AtomsParts }
+/// The options that decide about the trees of most files. Other files, such as those of a referenced project, can have others, so
+/// `FileLoader.load` looks at each tree that it takes over.
+@derive(Copy, Eq, Default)
+struct TreeOptions { detection: ModuleDetectionKind = .None, module: ModuleKind = .None, jsx: JsxEmit = .None, helpers: bool = false }
+
+fn TreeOptions.of(o: CompilerOptions) -> TreeOptions {
+    TreeOptions {
+        detection: o.get_emit_module_detection_kind(), module: o.get_emit_module_kind(), jsx: o.jsx, helpers: o.import_helpers.is_true(),
+    }
+}
+
+/// With other options most trees would be made anew, and the old ones would only take up memory beside them.
+fn KeptProgram.forget_other_trees(mut k: KeptProgram, new: TreeOptions) {
+    if k.store.is_some() && k.tree_options != new { k = KeptProgram { is_wanted: true } }
+    k.tree_options = new
+}
 
 /// The last tree in the store, by its row in `KeptProgram.loaded`, and the store before it. A new tree of the same file can take
 /// its place, so the store doesn't grow while someone types.
@@ -34,11 +50,11 @@ struct LastTree { row: u64, size: StoreSize }
 
 /// Takes a program apart. `edited` are the files whose text may have changed.
 pub fn LoadedProgram.into_kept(move p: LoadedProgram, edited: [FileId]) -> KeptProgram {
-    // A copy of a package isn't among the files of the program, so `edited` names the file that stands for it.
-    let is_current = !edited.any({ id => p.is_copy_of_package(id) })
+    if p.is_wasteful() { return KeptProgram { is_wanted: true } }
     // Only its content mapper can say whether a file is the same.
     let is_mapped = !p.program.content_mappers.is_empty() || p.program.files.any({ f => f.is_content_mapped() })
-    let is_useless = p.is_wasteful() || is_mapped
+    // A copy of a package isn't among the files of the program, so `edited` names the file that stands for it.
+    let is_current = !is_mapped && !edited.any({ id => p.is_copy_of_package(id) })
     let LoadedProgram { program, kept, .. } = move p
     let Program { ast, files, facts, .. } = move program
     // Nobody says when a file changes that isn't in the program, or when one is there that was missing. The trees of the program's
@@ -65,20 +81,24 @@ pub fn LoadedProgram.into_kept(move p: LoadedProgram, edited: [FileId]) -> KeptP
     }
     kept.store = .Some(Ast.into_parts(move ast))
     kept.is_current = true
-    if is_useless { kept.keep_only_libs() } else if !is_current { kept.resolve_again(false) }
+    if !is_current { kept.resolve_again(false) }
     kept
 }
 
 /// Whether trees that nothing needs any more take up a third of the store.
 fn LoadedProgram.is_wasteful(p: LoadedProgram) -> bool {
-    let used: u64 = 0
-    for f in p.program.files { used += (f.node_hi - f.node_lo).to_u64() }
-    p.program.ast.heads.len() > used + used / 2
+    let used = p.program.count_nodes_of_files()
+    p.program.ast.heads.len() - p.kept.left_out > used + used / 2
 }
 
-/// Any file may have changed. Loading finds out which trees are still right, also with other options, but then most may not be.
-pub fn KeptProgram.read_again(mut k: KeptProgram, has_same_options: bool) {
-    if !has_same_options { return k.keep_only_libs() }
+fn Program.count_nodes_of_files(p: Program) -> u64 {
+    let used: u64 = 0
+    for f in p.files { used += (f.node_hi - f.node_lo).to_u64() }
+    used
+}
+
+/// Any file may have changed, and the options too. Loading finds out which trees are still right.
+pub fn KeptProgram.read_again(mut k: KeptProgram) {
     k.is_current = false
     for r in 0..k.loaded.files.len() { k.loaded.holds[r] = .Nothing }
 }
@@ -99,27 +119,6 @@ fn LoadedFile.depends_on_packages_only(f: LoadedFile) -> bool {
         file.file_name.contains("/node_modules/") && !f.modules.any({ m => m.looked_outside_packages })
             && !f.types.any({ t => t.resolved.looked_outside_packages })
     } else { false }
-}
-
-fn KeptProgram.keep_only_libs(mut k: KeptProgram) {
-    let known = std.mem.take(mut k.loaded)
-    k.is_current = false
-    k.last_tree = .None
-    let .Some(parts) = std.mem.take(mut k.store) else { return }
-    let .Some(end) = k.lib_end else { return }
-    let a = Ast.from_parts(move parts)
-    a.cut_back(end.size)
-    a.atoms = Atoms.from_parts(end.atoms.clone())
-    k.store = .Some(Ast.into_parts(move a))
-    let node_end = end.size.node_count()
-    for (key, row) in known.rows.entries() {
-        let .Some(loaded) = std.mem.take(mut known.files[row]) else { continue }
-        let is_lib = if loaded.view().file is .Some(f) { loaded.view().is_in_store && f.node_hi.to_u64() <= node_end } else { false }
-        if !is_lib { continue }
-        k.loaded.rows.insert(key.clone(), k.loaded.files.len())
-        k.loaded.holds.push(.Nothing)
-        k.loaded.files.push(.Some(move loaded))
-    }
 }
 
 /// Files what loading a file found out where the next program looks for it, and returns the row.
@@ -143,18 +142,6 @@ fn FilesParser.keep(mut w: FilesParser, move key: str, move loaded: Box<LoadedFi
     w.loaded.files[row] = .Some(move loaded)
     w.loaded.holds[row] = .Everything
     row.to_u32()
-}
-
-/// Notes where the trees of the first program are in its store. `sizes[i]` is how large the store was before the tree of `tasks[i]`, but
-/// for the indexes of tables, which the merge makes anew. So `cut_back` leaves those of the first trees.
-fn FilesParser.note_first_trees(mut w: FilesParser, a: Ast, tasks: [u32], sizes: [StoreSize], lib_count: u64) {
-    let index = a.size().index
-    w.kept.lib_end = .Some(LibEnd { size: StoreSize { index, ..sizes[lib_count] }, atoms: a.atoms.copy_parts() })
-    for i in 0..tasks.len() {
-        let row = w.tasks[tasks[i]].result.to_u64()
-        w.kept.last_tree = .Some(LastTree { row, size: StoreSize { index, ..sizes[i] } })
-        w.note_in_store(row)
-    }
 }
 
 fn FilesParser.note_in_store(mut w: FilesParser, row: u64) {

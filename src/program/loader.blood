@@ -18,9 +18,10 @@ pub struct FileLoader {
     pub implied_extensions: u64
     pub content_mapper_matcher: ts.module.FileMatcher
     pub libs: Option<view ParsedLibs> = .None
-    /// For a language server: the files of an earlier program, to take those from that didn't change. `LoadedProgram.parsed` gets
-    /// the others, and all JSDoc comments are kept.
-    pub earlier: Option<view ParsedFiles> = .None
+    /// For a language server: what content mappers made for its last program.
+    pub earlier: Option<view KnownTransforms> = .None
+    /// All JSDoc comments are kept, for a language server.
+    pub all_jsdoc: bool = false
     /// Files ask only for the modules whose exports they export again. See package_files.blood.
     pub follows_only_exports: bool = false
     /// The program itself is put together on a worker thread.
@@ -33,43 +34,7 @@ pub struct FileLoader {
 pub struct ParsedLibs { by_name: Map<str, u64> = Map.new(), files: Vec<ParsedLib> = [] }
 
 /// A `ParsedFile`. Blood 0.0.19 refuses an `Ast` in a `Vec`, because the type can hold a view.
-pub struct ParsedLib { parts: AstParts, file: SourceFile, module_options: ExternalModuleIndicatorOptions = ExternalModuleIndicatorOptions {} }
-
-/// Files as the parser and the binder left them, for the programs that a language server builds one after another.
-@derive(Default)
-pub struct ParsedFiles {
-    by_name: Map<str, u64> = Map.new()
-    files: Vec<ParsedLib> = []
-    /// What content mappers made of the files of the last program, by path. Their tools aren't asked again about the same text.
-    pub transformed: Map<str, KnownTransform> = Map.new()
-}
-
-/// Empty unless the mapper would make the same again.
-fn ParsedFiles.find_transform(known: ParsedFiles, path: str, identity: str, content: str) -> Vec<MappedSource> {
-    let t = known.transformed.get(path) catch { _ => return [] }
-    if t.identity == identity && t.content == content { t.sources.clone() } else { [] }
-}
-
-pub fn ParsedFiles.add(mut known: ParsedFiles, move files: Vec<ParsedLib>) {
-    for f in move files {
-        if known.by_name.lookup(f.file.file_name) is .Some(i) {
-            known.files[i] = move f
-        } else {
-            known.by_name.insert(f.file.file_name.clone(), known.files.len())
-            known.files.push(move f)
-        }
-    }
-}
-
-/// The file, when parsing `text` would give the same tree again.
-fn ParsedFiles.find(
-    known: ParsedFiles, file_name: str, text: str, script_kind: u32, module_options: ExternalModuleIndicatorOptions,
-) -> Option<view ParsedLib> {
-    let i = known.by_name.lookup(file_name)?
-    let f: view ParsedLib = known.files[i]
-    if f.file.script_kind != script_kind || f.module_options != module_options || f.file.text != text { return .None }
-    .Some(f)
-}
+pub struct ParsedLib { parts: AstParts, file: SourceFile }
 
 /// `all_jsdoc` keeps their documentation, for a language server.
 pub fn parse_libs(all_jsdoc: bool = false) -> ParsedLibs {
@@ -177,8 +142,6 @@ pub struct LoadedFile {
     pub traces: Vec<ts.module.Trace> = []
     pub import_helpers_specifier: Node = NIL
     pub jsx_runtime_specifier: Node = NIL
-    /// For `ParsedFiles`, when the file isn't there yet. Boxed, because only a language server has it and it takes 1 KB.
-    pub parsed: Option<Box<ParsedLib>> = .None
     /// The files that a content mapper made besides this one.
     pub supplemental: Vec<MappedSource> = []
     pub times: LoadTimes = LoadTimes {}
@@ -250,6 +213,9 @@ fn FileLoader.load(
         out.file = .Some(move file)
         return out
     }
+    // What a mapper once made of a file says nothing about the file itself.
+    let was_mapped = if before is .Some(b) && b.view().file is .Some(f) { f.is_content_mapped() } else { false }
+    let before: Option<view Box<LoadedFile>> = if was_mapped { .None } else { before }
     let started = std.perf.now_ns()
     out.times = LoadTimes { started, parsed: started, bound: started }
     let (row, size) = if place is .Some(own) { (own.row, own.parts.size()) } else { (NO_STORE, StoreSize {}) }
@@ -333,8 +299,7 @@ fn FileLoader.parse_content_mapped(
     parsed
 }
 
-/// Parses and binds a file, or copies it from the earlier program or from another one of the same build. Takes what is in `place`
-/// when the answer has it.
+/// Parses and binds a file, or copies it from another program of the same build. Takes what is in `place` when the answer has it.
 fn FileLoader.parse(
     l: FileLoader, job: LoadJob, move text: str, script_kind: u32, module_options: ExternalModuleIndicatorOptions,
     shared: Option<[Mutex<SharedFiles>]>, on_worker: bool, mut place: Option<WorkerStore>, mut out: LoadedFile,
@@ -357,27 +322,14 @@ fn FileLoader.parse(
         }
         return ParsedFile { ast: Ast.from_parts(move parts), file }
     }
-    let .Some(earlier) = l.earlier else {
-        let parts = if std.mem.take(mut place) is .Some(own) { own.parts } else { Ast.into_parts(Ast.new()) }
-        let parsed = parse_source_file(
-            job.file_name.clone(), job.path.clone(), move text, script_kind, module_options, false, on_worker, move parts,
-        )
-        out.times.parsed = std.perf.now_ns()
-        let bound = bind_source_file(move parsed)
-        out.times.bound = std.perf.now_ns()
-        return bound
-    }
-    if earlier.find(job.file_name, text, script_kind, module_options) is .Some(known) {
-        return ParsedFile { ast: Ast.from_parts(known.parts.clone()), file: known.file.clone() }
-    }
-    let parsed = bind_source_file(parse_source_file(
-        job.file_name.clone(), job.path.clone(), move text, script_kind, module_options, true, on_worker,
-    ))
-    let ParsedFile { ast, file } = move parsed
-    // Resolving imports can add nodes, so keep the tree as it is now.
-    let parts = Ast.into_parts(move ast)
-    if !l.follows_only_exports { out.parsed = .Some(Box.new(ParsedLib { parts: parts.clone(), file: file.clone(), module_options })) }
-    ParsedFile { ast: Ast.from_parts(move parts), file }
+    let parts = if std.mem.take(mut place) is .Some(own) { own.parts } else { Ast.into_parts(Ast.new()) }
+    let parsed = parse_source_file(
+        job.file_name.clone(), job.path.clone(), move text, script_kind, module_options, l.all_jsdoc, on_worker, move parts,
+    )
+    out.times.parsed = std.perf.now_ns()
+    let bound = bind_source_file(move parsed)
+    out.times.bound = std.perf.now_ns()
+    bound
 }
 
 fn FileLoader.resolve_references(l: FileLoader, file: SourceFile, mut out: LoadedFile) needs { ts.vfs.Fs, ts.module.Cache } {
