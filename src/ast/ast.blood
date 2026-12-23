@@ -75,6 +75,10 @@ pub struct SymbolData {
     pub export_symbol: Symbol
 }
 
+/// One name of a symbol table.
+@derive(Copy)
+pub struct TableEntry { pub name: Atom, pub symbol: Symbol }
+
 /// A symbol table's place in the entry pool. Tables past `TABLE_LINEAR_MAX` entries get a hash index.
 @derive(Copy)
 pub struct TableRec {
@@ -127,8 +131,8 @@ pub struct Ast {
     pub syms: Vec<SymbolRec> = []
     pub sym_data: Vec<SymbolData> = []
     pub tables: Vec<TableRec> = []
-    pub entry_names: Vec<Atom> = []
-    pub entry_syms: Vec<Symbol> = []
+    pub entries: Vec<TableEntry> = []
+    /// Per table a power of two of slots, 0 when free: the entry's position plus 1, under `index_tag` of its name.
     pub table_index: Vec<u32> = []
 
     pub flows: Vec<FlowRec> = []
@@ -141,6 +145,7 @@ pub struct Ast {
 }
 
 const LIST_HEAD: u32 = 4
+const NO_ENTRY: TableEntry = TableEntry { name: Atom { i: 0 }, symbol: Symbol { i: 0 } }
 const TABLE_LINEAR_MAX: u32 = 8
 
 /// An empty store with its nil records in place.
@@ -526,11 +531,8 @@ pub fn Ast.new_table(mut a: Ast) -> SymbolTable { a.new_table_with_capacity(0) }
 
 pub fn Ast.new_table_with_capacity(mut a: Ast, cap: u32) -> SymbolTable {
     let t = SymbolTable { i: a.table_lo + a.tables.len().to_u32() }
-    a.tables.push(TableRec { off: a.entry_names.len().to_u32(), len: 0, cap, index: 0, index_len: 0 })
-    for _ in 0..cap {
-        a.entry_names.push(Atom { i: 0 })
-        a.entry_syms.push(NIL_SYMBOL)
-    }
+    a.tables.push(TableRec { off: a.entries.len().to_u32(), len: 0, cap, index: 0, index_len: 0 })
+    for _ in 0..cap { a.entries.push(NO_ENTRY) }
     t
 }
 
@@ -545,7 +547,7 @@ pub fn Ast.table_name_at(a: Ast, t: SymbolTable, i: u32) -> Atom {
     if t.i >= a.table_lo {
         let r = a.tables[t.i - a.table_lo]
         assert i < r.len
-        return a.entry_names[r.off + i]
+        return a.entries[r.off + i].name
     }
     if a.up is .Some(u) { u.table_name_at(t, i) } else { Atom { i: 0 } }
 }
@@ -554,7 +556,7 @@ pub fn Ast.table_symbol_at(a: Ast, t: SymbolTable, i: u32) -> Symbol {
     if t.i >= a.table_lo {
         let r = a.tables[t.i - a.table_lo]
         assert i < r.len
-        return a.entry_syms[r.off + i]
+        return a.entries[r.off + i].symbol
     }
     if a.up is .Some(u) { u.table_symbol_at(t, i) } else { NIL_SYMBOL }
 }
@@ -566,21 +568,30 @@ priv fn table_hash(x: Atom) -> u32 {
     h ^ (h >> 15)
 }
 
+/// Which bits of an index slot hold those bits of the name's hash. A large table needs them all for the position.
+@inline
+priv fn index_tags(index_len: u32) -> u32 { if index_len <= 0x1_0000 { 0xffff_0000 } else { 0 } }
+
 /// The entry's position, or `u32` max when the name is absent.
 priv fn Ast.table_find(a: Ast, t: SymbolTable, name: Atom) -> u32 {
     let r = a.tables[t.i - a.table_lo]
     if r.index_len == 0 {
         for i in 0..r.len {
-            if a.entry_names[r.off + i] == name { return i }
+            if a.entries[r.off + i].name == name { return i }
         }
         return std.u32.MAX
     }
     let mask = r.index_len - 1
-    let at = table_hash(name) & mask
+    let hash = table_hash(name)
+    let tags = index_tags(r.index_len)
+    let at = hash & mask
     loop {
         let e = a.table_index[r.index + at]
         if e == 0 { return std.u32.MAX }
-        if a.entry_names[r.off + e - 1] == name { return e - 1 }
+        if (e ^ hash) & tags == 0 {
+            let i = (e & ~tags) - 1
+            if a.entries[r.off + i].name == name { return i }
+        }
         at = (at + 1) & mask
     }
 }
@@ -599,7 +610,7 @@ pub fn Ast.get(a: Ast, t: SymbolTable, name: Atom) -> Symbol {
         return if a.up is .Some(u) { u.get(t, name) } else { NIL_SYMBOL }
     }
     let i = a.table_find(t, name)
-    if i == std.u32.MAX { NIL_SYMBOL } else { a.entry_syms[a.tables[t.i - a.table_lo].off + i] }
+    if i == std.u32.MAX { NIL_SYMBOL } else { a.entries[a.tables[t.i - a.table_lo].off + i].symbol }
 }
 
 /// Replaces the symbol of an existing name in place, or adds the name at the end.
@@ -607,7 +618,7 @@ pub fn Ast.set(mut a: Ast, t: SymbolTable, name: Atom, s: Symbol) {
     let i = a.table_find(t, name)
     if i != std.u32.MAX {
         let off = a.tables[t.i - a.table_lo].off
-        a.entry_syms[off + i] = s
+        a.entries[off + i].symbol = s
         return
     }
     a.table_append(t, name, s)
@@ -619,18 +630,16 @@ pub fn Ast.table_append(mut a: Ast, t: SymbolTable, name: Atom, s: Symbol) {
     let r = a.tables[ti]
     if r.len == r.cap {
         let cap = if r.cap == 0 { 2 } else { r.cap * 2 }
-        let off = a.entry_names.len().to_u32()
+        let off = a.entries.len().to_u32()
         for i in 0..cap {
-            let live = i < r.len
-            a.entry_names.push(if live { a.entry_names[r.off + i] } else { Atom { i: 0 } })
-            a.entry_syms.push(if live { a.entry_syms[r.off + i] } else { NIL_SYMBOL })
+            let entry = if i < r.len { a.entries[r.off + i] } else { NO_ENTRY }
+            a.entries.push(entry)
         }
         a.tables[ti].off = off
         a.tables[ti].cap = cap
         r = a.tables[ti]
     }
-    a.entry_names[r.off + r.len] = name
-    a.entry_syms[r.off + r.len] = s
+    a.entries[r.off + r.len] = TableEntry { name, symbol: s }
     a.tables[ti].len = r.len + 1
     if r.index_len != 0 && (r.len + 1) * 4 <= r.index_len * 3 {
         a.index_entry(ti, r.len)
@@ -642,9 +651,10 @@ pub fn Ast.table_append(mut a: Ast, t: SymbolTable, name: Atom, s: Symbol) {
 priv fn Ast.index_entry(mut a: Ast, ti: u32, i: u32) {
     let r = a.tables[ti]
     let mask = r.index_len - 1
-    let at = table_hash(a.entry_names[r.off + i]) & mask
+    let hash = table_hash(a.entries[r.off + i].name)
+    let at = hash & mask
     while a.table_index[r.index + at] != 0 { at = (at + 1) & mask }
-    a.table_index[r.index + at] = i + 1
+    a.table_index[r.index + at] = hash & index_tags(r.index_len) | (i + 1)
 }
 
 priv fn Ast.index_table(mut a: Ast, ti: u32) {
@@ -664,8 +674,8 @@ pub fn Ast.table_remove(mut a: Ast, t: SymbolTable, name: Atom) {
     let ti = t.i - a.table_lo
     let r = a.tables[ti]
     for j in i..r.len - 1 {
-        a.entry_names[r.off + j] = a.entry_names[r.off + j + 1]
-        a.entry_syms[r.off + j] = a.entry_syms[r.off + j + 1]
+        let next = a.entries[r.off + j + 1]
+        a.entries[r.off + j] = next
     }
     a.tables[ti].len = r.len - 1
     a.tables[ti].index_len = 0
@@ -753,8 +763,7 @@ pub struct AstParts {
     priv syms: Vec<SymbolRec>
     priv sym_data: Vec<SymbolData>
     priv tables: Vec<TableRec>
-    priv entry_names: Vec<Atom>
-    priv entry_syms: Vec<Symbol>
+    priv entries: Vec<TableEntry>
     priv table_index: Vec<u32>
     priv flows: Vec<FlowRec>
     priv flow_cells: Vec<FlowCell>
@@ -766,13 +775,13 @@ pub fn Ast.into_parts(move a: Ast) -> AstParts from {} {
     assert a.up is .None
     let Ast {
         kinds, flags, starts, ends, parents, data, extra, lists, jsdoc_hosts, jsdoc_lists, syms, sym_data, tables,
-        entry_names, entry_syms, table_index, flows, flow_cells, atoms,
+        entries, table_index, flows, flow_cells, atoms,
         // Named, not `..`, so that a column added to `Ast` can't be forgotten here.
         lo: _, list_lo: _, sym_lo: _, data_lo: _, table_lo: _, flow_lo: _, cell_lo: _, up: _,
     } = move a
     AstParts {
         kinds, flags, starts, ends, parents, data, extra, lists, jsdoc_hosts, jsdoc_lists, syms, sym_data, tables,
-        entry_names, entry_syms, table_index, flows, flow_cells,
+        entries, table_index, flows, flow_cells,
         atoms: Atoms.into_parts(move atoms),
     }
 }
@@ -780,12 +789,12 @@ pub fn Ast.into_parts(move a: Ast) -> AstParts from {} {
 pub fn Ast.from_parts(move p: AstParts) -> Ast from {} {
     let AstParts {
         kinds, flags, starts, ends, parents, data, extra, lists, jsdoc_hosts, jsdoc_lists, syms, sym_data, tables,
-        entry_names, entry_syms, table_index, flows, flow_cells, atoms,
+        entries, table_index, flows, flow_cells, atoms,
     } = move p
     Ast {
         up: .None,
         kinds, flags, starts, ends, parents, data, extra, lists, jsdoc_hosts, jsdoc_lists, syms, sym_data, tables,
-        entry_names, entry_syms, table_index, flows, flow_cells,
+        entries, table_index, flows, flow_cells,
         atoms: Atoms.from_parts(move atoms),
     }
 }
@@ -805,7 +814,7 @@ pub fn StoreSize.add(mut s: StoreSize, p: AstParts) {
     s.syms += p.syms.len()
     s.sym_data += p.sym_data.len()
     s.tables += p.tables.len()
-    s.entries += p.entry_names.len()
+    s.entries += p.entries.len()
     s.index += p.table_index.len()
     s.flows += p.flows.len()
     s.cells += p.flow_cells.len()
@@ -826,8 +835,7 @@ pub fn Ast.reserve_stores(mut a: Ast, s: StoreSize) {
     a.syms.reserve(s.syms)
     a.sym_data.reserve(s.sym_data)
     a.tables.reserve(s.tables)
-    a.entry_names.reserve(s.entries)
-    a.entry_syms.reserve(s.entries)
+    a.entries.reserve(s.entries)
     a.table_index.reserve(s.index)
     a.flows.reserve(s.flows)
     a.flow_cells.reserve(s.cells)
@@ -886,7 +894,7 @@ pub fn Ast.absorb(mut a: Ast, f: Ast) -> (Shift, Vec<u32>) {
     let flow = a.flows.len().to_u32()
     let cell = a.flow_cells.len().to_u32()
     let extra = a.extra.len().to_u32()
-    let entry = a.entry_names.len().to_u32()
+    let entry = a.entries.len().to_u32()
 
     a.kinds.append_copy(f.kinds)
     a.flags.append_copy(f.flags)
@@ -925,10 +933,7 @@ pub fn Ast.absorb(mut a: Ast, f: Ast) -> (Shift, Vec<u32>) {
             export_symbol: Symbol { i: moved(d.export_symbol.i, sym) },
         })
     }
-    for i in 0..f.entry_names.len() {
-        a.entry_names.push(Atom { i: atoms[f.entry_names[i].i] })
-        a.entry_syms.push(Symbol { i: moved(f.entry_syms[i].i, sym) })
-    }
+    for e in f.entries { a.entries.push(TableEntry { name: Atom { i: atoms[e.name.i] }, symbol: Symbol { i: moved(e.symbol.i, sym) } }) }
     for i in 0..f.tables.len() {
         let r = f.tables[i]
         a.tables.push(TableRec { off: r.off + entry, index: 0, index_len: 0, ..r })
