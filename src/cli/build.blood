@@ -43,6 +43,9 @@ struct BuildTask {
     package_jsons: Vec<str> = []
     /// The files that the tools of its content mappers read.
     content_mapper_files: Vec<str> = []
+
+    /// When the build began to look at the project. A file that is newer may have been read before it changed.
+    since: std.time.Timestamp = NO_TIME
 }
 
 fn BuildTask.status_kind(t: BuildTask) -> StatusKind { if t.status is .Some(s) { s.kind } else { .UpToDate } }
@@ -65,9 +68,12 @@ struct Builder {
     files_to_delete: Vec<str> = []
     /// When the command started, by the clock of `CompileTimes`.
     start: u64
+    /// When the configs began to be read.
+    since: std.time.Timestamp
     statistics: Statistics = Statistics {}
     /// For `--watch`.
     directories: Vec<ts.vfs.WatchedDirectory> = []
+    unwatched: Unwatched = Unwatched {}
 }
 
 /// Builds or cleans, and reports on it: `Orchestrator.Start`.
@@ -75,15 +81,15 @@ fn build_projects(
     move command: ts.ParsedBuildCommandLine, sys: System, move reporter: Reporter, mut watcher: Option<Watching>, mut out: std.bytes.Bytes,
 ) -> ExitStatus needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } {
     let b = Builder {
-        start: std.sys.Clock.now(), command, sys: sys.clone(), reporter, case_sensitive: ts.vfs.Fs.use_case_sensitive_file_names(),
-        projects: ts.ProjectConfigs.new(),
+        start: std.sys.Clock.now(), since: std.sys.Clock.wall(), command, sys: sys.clone(), reporter,
+        case_sensitive: ts.vfs.Fs.use_case_sensitive_file_names(), projects: ts.ProjectConfigs.new(),
     }
     if b.is_watching() { b.report_watch_status(.Starting_compilation_in_watch_mode, [], mut out) }
     b.generate_graph([], ts.ProjectConfigs.new())
     let status = b.build_or_clean(mut out)
     if b.is_watching() {
         b.sys.log_watch("using ${ts.vfs.WATCH_BACKEND} backend", mut out)
-        b.update_directories([], mut out)
+        b.watch_more([], mut out)
         watcher = .Some(.Projects(move b))
     }
     status
@@ -291,6 +297,7 @@ fn Builder.build_project(
         }
         return
     }
+    j.task.since = std.sys.Clock.wall()
     // With `--watch`, a project that this one refers to may have set it already.
     if j.task.status.is_none() {
         b.load_build_info(mut j, shared)
@@ -378,7 +385,7 @@ fn Builder.update_time_stamps(b: Builder, mut j: BuildJob, emitted: Vec<str>, ms
     let names: Vec<str> = []
     if !config.options.no_emit.is_true() && !config.options.is_incremental() { names = config.get_output_file_names() }
     names.push(build_info_name.clone())
-    let now = std.sys.Clock.wall()
+    let now = b.time_of_build(j)
     let is_reported = !b.command.build_options.verbose.is_true()
     for name in names {
         if emitted.contains(name) { continue }
@@ -452,7 +459,10 @@ fn Builder.compile_program(
     let emitted: view ts.EmitResult = c.emitted
     if c.snapshot is .Some(s) {
         j.has_changed_dts_file = s.has_changed_dts_file
-        if s.written_build_info is .Some(build_info) { b.note_build_info(mut j, build_info.clone()) }
+        if s.written_build_info is .Some(build_info) {
+            b.note_build_info(mut j, build_info.clone())
+            if j.task.build_info is .Some(e) { ts.vfs.Fs.chtimes(e.file_name, e.time) ?? () }
+        }
     }
     // After the time of the `.tsbuildinfo` file was noted, as in the reference's tests.
     if b.sys.testing { b.set_emit_times(emitted.emitted_files, old_times, shared) }
@@ -503,10 +513,19 @@ fn Builder.compile_config(
     .Some((loaded, c))
 }
 
+/// The time for the `.tsbuildinfo` file, which says that the build knows every change up to then. The reference takes the time when
+/// the file is written, and never notices a file that changed after the build had read it.
+fn Builder.time_of_build(b: Builder, j: BuildJob) -> std.time.Timestamp needs { ts.vfs.Fs } {
+    let since = j.task.since
+    // The configs were read before any project was built.
+    for file in b.config_files_of(j.project) { if ts.vfs.Fs.stat(file) is .Some(info) && info.modified.ns > b.since.ns { return b.since } }
+    since
+}
+
 /// Remembers the `.tsbuildinfo` file that was just written: `onBuildInfoEmit`.
-fn Builder.note_build_info(b: Builder, mut j: BuildJob, move build_info: ts.incremental.BuildInfo) needs { std.sys.Clock } {
-    let time = std.sys.Clock.wall()
-    let dts_time: Option<std.time.Timestamp> = if j.has_changed_dts_file { .Some(time) }
+fn Builder.note_build_info(b: Builder, mut j: BuildJob, move build_info: ts.incremental.BuildInfo) needs { std.sys.Clock, ts.vfs.Fs } {
+    let time = b.time_of_build(j)
+    let dts_time: Option<std.time.Timestamp> = if j.has_changed_dts_file { .Some(std.sys.Clock.wall()) }
         else if j.task.build_info is .Some(e) { e.dts_time } else { .None }
     let file_name = ts.get_build_info_file_name(b.config(j.project).options, b.case_sensitive)
     let path = ts.path_key(file_name, b.case_sensitive)

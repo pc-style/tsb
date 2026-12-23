@@ -19,7 +19,7 @@ struct Watcher {
     config: ts.ParsedCommandLine
     /// The texts that errors in the config files point into.
     config_files: ts.DiagFileList
-    /// The config file and those that it extends, with their times at the last build.
+    /// The config file and those that it extends, with their times when they were read.
     config_file_paths: Vec<str> = []
     config_times: Map<str, std.time.Timestamp> = Map.new()
     config_modified: bool = false
@@ -37,6 +37,7 @@ struct Watcher {
     /// The path keys of the outputs, whose changes are no news.
     emitted_files: Set<str> = Set.new()
     directories: Vec<ts.vfs.WatchedDirectory> = []
+    unwatched: Unwatched = Unwatched {}
 }
 
 /// Builds for the first time: `createWatcher` and `Watcher.start`.
@@ -49,7 +50,10 @@ fn start_watcher(
         sys: sys.clone(), reporter, status, clears_screen: clears_screen(config.options), command_options, command_raw,
         config_file_name: config_file_name.clone(), config, config_files: files,
     }
-    if config_file_name != "" { w.note_config_files() }
+    if config_file_name != "" {
+        w.note_config_files()
+        w.config_times = w.read_config_times()
+    }
     let earlier = Earlier { snapshot: read_last_build(w.config, w.sys, mut times) }
     w.sys.log_watch("using ${ts.vfs.WATCH_BACKEND} backend", mut out)
     w.report_status(.Starting_compilation_in_watch_mode, [], mut out)
@@ -62,6 +66,7 @@ fn Watcher.do_cycle(mut w: Watcher, changes: ts.vfs.Changes, mut out: std.bytes.
     needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools, Memory }
 {
     ts.vfs.Fs.clear_cache()
+    w.unwatched = Unwatched {}
     if w.recheck_tsconfig(w.config_file_changed(changes) || w.content_mapper_manifest_changed(changes), mut out) { return }
     if !changes.overflow && !w.config_modified && !changes.list.any({ c => w.is_relevant(c) }) {
         w.sys.log_watch("DoCycle: ${changes.list.len()} event(s) not relevant to compilation, skipping rebuild", mut out)
@@ -104,9 +109,10 @@ fn Watcher.recheck_tsconfig(mut w: Watcher, force: bool, mut out: std.bytes.Byte
     needs { std.sys.Clock, ts.vfs.Fs, ts.contentmapper.Tools }
 {
     if w.config_file_name == "" { return false }
-    if !force && !w.config_has_errors {
-        let now = w.read_config_times()
-        if w.config_file_paths.all({ path => now.lookup(path) == w.config_times.lookup(path) }) { return false }
+    // Before the files are read, so that a change right after that is noticed the next time.
+    let now = w.read_config_times()
+    if !force && !w.config_has_errors && w.config_file_paths.all({ path => now.lookup(path) == w.config_times.lookup(path) }) {
+        return false
     }
     let files = ts.DiagFileList {}
     let config = ts.get_parsed_command_line_of_config_file(w.config_file_name, w.command_options, w.command_raw, mut files) catch {
@@ -123,6 +129,8 @@ fn Watcher.recheck_tsconfig(mut w: Watcher, force: bool, mut out: std.bytes.Byte
     w.config = move config
     w.config_files = move files
     w.note_config_files()
+    w.config_times = w.read_config_times()
+    now.for_each { path, time => w.config_times.insert(path.clone(), time) }
     false
 }
 
@@ -171,6 +179,7 @@ fn Watcher.build(mut w: Watcher, move earlier: Earlier, move times: CompileTimes
     needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools, Memory }
 {
     w.sys.flush(mut out)
+    let since = std.sys.Clock.wall()
     if !w.config.wildcard_directories().is_empty() { w.config.reload_file_names() }
     let files = w.config_files.clone()
     let seen: Shared<Mutex<Set<str>>> = Shared.new_mutex(Set.new())
@@ -190,7 +199,7 @@ fn Watcher.build(mut w: Watcher, move earlier: Earlier, move times: CompileTimes
     paths.append_cloned(w.content_mapper_files)
     paths.sort()
     w.note_seen_files(paths)
-    w.config_times = w.read_config_times()
+    w.note_unwatched(paths, loaded.program, since)
     let directories = w.compute_desired_watches(paths, loaded.program, mut out)
     w.sys.log_watches(w.directories, directories, ended, mut out)
     w.directories = move directories
@@ -205,6 +214,24 @@ fn Watcher.build(mut w: Watcher, move earlier: Earlier, move times: CompileTimes
     out.push_bytes(w.program_state.view_of())
     w.kept = ts.LoadedProgram.into_kept(move loaded, [])
     w.kept.read_again(true)
+}
+
+/// Notes what the build read or looked for since `since` where nobody watched.
+fn Watcher.note_unwatched(mut w: Watcher, looked_at: Vec<str>, p: ts.Program, since: std.time.Timestamp) {
+    let watched = DirWatchSet.of(w.directories, w.config.case_sensitive)
+    let files: Vec<str> = []
+    for f in p.files { files.push(f.file_name.clone()) }
+    w.unwatched = Unwatched {}
+    w.unwatched.add(files, true, w.config, since, watched)
+    let known: Set<str> = Set.new()
+    for f in files { known.insert(w.key(f)) }
+    for path in looked_at {
+        let key = w.key(path)
+        if watched.covered(ts.get_directory_path(path)) || w.emitted_files.contains(key) || !known.insert(key) { continue }
+        // The config was read earlier.
+        let since = w.config_times.get(path) ?? since
+        w.unwatched.files.push(UnwatchedFile { path: path.clone(), since, was_there: false })
+    }
 }
 
 fn Watcher.note_seen_files(mut w: Watcher, paths: Vec<str>) {
