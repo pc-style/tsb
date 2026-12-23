@@ -2,6 +2,7 @@
 namespace ts
 
 /// A sparse map from a handle to a nonzero `u32`, in pages of 64: O(1), and cheap when most pages are empty.
+/// When few keys of a page have a value and it isn't read all the time, `HandleMap` takes less memory.
 ///
 /// `pages` holds the index in `values` where each page starts. The page at 0 is all zeros and never written, and every
 /// page not in use points at it, so a lookup is two loads whether the key is there or not.
@@ -82,10 +83,96 @@ priv fn PagedBytes.add_page(mut m: PagedBytes, page: u32) {
     m.values.append_copy(ZERO_BYTES)
 }
 
+/// Numbers the handles it is given from 1 up, and finds the number of a handle by its hash. It takes 9 to 15 bytes for each, however far
+/// apart they are, where a page takes 256 bytes for the first of 64.
+struct HandleIndex {
+    /// The handles by number. There is no number 0.
+    priv keys: Vec<u32> = []
+    /// Slots as described at `GROUP`, for the numbers.
+    priv slots: Vec<u32> = []
+}
+
+/// The number of `k`, or 0.
+priv fn HandleIndex.find(m: HandleIndex, k: u32) -> u32 {
+    if m.slots.is_empty() { return 0 }
+    let hash = spread(k.to_u64())
+    let mask = m.slots.len() - 1
+    let number_bits = mask.to_u32()
+    let tag = slot_tag(hash, number_bits)
+    let at = hash & mask & ~(GROUP - 1)
+    while true {
+        let hits = find_slots(m.slots, at, ~number_bits, tag)
+        while hits != 0 {
+            let i = m.slots[at + hits.trailing_zeros().to_u64()] & number_bits
+            if m.keys[i] == k { return i }
+            hits &= hits - 1
+        }
+        if find_slots(m.slots, at, ALL_BITS, 0) != 0 { return 0 }
+        at = (at + GROUP) & mask
+    }
+    0
+}
+
+/// Gives `k`, which has no number yet, the next one.
+@inline(never)
+priv fn HandleIndex.add(mut m: HandleIndex, k: u32) -> u32 {
+    if m.keys.is_empty() {
+        m.keys.push(0)
+        m.slots = Vec.filled(GROUP, 0)
+    }
+    let made = m.keys.len()
+    m.keys.push(k)
+    if is_full(m.slots, made) {
+        let slots = free_slots(m.slots.len() * 2, 0u32, 1u32)
+        for i in 1..made + 1 { file_handle(mut slots, m.keys[i], i.to_u32()) }
+        m.slots = slots
+    } else {
+        file_handle(mut m.slots, k, made.to_u32())
+    }
+    made.to_u32()
+}
+
+@inline
+priv fn file_handle(mut slots: Vec<u32>, k: u32, number: u32) {
+    let hash = spread(k.to_u64())
+    let tag = slot_tag(hash, (slots.len() - 1).to_u32())
+    take_slot(mut slots, hash, tag | number)
+}
+
+/// A map from a handle to a nonzero `u32` for the case that few handles have a value and it isn't read all the time. A lookup runs
+/// three to four times the instructions of one in a `PagedMap`.
+pub struct HandleMap {
+    priv index: HandleIndex = HandleIndex {}
+    priv values: Vec<u32> = []
+}
+
+@inline
+pub fn HandleMap.is_empty(m: HandleMap) -> bool { m.values.is_empty() }
+
+/// The value at `k`, or 0.
+@inline
+pub fn HandleMap.get(m: HandleMap, k: u32) -> u32 {
+    let i = m.index.find(k)
+    if i == 0 { 0 } else { m.values[i] }
+}
+
+pub fn HandleMap.set(mut m: HandleMap, k: u32, v: u32) {
+    let i = m.index.find(k)
+    if i != 0 {
+        m.values[i] = v
+        return
+    }
+    if v == 0 { return }
+    if m.values.is_empty() { m.values.push(0) }
+    let _ = m.index.add(k)
+    m.values.push(v)
+}
+
 /// Records of type `T` attached to handles, made on first use. Row 0 is a blank record, so reading through a missing
-/// link gives defaults: `let l = c.value_links.at(s.i)` to write, `c.value_links.peek(s.i)` to read without creating.
+/// link gives defaults: `let l = c.type_node_links.at(n.i)` to write, `c.type_node_links.peek(n.i)` to read without creating.
 pub struct Links<T> {
-    priv index: PagedMap = PagedMap {}
+    /// The number of a handle is its row.
+    priv index: HandleIndex = HandleIndex {}
     pub rows: Vec<T>
 }
 
@@ -94,21 +181,44 @@ pub fn Links.new<T: Default>() -> Links<T> { Links { rows: [T.default()] } }
 /// The handle's row, created if missing. Access fields as `links.rows[row].field`.
 @inline
 pub fn Links.at<T: Default>(mut l: Links<T>, k: u32) -> u32 {
-    let r = l.index.get(k)
+    let r = l.index.find(k)
     if r != 0 { r } else { l.add(k) }
 }
 
 @inline(never)
 priv fn Links.add<T: Default>(mut l: Links<T>, k: u32) -> u32 {
+    l.rows.push(T.default())
+    l.index.add(k)
+}
+
+/// The handle's row, or 0, the blank record.
+@inline
+pub fn Links.peek<T>(l: Links<T>, k: u32) -> u32 { l.index.find(k) }
+
+/// `Links` that most handles have, or that are read all the time.
+pub struct PagedLinks<T> {
+    priv index: PagedMap = PagedMap {}
+    pub rows: Vec<T>
+}
+
+pub fn PagedLinks.new<T: Default>() -> PagedLinks<T> { PagedLinks { rows: [T.default()] } }
+
+@inline
+pub fn PagedLinks.at<T: Default>(mut l: PagedLinks<T>, k: u32) -> u32 {
+    let r = l.index.get(k)
+    if r != 0 { r } else { l.add(k) }
+}
+
+@inline(never)
+priv fn PagedLinks.add<T: Default>(mut l: PagedLinks<T>, k: u32) -> u32 {
     let made = l.rows.len().to_u32()
     l.rows.push(T.default())
     l.index.set(k, made)
     made
 }
 
-/// The handle's row, or 0, the blank record.
 @inline
-pub fn Links.peek<T>(l: Links<T>, k: u32) -> u32 { l.index.get(k) }
+pub fn PagedLinks.peek<T>(l: PagedLinks<T>, k: u32) -> u32 { l.index.get(k) }
 
 /// A map from a `u64` key to a nonzero `u32`. Entries stay in the order they came in, so filling the map writes forward, and what
 /// was made together lies together. research/blood.md compares it with `std.Map`.
@@ -360,7 +470,7 @@ fn find_slots(slots: Vec<u32>, at: u64, bits: u32, wanted: u32) -> u32 {
 fn is_full(slots: Vec<u32>, count: u64) -> bool { count * 4 >= slots.len() * 3 }
 
 /// Files an entry that isn't in the table yet, while it grows.
-@inline
+@inline(always)
 fn take_slot(mut slots: Vec<u32>, hash: u64, slot: u32) {
     let mask = slots.len() - 1
     // A number and `TAKEN` share a slot.
@@ -480,6 +590,22 @@ test "handle maps keep what they are given" {
         assert k.intern([i, i + 1]).i == i
     }
     assert p.get(37 * 4999) == 4999 && p.get(38) == 0 && p.get(4_000_000) == 0
+    let h = HandleMap {}
+    let l: Links<u32> = Links.new()
+    assert h.get(37) == 0 && l.peek(37) == 0
+    h.set(5, 0)
+    assert h.is_empty()
+    for i in 0u32..5000 {
+        h.set(i * 37, i + 1)
+        let row = l.at(i * 37)
+        assert row == i + 1
+        l.rows[row] = i
+    }
+    h.set(74, 0)
+    h.set(37 * 4000, 7)
+    for i in 3u32..4000 { assert h.get(i * 37) == i + 1 && h.get(i * 37 + 1) == 0 && l.peek(i * 37) == i + 1 && l.at(i * 37) == i + 1 }
+    assert h.get(0) == 1 && h.get(74) == 0 && h.get(37 * 4000) == 7 && h.get(4_000_000) == 0
+    assert l.rows.len() == 5001 && l.peek(1) == 0 && l.rows[l.peek(37 * 4999)] == 4999
     assert b.get(37 * 254) == 255 && b.get(37 * 255) == 1 && b.get(37 * 4999) == 155 && b.get(38) == 0 && b.get(4_000_000) == 0
     assert m.get(pair(77, 231)) == 77 && m.get(pair(77, 232)) == 0 && m.len() == 4999
     // Every key again, after the tables have grown.

@@ -28,7 +28,7 @@ The reference is `~/ref/ts/tsc/internal`. Keep its function names, order and str
 | `table.Get(name)`, `for i := range table.Len()` | `a.get(t, name)`, `for i in 0..a.table_len(t) { a.table_symbol_at(t, i) }` |
 | `factory.NewIdentifier(text)` | `a.new_identifier(atom)`; set ranges with `a.set_range`, parents with `a.adopt_children` |
 | `[]*Type` stored in a type, or returned | a pooled list handle (`TypeList`); build with a local `Vec<Type>`, then `c.list(v)` |
-| a `map` keyed by a pointer | a `PagedMap` keyed by the handle, or a field in a links record |
+| a `map` keyed by a pointer | a `HandleMap` keyed by the handle, a `PagedMap` if it's read all the time or most handles have a value, or a field in a links record |
 | a method on `Checker` | `pub fn Checker.name(mut c: Checker, ...)`, called as `c.name(...)` |
 | a nil-able function parameter | an enum of the cases, or two functions |
 | `core.IfElse(x, y, z)` | `if x { y } else { z }` |

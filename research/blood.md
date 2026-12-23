@@ -114,7 +114,7 @@ would take a second block and a copy, where `realloc` can move a large block's p
 
 It stays at 64. Smaller pages change neither the time nor the peak memory of the checker by anything measurable.
 
-A checker has 71 of these maps. Smaller pages waste less room beside the keys, but the index covers every key up to the largest one,
+A checker had 71 of these maps then; sparse ones are found by hash since, see below. Smaller pages waste less room beside the keys, but the index covers every key up to the largest one,
 and it doubles with each step down. Index and values of all maps when checking ends, in MB:
 
 | | 64 | 32 | 16 | 8 | The best size for each map |
@@ -149,3 +149,23 @@ Pages of 16 cost 0.06% more than 32 on zod, 0.13% on trpc and 0.17% on effect. W
 
 The medians say a little faster and the means a little slower, so there is no difference to see. In 15 runs, pages of 16 didn't differ
 either.
+
+### Sparse tables by hash
+
+**`Links` and `HandleMap` find a handle by its hash, because that takes 530 MB less on VS Code and no measurable time.** A handle costs 9
+to 15 bytes, however far apart the handles are, where a page takes 256 bytes for the first of 64. A lookup runs about 50 instructions
+instead of 14, so tables that are read most or fill their pages stay paged: `PagedLinks` for values, aliases, mapped symbols and
+variances, and `PagedMap` for `symbol_node_links`, `recursion_keys` and `merged_symbols`.
+
+Four checkers on 4 CPUs, runs interleaved, against 017411c:
+
+| | Pairs | Median peak in MB: pages, hash | Wall time, mean of the paired differences |
+|---|---|---|---|
+| zod | 80 | 358, 350 | +2.1% (standard error 1.2) |
+| trpc | 60 | 355, 342 | +0.5% (1.7) |
+| effect | 40 | 709, 655 | -1.2% (1.0) |
+| VS Code | 14 | 4810, 4283 | +0.2% (1.6) |
+
+VS Code was measured with aliases, mapped symbols and variances found by hash too. zod then took 1.8% longer (0.9) for 6 MB less.
+
+Pages split into blocks of 8 were tried first. They took 6 MB less on zod, 15 on trpc and 32 on effect, and 0.4, 1.7 and 2.4% more time.
