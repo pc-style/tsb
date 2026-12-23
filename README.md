@@ -39,6 +39,10 @@ blood --db /tmp/tsb-db build --release --lto thin -o build/tsb
 The binary needs nothing else: TypeScript's library declarations are inside it. It takes the same command line as `tsc`: `build/tsb -p PROJECT`, or `build/tsb FILE.ts`. [examples/](examples)
 has small projects to try, and a linter and a codemod written with tsb as a library.
 
+`tools/release.sh` builds a faster binary, and takes about four times as long. It records an instrumented tsb while that compiles
+TypeScript's own source and tests, and builds again with the profile. It needs the source that `tools/swarm/setup.sh` installs, and
+`llvm-profdata` (`sudo apt-get install llvm`).
+
 Use an empty `--db` directory for each full build. In Blood 0.0.19 an incremental build of a package this size is several
 times slower than a fresh one.
 
