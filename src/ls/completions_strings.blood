@@ -1,0 +1,388 @@
+// Completions inside strings: internal/ls/string_completions.go. completions_paths.blood has those for paths of modules and files.
+namespace ts.ls
+
+/// What could be in a string: `stringLiteralCompletions`.
+enum StringCompletions {
+    Types { types: Vec<ts.Type>, is_new_identifier: bool }
+    Properties { symbols: Vec<ts.Symbol>, has_index_signature: bool }
+    Paths { entries: Vec<PathCompletion>, replacement_span: Option<(u32, u32)> }
+}
+
+/// What can be typed at `position` if that's in a string or in the comment of a reference to a file.
+fn get_string_literal_completions(
+    p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, f: ts.SourceFile, position: u32, context_token: ts.Node,
+) -> Option<CompletionList> needs { ts.vfs.Fs, ts.module.Cache } {
+    let token = get_token_at_position(mut c.a, f, position)
+    if is_in_comment(mut c.a, f, position, token) is .Some(comment) {
+        if has_triple_slash_prefix(f.text[comment.pos.to_u64()..comment.end.to_u64()]) {
+            let (entries, replacement_span) = get_triple_slash_reference_completions(p, c.a, file, position, c.a.pos(token))?
+            return .Some(convert_path_completions(c.a, f, position, ts.NIL, entries, replacement_span))
+        }
+    }
+    if !is_in_string(c.a, f, position, context_token) || !c.a.is_string_literal_like(context_token) { return .None }
+    match get_string_literal_completion_entries(p, mut c, file, f, context_token, position)? {
+        .Paths { entries, replacement_span } => .Some(convert_path_completions(c.a, f, position, context_token, entries, replacement_span)),
+        .Properties { symbols, has_index_signature } => {
+            let suggestions: Vec<Suggestion> = []
+            for symbol in symbols { suggestions.push(Suggestion { symbol }) }
+            let s = Search {
+                position, context_token, previous_token: context_token, node: ts.NIL, location: f.node, in_checked_file: true, kind: .String,
+                suggestions, is_new_identifier_location: has_index_signature,
+            }
+            let items: Vec<CompletionItem> = []
+            let _ = add_completion_entries_from_symbols(p, mut c, f, s, mut items)
+            .Some(CompletionList {
+                items, commit_characters: get_default_commit_characters(has_index_signature),
+                optional_replacement_span: get_string_content_range(c.a, f, context_token, position),
+            })
+        }
+        .Types { types, is_new_identifier } => {
+            let labels = Labels.at(f, position)
+            let items: Vec<CompletionItem> = []
+            for t in types {
+                let .Str(value) = c.literal_value(t) else { continue }
+                if string_type_item(c.a, f, context_token, position, c.str(value), labels) is .Some(item) { items.push(item) }
+            }
+            .Some(CompletionList { items, commit_characters: get_default_commit_characters(is_new_identifier), optional_replacement_span: .None })
+        }
+    }
+}
+
+priv fn string_type_item(a: ts.Ast, f: ts.SourceFile, token: ts.Node, position: u32, value: str, labels: Labels) -> Option<CompletionItem> {
+    let quote_char = quote_char_of_literal(a, token)
+    let name = ""
+    let insert_text = ""
+    let filter_text = ""
+    let replacement_span = get_string_content_range(a, f, token, position)
+    if !(a.kind(a.parent(token)) is .JsxAttribute) {
+        name = escape_string(value, quote_char)
+    } else {
+        name = map_lone_surrogates(value)
+        if !jsx_attribute_string_can_contain(value, quote_char) {
+            // JSX attribute strings have no escape sequences, so replace the
+            // string with an expression container holding the value.
+            if a.is_unterminated_literal(token) { return .None }
+            replacement_span = .Some((get_start_of_node(a, f, token, false), a.end(token)))
+            insert_text = "{${quote(a, f, value)}}"
+            filter_text = "${if quote_char == '\'' { "'" } else { "\"" }}${name}"
+        }
+    }
+    if filter_text == "" { filter_text = labels.get_filter_text(insert_text, name) }
+    .Some(CompletionItem { label: name.clone(), name, insert_text, filter_text, sort_text: sort_text(SORT_LOCATION, false), kind: .String, replacement_span })
+}
+
+/// Halves of surrogate pairs become escape sequences.
+priv fn map_lone_surrogates(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = text
+    let at: u64 = 0
+    while at < bytes.len() {
+        let r = ts.decode_js_string_rune(bytes, at)
+        let end = at + r.size.to_u64()
+        if ts.is_surrogate(r.ch) {
+            out.push_str("\\u")
+            for shift in [12u32, 8, 4, 0] { out.push_byte("0123456789abcdef".byte((r.ch >> shift & 15).to_u64())) }
+        } else {
+            out.push_bytes(bytes[at..end])
+        }
+        at = end
+    }
+    out.into_str_lossy()
+}
+
+/// `QuoteCharOfLiteral`
+fn quote_char_of_literal(a: ts.Ast, token: ts.Node) -> u8 {
+    if a.kind(token) is .NoSubstitutionTemplateLiteral { return '`' }
+    if a.token_flags(token) & ts.TokenFlagsSingleQuote != 0 { '\'' } else { '"' }
+}
+
+/// What is between the quotes, up to the cursor when the end quote is missing: `createRangeFromStringLiteralLikeContent`.
+fn get_string_content_range(a: ts.Ast, f: ts.SourceFile, token: ts.Node, position: u32) -> Option<(u32, u32)> {
+    let start = get_start_of_node(a, f, token, false)
+    let end = a.end(token) - 1
+    if a.is_unterminated_literal(token) {
+        // we return no replacement range only if unterminated string is empty
+        if start == end { return .None }
+        end = std.num.min(position, a.end(token))
+    }
+    .Some((start + 1, end))
+}
+
+fn convert_path_completions(
+    a: ts.Ast, f: ts.SourceFile, position: u32, context_token: ts.Node, entries: Vec<PathCompletion>, replacement_span: Option<(u32, u32)>,
+) -> CompletionList {
+    let labels = Labels.at(f, position)
+    let items: Vec<CompletionItem> = []
+    for entry in entries {
+        let name = entry.name
+        let insert_text = ""
+        if context_token.some() {
+            let escaped = escape_string(name, quote_char_of_literal(a, context_token))
+            if escaped != name { insert_text = escaped }
+        }
+        let detail = if name.ends_with(entry.extension) { name.clone() } else { "${name}${entry.extension}" }
+        let filter_text = labels.get_filter_text(insert_text, name)
+        items.push(CompletionItem {
+            label: name.clone(), name: name.clone(), insert_text, filter_text, sort_text: sort_text(SORT_LOCATION, false),
+            kind: entry.kind.element_kind(), replacement_span, detail,
+        })
+    }
+    // The user may type in a path that doesn't yet exist, creating a "new identifier" with respect to the collection of identifiers the server is aware of.
+    CompletionList { items, commit_characters: get_default_commit_characters(true), optional_replacement_span: .None }
+}
+
+priv fn get_string_literal_completion_entries(
+    p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, f: ts.SourceFile, node: ts.Node, position: u32,
+) -> Option<StringCompletions> needs { ts.vfs.Fs, ts.module.Cache } {
+    let parent = walk_up_parentheses(c.a, c.a.parent(node))
+    match c.a.kind(parent) {
+        .LiteralType => {
+            let grandparent = walk_up_parentheses(c.a, c.a.parent(parent))
+            if c.a.kind(grandparent) is .ImportType { return .Some(get_module_name_completions(p, mut c, file, node)) }
+            from_unionable_literal_type(mut c, grandparent, parent, position)
+        }
+        .PropertyAssignment => {
+            let obj = c.a.parent(parent)
+            if c.a.kind(obj) is .ObjectLiteralExpression && c.a.name(parent) == node {
+                // Get quoted name of properties of the object literal expression
+                // i.e. interface ConfigFiles {
+                //          'jspm:dev': string
+                //      }
+                //      let files: ConfigFiles = {
+                //          '/*completion position*/'
+                //      }
+                //
+                //      function foo(c: ConfigFiles) {}
+                //      foo({
+                //          '/*completion position*/'
+                //      });
+                let contextual_type = c.get_contextual_type_for_services(obj, ts.ContextFlagsNone)
+                if contextual_type.nil() { return .None }
+                let completions_type = c.get_contextual_type_for_services(obj, ts.ContextFlagsIgnoreNodeInferences)
+                let symbols = get_properties_for_object_expression(mut c, contextual_type, completions_type, obj)
+                return .Some(.Properties { symbols, has_index_signature: has_index_signature(mut c, contextual_type) })
+            }
+            if c.a.find_ancestor(obj, { n => c.a.is_call_like_expression(n) }).nil() { return from_contextual_type(mut c, node, ts.ContextFlagsNone) }
+            let uniques: Set<ts.Atom> = Set.new()
+            let types: Vec<ts.Type> = []
+            let t = c.get_contextual_type_for_services(node, ts.ContextFlagsNone)
+            add_string_literal_types(mut c, t, mut uniques, mut types)
+            t = c.get_contextual_type_for_services(node, ts.ContextFlagsIgnoreNodeInferences)
+            add_string_literal_types(mut c, t, mut uniques, mut types)
+            from_types(types)
+        }
+        .ElementAccessExpression => {
+            if node != c.a.skip_parentheses(c.a.argument_expression(parent)) { return .None }
+            // Get all names of properties on the expression
+            // i.e. interface A {
+            //      'prop1': string
+            // }
+            // let a: A;
+            // a['/*completion position*/']
+            let t = c.get_type_at_location(c.a.expression(parent))
+            .Some(from_properties(mut c, t))
+        }
+        .CallExpression | .NewExpression | .JsxAttribute if !is_require_call_argument(c.a, node) && !c.a.is_import_call(parent) => {
+            let argument = if c.a.kind(parent) is .JsxAttribute { c.a.parent(parent) } else { node }
+            // Get string literal completions from specialized signatures of the target
+            // i.e. declare function f(a: 'A');
+            // f("/*completion position*/")
+            let info = get_immediately_containing_argument_info(mut c, f, argument, position)?
+            let call = info.call_node()
+            if info.is_type_parameter_list || call.nil() { return .None }
+            let found = from_signatures(mut c, call, node, info.argument_index, info.argument_count)
+            if found.is_some() { found } else { from_contextual_type(mut c, node, ts.ContextFlagsNone) }
+        }
+        // Get all known external module names or complete a path to a module
+        // i.e. import * as ns from "/*completion position*/";
+        //      var y = import("/*completion position*/");
+        //      import x = require("/*completion position*/");
+        //      var y = require("/*completion position*/");
+        //      export * from "/*completion position*/";
+        .CallExpression | .NewExpression | .JsxAttribute | .ImportDeclaration | .ExportDeclaration | .ExternalModuleReference | .JSDocImportTag =>
+            .Some(get_module_name_completions(p, mut c, file, node)),
+        .CaseClause => {
+            let existing = get_case_values(mut c, c.a.clauses(c.a.parent(parent)))
+            let .Types { types, .. } = from_contextual_type(mut c, node, ts.ContextFlagsIgnoreNodeInferences)? else { return .None }
+            types.retain({ t => !existing.contains(c.literal_value(t)) })
+            .Some(.Types { types, is_new_identifier: false })
+        }
+        .ImportSpecifier | .ExportSpecifier => {
+            // Complete string aliases in `import { "|" } from` and `export { "|" } from`
+            let property_name = c.a.property_name(parent)
+            if property_name.some() && node != property_name { return .None } // Don't complete in `export { "..." as "|" } from`
+            let bindings = c.a.parent(parent)
+            let declaration = if c.a.kind(bindings) is .NamedImports { c.a.parent(c.a.parent(bindings)) } else { c.a.parent(bindings) }
+            let specifier = c.a.module_specifier(declaration)
+            if specifier.nil() { return .None }
+            let module_symbol = c.get_symbol_at_location(specifier, false)
+            if module_symbol.nil() { return .None }
+            let exports = c.get_exports_and_properties_of_module(module_symbol)
+            let existing: Set<ts.Atom> = Set.new()
+            let elements = c.a.elements(bindings)
+            for i in 0..c.a.len(elements) { existing.insert(c.a.text(c.a.property_name_or_name(c.a.at(elements, i)))) }
+            let symbols = c.vec(exports)
+            symbols.retain({ e => c.a.sym_name(e) != ts.Atom.KW_DEFAULT && !existing.contains(c.a.sym_name(e)) })
+            .Some(.Properties { symbols, has_index_signature: false })
+        }
+        .BinaryExpression => {
+            if !(c.a.kind(c.a.operator_token(parent)) is .InKeyword) { return from_contextual_type(mut c, node, ts.ContextFlagsNone) }
+            let t = c.get_type_at_location(c.a.right(parent))
+            let properties = get_properties_for_completion(mut c, t)
+            .Some(.Properties { symbols: without_private_names(c, properties), has_index_signature: false })
+        }
+        _ => {
+            let found = from_contextual_type(mut c, node, ts.ContextFlagsIgnoreNodeInferences)
+            if found.is_some() { found } else { from_contextual_type(mut c, node, ts.ContextFlagsNone) }
+        }
+    }
+}
+
+/// Get completion for string literal from string literal type
+/// i.e. var x: "hi" | "hello" = "/*completion position*/"
+priv fn from_contextual_type(mut c: ts.Checker, node: ts.Node, context_flags: u32) -> Option<StringCompletions> {
+    let t = get_contextual_type_from_parent(mut c, node, context_flags)
+    from_types(get_string_literal_types(mut c, t))
+}
+
+priv fn from_types(move types: Vec<ts.Type>) -> Option<StringCompletions> {
+    if types.is_empty() { .None } else { .Some(.Types { types, is_new_identifier: false }) }
+}
+
+priv fn from_unionable_literal_type(mut c: ts.Checker, grandparent: ts.Node, parent: ts.Node, position: u32) -> Option<StringCompletions> {
+    match c.a.kind(grandparent) {
+        .CallExpression | .ExpressionWithTypeArguments | .JsxOpeningElement | .JsxSelfClosingElement | .NewExpression
+            | .TaggedTemplateExpression | .TypeReference => {
+            let type_argument = c.a.find_ancestor(parent, { n => c.a.parent(n) == grandparent })
+            if type_argument.nil() { return .None }
+            let t = c.get_type_argument_constraint(type_argument)
+            .Some(.Types { types: get_string_literal_types(mut c, t), is_new_identifier: false })
+        }
+        .IndexedAccessType => {
+            // Get all apparent property names
+            // i.e. interface Foo {
+            //          foo: string;
+            //          bar: string;
+            //      }
+            //      let x: Foo["/*completion position*/"]
+            let index_type = c.a.index_type(grandparent)
+            if position < c.a.pos(index_type) || position > c.a.end(index_type) { return .None }
+            let t = c.get_type_from_type_node(c.a.object_type(grandparent))
+            .Some(from_properties(mut c, t))
+        }
+        .UnionType => {
+            let found = from_unionable_literal_type(mut c, walk_up_parentheses(c.a, c.a.parent(grandparent)), parent, position)?
+            let already_used = get_already_used_types_in_string_literal_union(c.a, grandparent, parent)
+            match found {
+                .Properties { symbols, has_index_signature } => {
+                    symbols.retain({ s => !already_used.contains(c.a.sym_name(s)) })
+                    .Some(.Properties { symbols, has_index_signature })
+                }
+                .Types { types, .. } => {
+                    types.retain({ t => if c.literal_value(t) is .Str(value) { !already_used.contains(value) } else { true } })
+                    .Some(.Types { types, is_new_identifier: false })
+                }
+                .Paths { .. } => .None,
+            }
+        }
+        .PropertySignature => {
+            let t = get_constraint_of_type_argument_property(mut c, grandparent)
+            .Some(.Types { types: get_string_literal_types(mut c, t), is_new_identifier: false })
+        }
+        _ => .None,
+    }
+}
+
+priv fn from_properties(mut c: ts.Checker, t: ts.Type) -> StringCompletions {
+    let properties = c.get_augmented_properties_of_type(t)
+    .Properties { symbols: without_private_names(c, properties), has_index_signature: has_index_signature(mut c, t) }
+}
+
+priv fn without_private_names(c: ts.Checker, properties: ts.List<ts.Symbol>) -> Vec<ts.Symbol> {
+    let out: Vec<ts.Symbol> = []
+    for i in 0..c.len(properties) {
+        let declaration = c.a.sym_value_declaration(c.at(properties, i))
+        if declaration.nil() || !c.a.is_private_identifier_class_element_declaration(declaration) { out.push(c.at(properties, i)) }
+    }
+    out
+}
+
+/// `getStringLiteralCompletionsFromSignature`
+priv fn from_signatures(mut c: ts.Checker, call: ts.Node, arg: ts.Node, argument_index: u32, argument_count: u32) -> Option<StringCompletions> {
+    let is_jsx = c.a.is_jsx_opening_like_element(call)
+    let editing_argument = if is_jsx { c.a.find_ancestor_kind(c.a.parent(arg), .JsxAttribute) } else { arg }
+    assert editing_argument.some()
+    let is_new_identifier = false
+    let uniques: Set<ts.Atom> = Set.new()
+    let types: Vec<ts.Type> = []
+    for candidate in c.get_candidate_signatures_for_string_literal_completions(call, editing_argument) {
+        if !c.signature_has_rest_parameter(candidate) && argument_count > c.len(c.signature_parameters(candidate)) { continue }
+        let t = c.get_type_parameter_at_position(candidate, argument_index.to_i32())
+        if is_jsx {
+            let property_type = c.get_type_of_property_of_type(t, c.a.text(c.a.name(editing_argument)))
+            if property_type.some() { t = property_type }
+        }
+        is_new_identifier = is_new_identifier || c.type_flags(t) & ts.TypeFlagsString != 0
+        add_string_literal_types(mut c, t, mut uniques, mut types)
+    }
+    if types.is_empty() { .None } else { .Some(.Types { types, is_new_identifier }) }
+}
+
+priv fn get_string_literal_types(mut c: ts.Checker, t: ts.Type) -> Vec<ts.Type> {
+    let uniques: Set<ts.Atom> = Set.new()
+    let out: Vec<ts.Type> = []
+    add_string_literal_types(mut c, t, mut uniques, mut out)
+    out
+}
+
+priv fn add_string_literal_types(mut c: ts.Checker, t: ts.Type, mut uniques: Set<ts.Atom>, mut out: Vec<ts.Type>) {
+    if t.nil() { return }
+    let t = t
+    if c.type_flags(t) & ts.TypeFlagsTypeParameter != 0 {
+        let constraint = c.get_base_constraint_of_type(t)
+        if constraint.some() { t = constraint }
+    }
+    let flags = c.type_flags(t)
+    if flags & ts.TypeFlagsUnion != 0 {
+        for member in c.vec(c.type_types(t)) { add_string_literal_types(mut c, member, mut uniques, mut out) }
+        return
+    }
+    if flags & ts.TypeFlagsStringLiteral == 0 || flags & ts.TypeFlagsEnumLiteral != 0 { return }
+    if c.literal_value(t) is .Str(value) && uniques.insert(value) { out.push(t) }
+}
+
+priv fn has_index_signature(mut c: ts.Checker, t: ts.Type) -> bool {
+    let string = c.string_type
+    let number = c.number_type
+    c.get_index_type_of_type(t, string).some() || c.get_index_type_of_type(t, number).some()
+}
+
+priv fn get_already_used_types_in_string_literal_union(a: ts.Ast, union: ts.Node, current: ts.Node) -> Set<ts.Atom> {
+    let values: Set<ts.Atom> = Set.new()
+    let types = a.types(union)
+    for i in 0..a.len(types) {
+        let node = a.at(types, i)
+        if node != current && a.kind(node) is .LiteralType && a.kind(a.literal(node)) is .StringLiteral { values.insert(a.text(a.literal(node))) }
+    }
+    values
+}
+
+priv fn walk_up_parentheses(a: ts.Ast, node: ts.Node) -> ts.Node {
+    match a.kind(node) {
+        .ParenthesizedType => a.walk_up_parenthesized_types(node),
+        .ParenthesizedExpression => a.walk_up_parenthesized_expressions(node),
+        _ => node,
+    }
+}
+
+/// Matches
+///
+///    require(""
+///    require("")
+priv fn is_require_call_argument(a: ts.Ast, node: ts.Node) -> bool {
+    let call = a.parent(node)
+    if !(a.kind(call) is .CallExpression) { return false }
+    let arguments = a.arguments(call)
+    let callee = a.expression(call)
+    a.len(arguments) > 0 && a.at(arguments, 0) == node && a.is_identifier(callee) && a.str(a.text(callee)) == "require"
+}

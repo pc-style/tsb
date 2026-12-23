@@ -1,0 +1,657 @@
+// Completions of paths: the names of modules after `from` and in `import()`, and the files and packages of `/// <reference`.
+// The second half of internal/ls/string_completions.go.
+//
+// The files that a content mapper turns into TypeScript aren't offered yet.
+namespace ts.ls
+
+/// `moduleCompletionKind`. Of two completions with one name the later kind stays.
+@derive(Copy, Eq, Ord)
+enum PathKind { Directory, File, ExternalModuleName }
+
+fn PathKind.element_kind(k: PathKind) -> ScriptElementKind {
+    match k {
+        .Directory => .Directory,
+        .File => .ScriptElement,
+        .ExternalModuleName => .ExternalModuleName,
+    }
+}
+
+/// `moduleCompletionNameAndKind`
+struct PathCompletion {
+    name: str
+    kind: PathKind
+    extension: str = ""
+}
+
+/// Where a list of patterns comes from: `paths` and `typesVersions`, or a field of package.json.
+@derive(Copy, Eq)
+priv enum PatternSource { Paths, Exports, Imports }
+
+/// One request for paths. The reference passes this along as `extensionOptions`, the program and the result set.
+priv struct PathSearch {
+    p: view ts.Program
+    resolver: ts.module.Resolver
+    /// Of the file with the string.
+    directory: str
+    mode: ts.ModuleKind
+    /// Whether the string takes names of files and not of modules.
+    wants_file_names: bool = false
+    extensions: Vec<str>
+    endings: Vec<ts.module.SpecifierEnding>
+    found: Vec<PathCompletion> = []
+    rows: Map<str, u64> = Map.new()
+}
+
+/// `getExtensionOptions`. `ambient` has the names of the ambient modules.
+priv fn PathSearch.new(p: ts.LoadedProgram, file: ts.FileId, mode: ts.ModuleKind, ambient: [str]) -> PathSearch {
+    let options: view ts.CompilerOptions = p.program.options
+    let extensions: Vec<str> = []
+    // `declare module "*.css"` makes files with that extension importable.
+    for name in ambient { if name.starts_with("*.") && !name.contains("/") { extensions.push(name[1..].clone()) } }
+    for group in ts.get_supported_extensions(options, []) { for extension in group { extensions.push(extension.clone()) } }
+    if resolution_uses_node_modules(options) && options.get_resolve_json_module() { extensions.push(ts.EXTENSION_JSON.clone()) }
+    PathSearch {
+        p: p.program,
+        resolver: ts.module.Resolver.new(p.program.options.clone(), p.program.base_directory.clone()),
+        directory: ts.get_directory_path(p.program.files[file.i.to_u64()].file_name),
+        mode, extensions,
+        endings: ts.module.SpecifierRequest { p: p.program, file }.allowed_endings(mode),
+    }
+}
+
+priv fn PathSearch.add(mut s: PathSearch, move entry: PathCompletion) {
+    if s.rows.lookup(entry.name) is .Some(row) {
+        if s.found[row].kind < entry.kind { s.found[row] = entry }
+        return
+    }
+    s.rows.insert(entry.name.clone(), s.found.len())
+    s.found.push(entry)
+}
+
+priv fn PathSearch.package_json(s: PathSearch, directory: str) -> Option<ts.module.PackageJson> needs { ts.vfs.Fs, ts.module.Cache } {
+    let (found, contents) = s.resolver.get_package_scope_for_path(directory)?
+    if found == directory { .Some(contents) } else { .None }
+}
+
+priv fn resolution_uses_node_modules(options: ts.CompilerOptions) -> bool {
+    options.get_module_resolution_kind() is .Node16 | .NodeNext | .Bundler
+}
+
+// ---- Module names
+
+/// Completions for `node`, the specifier of an import: `getStringLiteralCompletionsFromModuleNames`.
+fn get_module_name_completions(p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, node: ts.Node) -> StringCompletions
+    needs { ts.vfs.Fs, ts.module.Cache }
+{
+    let f: view ts.SourceFile = p.program.files[file.i.to_u64()]
+    let options: view ts.CompilerOptions = p.program.options
+    let ambient: Vec<str> = []
+    for symbol in c.get_ambient_modules() { ambient.push(get_ambient_module_name(c.a, symbol)) }
+    let mode = p.program.get_mode_for_usage_location(file, node)
+    let value = ts.normalize_slashes(c.str(c.a.text(node)))
+    let s = PathSearch.new(p, file, mode, ambient)
+    let has_paths = options.paths is .Some(paths) && !paths.is_empty()
+    if value.starts_with("./") || value.starts_with("../") || !has_paths && (ts.is_rooted_disk_path(value) || ts.is_url(value)) {
+        s.add_relative_modules(value, ts.path_key(f.file_name, p.program.case_sensitive))
+    } else {
+        s.add_other_modules(value, ambient)
+    }
+    .Paths { entries: s.found, replacement_span: get_directory_fragment_range_of_literal(c.a, f, node) }
+}
+
+priv fn get_ambient_module_name(a: ts.Ast, symbol: ts.Symbol) -> str {
+    let declaration = a.get_non_augmentation_declaration(symbol)
+    if declaration.some() && a.is_module_with_string_literal_name(declaration) { return a.str(a.text(a.name(declaration))).to_owned() }
+    let name: view str = a.str(a.sym_name(symbol))
+    std.text.from_utf8_lossy(ts.strip_quotes(name))
+}
+
+/// Replace everything after the last directory separator that appears
+priv fn get_directory_fragment_range(text: str, start: u32) -> Option<(u32, u32)> {
+    let from = after_last_separator(text)
+    if from == text.len() { return .None }
+    .Some((start + from.to_u32(), start + text.len().to_u32()))
+}
+
+/// Like `get_directory_fragment_range`, but measures the fragment in the source text
+/// of a string literal, whose escape sequences may differ in length from their values.
+priv fn get_directory_fragment_range_of_literal(a: ts.Ast, f: ts.SourceFile, node: ts.Node) -> Option<(u32, u32)> {
+    let start = get_start_of_node(a, f, node, false) + 1
+    let end = std.num.max(start, if a.is_unterminated_literal(node) { a.end(node) } else { a.end(node) - 1 })
+    let raw: view str = f.text[start.to_u64()..end.to_u64()]
+    let text: view str = a.str(a.text(node))
+    if raw == text { return get_directory_fragment_range(text, start) }
+    let from = after_last_separator(text)
+    if from != 0 { from = ts.get_string_literal_source_offset(raw, from, a.kind(node) is .NoSubstitutionTemplateLiteral)? }
+    if from == raw.len() { return .None }
+    .Some((start + from.to_u32(), end))
+}
+
+priv fn after_last_separator(text: str) -> u64 {
+    let at = text.len()
+    while at > 0 && !ts.is_any_directory_separator(text.byte(at - 1)) { at -= 1 }
+    at
+}
+
+priv fn get_fragment_directory(fragment: str) -> str {
+    if !fragment.contains("/") { return "" }
+    if ts.has_trailing_directory_separator(fragment) { fragment.clone() } else { ts.get_directory_path(fragment) }
+}
+
+priv fn without_prefix(text: str, prefix: str) -> str { if text.starts_with(prefix) { text[prefix.len()..].clone() } else { text.clone() } }
+
+/// `directory` and the directories above it.
+priv fn directories_up(directory: str) -> Vec<str> {
+    let out: Vec<str> = [directory.clone()]
+    loop {
+        let last = out.len() - 1
+        let parent = ts.get_directory_path(out[last])
+        if parent == out[last] || parent == "" { return out }
+        out.push(parent)
+    }
+}
+
+/// `getCompletionEntriesForRelativeModules`
+priv fn PathSearch.add_relative_modules(mut s: PathSearch, value: str, exclude: str) needs { ts.vfs.Fs, ts.module.Cache } {
+    let script_directory = s.directory.clone()
+    let root_directories = s.p.options.root_dirs ?? []
+    if root_directories.is_empty() { return s.add_directory(value, script_directory, true, exclude) }
+    // Determine the path to the directory containing the script relative to the root directory it is contained within
+    let relative = ""
+    for root in root_directories {
+        if ts.relative_path_within_directory(root, script_directory, s.p.case_sensitive) is .Some(found) {
+            relative = found.to_owned()
+            break
+        }
+    }
+    // Now find a path for each potential directory that is to be merged with the one containing the script
+    let directories: Vec<str> = []
+    for root in root_directories {
+        let directory = if relative == "" { root.clone() } else { ts.resolve_in_directory(root, relative) }
+        if !directories.contains(directory) { directories.push(directory) }
+    }
+    if !directories.contains(script_directory) { directories.push(script_directory) }
+    // Names from different directories only merge when their kind and extension are the same too.
+    let all: Vec<PathCompletion> = []
+    for directory in directories {
+        s.add_directory(value, directory, true, exclude)
+        for entry in s.found {
+            let is_known = false
+            for known in all { if known.name == entry.name && known.kind == entry.kind && known.extension == entry.extension { is_known = true } }
+            if !is_known { all.push(entry.clone()) }
+        }
+        s.found = []
+        s.rows = Map.new()
+    }
+    s.found = all
+}
+
+/// Check all of the declared modules and those in node modules. Possible sources of modules:
+///
+///    Modules that are found by the type checker
+///    Modules found via patterns from "paths" compiler option
+///    Modules from node_modules (i.e. those listed in package.json)
+///        This includes all files that are found in node_modules/moduleName/ with acceptable file extensions
+priv fn PathSearch.add_other_modules(mut s: PathSearch, fragment: str, ambient: [str]) needs { ts.vfs.Fs, ts.module.Cache } {
+    let options = s.p.options.clone()
+    if options.paths is .Some(paths) && !paths.is_empty() {
+        let _ = s.add_patterns(fragment, options.get_paths_base_path(s.p.base_directory), paths, .Paths)
+    }
+    let fragment_directory = get_fragment_directory(fragment)
+    for name in ambient {
+        if !name.starts_with(fragment) || name.contains("*") { continue }
+        let shown = if fragment_directory == "" { name.clone() } else { without_prefix(name, ts.ensure_trailing_directory_separator(fragment_directory)) }
+        s.add(PathCompletion { name: shown, kind: .ExternalModuleName })
+    }
+    s.add_typings(fragment_directory)
+    if !resolution_uses_node_modules(options) { return }
+
+    let ancestors = directories_up(s.directory)
+    // If looking for a global package name, don't just include everything in `node_modules` because that includes dependencies' own dependencies.
+    // (But do if we didn't find anything, e.g. 'package.json' missing.)
+    if fragment_directory == "" {
+        let found_global = false
+        for directory in ancestors {
+            let .Some(contents) = s.package_json(directory) else { continue }
+            for field in [ts.module.Field.Dependencies, ts.module.Field.DevDependencies, ts.module.Field.PeerDependencies, ts.module.Field.OptionalDependencies] {
+                for (name, _) in contents.dependencies(field) {
+                    if name.starts_with("@types/") || s.rows.contains(name) { continue }
+                    found_global = true
+                    s.add(PathCompletion { name: name.clone(), kind: .ExternalModuleName })
+                }
+            }
+        }
+        if found_global { return }
+    }
+
+    let conditions = ts.module.get_conditions(options, s.mode)
+    let resolves_imports = options.get_resolve_package_json_imports()
+    let package: Option<(str, str)> = if fragment_directory != "" && options.get_resolve_package_json_exports() { split_package_name(fragment) } else { .None }
+    let wants_imports_only = package is .Some((name, _)) && resolves_imports && name.starts_with("#")
+    let seen_package_scope = false
+    for ancestor in ancestors {
+        if package is .Some((name, subpath)) && !wants_imports_only {
+            let package_directory = ts.resolve_in_directory(ancestor, "node_modules/${name}")
+            if s.package_json(package_directory) is .Some(contents) {
+                if s.add_package_patterns(contents, .Exports, subpath, package_directory, conditions) { continue }
+            }
+        }
+        if !wants_imports_only {
+            let node_modules = ts.resolve_in_directory(ancestor, "node_modules")
+            if ts.vfs.Fs.directory_exists(node_modules) { s.add_directory(fragment, node_modules, false, "") }
+        }
+        if resolves_imports && !seen_package_scope {
+            if s.package_json(ancestor) is .Some(contents) {
+                seen_package_scope = true
+                let _ = s.add_package_patterns(contents, .Imports, fragment, ancestor, conditions)
+            }
+        }
+    }
+}
+
+/// The package in `fragment` and what follows its name, or `.None` when a scope's package isn't named yet.
+priv fn split_package_name(fragment: str) -> Option<(str, str)> {
+    let components = ts.get_path_components(fragment)
+    // The first component is the root, which is empty.
+    if components.len() < 2 { return .None }
+    let name = components[1].clone()
+    let used: u64 = 2
+    if name.starts_with("@") {
+        if components.len() < 3 { return .None }
+        name = ts.combine_paths(name, components[2])
+        used = 3
+    }
+    let subpath = ""
+    for i in used..components.len() {
+        if i != used { subpath.push("/") }
+        subpath.push(components[i])
+    }
+    if components.len() > used && ts.has_trailing_directory_separator(fragment) { subpath.push("/") }
+    .Some((name, subpath))
+}
+
+/// Adds what `exports` or `imports` name. Returns true if the search should stop.
+priv fn PathSearch.add_package_patterns(
+    mut s: PathSearch, contents: ts.module.PackageJson, source: PatternSource, fragment: str, directory: str, conditions: [str],
+) -> bool needs { ts.vfs.Fs, ts.module.Cache } {
+    let table = contents.field(if source == .Exports { .Exports } else { .Imports })
+    if contents.kind(table) != .Object { return contents.kind(table) != .NotPresent }
+    let mappings: Vec<ts.PathMapping> = []
+    let key = contents.first(table)
+    for _ in 0..contents.len(table) {
+        let value = contents.next(key)
+        let name: view str = contents.string(key)
+        let target = get_pattern_from_first_matching_condition(contents, value, conditions)
+        if target != "" {
+            if name.ends_with("/") && target.ends_with("/") { target.push("*") }
+            mappings.push(ts.PathMapping { pattern: name.to_owned(), substitutions: [target] })
+        }
+        key = contents.next(value)
+    }
+    let _ = s.add_patterns(fragment, directory, mappings, source)
+    true
+}
+
+priv fn get_pattern_from_first_matching_condition(contents: ts.module.PackageJson, target: ts.module.Json, conditions: [str]) -> str {
+    if contents.kind(target) == .String { return contents.string(target).to_owned() }
+    if contents.kind(target) != .Object { return "" }
+    let key = contents.first(target)
+    for _ in 0..contents.len(target) {
+        let value = contents.next(key)
+        let condition = contents.string(key).to_owned()
+        if condition == "default" || contains_text(conditions, condition)
+            || contains_text(conditions, "types") && ts.module.is_applicable_versioned_types_key(condition) {
+            return get_pattern_from_first_matching_condition(contents, value, conditions)
+        }
+        key = contents.next(value)
+    }
+    ""
+}
+
+priv fn contains_text(list: [str], text: str) -> bool {
+    for s in list { if s == text { return true } }
+    false
+}
+
+/// `getCompletionEntriesFromTypings`: the packages in `@types`.
+priv fn PathSearch.add_typings(mut s: PathSearch, fragment_directory: str) needs { ts.vfs.Fs, ts.module.Cache } {
+    let case_sensitive = s.p.case_sensitive
+    let (roots, _) = ts.module.get_effective_type_roots(s.p.options, s.p.base_directory)
+    for directory in directories_up(s.directory) { roots.push(ts.resolve_in_directory(directory, "node_modules/@types")) }
+    for root in roots {
+        if !ts.vfs.Fs.directory_exists(root) { continue }
+        for directory_name in ts.vfs.Fs.get_accessible_entries(root).directories {
+            let package = ts.module.unmangle_scoped_package_name(directory_name)
+            if s.p.options.types is .Some(types) && !types.is_empty() && !types.contains(package) { continue }
+            if fragment_directory == "" {
+                s.add(PathCompletion { name: package.clone(), kind: .ExternalModuleName })
+                continue
+            }
+            if !ts.canonicalize(fragment_directory, case_sensitive).starts_with(ts.canonicalize(package, case_sensitive)) { continue }
+            let rest = fragment_directory[package.len()..].clone()
+            if rest != "" && ts.is_any_directory_separator(rest.byte(0)) { rest = rest[1..].clone() }
+            s.add_directory(rest, ts.resolve_in_directory(root, directory_name), false, "")
+        }
+    }
+}
+
+// ---- Directories
+
+/// Given a path ending at a directory, gets the completions for the path: `getCompletionEntriesForDirectoryFragment`.
+/// `exclude` is the key of a file to leave out, or empty.
+priv fn PathSearch.add_directory(mut s: PathSearch, fragment: str, script_directory: str, is_relative: bool, exclude: str)
+    needs { ts.vfs.Fs, ts.module.Cache }
+{
+    let case_sensitive = s.p.case_sensitive
+    let path = ts.normalize_slashes(fragment)
+    // Remove the basename from the path.
+    // We don't use the basename to filter completions: the client is responsible for that filtering.
+    if !ts.has_trailing_directory_separator(path) { path = ts.get_directory_path(path) }
+    let base = if path == "" { script_directory.clone() } else { ts.resolve_in_directory(script_directory, path) }
+    // One of the `versionPaths` was matched, which will block relative resolution
+    // to files and folders from here.
+    // All reachable paths given the pattern match are already added.
+    if !is_relative && s.add_version_paths(base) { return }
+    if !ts.vfs.Fs.directory_exists(base) { return }
+    // Enumerate all available files.
+    for file in ts.read_directory(base, s.extensions, [], ["./*"], .None) {
+        if exclude != "" && exclude == ts.path_key(file, case_sensitive) { continue } // Avoid self-imports
+        let (name, extension) = s.name_and_extension(ts.get_base_file_name(file), false)
+        s.add(PathCompletion { name, kind: .File, extension })
+    }
+    // Get folder completion as well.
+    for name in ts.vfs.Fs.get_accessible_entries(base).directories {
+        if name != "@types" { s.add(PathCompletion { name: name.clone(), kind: .Directory }) }
+    }
+}
+
+/// Adds what the `typesVersions` of the package around `base` lead to there, and returns whether one matched.
+priv fn PathSearch.add_version_paths(mut s: PathSearch, base: str) -> bool needs { ts.vfs.Fs, ts.module.Cache } {
+    let (package_directory, contents) = s.resolver.get_package_scope_for_path(base) ?? return false
+    let no_trace = ts.module.Tracer {}
+    let versions = contents.version_paths(mut no_trace) ?? return false
+    if versions.paths.is_empty() { return false }
+    let inside = without_prefix(without_prefix(base, package_directory), "/")
+    if inside != "" { inside.push("/") }
+    s.add_patterns(inside, package_directory, versions.paths, .Paths)
+}
+
+/// What to write for a file, and the extension to show: `getFilenameWithExtensionOption`.
+priv fn PathSearch.name_and_extension(s: PathSearch, name: str, is_package_wildcard: bool) -> (str, str) {
+    let options: view ts.CompilerOptions = s.p.options
+    let real_name = ts.module.real_file_name_of_non_js_declaration(name)
+    if real_name != "" { return (real_name.clone(), ts.try_get_extension_from_path(real_name).to_owned()) }
+    let extension = ts.try_get_extension_from_path(name).to_owned()
+    if s.wants_file_names { return (name.clone(), extension) }
+    // If we're completing `import {} from "foo/|"` and subpaths are available via `"exports": { "./*": "./src/*" }`,
+    // the completion must be a (potentially extension-swapped) file name. Dropping extensions and index files is not allowed.
+    let ending: Option<ts.module.SpecifierEnding> = .None
+    for e in s.endings {
+        if is_package_wildcard && e is .Minimal | .Index { continue }
+        ending = .Some(e)
+        break
+    }
+    // Declaration files end in `.ts` too.
+    if ending == .Some(.TsExtension) && ts.file_extension_is_one_of(name, [".ts", ".tsx", ".mts", ".cts"]) { return (name.clone(), extension) }
+    if ending is .Some(.Minimal) | .Some(.Index) && ts.file_extension_is_one_of(name, [".js", ".jsx", ".ts", ".tsx", ".d.ts"]) {
+        return (ts.remove_file_extension(name).to_owned(), extension)
+    }
+    let output = ts.module.try_get_js_extension_for_file(name, options)
+    if output != "" { (ts.change_extension(name, output), output) } else { (name.clone(), extension) }
+}
+
+// ---- Patterns
+
+/// Which of two patterns to try first.
+priv fn compare_patterns(a: str, b: str, source: PatternSource) -> std.Ordering {
+    if source != .Paths { return ts.module.compare_pattern_keys(a, b) }
+    pattern_length(b).cmp(pattern_length(a))
+}
+
+priv fn pattern_length(pattern: str) -> u64 {
+    if ts.try_parse_pattern(pattern) is .Some(parsed) && parsed.star_index >= 0 { parsed.star_index.to_u64() } else { pattern.len() }
+}
+
+/// Returns true if `fragment` was a match for any `paths`
+/// (which should indicate whether any other path completions should be offered).
+priv fn PathSearch.add_patterns(mut s: PathSearch, fragment: str, directory: str, mappings: [ts.PathMapping], source: PatternSource) -> bool
+    needs { ts.vfs.Fs }
+{
+    // Whether the pattern matched, and what it leads to.
+    let results: Vec<(bool, Vec<PathCompletion>)> = []
+    let matched: Option<str> = .None
+    for m in mappings {
+        if m.pattern == "." || m.substitutions.is_empty() { continue }
+        let key = without_prefix(m.pattern, "./")
+        if source != .Paths && key.ends_with("/") { key.push("*") }
+        let .Some(pattern) = ts.try_parse_pattern(key) else { continue }
+        let is_match = pattern.matches(fragment)
+        let is_longest_match = is_match && if matched is .Some(best) { compare_patterns(key, best, source) == .Less } else { true }
+        if is_longest_match {
+            // If this is a higher priority match than anything we've seen so far, previous results from matches are invalid, e.g.
+            // for `import {} from "some-package/|"` with a typesVersions:
+            // {
+            //   "bar/*": ["bar/*"], // <-- 1. We add 'bar', but 'bar/*' doesn't match yet.
+            //   "*": ["dist/*"],    // <-- 2. We match here and add files from dist. 'bar' is still ok because it didn't come from a match.
+            //   "foo/*": ["foo/*"]  // <-- 3. We matched '*' earlier and added results from dist, but if 'foo/*' also matched,
+            // }                               results in dist would not be visible. 'bar' still stands because it didn't come from a match.
+            //                                 This is especially important if `dist/foo` is a folder, because if we fail to clear results
+            //                                 added by the '*' match, after typing `"some-package/foo/|"` we would get file results from both
+            //                                 ./dist/foo and ./foo, when only the latter will actually be resolvable.
+            //                                 See pathCompletionsTypesVersionsWildcard6.ts.
+            matched = .Some(key.clone())
+            results.retain({ r => !r.0 })
+        }
+        let fits = pattern.star_index == -1 || if matched is .Some(best) { compare_patterns(key, best, source) != .Greater } else { true }
+        if fits { results.push((is_match, s.completions_of_mapping(pattern, m.substitutions, fragment, directory, source))) }
+    }
+    for (_, entries) in results { for entry in entries { s.add(entry.clone()) } }
+    matched.is_some()
+}
+
+/// `getCompletionsForPathMapping`
+priv fn PathSearch.completions_of_mapping(
+    s: PathSearch, path: ts.Pattern, patterns: [str], fragment: str, directory: str, source: PatternSource,
+) -> Vec<PathCompletion> needs { ts.vfs.Fs } {
+    let fragment_directory = get_fragment_directory(fragment)
+    if fragment_directory != "" { fragment_directory = ts.ensure_trailing_directory_separator(fragment_directory) }
+    // No stars in the pattern.
+    // For a path mapping "foo": ["/x/y/z.ts"], add "foo" itself as a completion.
+    if path.star_index < 0 { return just_path_mapping_name(path.text, .File, get_file_extension(patterns[0]), fragment, fragment_directory) }
+
+    let star = path.star_index.to_u64()
+    let path_prefix = path.text[..star].clone()
+    let path_suffix = path.text[star + 1..].clone()
+    let remaining_fragment = ""
+    let name_prefix = ""
+    if !fragment.starts_with(path_prefix) {
+        // Fragment doesn't match the path mapping prefix at all:
+        // we cannot extend it via this path.
+        if !path_prefix.starts_with(fragment) { return [] }
+        if path.text.ends_with("/*") { return just_path_mapping_name(path_prefix, .Directory, "", fragment, fragment_directory) }
+        // If path is e.g. `foo/bar/*`, and fragment is `foo/b`, then remaining directory prefix is `bar/`,
+        name_prefix = path_prefix[fragment_directory.len()..].clone()
+    } else {
+        remaining_fragment = fragment[path_prefix.len()..].clone()
+        if !fragment_directory.starts_with(path_prefix) { name_prefix = path_prefix[fragment_directory.len()..].clone() }
+    }
+    let out: Vec<PathCompletion> = []
+    for pattern in patterns {
+        for m in s.modules_of_pattern(remaining_fragment, directory, pattern, source) {
+            let name = "${name_prefix}${m.name}${if m.kind == .File { path_suffix } else { "" }}"
+            out.push(PathCompletion { name, kind: m.kind, extension: m.extension.clone() })
+        }
+    }
+    out
+}
+
+priv fn just_path_mapping_name(name: str, kind: PathKind, extension: str, fragment: str, fragment_directory: str) -> Vec<PathCompletion> {
+    if !name.starts_with(fragment) { return [] }
+    let shown = ts.remove_trailing_directory_separator(name).to_owned()
+    [PathCompletion { name: without_prefix(shown, fragment_directory), kind, extension: extension.clone() }]
+}
+
+priv fn get_file_extension(file_name: str) -> str {
+    let extension: view str = ts.try_get_extension_from_path(file_name)
+    if extension == "" { ts.get_any_extension_from_path(file_name, [], true) } else { extension.to_owned() }
+}
+
+/// The input fragment is relative to the path pattern's prefix:
+/// e.g. if path = "bar/_*/baz", and fragment = "bar/_dir", then fragment is "dir".
+/// The names are relative to the path pattern's prefix and fragment directory :
+/// e.g. if path = "bar/_*/baz", and fragment = "bar/_dir/a", and we find result "abd",
+/// the result should be interpreted as "bar/_dir/abd".
+priv fn PathSearch.modules_of_pattern(s: PathSearch, fragment: str, package_directory: str, pattern: str, source: PatternSource) -> Vec<PathCompletion>
+    needs { ts.vfs.Fs }
+{
+    let p = s.p
+    let parsed = ts.try_parse_pattern(pattern) ?? return []
+    if parsed.star_index < 0 { return [] }
+    let star = parsed.star_index.to_u64()
+    let prefix = parsed.text[..star].clone()
+    let suffix = parsed.text[star + 1..].clone()
+
+    // The prefix has two effective parts: the directory path and the base component after the filepath that is not a
+    // full directory component. For example: directory/path/of/prefix/base*
+    let normalized_prefix = ts.resolve_path(prefix, [])
+    let is_whole = ts.has_trailing_directory_separator(prefix)
+    let prefix_directory = if is_whole { normalized_prefix.clone() } else { ts.get_directory_path(normalized_prefix) }
+    let prefix_base = if is_whole { "" } else { ts.get_base_file_name(normalized_prefix) }
+
+    // Try and expand the prefix to include any path from the fragment so that we can limit the readDirectory call
+    let fragment_has_path = fragment.contains("/")
+    if fragment_has_path { prefix_directory = ts.combine_paths(prefix_directory, "${prefix_base}${get_fragment_directory(fragment)}") }
+    // Need to normalize after combining: If we combinePaths("a", "../b"), we want "b" and not "a/../b".
+    let base = if prefix_directory == "" { package_directory.clone() } else { ts.resolve_in_directory(package_directory, prefix_directory) }
+
+    let directories: Vec<str> = [base.clone()]
+    if source == .Imports {
+        // The names lead to output files, so look at the sources they come from.
+        for output in [p.options.out_dir.clone(), p.options.declaration_dir.clone()] {
+            if output == "" { continue }
+            directories.push(if ts.relative_path_from_directory(output, base, p.case_sensitive) is .Some(relative) {
+                ts.resolve_in_directory(p.common_source_directory, relative)
+            } else {
+                base.clone()
+            })
+        }
+    }
+
+    let normalized_suffix = ts.normalize_path(suffix)
+    let matching_suffixes: Vec<str> = []
+    if normalized_suffix != "" {
+        let file = "_${normalized_suffix}"
+        matching_suffixes.push(ts.change_extension(normalized_suffix, ts.get_declaration_emit_extension_for_path(file)))
+        for extension in ts.get_possible_original_input_extension_for_extension(file) {
+            matching_suffixes.push(ts.change_extension(normalized_suffix, extension))
+        }
+    }
+    matching_suffixes.push(normalized_suffix.clone())
+
+    // If we have a suffix, then we read the directory all the way down to avoid returning completions for
+    // directories that don't contain files that would match the suffix.
+    let globs: Vec<str> = []
+    if normalized_suffix == "" { globs.push("./*") } else { for end in matching_suffixes { globs.push("**/*${end}") } }
+    let is_package_wildcard = source != .Paths && pattern.ends_with("/*")
+
+    let out: Vec<PathCompletion> = []
+    for directory in directories {
+        let complete_prefix = if fragment_has_path { directory.clone() } else { "${ts.ensure_trailing_directory_separator(directory)}${prefix_base}" }
+        for file in ts.read_directory(directory, s.extensions, [], globs, .None) {
+            let trimmed = trim_prefix_and_suffix(file, complete_prefix, matching_suffixes)
+            if trimmed == "" { continue }
+            if trimmed.contains("/") {
+                let components = ts.get_path_components(trimmed)
+                if components.len() > 1 { out.push(PathCompletion { name: components[1].clone(), kind: .Directory }) }
+                continue
+            }
+            let (name, extension) = s.name_and_extension(trimmed, is_package_wildcard)
+            if extension == "" { extension = get_file_extension(file) }
+            out.push(PathCompletion { name, kind: .File, extension })
+        }
+    }
+    // If we had a suffix, we already recursively searched for all possible files that could match
+    // it and returned the directories leading to those files. Otherwise, assume any directory could
+    // have something valid to import.
+    if normalized_suffix == "" {
+        for directory in directories {
+            for name in ts.vfs.Fs.get_accessible_entries(directory).directories {
+                if name != "node_modules" { out.push(PathCompletion { name: name.clone(), kind: .Directory }) }
+            }
+        }
+    }
+    out
+}
+
+priv fn trim_prefix_and_suffix(path: str, prefix: str, suffixes: [str]) -> str {
+    let whole = ts.normalize_path(path)
+    for suffix in suffixes {
+        if whole.len() < prefix.len() + suffix.len() || !whole.starts_with(prefix) || !whole.ends_with(suffix) { continue }
+        return without_prefix(whole[prefix.len()..whole.len() - suffix.len()].clone(), "/")
+    }
+    ""
+}
+
+// ---- References
+
+fn has_triple_slash_prefix(comment: str) -> bool {
+    if !comment.starts_with("///") { return false }
+    let at = skip_space(comment, 3)
+    at < comment.len() && comment.byte(at) == '<'
+}
+
+priv fn skip_space(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() {
+        let r = ts.decode_rune(text, at)
+        if !ts.is_white_space_like(r.ch) { break }
+        at += r.size.to_u64()
+    }
+    at
+}
+
+/// Where the value begins in `/// <reference path="fragment`, whose end quote is missing, and whether it is a `path` and not
+/// `types`: `parseTripleSlashDirectiveFragment`.
+priv fn parse_triple_slash_directive_fragment(text: str) -> Option<(u64, bool)> {
+    if !text.starts_with("///") { return .None }
+    let at = skip_space(text, 3)
+    if !text[at..].starts_with("<reference") { return .None }
+    at += "<reference".len()
+    let name = skip_space(text, at)
+    if name == at { return .None }
+    let is_path = text[name..].starts_with("path")
+    if !is_path && !text[name..].starts_with("types") { return .None }
+    at = skip_space(text, name + if is_path { "path".len() } else { "types".len() })
+    if at == text.len() || text.byte(at) != '=' { return .None }
+    at = skip_space(text, at + 1)
+    if at == text.len() || !(text.byte(at) is '"' | '\'') { return .None }
+    at += 1
+    let value: view str = text[at..]
+    if value.contains("\"") || value.contains("'") { .None } else { .Some((at, is_path)) }
+}
+
+/// What fits in the comment before `token_pos`, and what it replaces.
+fn get_triple_slash_reference_completions(p: ts.LoadedProgram, a: ts.Ast, file: ts.FileId, position: u32, token_pos: u32)
+    -> Option<(Vec<PathCompletion>, Option<(u32, u32)>)> needs { ts.vfs.Fs, ts.module.Cache }
+{
+    let f: view ts.SourceFile = p.program.files[file.i.to_u64()]
+    for comment in ts.get_leading_comment_ranges(f.text, token_pos) {
+        if position < comment.pos || position > comment.end { continue }
+        let text = f.text[comment.pos.to_u64()..position.to_u64()].clone()
+        let (start, is_path) = parse_triple_slash_directive_fragment(text)?
+        let value = text[start..].clone()
+        let s = PathSearch.new(p, file, .None, [])
+        if is_path {
+            s.wants_file_names = true
+            let directory = s.directory.clone()
+            s.add_directory(value, directory, true, ts.path_key(f.file_name, p.program.case_sensitive))
+        } else {
+            s.add_typings(get_fragment_directory(value))
+        }
+        // Triple-slash directive values cannot contain their own quote character.
+        let quote = text[start - 1..start].clone()
+        s.found.retain({ entry => !entry.name.contains(quote) })
+        return .Some((s.found, get_directory_fragment_range(value, comment.pos + start.to_u32())))
+    }
+    .None
+}

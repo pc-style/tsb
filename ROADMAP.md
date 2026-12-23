@@ -26,7 +26,7 @@ measured results.
 ## 2. Editors
 
 - [ ] The language server (26): diagnostics, hover (29), definitions, references, rename.
-- [ ] Completions in strings, module paths among them, and the details of one item (20).
+- [ ] The details of one completion (20).
 - [ ] Signature help and inlay hints (22).
 - [ ] The 18 `@checkOrder: editorfirst` cases (22).
 
