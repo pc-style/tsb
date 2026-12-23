@@ -5,6 +5,7 @@
   python3 -I benchmarks/corpora.py fetch [project ...]    checkouts and dependencies, in ~/ref/corpora
   python3 -I benchmarks/corpora.py expect [project ...]   writes benchmarks/expected/<project>.json
 
+`expect` also records the types and instantiations with four checkers, unless tsc gives other numbers from run to run.
 Projects marked heavy (more memory than a small machine has) are skipped unless named.
 """
 import argparse
@@ -25,6 +26,7 @@ FLAGS = ["--noEmit", "--incremental", "false", "--composite", "false", "--pretty
 BUILD_FLAGS = ["--noEmit", "false", "--emitDeclarationOnly", "false", "--sourceMap", "true", "--declaration", "true",
                "--declarationMap", "true", "--allowImportingTsExtensions", "false", *FLAGS[1:]]
 MODES = {"single": ["--singleThreaded"], "parallel": ["--checkers", "4"]}
+PARALLEL_RUNS = 6
 
 CATALOG = json.loads((HERE / "corpora.json").read_text())
 SOURCES, PROJECTS, SOLUTION = CATALOG["sources"], CATALOG["projects"], CATALOG["solution"]
@@ -137,13 +139,15 @@ def expect(names):
         config = str(project_config(name))
         record = {"project": name, "about": PROJECTS[name]["about"], "source": SOURCES[PROJECTS[name]["source"]].get("version"),
                   "tsc": version, "arguments": ["-p", config, *FLAGS]}
-        seen = {}
-        for mode, flags in MODES.items():
-            done = subprocess.run([TSC, "-p", config, *FLAGS, *flags, "--extendedDiagnostics"],
+        seen, counts = {}, set()
+        for mode in ["single"] + ["parallel"] * PARALLEL_RUNS:
+            done = subprocess.run([TSC, "-p", config, *FLAGS, *MODES[mode], "--extendedDiagnostics"],
                                   cwd=CORPORA, capture_output=True, text=True)
             rows, stats = parse_diagnostics(done.stdout), parse_statistics(done.stdout)
-            seen[mode] = rows
-            if mode == "single":
+            seen.setdefault(mode, []).append(rows)
+            if mode == "parallel":
+                counts.add((stats.get("Types"), stats.get("Instantiations")))
+            else:
                 codes = {}
                 for row in rows:
                     codes[f"TS{row[3]}"] = codes.get(f"TS{row[3]}", 0) + 1
@@ -152,12 +156,16 @@ def expect(names):
                            **{key.lower(): stats.get(key) for key in ("Files", "Lines", "Symbols", "Types", "Instantiations")}}
                 if done.stderr:
                     record["stderr"] = done.stderr[:2000]
-        record["same_with_4_checkers"] = seen["single"] == seen["parallel"]
-        rows = ",\n  ".join(json.dumps(row, ensure_ascii=False) for row in seen["single"])
+        record["same_with_4_checkers"] = all(rows == seen["single"][0] for rows in seen["parallel"])
+        if len(counts) == 1:
+            types, instantiations = counts.pop()
+            record["with_4_checkers"] = {"types": types, "instantiations": instantiations}
+        rows = ",\n  ".join(json.dumps(row, ensure_ascii=False) for row in seen["single"][0])
         text = json.dumps(record, indent=1, ensure_ascii=False).removesuffix("\n}")
         (HERE / "expected" / f"{name}.json").write_text(f'{text},\n "diagnostics": [{rows and f"\n  {rows}\n "}]\n}}\n')
         print(f"{name}: exit {record['exit_code']}, {record['errors']} errors, {record['files']} files, "
-              f"{record['types']} types, same with 4 checkers: {record['same_with_4_checkers']}", flush=True)
+              f"{record['types']} types; with 4 checkers {'the same' if record['same_with_4_checkers'] else 'other'} errors, "
+              f"{record['with_4_checkers']['types'] if 'with_4_checkers' in record else 'a different number of'} types", flush=True)
 
 
 def main():

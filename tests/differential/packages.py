@@ -7,7 +7,7 @@
                                                                small cases of the differences found so far that no baseline covers
 
 For each package, a file that imports each of its entry points is checked with --strict --skipLibCheck false, once for each of
---modes. Output and exit codes must be equal, and so must the numbers of files, symbols, types and instantiations: a
+--modes. Output and exit codes must be equal, and so must the numbers of files, types and instantiations: a
 different number points at a bug even when the errors agree. Checks that differ keep both outputs in --out.
 
 tsc runs once for each check; its answers stay in --out until --again. Times are wall times of one run on one thread, so take
@@ -29,7 +29,8 @@ ROOT = Path(__file__).resolve().parents[2]
 TSC = Path.home() / "ref/tsc/node_modules/@typescript/typescript-linux-x64/lib/tsc"
 LIST = Path(__file__).with_name("packages.txt")
 MODES = {"nodenext": ["--module", "nodenext"], "bundler": ["--module", "esnext", "--moduleResolution", "bundler"]}
-COUNTS = ("Files", "Lines", "Identifiers", "Symbols", "Types", "Instantiations")
+# No "Symbols": tsb makes fewer on purpose, see "Known differences from tsc" in PROGRESS.md.
+COUNTS = ("Files", "Lines", "Identifiers", "Types", "Instantiations")
 
 
 def read_list():
