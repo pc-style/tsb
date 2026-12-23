@@ -54,7 +54,7 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - The groups of failing editor tests:
   - 08: organizing imports. Formatting is done; `src/ls/format*.blood` stays with 08.
   - 15: source definition.
-  - 22: class member, object literal method, JSX attribute and JSDoc snippets, lone surrogates.
+  - 22: class member and `switch` completions that need imports.
   - 24: call hierarchy, workspace symbols, linked editing, code lens, multi-document highlights, `_vs_*`.
   - 26: declaration maps, project references, file renames; also stopping requests, `locale`, and `src/lsp/server.blood`.
   - 27: the change tracker, and code actions other than import fixes and organizing imports.
@@ -138,9 +138,10 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 
 - The editor: `tsb --lsp` refuses requests for source definition, call hierarchy, workspace symbols, linked editing, code lens and
   multi-document highlights. Of the code actions it offers only type annotations for `isolatedDeclarations`: import fixes, implementing an
-  interface and organizing imports are left out of the answer, with a line on standard error. Completions don't import a name, write a JSDoc
-  comment, or insert a snippet for a member or a JSX attribute. Colored text for Visual Studio, the user's `locale`, stopping a request that
+  interface and organizing imports are left out of the answer, with a line on standard error.
+  Colored text for Visual Studio, the user's `locale`, stopping a request that
   is under way and content mappers are missing too, and a new import loads the whole program again.
+- Completions in the editor don't import names. A class member that needs an import gets `import("./a").T`, and such `case` clauses stay out.
 - `--api`, the server that the npm package `typescript` talks to. `ts.api` is a library for Blood programs and doesn't replace it.
 - `--watch` works on Linux only. Nothing has run on macOS or Windows.
 - `TS_WATCH_DEBUG` and `TS_CONTENT_MAPPER_DEBUG`.

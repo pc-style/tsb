@@ -1,0 +1,293 @@
+// The members that a class lacks, as nodes without source: internal/ls/codeactions_missingmemberfixer.go.
+//
+// A type that the file doesn't import comes out as `import("./a").T`. The reference imports it with its import adder.
+namespace ts.ls
+
+/// Which members keep the `?` that they have in the type: `preserveOptionalFlags`.
+@derive(Copy)
+pub struct PreserveOptional { pub methods: bool = false, pub properties: bool = false }
+
+/// What the members made for one class share.
+@derive(Copy)
+pub struct MissingMemberFixer {
+    /// The class that gets the members.
+    enclosing: ts.Node
+    is_js: bool
+    /// The flags of new string literals, which say their quotes.
+    string_flags: u32
+}
+
+/// `quotes` is the user's preference, or else what `get_quote_preference` finds in the file.
+pub fn MissingMemberFixer.new(a: ts.Ast, enclosing: ts.Node, quotes: u8) -> MissingMemberFixer {
+    MissingMemberFixer {
+        enclosing, is_js: a.is_in_js_file(enclosing),
+        string_flags: if quotes == '\'' { ts.TokenFlagsSingleQuote } else { ts.TokenFlagsNone },
+    }
+}
+
+/// The declarations that give the class `symbol`, a member of another type: `createMemberFromSymbol`. More than one for accessors and
+/// overloads. Without a `body`, functions get one that throws.
+pub fn MissingMemberFixer.create_member_from_symbol(
+    x: MissingMemberFixer, mut c: ts.Checker, symbol: ts.Symbol, body: ts.Node, preserve_optional: PreserveOptional, is_abstract: bool,
+) -> Vec<ts.Node> {
+    let declarations = c.a.sym_declarations(symbol)
+    let count = c.a.len(declarations)
+    let declaration = if count > 0 { c.a.at(declarations, 0) } else { ts.NIL }
+    let signature_only = is_abstract || c.a.node_flags(x.enclosing) & ts.NodeFlagsAmbient != 0
+    let is_optional = c.a.sym_flags(symbol) & ts.SymbolFlagsOptional != 0
+    let kind = if declaration.some() { c.a.kind(declaration) } else { ts.Kind.PropertySignature }
+    let name = x.create_declaration_name(mut c, symbol, declaration)
+    let modifiers = create_member_modifiers(mut c, symbol, declaration)
+    let flags = ts.NodeBuilderFlagsNoTruncation | x.quote_flags()
+    let declared_type = c.get_type_of_symbol_at_location(symbol, x.enclosing)
+    let t = c.get_widened_type(declared_type)
+    let nodes: Vec<ts.Node> = []
+    match kind {
+        .PropertySignature | .PropertyDeclaration => {
+            let type_node = x.create_type_node(mut c, t, flags, ts.NodeBuilderInternalFlagsNone)
+            let question_token = if is_optional && preserve_optional.properties { c.a.new_token(.QuestionToken) } else { ts.NIL }
+            let property_name = x.create_property_name(mut c, name)
+            nodes.push(c.a.new_property_declaration(modifiers, property_name, question_token, type_node, ts.NIL))
+        }
+        .GetAccessor | .SetAccessor => {
+            let accessors = c.a.get_all_accessor_declarations(declarations, declaration)
+            for accessor in [accessors.first_accessor, accessors.second_accessor] {
+                if accessor.nil() { continue }
+                let property_name = x.create_property_name(mut c, name)
+                let type_node = x.create_type_node(mut c, t, flags, ts.NodeBuilderInternalFlagsNone)
+                let accessor_body = create_body(mut c, x, body, signature_only)
+                if c.a.kind(accessor) is .GetAccessor {
+                    nodes.push(c.a.new_get_accessor_declaration(modifiers, property_name, ts.NIL_LIST, ts.NIL_LIST, type_node, ts.NIL, accessor_body))
+                } else {
+                    let parameter = c.get_set_accessor_value_parameter(accessor)
+                    assert parameter.some()
+                    let parameter_name = c.a.text(c.a.name(parameter))
+                    let parameters = x.create_dummy_parameters(mut c, [parameter_name], type_node, 1)
+                    let parameter_list = c.a.new_list(parameters, ts.NO_POS, ts.NO_POS)
+                    nodes.push(c.a.new_set_accessor_declaration(modifiers, property_name, ts.NIL_LIST, parameter_list, ts.NIL, ts.NIL, accessor_body))
+                }
+            }
+        }
+        .MethodSignature | .MethodDeclaration => {
+            let signatures = get_call_signatures(mut c, t)
+            if signatures.is_empty() { return nodes }
+            let keeps_question = is_optional && preserve_optional.methods
+            if count == 1 {
+                let method_body = create_body(mut c, x, body, signature_only)
+                let method = x.create_method_from_signature(mut c, signatures[0], method_body, modifiers, name, keeps_question)
+                if method.some() { nodes.push(method) }
+                return nodes
+            }
+            for signature in signatures {
+                let signature_declaration = c.signature_declaration(signature)
+                if signature_declaration.some() && c.a.node_flags(signature_declaration) & ts.NodeFlagsAmbient != 0 { continue }
+                let method = x.create_method_from_signature(mut c, signature, ts.NIL, modifiers, name, keeps_question)
+                if method.some() { nodes.push(method) }
+            }
+            if signature_only { return nodes }
+            // The signature of the implementation, which isn't among those that can be called, or else one that fits them all.
+            let method = if count.to_u64() > signatures.len() {
+                let signature = c.get_signature_from_declaration(c.a.at(declarations, count - 1))
+                let method_body = create_body(mut c, x, body, false)
+                x.create_method_from_signature(mut c, signature, method_body, modifiers, name, keeps_question)
+            } else {
+                x.create_method_from_signatures(mut c, signatures, body, modifiers, name, keeps_question)
+            }
+            if method.some() { nodes.push(method) }
+        }
+        _ => {}
+    }
+    nodes
+}
+
+/// `[key: string]: T` as the type has it, or nil: `createIndexSignatureDeclarationFromType`.
+pub fn MissingMemberFixer.create_index_signature(x: MissingMemberFixer, mut c: ts.Checker, implemented_type: ts.Type, key_type: ts.Type) -> ts.Node {
+    let info = c.get_index_info_of_type(implemented_type, key_type)
+    if info == ts.NIL_INDEX_INFO { return ts.NIL }
+    let nb = c.get_node_builder()
+    let node = nb.index_info_to_index_signature_declaration(mut c, info, x.enclosing, ts.NodeBuilderFlagsNone, ts.NodeBuilderInternalFlagsNone, .None)
+    c.release_node_builder(move nb)
+    node
+}
+
+fn MissingMemberFixer.quote_flags(x: MissingMemberFixer) -> u32 {
+    if x.string_flags != ts.TokenFlagsNone { ts.NodeBuilderFlagsUseSingleQuotesForStringLiteralType } else { ts.NodeBuilderFlagsNone }
+}
+
+fn MissingMemberFixer.create_type_node(x: MissingMemberFixer, mut c: ts.Checker, t: ts.Type, flags: u32, internal_flags: u32) -> ts.Node {
+    let nb = c.get_node_builder()
+    let node = nb.type_to_type_node(mut c, t, x.enclosing, flags, internal_flags, .None)
+    c.release_node_builder(move nb)
+    node
+}
+
+fn get_call_signatures(mut c: ts.Checker, t: ts.Type) -> Vec<ts.Signature> {
+    let out: Vec<ts.Signature> = []
+    let types: Vec<ts.Type> = []
+    if c.is_union(t) {
+        let members = c.type_types(t)
+        for i in 0..c.len(members) { types.push(c.at(members, i)) }
+    } else {
+        types.push(t)
+    }
+    for member in types {
+        let signatures = c.get_signatures_of_type(member, ts.SignatureKindCall)
+        for i in 0..c.len(signatures) { out.push(c.at(signatures, i)) }
+    }
+    out
+}
+
+priv fn create_member_modifiers(mut c: ts.Checker, symbol: ts.Symbol, declaration: ts.Node) -> ts.NodeList {
+    if declaration.nil() { return ts.NIL_LIST }
+    let effective = c.get_declaration_modifier_flags_from_symbol(symbol)
+    let flags = effective & ts.ModifierFlagsStatic
+    if effective & ts.ModifierFlagsPublic != 0 {
+        flags |= ts.ModifierFlagsPublic
+    } else if effective & ts.ModifierFlagsProtected != 0 {
+        flags |= ts.ModifierFlagsProtected
+    }
+    if c.a.is_auto_accessor_property_declaration(declaration) { flags |= ts.ModifierFlagsAccessor }
+    if c.options.no_implicit_override.is_true() && c.a.has_abstract_modifier(declaration) { flags |= ts.ModifierFlagsOverride }
+    c.a.create_modifiers_from_modifier_flags(flags)
+}
+
+/// `createSignatureDeclarationFromSignature`, which only ever makes methods.
+fn MissingMemberFixer.create_method_from_signature(
+    x: MissingMemberFixer, mut c: ts.Checker, signature: ts.Signature, body: ts.Node, modifiers: ts.NodeList, name: ts.Node, is_optional: bool,
+) -> ts.Node {
+    let flags = ts.NodeBuilderFlagsNoTruncation | ts.NodeBuilderFlagsSuppressAnyReturnType | ts.NodeBuilderFlagsAllowEmptyTuple | x.quote_flags()
+    let nb = c.get_node_builder()
+    let declaration = nb.signature_to_signature_declaration(
+        mut c, signature, .MethodDeclaration, x.enclosing, flags, ts.NodeBuilderInternalFlagsAllowUnresolvedNames, .None,
+    )
+    c.release_node_builder(move nb)
+    if declaration.nil() { return ts.NIL }
+    let parameters = c.a.parameters(declaration)
+    if x.is_js {
+        // The reference takes away the `?` here, but not the types.
+        let plain: Vec<ts.Node> = []
+        for p in c.a.nodes(parameters) {
+            let (parameter_modifiers, dots, parameter_name) = (c.a.modifiers(p), c.a.dot_dot_dot_token(p), c.a.name(p))
+            let (ty, initializer) = (c.a.ty(p), c.a.initializer(p))
+            plain.push(c.a.new_parameter_declaration(parameter_modifiers, dots, parameter_name, ts.NIL, ty, initializer))
+        }
+        parameters = c.a.new_list(plain, ts.NO_POS, ts.NO_POS)
+    }
+    let type_parameters = if x.is_js { ts.NIL_LIST } else { c.a.type_parameters(declaration) }
+    let return_type = if x.is_js { ts.NIL } else { c.a.ty(declaration) }
+    let method_name = x.create_property_name(mut c, name)
+    let question_token = if is_optional { c.a.new_token(.QuestionToken) } else { ts.NIL }
+    c.a.new_method_declaration(modifiers, ts.NIL, method_name, question_token, type_parameters, parameters, return_type, ts.NIL, body)
+}
+
+/// One method that can stand for all overloads: `createSignatureDeclarationFromSignatures`.
+fn MissingMemberFixer.create_method_from_signatures(
+    x: MissingMemberFixer, mut c: ts.Checker, signatures: [ts.Signature], body: ts.Node, modifiers: ts.NodeList, name: ts.Node, is_optional: bool,
+) -> ts.Node {
+    let longest = signatures[0]
+    let min_argument_count = c.signature_min_argument_count(longest)
+    let has_rest_parameter = false
+    for signature in signatures {
+        min_argument_count = std.num.min(min_argument_count, c.signature_min_argument_count(signature))
+        let has_rest = c.signature_has_rest_parameter(signature)
+        has_rest_parameter = has_rest_parameter || has_rest
+        if c.len(c.signature_parameters(signature)) >= c.len(c.signature_parameters(longest))
+            && (!has_rest || c.signature_has_rest_parameter(longest)) {
+            longest = signature
+        }
+    }
+    let symbols = c.signature_parameters(longest)
+    let names: Vec<ts.Atom> = []
+    for i in 0..c.len(symbols) { names.push(c.a.sym_name(c.at(symbols, i))) }
+    let non_rest_count = names.len() - (if c.signature_has_rest_parameter(longest) { 1 } else { 0 })
+    let parameters = x.create_dummy_parameters(mut c, names[..non_rest_count], ts.NIL, min_argument_count)
+    if has_rest_parameter {
+        let rest_name = if non_rest_count < names.len() { names[non_rest_count] } else { ts.Atom.EMPTY }
+        if rest_name == ts.Atom.EMPTY { rest_name = c.a.intern("rest") }
+        let question_token = if non_rest_count >= min_argument_count.to_u64() { c.a.new_token(.QuestionToken) } else { ts.NIL }
+        let dots = c.a.new_token(.DotDotDotToken)
+        let identifier = c.a.new_identifier(rest_name)
+        let unknown = c.a.new_keyword_type_node(.UnknownKeyword)
+        let array = c.a.new_array_type_node(unknown)
+        parameters.push(c.a.new_parameter_declaration(ts.NIL_LIST, dots, identifier, question_token, array, ts.NIL))
+    }
+    let method_name = x.create_property_name(mut c, name)
+    let question_token = if is_optional { c.a.new_token(.QuestionToken) } else { ts.NIL }
+    let parameter_list = c.a.new_list(parameters, ts.NO_POS, ts.NO_POS)
+
+    let return_types: Vec<ts.Type> = []
+    for signature in signatures { return_types.push(c.get_return_type_of_signature(signature)) }
+    let types = c.list(return_types)
+    let return_type = c.get_union_type(types)
+    let return_node = x.create_type_node(mut c, return_type, ts.NodeBuilderFlagsNoTruncation, ts.NodeBuilderInternalFlagsAllowUnresolvedNames)
+    let method_body = create_body(mut c, x, body, false)
+    c.a.new_method_declaration(modifiers, ts.NIL, method_name, question_token, ts.NIL_LIST, parameter_list, return_node, ts.NIL, method_body)
+}
+
+/// Parameters with these names. Those from `min_argument_count` on are optional. Without a type they are `unknown`.
+fn MissingMemberFixer.create_dummy_parameters(
+    x: MissingMemberFixer, mut c: ts.Checker, names: [ts.Atom], type_node: ts.Node, min_argument_count: u32,
+) -> Vec<ts.Node> {
+    let out: Vec<ts.Node> = []
+    let counts: Map<str, u32> = Map.new()
+    for i in 0..names.len() {
+        let name = c.str(names[i])
+        if name == "" { name = "arg${i}" }
+        let count = counts.get(name) ?? 0
+        counts.insert(name.clone(), count + 1)
+        if count > 0 { name = "${name}${count}" }
+        let text = c.a.intern(name)
+        let identifier = c.a.new_identifier(text)
+        let question_token = if i >= min_argument_count.to_u64() { c.a.new_token(.QuestionToken) } else { ts.NIL }
+        let ty = if x.is_js { ts.NIL } else if type_node.some() { type_node } else { c.a.new_keyword_type_node(.UnknownKeyword) }
+        out.push(c.a.new_parameter_declaration(ts.NIL_LIST, ts.NIL, identifier, question_token, ty, ts.NIL))
+    }
+    out
+}
+
+/// The body of a new function. The reference copies `body` for each; here they can share it, since each member is printed alone.
+priv fn create_body(mut c: ts.Checker, x: MissingMemberFixer, body: ts.Node, signature_only: bool) -> ts.Node {
+    if signature_only { return ts.NIL }
+    if body.some() { return body }
+    // throw new Error("Method not implemented.")
+    let error_name = c.a.intern("Error")
+    let error = c.a.new_identifier(error_name)
+    let message = c.a.intern(ts.Msg.Method_not_implemented.text())
+    let literal = c.a.new_string_literal(message, x.string_flags)
+    let arguments = c.a.new_list([literal], ts.NO_POS, ts.NO_POS)
+    let new_error = c.a.new_new_expression(error, ts.NIL_LIST, arguments)
+    let statement = c.a.new_throw_statement(new_error)
+    let statements = c.a.new_list([statement], ts.NO_POS, ts.NO_POS)
+    c.a.new_block(statements, true)
+}
+
+fn MissingMemberFixer.create_declaration_name(x: MissingMemberFixer, mut c: ts.Checker, symbol: ts.Symbol, declaration: ts.Node) -> ts.Node {
+    if c.a.sym_check_flags(symbol) & ts.CheckFlagsMapped != 0 {
+        let name_type = c.get_name_type_of_symbol(symbol)
+        if name_type.some() && c.is_type_usable_as_property_name(name_type) {
+            let name = c.get_property_name_from_type(name_type)
+            if c.type_flags(name_type) & ts.TypeFlagsNumberLiteral == 0 { return x.create_property_name_from_text(mut c, name) }
+            // Numeric keys keep numeric syntax; a negative key needs a computed name, as in [-1].
+            let text = c.str(name)
+            if !text.starts_with("-") { return c.a.new_numeric_literal(name, ts.TokenFlagsNone) }
+            let digits = c.a.intern(text[1..])
+            let literal = c.a.new_numeric_literal(digits, ts.TokenFlagsNone)
+            let negative = c.a.new_prefix_unary_expression(.MinusToken, literal)
+            return c.a.new_computed_property_name(negative)
+        }
+    }
+    if declaration.some() && c.a.name(declaration).some() { return c.clone_node(c.a.name(declaration)) }
+    x.create_property_name_from_text(mut c, c.a.sym_name(symbol))
+}
+
+fn MissingMemberFixer.create_property_name_from_text(x: MissingMemberFixer, mut c: ts.Checker, name: ts.Atom) -> ts.Node {
+    if ts.is_identifier_text(c.a.str(name), false) { c.a.new_identifier(name) } else { c.a.new_string_literal(name, x.string_flags) }
+}
+
+/// A copy of the name. A member called `constructor` gets brackets, so that it doesn't become the constructor.
+fn MissingMemberFixer.create_property_name(x: MissingMemberFixer, mut c: ts.Checker, name: ts.Node) -> ts.Node {
+    if !(c.a.kind(name) is .Identifier) || c.a.str(c.a.text(name)) != "constructor" { return c.deep_clone_node(name) }
+    let text = c.a.text(name)
+    let literal = c.a.new_string_literal(text, x.string_flags)
+    c.a.new_computed_property_name(literal)
+}
