@@ -1,0 +1,612 @@
+// What a hover shows beyond the name of a type: whether it can expand, and whole declarations of enums, classes,
+// interfaces and namespaces. From checker/nodebuilder_hover.go and the expansion parts of nodebuilderimpl.go.
+namespace ts
+
+// ---- Expansion of type names
+
+/// `IsLibSymbolForHoverVerbosity`: whether a lib file declares the symbol.
+fn Checker.is_lib_symbol(c: Checker, symbol: Symbol) -> bool {
+    if symbol.nil() { return false }
+    let declarations = c.a.sym_declarations(symbol)
+    for i in 0..c.a.len(declarations) {
+        let file = c.a.get_source_file_of_node(c.a.at(declarations, i))
+        if file.some() && c.p.is_source_file_default_library(c.p.file_of(file)) { return true }
+    }
+    false
+}
+/// `IsLibTypeForHoverVerbosity`
+pub fn Checker.is_lib_type(c: Checker, t: Type) -> bool {
+    let named = if c.type_object_flags(t) & ObjectFlagsReference != 0 { c.type_target(t) } else { t }
+    c.is_lib_symbol(c.type_symbol(named)) || c.is_tuple_type(t)
+}
+
+fn NodeBuilderImpl.is_expandable_type(b: NodeBuilderImpl, c: Checker, t: Type, is_alias: bool) -> bool {
+    if is_alias { return !c.is_lib_symbol(c.alias_symbol(c.type_alias(t))) }
+    if c.is_lib_type(t) { return false }
+    let object_flags = c.type_object_flags(t)
+    if c.type_flags(t) & TypeFlagsEnumLike != 0 || object_flags & (ObjectFlagsReference | ObjectFlagsClassOrInterface) != 0 { return true }
+    let symbol = c.type_symbol(t)
+    object_flags & ObjectFlagsAnonymous != 0 && symbol.some()
+        && c.a.sym_flags(symbol) & (SymbolFlagsClass | SymbolFlagsEnum | SymbolFlagsValueModule | SymbolFlagsFunction | SymbolFlagsMethod) != 0
+}
+
+/// Whether the type is being written further out. The last entry of the stack is the type itself.
+fn NodeBuilderImpl.is_type_on_stack(b: NodeBuilderImpl, t: Type) -> bool {
+    let i: u64 = 1
+    while i < b.ctx.type_stack.len() {
+        if b.ctx.type_stack[i - 1] == t { return true }
+        i += 1
+    }
+    false
+}
+
+/// Whether to write what the type's name stands for. At the last level this notes that a higher one would show more.
+fn NodeBuilderImpl.should_expand_type(mut b: NodeBuilderImpl, c: Checker, t: Type, is_alias: bool) -> bool {
+    if b.ctx.verbosity.level < 0 || !b.is_expandable_type(c, t, is_alias) || b.is_type_on_stack(t) { return false }
+    if b.ctx.depth < b.ctx.verbosity.level { return true }
+    b.ctx.verbosity.can_increase_verbosity = true
+    false
+}
+
+/// Whether types are written out at this depth, so that existing syntax, which only names them, can't be reused.
+fn NodeBuilderImpl.is_actively_expanding(b: NodeBuilderImpl) -> bool { b.ctx.verbosity.level > 0 && b.ctx.depth < b.ctx.verbosity.level }
+
+fn NodeBuilderImpl.expand_type(mut b: NodeBuilderImpl, mut c: Checker, t: Type) -> Node {
+    b.ctx.depth += 1
+    let node = b.create_anonymous_type_node_ex(mut c, t, true)
+    b.ctx.depth -= 1
+    node
+}
+
+/// Finds out whether a type that reused syntax names could expand, since `type_to_type_node` doesn't see it.
+fn NodeBuilderImpl.check_type_expandability(mut b: NodeBuilderImpl, mut c: Checker, t: Type) {
+    if b.ctx.verbosity.level < 0 || t.nil() || b.ctx.verbosity.can_increase_verbosity { return }
+    b.ctx.type_stack.push(t)
+    if !b.is_type_on_stack(t) {
+        if c.type_alias(t).some() { let _ = b.should_expand_type(c, t, true) }
+        if !b.ctx.verbosity.can_increase_verbosity { let _ = b.should_expand_type(c, t, false) }
+        if !b.ctx.verbosity.can_increase_verbosity && c.type_object_flags(t) & ObjectFlagsReference != 0 {
+            let arguments = c.get_type_arguments(t)
+            for i in 0..c.len(arguments) { b.check_type_expandability(mut c, c.at(arguments, i)) }
+        }
+    }
+    b.ctx.type_stack.truncate(b.ctx.type_stack.len() - 1)
+}
+
+/// The same for each type reference in a type node that was reused.
+fn NodeBuilderImpl.walk_node_for_expandability(mut b: NodeBuilderImpl, mut c: Checker, node: Node) {
+    if b.ctx.verbosity.can_increase_verbosity || node.nil() { return }
+    if c.a.kind(node) is .TypeReference | .ExpressionWithTypeArguments | .TypePredicate | .ImportType {
+        let t = b.get_type_from_type_node(mut c, node, false)
+        b.check_type_expandability(mut c, t)
+    }
+    let it = c.a.child_cursor(node)
+    while !b.ctx.verbosity.can_increase_verbosity {
+        let child = c.a.next_child(mut it)
+        if child.nil() { return }
+        b.walk_node_for_expandability(mut c, child)
+    }
+}
+
+// ---- Declarations
+
+/// `NodeBuilder.ExpandSymbolForHover`: the declarations a symbol stands for, with its members.
+pub fn NodeBuilder.expand_symbol_for_hover(mut nb: NodeBuilder, mut c: Checker, symbol: Symbol, meaning: u32) -> List<Node> {
+    nb.enter_context(mut c, NIL, NodeBuilderFlagsIgnoreErrors | NodeBuilderFlagsMultilineObjectLiterals | NodeBuilderFlagsUseAliasDefinedOutsideCurrentScope, NodeBuilderInternalFlagsNone, .None)
+    // Keep the declared type from being expanded inside its own declaration. The nil stands for the type being written.
+    let declared_type = c.get_declared_type_of_symbol(symbol)
+    nb.impl_.ctx.type_stack.push(declared_type)
+    nb.impl_.ctx.type_stack.push(NIL_TYPE)
+    let nodes: Vec<Node> = []
+    let flags = c.a.sym_flags(symbol)
+    if flags & SymbolFlagsEnum != 0 {
+        let node = nb.impl_.expand_enum(mut c, symbol)
+        nodes.push(c.simplify_modifiers(node, symbol))
+    }
+    if flags & SymbolFlagsClass != 0 {
+        let node = nb.impl_.expand_class(mut c, symbol)
+        nodes.push(c.simplify_class(node, symbol))
+    }
+    if flags & (SymbolFlagsValueModule | SymbolFlagsNamespaceModule) != 0 {
+        let node = nb.impl_.expand_module(mut c, symbol)
+        nodes.push(c.simplify_modifiers(node, symbol))
+    }
+    if flags & SymbolFlagsInterface != 0 && flags & SymbolFlagsClass == 0 {
+        let node = nb.impl_.expand_interface(mut c, symbol)
+        if meaning & SymbolFlagsInterface != 0 { nodes.push(c.simplify_modifiers(node, symbol)) }
+    }
+    let result = c.list(nodes)
+    nb.exit_context_slice(mut c, result)
+}
+
+/// A class with the modifiers its declaration has, except `export` and `declare`, and without the name of a class expression.
+fn Checker.simplify_class(mut c: Checker, class: Node, symbol: Symbol) -> Node {
+    let original = c.first_class_like(symbol)
+    if original.nil() { original = class }
+    let flags = c.a.modifier_flags(original) & ~(ModifierFlagsExport | ModifierFlagsAmbient)
+    let modifiers = c.a.create_modifiers_from_modifier_flags(flags)
+    if !(c.a.kind(original) is .ClassExpression) { return c.a.replace_modifiers(class, modifiers) }
+    c.a.new_class_declaration(modifiers, NIL, c.a.type_parameters(class), c.a.heritage_clauses(class), c.a.members(class))
+}
+fn Checker.first_class_like(c: Checker, symbol: Symbol) -> Node {
+    let declarations = c.a.sym_declarations(symbol)
+    for i in 0..c.a.len(declarations) { if c.a.is_class_like(c.a.at(declarations, i)) { return c.a.at(declarations, i) } }
+    NIL
+}
+fn Checker.simplify_modifiers(mut c: Checker, node: Node, symbol: Symbol) -> Node {
+    let original = c.a.get_declaration_of_kind(symbol, c.a.kind(node))
+    if original.nil() { original = node }
+    let modifiers = c.a.create_modifiers_from_modifier_flags(c.a.modifier_flags(original) & ~(ModifierFlagsExport | ModifierFlagsAmbient))
+    c.a.replace_modifiers(node, modifiers)
+}
+
+/// `checkTruncationLengthIfExpanding`
+fn NodeBuilderImpl.is_hover_too_long(mut b: NodeBuilderImpl) -> bool {
+    if b.ctx.verbosity.level < 0 || !b.check_truncation_length() { return false }
+    b.ctx.verbosity.truncated = true
+    true
+}
+
+fn NodeBuilderImpl.expand_enum(mut b: NodeBuilderImpl, mut c: Checker, symbol: Symbol) -> Node {
+    let name = c.a.symbol_name(symbol)
+    b.ctx.approximate_length += 9 + c.atom_len(name)
+    let t = c.get_type_of_symbol(symbol)
+    let properties = c.get_properties_of_type(t)
+    let shown: Vec<Symbol> = []
+    for i in 0..c.len(properties) { if c.a.sym_flags(c.at(properties, i)) & SymbolFlagsEnumMember != 0 { shown.push(c.at(properties, i)) } }
+    let count = shown.len()
+    let members: Vec<Node> = []
+    for i in 0..count {
+        if b.is_hover_too_long() && i + 4 < count {
+            let text = c.a.intern(" ... ${count - i - 1} more ... ")
+            let elided = c.a.new_string_literal(text, TokenFlagsNone)
+            members.push(c.a.new_enum_member(elided, NIL))
+            let last = shown[count - 1]
+            let initializer = c.enum_member_value(last)
+            let last_name = c.a.new_identifier(c.a.sym_name(last))
+            members.push(c.a.new_enum_member(last_name, initializer))
+            break
+        }
+        let p = shown[i]
+        let declaration = c.a.get_declaration_of_kind(p, .EnumMember)
+        let initializer = if declaration.some() { c.a.initializer(declaration) } else { NIL }
+        initializer = if initializer.some() { c.deep_clone_node(initializer) } else { c.enum_member_value(p) }
+        b.ctx.approximate_length += 4 + c.atom_len(c.a.sym_name(p))
+        if initializer.some() { b.ctx.approximate_length += 5 } // " = " + value estimate
+        let member_name = c.a.new_identifier(c.a.sym_name(p))
+        members.push(c.a.new_enum_member(member_name, initializer))
+    }
+    let modifiers = if c.is_const_enum_symbol(symbol) { c.a.create_modifiers_from_modifier_flags(ModifierFlagsConst) } else { NIL_LIST }
+    let id = c.a.new_identifier(name)
+    let list = c.new_nodes(members)
+    c.a.new_enum_declaration(modifiers, id, list)
+}
+
+/// The value of an enum member as a literal; nil when it has none that is known.
+fn Checker.enum_member_value(mut c: Checker, member: Symbol) -> Node {
+    let declaration = c.a.get_declaration_of_kind(member, .EnumMember)
+    if declaration.nil() { return NIL }
+    match c.get_constant_value(declaration) {
+        .Str(text) => c.a.new_string_literal(text, TokenFlagsNone),
+        .Num(bits) => {
+            let text = c.a.intern(number_to_string(std.f64.from_bits(bits)))
+            c.a.new_numeric_literal(text, TokenFlagsNone)
+        }
+        _ => NIL,
+    }
+}
+
+fn NodeBuilderImpl.expand_class(mut b: NodeBuilderImpl, mut c: Checker, symbol: Symbol) -> Node {
+    let name = c.a.symbol_name(symbol)
+    b.ctx.approximate_length += 9 + c.atom_len(name)
+    let original = c.first_class_like(symbol)
+    let old_enclosing = b.ctx.enclosing_declaration
+    if original.some() { b.ctx.enclosing_declaration = original }
+    let type_parameters = b.local_type_parameter_declarations(mut c, symbol)
+    let declared_type = c.get_declared_type_of_class_or_interface(symbol)
+    let class_type = c.get_type_with_this_argument(declared_type, NIL_TYPE, false)
+    let base_types = c.get_base_types(c.get_target_type(class_type))
+    let static_type = c.get_type_of_symbol(symbol)
+    let static_symbol = c.type_symbol(static_type)
+    let is_class = static_symbol.some() && c.a.sym_value_declaration(static_symbol).some() && c.a.is_class_like(c.a.sym_value_declaration(static_symbol))
+    let static_base_type = if is_class { c.get_base_constructor_type_of_class(declared_type) } else { c.any_type }
+    let heritage_clauses = c.hover_heritage_clauses(symbol, true)
+    let all_properties = c.get_properties_of_type(class_type)
+    let own = c.without_inherited_properties(class_type, base_types, all_properties)
+
+    let members: Vec<Node> = []
+    let public: Vec<Symbol> = []
+    let private: Vec<Symbol> = []
+    for p in own { if c.is_hash_private(p) { private.push(p) } else { public.push(p) } }
+    b.add_class_properties(mut c, public, ModifierFlagsNone, true, mut members)
+    let instance_members = std.mem.replace(mut members, [])
+    let static_properties = c.get_properties_of_type(static_type)
+    let statics: Vec<Symbol> = []
+    for i in 0..c.len(static_properties) {
+        let p = c.at(static_properties, i)
+        if c.a.sym_flags(p) & SymbolFlagsPrototype == 0 && c.a.sym_name(p) != Atom.PROTOTYPE && !c.is_namespace_member(p) { statics.push(p) }
+    }
+    b.add_class_properties(mut c, statics, ModifierFlagsStatic, true, mut members)
+    let static_members = std.mem.replace(mut members, [])
+    b.add_class_properties(mut c, private, ModifierFlagsNone, false, mut members)
+    let private_members = std.mem.replace(mut members, [])
+    b.add_constructors(mut c, static_type, static_base_type, is_class, symbol, mut members)
+    let constructors = std.mem.replace(mut members, [])
+    b.add_index_signatures(mut c, class_type, c.first_type(base_types), mut members)
+    for m in static_members { members.push(m) }
+    for m in constructors { members.push(m) }
+    for m in instance_members { members.push(m) }
+    for m in private_members { members.push(m) }
+    b.ctx.enclosing_declaration = old_enclosing
+    let id = c.a.new_identifier(name)
+    let list = c.new_nodes(members)
+    c.a.new_class_declaration(NIL_LIST, id, type_parameters, heritage_clauses, list)
+}
+
+fn Checker.first_type(c: Checker, types: List<Type>) -> Type { if c.len(types) != 0 { c.at(types, 0) } else { NIL_TYPE } }
+
+fn NodeBuilderImpl.local_type_parameter_declarations(mut b: NodeBuilderImpl, mut c: Checker, symbol: Symbol) -> NodeList {
+    let params = c.get_local_type_parameters_of_class_or_interface_or_type_alias(symbol)
+    let nodes: Vec<Node> = []
+    for i in 0..c.len(params) { nodes.push(b.type_parameter_to_declaration(mut c, c.at(params, i))) }
+    c.new_nodes(nodes)
+}
+
+/// Adds properties as class members. With `declared_modifiers` they get the modifiers of their declarations too; the
+/// reference finds a member's symbol by its name node, which it can only do for identifiers.
+fn NodeBuilderImpl.add_class_properties(
+    mut b: NodeBuilderImpl, mut c: Checker, properties: [Symbol], extra_flags: u32, declared_modifiers: bool, mut members: Vec<Node>,
+) {
+    let elements: Vec<Node> = []
+    let owners: Vec<Symbol> = []
+    b.add_properties(mut c, properties, mut elements, mut owners)
+    for i in 0..elements.len() {
+        let member = c.to_class_element(elements[i])
+        let name = c.a.name(member)
+        if declared_modifiers && owners[i].some() && name.some() && c.a.kind(name) is .Identifier {
+            let flags = c.get_declaration_modifier_flags_from_symbol(owners[i]) & ~ModifierFlagsAsync | extra_flags
+            if flags != 0 && c.a.can_have_modifiers(member) {
+                let existing = c.a.modifier_flags(member)
+                if flags != existing {
+                    let modifiers = c.a.create_modifiers_from_modifier_flags(flags | existing)
+                    member = c.a.replace_modifiers(member, modifiers)
+                }
+            }
+        }
+        members.push(member)
+    }
+}
+
+/// `typeElementsToClassElements`, for one element.
+fn Checker.to_class_element(mut c: Checker, m: Node) -> Node {
+    match c.a.kind(m) {
+        .PropertySignature => c.a.new_property_declaration(c.a.modifiers(m), c.a.name(m), c.a.question_token(m), c.a.ty(m), NIL),
+        .MethodSignature => c.a.new_method_declaration(
+            c.a.modifiers(m), NIL, c.a.name(m), c.a.question_token(m), c.a.type_parameters(m), c.a.parameters(m), c.a.ty(m), NIL, NIL,
+        ),
+        _ => m,
+    }
+}
+
+fn NodeBuilderImpl.expand_interface(mut b: NodeBuilderImpl, mut c: Checker, symbol: Symbol) -> Node {
+    let name = c.a.symbol_name(symbol)
+    b.ctx.approximate_length += 14 + c.atom_len(name)
+    let t = c.get_declared_type_of_class_or_interface(symbol)
+    let type_parameters = b.local_type_parameter_declarations(mut c, symbol)
+    let base_types = c.get_base_types(t)
+    let base_type = if c.len(base_types) != 0 { c.get_intersection_type(base_types) } else { NIL_TYPE }
+    let resolved = c.resolve_structured_type_members(t)
+    let members: Vec<Node> = []
+    b.add_index_signatures(mut c, t, base_type, mut members)
+    let signatures = c.structured_construct_signatures(resolved)
+    for i in 0..c.len(signatures) {
+        let s = c.at(signatures, i)
+        if c.signature_flags(s) & SignatureFlagsAbstract != 0 { continue }
+        members.push(b.signature_to_signature_declaration_helper(mut c, s, .ConstructSignature, SignatureToSignatureDeclarationOptions {}))
+    }
+    signatures = c.structured_call_signatures(resolved)
+    for i in 0..c.len(signatures) {
+        members.push(b.signature_to_signature_declaration_helper(mut c, c.at(signatures, i), .CallSignature, SignatureToSignatureDeclarationOptions {}))
+    }
+    let properties = c.without_inherited_properties(t, base_types, c.structured_properties(resolved))
+    let owners: Vec<Symbol> = []
+    b.add_properties(mut c, properties, mut members, mut owners)
+    let heritage_clauses = c.hover_heritage_clauses(symbol, false)
+    let id = c.a.new_identifier(name)
+    let list = c.new_nodes(members)
+    c.a.new_interface_declaration(NIL_LIST, id, type_parameters, heritage_clauses, list)
+}
+
+/// The heritage clauses of all declarations of a class or an interface, merged.
+fn Checker.hover_heritage_clauses(mut c: Checker, symbol: Symbol, of_class: bool) -> NodeList {
+    let extends_types: Vec<Node> = []
+    let implements_types: Vec<Node> = []
+    let declarations = c.a.sym_declarations(symbol)
+    for i in 0..c.a.len(declarations) {
+        let d = c.a.at(declarations, i)
+        if !(if of_class { c.a.is_class_like(d) } else { c.a.kind(d) is .InterfaceDeclaration }) { continue }
+        let elements = c.a.get_extends_heritage_clause_elements(d)
+        for j in 0..c.a.len(elements) { extends_types.push(c.deep_clone_node(c.a.at(elements, j))) }
+        elements = c.a.get_implements_heritage_clause_elements(d)
+        for j in 0..c.a.len(elements) { implements_types.push(c.deep_clone_node(c.a.at(elements, j))) }
+    }
+    let clauses: Vec<Node> = []
+    if extends_types.len() != 0 {
+        let types = c.new_nodes(extends_types)
+        clauses.push(c.a.new_heritage_clause(.ExtendsKeyword, types))
+    }
+    if implements_types.len() != 0 {
+        let types = c.new_nodes(implements_types)
+        clauses.push(c.a.new_heritage_clause(.ImplementsKeyword, types))
+    }
+    c.new_nodes(clauses)
+}
+
+/// `serializePropertiesWithTruncation`. `owners` gets the symbol of each new element, nil for the one that stands for the rest.
+fn NodeBuilderImpl.add_properties(mut b: NodeBuilderImpl, mut c: Checker, properties: [Symbol], mut elements: Vec<Node>, mut owners: Vec<Symbol>) {
+    let shown: Vec<Symbol> = []
+    for p in properties { if c.a.sym_flags(p) & SymbolFlagsPrototype == 0 { shown.push(p) } }
+    let count = shown.len()
+    let i: u64 = 0
+    while i < count {
+        if b.is_hover_too_long() && i + 4 < count {
+            elements.push(c.new_named_property("... ${count - i - 1} more ..."))
+            owners.push(NIL_SYMBOL)
+            i = count - 1
+        }
+        let before = elements.len()
+        b.add_property_to_element_list(mut c, shown[i], mut elements)
+        for _ in before..elements.len() { owners.push(shown[i]) }
+        i += 1
+    }
+}
+
+fn NodeBuilderImpl.add_constructors(
+    mut b: NodeBuilderImpl, mut c: Checker, static_type: Type, static_base_type: Type, is_class: bool, symbol: Symbol, mut members: Vec<Node>,
+) {
+    let signatures = c.get_signatures_of_type(static_type, SignatureKindConstruct)
+    let count = c.len(signatures)
+    let value_declaration = c.a.sym_value_declaration(symbol)
+    if !is_class && value_declaration.some() && c.a.is_in_js_file(value_declaration) && count == 0 {
+        b.ctx.approximate_length += 21
+        members.push(c.new_empty_constructor(ModifierFlagsPrivate))
+        return
+    }
+    let no_parameters = true
+    for i in 0..count { if c.len(c.signature_parameters(c.at(signatures, i))) != 0 { no_parameters = false } }
+    if static_base_type.some() {
+        // Leave out constructors that say no more than those of the base class.
+        let base = c.get_signatures_of_type(static_base_type, SignatureKindConstruct)
+        if c.len(base) == 0 && no_parameters { return }
+        if c.len(base) == count {
+            let all_match = true
+            for i in 0..count {
+                if c.compare_signatures_identical(c.at(signatures, i), c.at(base, i), false, false, true, .Identical) != TernaryTrue {
+                    all_match = false
+                    break
+                }
+            }
+            if all_match { return }
+        }
+        let flags: u32 = 0
+        for i in 0..count {
+            let d = c.signature_declaration(c.at(signatures, i))
+            if d.some() { flags |= c.a.modifier_flags(d) & (ModifierFlagsPrivate | ModifierFlagsProtected) }
+        }
+        if flags != 0 {
+            members.push(c.new_empty_constructor(flags))
+            return
+        }
+    } else if no_parameters {
+        return
+    }
+    for i in 0..count {
+        b.ctx.approximate_length += 1
+        members.push(b.signature_to_signature_declaration_helper(mut c, c.at(signatures, i), .Constructor, SignatureToSignatureDeclarationOptions {}))
+    }
+}
+fn Checker.new_empty_constructor(mut c: Checker, flags: u32) -> Node {
+    let modifiers = c.a.create_modifiers_from_modifier_flags(flags)
+    let parameters = c.new_nodes([])
+    c.a.new_constructor_declaration(modifiers, NIL_LIST, parameters, NIL, NIL, NIL)
+}
+
+/// `serializeIndexSignaturesOfType`: those that the base type doesn't have.
+fn NodeBuilderImpl.add_index_signatures(mut b: NodeBuilderImpl, mut c: Checker, t: Type, base_type: Type, mut members: Vec<Node>) {
+    let infos = c.get_index_infos_of_type(t)
+    for i in 0..c.len(infos) {
+        let info = c.at(infos, i)
+        if base_type.some() {
+            let base_info = c.get_index_info_of_type(base_type, c.index_info_key_type(info))
+            if base_info.some() && c.is_type_identical_to(c.index_info_value_type(info), c.index_info_value_type(base_info)) { continue }
+        }
+        members.push(b.index_info_to_index_signature_declaration_helper(mut c, info, NIL))
+    }
+}
+
+/// `filterInheritedProperties`
+fn Checker.without_inherited_properties(mut c: Checker, t: Type, base_types: List<Type>, properties: List<Symbol>) -> Vec<Symbol> {
+    let own: Vec<Symbol> = []
+    for i in 0..c.len(properties) { own.push(c.at(properties, i)) }
+    let this_type = c.interface_this_type(c.get_target_type(t))
+    for i in 0..c.len(base_types) {
+        let base = c.get_type_with_this_argument(c.at(base_types, i), this_type, false)
+        let inherited = c.get_properties_of_type(base)
+        let kept: Vec<Symbol> = []
+        for p in own {
+            let is_inherited = false
+            for j in 0..c.len(inherited) {
+                let q = c.at(inherited, j)
+                if c.a.sym_name(q) == c.a.sym_name(p) && c.a.sym_parent(q) == c.a.sym_parent(p) {
+                    is_inherited = true
+                    break
+                }
+            }
+            if !is_inherited { kept.push(p) }
+        }
+        own = move kept
+    }
+    move own
+}
+
+fn Checker.is_namespace_member(c: Checker, p: Symbol) -> bool {
+    let flags = c.a.sym_flags(p)
+    if flags & (SymbolFlagsType | SymbolFlagsNamespace | SymbolFlagsAlias) != 0 { return true }
+    if flags & SymbolFlagsPrototype != 0 || c.a.sym_name(p) == Atom.PROTOTYPE { return false }
+    let d = c.a.sym_value_declaration(p)
+    !(d.some() && c.a.has_static_modifier(d) && c.a.is_class_like(c.a.parent(d)))
+}
+fn Checker.is_hash_private(c: Checker, p: Symbol) -> bool {
+    let d = c.a.sym_value_declaration(p)
+    if d.nil() { return false }
+    let name = c.a.name(d)
+    name.some() && c.a.kind(name) is .PrivateIdentifier
+}
+
+// ---- Namespaces
+
+fn NodeBuilderImpl.expand_module(mut b: NodeBuilderImpl, mut c: Checker, symbol: Symbol) -> Node {
+    let exports = c.get_exports_of_symbol(symbol)
+    let members: Vec<Symbol> = []
+    for m in c.table_symbols(exports) { if c.is_namespace_member(m) && is_identifier_text(c.a.atoms.bytes(c.a.sym_name(m)), false) { members.push(m) } }
+    c.sort_symbols(mut members)
+    b.ctx.approximate_length += 14
+    let old_flags = b.ctx.flags
+    b.ctx.flags |= NodeBuilderFlagsWriteTypeParametersInQualifiedName | SymbolFormatFlagsUseOnlyExternalAliasing
+    let name = b.symbol_to_node(mut c, symbol, SymbolFlagsAll)
+    b.ctx.flags = old_flags
+    let statements: Vec<Node> = []
+    // Variables that an `export { }` renames. They are the statements that get no `export`.
+    let locals: Vec<(Symbol, Node)> = []
+    let count = members.len()
+    let i: u64 = 0
+    while i < count {
+        if b.is_hover_too_long() && i + 4 < count {
+            let text = c.a.intern("... (${count - i - 1} more) ...")
+            let id = c.a.new_identifier(text)
+            statements.push(c.a.new_expression_statement(id))
+            i = count - 1
+            // Like the reference, look at the length again before the last member, where it no longer matters.
+        }
+        b.add_namespace_member(mut c, members[i], mut statements, mut locals)
+        i += 1
+    }
+    let all_exported = statements.len() != 0
+    for i in 0..statements.len() {
+        let s = statements[i]
+        let is_local = false
+        for l in locals { if l.1 == s { is_local = true } }
+        if !is_local && !(c.a.kind(s) is .ExportDeclaration) && c.a.can_have_modifiers(s) {
+            let modifiers = c.a.create_modifiers_from_modifier_flags(c.a.modifier_flags(s) | ModifierFlagsExport)
+            statements[i] = c.a.replace_modifiers(s, modifiers)
+        }
+        if !c.a.has_syntactic_modifier(statements[i], ModifierFlagsExport) { all_exported = false }
+    }
+    if all_exported {
+        for i in 0..statements.len() {
+            let s = statements[i]
+            if !c.a.can_have_modifiers(s) { continue }
+            let modifiers = c.a.create_modifiers_from_modifier_flags(c.a.modifier_flags(s) & ~ModifierFlagsExport)
+            statements[i] = c.a.replace_modifiers(s, modifiers)
+        }
+    }
+    let attributes = NIL
+    let declarations = c.a.sym_declarations(symbol)
+    for i in 0..c.a.len(declarations) {
+        let d = c.a.at(declarations, i)
+        if !(c.a.kind(d) is .ModuleDeclaration) || c.a.attributes(d).nil() { continue }
+        attributes = c.deep_clone_node(c.a.attributes(d))
+        c.e.set_emit_flags(attributes, EFSingleLine)
+        break
+    }
+    let list = c.new_nodes(statements)
+    let body = c.a.new_module_block(list)
+    c.a.new_module_declaration(NIL_LIST, if c.a.kind(name) is .Identifier { .NamespaceKeyword } else { .ModuleKeyword }, name, attributes, body)
+}
+
+fn NodeBuilderImpl.add_namespace_member(mut b: NodeBuilderImpl, mut c: Checker, m: Symbol, mut statements: Vec<Node>, mut locals: Vec<(Symbol, Node)>) {
+    let name = c.a.sym_name(m)
+    if c.a.sym_flags(m) & SymbolFlagsAlias != 0 {
+        let alias = c.get_declaration_of_alias_symbol(m)
+        let target = c.get_target_of_alias_declaration(alias, false)
+        target = c.get_merged_symbol(target)
+        if target.some() {
+            let target_name = c.a.sym_name(target)
+            let is_new = true
+            for l in locals { if l.0 == target { is_new = false } }
+            if is_new && c.a.sym_flags(target) & (SymbolFlagsBlockScopedVariable | SymbolFlagsFunctionScopedVariable | SymbolFlagsProperty) != 0 {
+                let statement = b.new_let_statement(mut c, target, target_name)
+                locals.push((target, statement))
+                statements.push(statement)
+            }
+            b.ctx.approximate_length += 16 + c.atom_len(name)
+            let property_name = if name != target_name { c.a.new_identifier(target_name) } else { NIL }
+            let id = c.a.new_identifier(name)
+            let specifier = c.a.new_export_specifier(false, property_name, id)
+            let specifiers = c.new_nodes([specifier])
+            let clause = c.a.new_named_exports(specifiers)
+            statements.push(c.a.new_export_declaration(NIL_LIST, false, clause, NIL, NIL))
+            return
+        }
+    }
+    let resolved = c.resolve_symbol(m)
+    if c.a.sym_flags(resolved) & (SymbolFlagsFunction | SymbolFlagsMethod) != 0 {
+        let t = c.get_type_of_symbol(resolved)
+        let signatures = c.get_signatures_of_type(t, SignatureKindCall)
+        for i in 0..c.len(signatures) {
+            b.ctx.approximate_length += 1
+            let id = c.a.new_identifier(name)
+            statements.push(b.signature_to_signature_declaration_helper(mut c, c.at(signatures, i), .FunctionDeclaration, SignatureToSignatureDeclarationOptions { name: id }))
+        }
+        let merged = c.get_merged_symbol(resolved)
+        let exports = c.a.sym_exports(merged)
+        let has_exports = c.a.sym_flags(merged) & (SymbolFlagsValueModule | SymbolFlagsNamespaceModule) != 0 && c.table_symbols(exports).len() != 0
+        if !has_exports {
+            let id = c.a.new_identifier(name)
+            let none = c.new_nodes([])
+            let body = c.a.new_module_block(none)
+            statements.push(c.a.new_module_declaration(NIL_LIST, .NamespaceKeyword, id, NIL, body))
+        }
+        return
+    }
+    let flags = c.a.sym_flags(resolved)
+    let statement = if flags & SymbolFlagsTypeAlias != 0 {
+        b.type_alias_to_declaration(mut c, resolved, name)
+    } else if flags & SymbolFlagsEnum != 0 {
+        b.expand_enum(mut c, resolved)
+    } else if flags & SymbolFlagsClass != 0 {
+        b.expand_class(mut c, resolved)
+    } else if flags & SymbolFlagsInterface != 0 {
+        b.expand_interface(mut c, resolved)
+    } else if flags & (SymbolFlagsValueModule | SymbolFlagsNamespaceModule) != 0 {
+        b.expand_module(mut c, resolved)
+    } else {
+        b.new_let_statement(mut c, resolved, name)
+    }
+    statements.push(statement)
+}
+
+/// `let name: type`
+fn NodeBuilderImpl.new_let_statement(mut b: NodeBuilderImpl, mut c: Checker, symbol: Symbol, name: Atom) -> Node {
+    let t = c.get_type_of_symbol(symbol)
+    t = c.get_widened_type(t)
+    b.ctx.approximate_length += c.atom_len(name) + 5
+    let id = c.a.new_identifier(name)
+    let ty = b.serialize_type_for_declaration(mut c, NIL, t, symbol, true)
+    let declaration = c.a.new_variable_declaration(id, NIL, ty, NIL)
+    let declarations = c.new_nodes([declaration])
+    let list = c.a.new_variable_declaration_list(declarations, NodeFlagsLet)
+    c.a.new_variable_statement(NIL_LIST, list)
+}
+
+fn NodeBuilderImpl.type_alias_to_declaration(mut b: NodeBuilderImpl, mut c: Checker, symbol: Symbol, name: Atom) -> Node {
+    let t = c.get_declared_type_of_type_alias(symbol)
+    let type_parameters = b.local_type_parameter_declarations(mut c, symbol)
+    let saved = b.save_flags()
+    b.ctx.flags |= NodeBuilderFlagsInTypeAlias
+    let ty = b.type_to_type_node(mut c, t)
+    b.restore_flags(saved)
+    b.ctx.approximate_length += 8 + c.atom_len(name)
+    let id = c.a.new_identifier(name)
+    c.a.new_type_alias_declaration(.TypeAliasDeclaration, NIL_LIST, id, type_parameters, ty)
+}

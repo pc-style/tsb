@@ -7,16 +7,23 @@ enum TypeTransform { ObjectType, ArrayOrTuple, Reference, Conditional, TypeNode 
 
 /// What `saveRestoreFlags` keeps.
 @derive(Copy)
-pub struct SavedFlags { flags: u32, internal_flags: u32 }
-pub fn NodeBuilderImpl.save_flags(b: NodeBuilderImpl) -> SavedFlags { SavedFlags { flags: b.ctx.flags, internal_flags: b.ctx.internal_flags } }
+pub struct SavedFlags { flags: u32, internal_flags: u32, depth: i32 }
+pub fn NodeBuilderImpl.save_flags(b: NodeBuilderImpl) -> SavedFlags { SavedFlags { flags: b.ctx.flags, internal_flags: b.ctx.internal_flags, depth: b.ctx.depth } }
 pub fn NodeBuilderImpl.restore_flags(mut b: NodeBuilderImpl, s: SavedFlags) {
     b.ctx.flags = s.flags
     b.ctx.internal_flags = s.internal_flags
+    b.ctx.depth = s.depth
 }
 
 pub fn NodeBuilderImpl.check_truncation_length(mut b: NodeBuilderImpl) -> bool {
     if b.ctx.truncating { return true }
-    let max_length = if b.ctx.flags & NodeBuilderFlagsNoTruncation != 0 { NO_TRUNCATION_MAXIMUM_TRUNCATION_LENGTH } else { DEFAULT_MAXIMUM_TRUNCATION_LENGTH }
+    let max_length = if b.ctx.flags & NodeBuilderFlagsNoTruncation != 0 {
+        NO_TRUNCATION_MAXIMUM_TRUNCATION_LENGTH
+    } else if b.ctx.verbosity.max_truncation_length != 0 {
+        b.ctx.verbosity.max_truncation_length
+    } else {
+        DEFAULT_MAXIMUM_TRUNCATION_LENGTH
+    }
     b.ctx.truncating = b.ctx.approximate_length > max_length
     b.ctx.truncating
 }
@@ -167,8 +174,8 @@ fn NodeBuilderImpl.visit_and_transform_type(mut b: NodeBuilderImpl, mut c: Check
     } else {
         no_id
     }
-    // The key can't tell what the display flags add. A result at no location is never looked up, so it isn't kept.
-    let can_use_cache = b.ctx.flags & DISPLAY_FLAGS == 0 && b.ctx.enclosing_declaration.some()
+    // The key can't tell what the display flags add, and a hover must find out whether there is more to show. A result at no location is never looked up, so it isn't kept.
+    let can_use_cache = b.ctx.verbosity.level < 0 && b.ctx.flags & DISPLAY_FLAGS == 0 && b.ctx.enclosing_declaration.some()
     let key: u32 = 0
     if can_use_cache {
         let infer = if c.len(b.ctx.infer_type_parameters) != 0 { b.ctx.infer_type_parameters.key() } else { 0 }
@@ -232,6 +239,14 @@ fn NodeBuilderImpl.reuse_serialized_type(mut b: NodeBuilderImpl, mut c: Checker,
 }
 
 pub fn NodeBuilderImpl.type_to_type_node(mut b: NodeBuilderImpl, mut c: Checker, t: Type) -> Node {
+    if b.ctx.verbosity.level < 0 || t.nil() { return b.type_to_type_node_worker(mut c, t) }
+    b.ctx.type_stack.push(c.get_non_distributed_type_parameter(t))
+    let node = b.type_to_type_node_worker(mut c, t)
+    b.ctx.type_stack.truncate(b.ctx.type_stack.len() - 1)
+    node
+}
+
+fn NodeBuilderImpl.type_to_type_node_worker(mut b: NodeBuilderImpl, mut c: Checker, t: Type) -> Node {
     let in_type_alias = b.ctx.flags & NodeBuilderFlagsInTypeAlias
     b.ctx.flags &= ~NodeBuilderFlagsInTypeAlias
     if t.nil() {
@@ -247,7 +262,11 @@ pub fn NodeBuilderImpl.type_to_type_node(mut b: NodeBuilderImpl, mut c: Checker,
     if flags & (TypeFlagsAny | TypeFlagsUnknown | TypeFlagsString | TypeFlagsNumber | TypeFlagsBigInt) != 0 || flags & TypeFlagsBoolean != 0 && c.type_alias(t).nil() {
         return b.primitive_to_type_node(mut c, t)
     }
-    if flags & TypeFlagsEnumLike != 0 { return b.enum_like_to_type_node(mut c, t) }
+    let expanding_enum = false
+    if flags & TypeFlagsEnumLike != 0 {
+        expanding_enum = flags & TypeFlagsUnion != 0 && c.a.sym_flags(c.type_symbol(t)) & SymbolFlagsEnumMember == 0 && b.should_expand_type(c, t, false)
+        if !expanding_enum { return b.enum_like_to_type_node(mut c, t) }
+    }
     if flags & (TypeFlagsLiteral | TypeFlagsUniqueESSymbol) != 0 { return b.literal_to_type_node(mut c, t) }
     if flags & TypeFlagsVoid != 0 { return b.keyword(mut c, .VoidKeyword, 4) }
     if flags & TypeFlagsUndefined != 0 { return b.keyword(mut c, .UndefinedKeyword, 9) }
@@ -271,22 +290,31 @@ pub fn NodeBuilderImpl.type_to_type_node(mut b: NodeBuilderImpl, mut c: Checker,
     if in_type_alias == 0 && alias.some() {
         let symbol = c.alias_symbol(alias)
         if b.ctx.flags & NodeBuilderFlagsUseAliasDefinedOutsideCurrentScope != 0 || c.is_type_symbol_accessible(symbol, b.ctx.enclosing_declaration) {
-            return b.alias_to_type_node(mut c, alias)
+            if !b.should_expand_type(c, t, true) { return b.alias_to_type_node(mut c, alias) }
+            b.ctx.depth += 1
+            b.ctx.flags |= NodeBuilderFlagsInTypeAlias
+            let expanded = b.type_to_type_node_worker(mut c, t)
+            b.ctx.depth -= 1
+            return expanded
         }
     }
     let object_flags = c.type_object_flags(t)
     if object_flags & ObjectFlagsReference != 0 {
         assert flags & TypeFlagsObject != 0
+        if b.should_expand_type(c, t, false) { return b.expand_type(mut c, t) }
         if c.is_array_or_tuple_type(t) { return b.visit_and_transform_type(mut c, t, .ArrayOrTuple) }
         if c.object_node(t).some() { return b.visit_and_transform_type(mut c, t, .Reference) }
         return b.type_reference_to_type_node(mut c, t)
     }
-    if flags & TypeFlagsTypeParameter != 0 || object_flags & ObjectFlagsClassOrInterface != 0 { return b.named_type_to_type_node(mut c, t) }
+    if flags & TypeFlagsTypeParameter != 0 || object_flags & ObjectFlagsClassOrInterface != 0 {
+        if object_flags & ObjectFlagsClassOrInterface != 0 && b.should_expand_type(c, t, false) { return b.expand_type(mut c, t) }
+        return b.named_type_to_type_node(mut c, t)
+    }
     if flags & (TypeFlagsUnion | TypeFlagsIntersection) != 0 {
         let u = t
         if flags & TypeFlagsUnion != 0 && c.union_origin(t).some() { u = c.union_origin(t) }
         // The origin may be of another kind, such as `keyof T`.
-        if c.type_flags(u) & (TypeFlagsUnion | TypeFlagsIntersection) != 0 { return b.union_or_intersection_to_type_node(mut c, u) }
+        if c.type_flags(u) & (TypeFlagsUnion | TypeFlagsIntersection) != 0 { return b.union_or_intersection_to_type_node(mut c, u, expanding_enum) }
         t = u
         flags = c.type_flags(t)
     }
@@ -445,10 +473,10 @@ fn NodeBuilderImpl.named_type_to_type_node(mut b: NodeBuilderImpl, mut c: Checke
     c.new_named_type("?")
 }
 
-fn NodeBuilderImpl.union_or_intersection_to_type_node(mut b: NodeBuilderImpl, mut c: Checker, t: Type) -> Node {
+fn NodeBuilderImpl.union_or_intersection_to_type_node(mut b: NodeBuilderImpl, mut c: Checker, t: Type, expanding_enum: bool) -> Node {
     let is_union = c.type_flags(t) & TypeFlagsUnion != 0
     let types = c.type_types(t)
-    if is_union { types = c.format_union_types(types, false) }
+    if is_union { types = c.format_union_types(types, expanding_enum) }
     if c.len(types) == 1 { return b.type_to_type_node(mut c, c.at(types, 0)) }
     let nodes = b.map_to_type_nodes(mut c, types, true)
     if c.a.len(nodes) > 0 { return if is_union { c.a.new_union_type_node(nodes) } else { c.a.new_intersection_type_node(nodes) } }
