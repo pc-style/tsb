@@ -67,7 +67,9 @@ class Tables:
 
     @staticmethod
     def props(body: str) -> dict[str, str]:
-        return dict(re.findall(r"^\t+(\w+):\s+(.*?),?$", body, re.M))
+        """The fields of one struct literal, without those of the literals nested in it."""
+        indent = re.match(r"\t+", body).group(0)
+        return dict(re.findall(rf"^{indent}(\w+):\s+(.*?),?$", body, re.M))
 
     def list_decls(self, var: str) -> list[dict[str, str]]:
         return [self.props(e) for e in re.findall(r"^\t\{\n(.*?)^\t\},$", self.block(f"{var} = []*CommandLineOption{{"), re.S | re.M)]

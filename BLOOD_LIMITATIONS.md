@@ -49,6 +49,16 @@ fn main() {
 borrowed register as owned (std.Vec.push)`. A view alone, or a `Vec` literal, is fine. `Ast` and `Atoms` are such structs:
 start from a literal or `Vec.filled(n, ..)` and assign `v[i] = ..`.
 
+The same error stops a function that moves such a struct from a parameter into a field of what it returns:
+
+```blood
+struct A { t: Option<T> = .None }
+fn wrap(move t: T) -> A { A { t: .Some(move t) } }
+```
+
+A `Vec<T>` field and an assignment after the literal fail too. Building the `T` inside `wrap` works. `ConfigFile` keeps the
+positions it needs as plain data instead of holding an `Ast`.
+
 ## `for x in xs` can't pass `x` next to a `mut` value of the same kind
 
 ```blood

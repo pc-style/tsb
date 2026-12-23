@@ -1,0 +1,491 @@
+// The tree of a tsconfig.json to values and options, with an error for each value that doesn't fit its option:
+// the first half of internal/tsoptions/tsconfigparsing.go, and parsinghelpers.go.
+namespace ts
+
+/// A config file as the parser left it.
+pub struct TsConfigSourceFile {
+    /// Its number in the `DiagFileList` that its diagnostics are printed from.
+    pub id: FileId
+    pub parsed: ParsedFile
+}
+
+/// Where a node is, without the trivia before it. A nil node has no location.
+pub fn TsConfigSourceFile.location(f: TsConfigSourceFile, n: Node) -> OptionLocation {
+    if n.nil() { return NO_LOCATION }
+    let pos = skip_trivia(f.parsed.file.text, f.parsed.ast.pos(n))
+    OptionLocation { file: f.id, pos, end: f.parsed.ast.end(n) }
+}
+
+/// The node's whole range, which starts right after the token before it.
+priv fn TsConfigSourceFile.full_location(f: TsConfigSourceFile, n: Node) -> OptionLocation {
+    OptionLocation { file: f.id, pos: f.parsed.ast.pos(n), end: f.parsed.ast.end(n) }
+}
+
+/// The expression the file consists of, or nil when it's empty.
+pub fn TsConfigSourceFile.root_expression(f: TsConfigSourceFile) -> Node {
+    let statements = f.parsed.ast.statements(f.parsed.file.node)
+    f.parsed.ast.expression(f.parsed.ast.first(statements))
+}
+
+/// The text of a property's name, or "" when it's computed.
+priv fn property_name_text(a: Ast, name: Node) -> str {
+    match a.kind(name) {
+        .Identifier | .PrivateIdentifier | .StringLiteral | .NumericLiteral | .BigIntLiteral
+            | .NoSubstitutionTemplateLiteral => a.str(a.text(name)).to_owned(),
+        .ComputedPropertyName => {
+            let expression = a.expression(name)
+            if a.is_string_or_numeric_literal_like(expression) { a.str(a.text(expression)).to_owned() } else { "" }
+        }
+        _ => "",
+    }
+}
+
+/// Where an option's name, its value and the elements of its value are. Options that come from raw JSON have no
+/// locations.
+priv struct OptionSyntax {
+    name: OptionLocation = NO_LOCATION
+    value: OptionLocation = NO_LOCATION
+    elements: Vec<OptionLocation> = []
+}
+
+priv fn TsConfigSourceFile.option_syntax(f: TsConfigSourceFile, property: Node) -> OptionSyntax {
+    let value = f.parsed.ast.initializer(property)
+    let elements: Vec<OptionLocation> = []
+    if f.parsed.ast.kind(value) == .ArrayLiteralExpression {
+        for n in f.parsed.ast.nodes(f.parsed.ast.elements(value)) { elements.push(f.location(n)) }
+    }
+    OptionSyntax { name: f.location(f.parsed.ast.name(property)), value: f.location(value), elements }
+}
+
+/// The syntax of the value's element at `index`.
+priv fn OptionSyntax.element(at: OptionSyntax, index: u64) -> OptionSyntax {
+    OptionSyntax { name: at.name, value: if index < at.elements.len() { at.elements[index] } else { NO_LOCATION } }
+}
+
+// ---- values to options
+
+priv const CONFIG_DIR_TEMPLATE: str = r"${configDir}"
+
+/// Whether a path starts with `${configDir}`, in any case.
+priv fn starts_with_config_dir_template(value: str) -> bool {
+    value.len() >= CONFIG_DIR_TEMPLATE.len()
+        && std.text.lower(value).starts_with(std.text.lower(CONFIG_DIR_TEMPLATE))
+}
+
+/// Puts `base_path` in place of the template. Only the exact spelling is replaced, as in the reference.
+priv fn get_substituted_path_with_config_dir_template(value: str, base_path: str) -> str {
+    let at = std.text.find(value, CONFIG_DIR_TEMPLATE) catch {
+        NotFound { .. } => return get_normalized_absolute_path(value, base_path)
+    }
+    let before: view str = value[..at]
+    let after: view str = value[at + CONFIG_DIR_TEMPLATE.len()..]
+    get_normalized_absolute_path("$before./$after", base_path)
+}
+
+priv fn get_substituted_string_array_with_config_dir_template(list: [str], base_path: str) -> Vec<str> {
+    let result: Vec<str> = []
+    for item in list {
+        result.push(if starts_with_config_dir_template(item) {
+            get_substituted_path_with_config_dir_template(item, base_path)
+        } else {
+            item.clone()
+        })
+    }
+    result
+}
+
+/// Compiler options, and the ones that still say `${configDir}`. Those wait for the config file that the compilation
+/// starts from, because a config file that extends this one decides what the template means.
+pub struct ParsedCompilerOptions {
+    pub options: CompilerOptions = CompilerOptions {}
+    pub unresolved_paths: ConfigObject
+}
+
+priv fn compiler_option_contains_config_dir_template(name: str, value: ConfigValue) -> bool {
+    let .Some(id) = OptionSet.Compiler.get(name) else { return false }
+    let option = id.decl()
+    if option.kind == .List {
+        let .Some(element) = option.element else { return false }
+        if !element.decl().path_kind.is_rooted() { return false }
+        for path in parse_string_array(value) ?? [] { if starts_with_config_dir_template(path) { return true } }
+        return false
+    }
+    option.path_kind.is_rooted() && value is .Text(path) && starts_with_config_dir_template(path)
+}
+
+/// Stores a converted value. Null leaves the option alone.
+pub fn ParsedCompilerOptions.parse_option(mut o: ParsedCompilerOptions, name: str, move value: ConfigValue) {
+    if value.is_null() { return }
+    if compiler_option_contains_config_dir_template(name, value) {
+        o.unresolved_paths.set(name, move value)
+    } else {
+        let _ = o.options.set_option(name, value)
+    }
+}
+
+priv fn parse_type_acquisition(name: str, value: ConfigValue, mut target: TypeAcquisition) {
+    if value.is_null() { return }
+    match name {
+        "enable" => target.enable = parse_tristate(value),
+        "include" => target.include = parse_string_array(value),
+        "exclude" => target.exclude = parse_string_array(value),
+        "disableFilenameBasedTypeAcquisition" => {
+            target.disable_filename_based_type_acquisition = parse_tristate(value)
+        }
+        _ => (),
+    }
+}
+
+priv fn is_jsconfig(config_file_name: str) -> bool { get_base_file_name(config_file_name) == "jsconfig.json" }
+
+priv fn get_default_compiler_options(config_file_name: str) -> ParsedCompilerOptions {
+    let options = if is_jsconfig(config_file_name) {
+        CompilerOptions { allow_js: .True, no_emit: .True, skip_lib_check: .True, max_node_module_js_depth: .Some(2) }
+    } else {
+        CompilerOptions {}
+    }
+    ParsedCompilerOptions { options, unresolved_paths: ConfigObject.new() }
+}
+
+priv fn get_default_type_acquisition(config_file_name: str) -> TypeAcquisition {
+    if is_jsconfig(config_file_name) { TypeAcquisition { enable: .True } } else { TypeAcquisition {} }
+}
+
+priv fn is_array_value(value: ConfigValue) -> bool {
+    match value {
+        .Array(_) | .NilArray => true,
+        _ => false,
+    }
+}
+
+/// Whether `value` has the type that the option asks for.
+priv fn is_compiler_options_value(opt: CommandLineOption, value: ConfigValue) -> bool {
+    if value.is_null() { return opt.name != "extends" }
+    match opt.kind {
+        .List => is_array_value(value),
+        .ListOrElement => {
+            if is_array_value(value) { return true }
+            let .Some(element) = opt.element else { return false }
+            is_compiler_options_value(element.decl(), value)
+        }
+        .String | .Enum => value is .Text(_),
+        .Boolean => value is .Bool(_),
+        .Number => value is .Number(_),
+        .Object => value is .Object(_),
+    }
+}
+
+/// Checks a value from a config file and converts it to what the option stores. Reports the problem and returns null
+/// when it doesn't fit.
+priv fn convert_json_option(
+    opt: CommandLineOption, value: ConfigValue, base_path: str, at: OptionSyntax, mut errors: Vec<Diagnostic>,
+) -> ConfigValue {
+    if opt.is_command_line_only {
+        errors.push(at.name.diagnostic(.Option_0_can_only_be_specified_on_command_line, [opt.name.clone()]))
+        return .Null
+    }
+    if !is_compiler_options_value(opt, value) {
+        errors.push(at.value.diagnostic(
+            .Compiler_option_0_requires_a_value_of_type_1, [opt.name.clone(), get_compiler_option_value_type_string(opt)],
+        ))
+        return .Null
+    }
+    if opt.kind is .List | .ListOrElement {
+        let .Some(element) = opt.element else { return todo("convertJsonOption without elements") }
+        if opt.kind == .List || is_array_value(value) {
+            return convert_json_option_of_list_type(opt, element.decl(), value, base_path, at, mut errors)
+        }
+        return convert_json_option(element.decl(), value, base_path, at, mut errors)
+    }
+    if opt.kind == .Enum {
+        let .Text(text) = value else { return .Null }
+        return convert_json_option_of_enum_type(opt, text, at.value, mut errors)
+    }
+    let validated = validate_json_option_value(opt, value.clone(), at.value, mut errors)
+    if opt.path_kind.is_rooted() && validated is .Text(path) {
+        if is_network_path_value(path, base_path) {
+            errors.push(at.value.diagnostic(.Network_path_0_is_not_supported, [path.clone()]))
+            return .Null
+        }
+        return .Text(normalize_option_path(path, base_path))
+    }
+    move validated
+}
+
+/// The reference's `normalizeNonListOptionValue`, for an option that holds a path.
+priv fn normalize_option_path(value: str, base_path: str) -> str {
+    let path = normalize_slashes(value)
+    if !starts_with_config_dir_template(path) { path = get_normalized_absolute_path(path, base_path) }
+    if path == "" { "." } else { path }
+}
+
+/// A list whose elements are all invalid is still set, to an empty list. Only an array of nulls stays unset.
+priv fn convert_json_option_of_list_type(
+    opt: CommandLineOption, element: CommandLineOption, value: ConfigValue, base_path: str, at: OptionSyntax,
+    mut errors: Vec<Diagnostic>,
+) -> ConfigValue {
+    let .Array(items) = value else { return .NilArray }
+    let result: Vec<ConfigValue> = []
+    for i in 0..items.len() {
+        // The locations count the nulls that `items` leaves out, so an error after a null points one element too early.
+        // The reference does the same.
+        let converted = convert_json_option(element, items[i], base_path, at.element(i), mut errors)
+        if opt.list_preserve_falsy_values || !is_falsy_value(converted) { result.push(move converted) }
+    }
+    .Array(move result)
+}
+
+priv fn is_falsy_value(value: ConfigValue) -> bool {
+    match value {
+        .Null => true,
+        .Bool(b) => !b,
+        .Number(n) => n == 0.0,
+        .Text(s) => s == "",
+        _ => false,
+    }
+}
+
+// ---- extends
+
+/// The config files that `extends` names. Reports those that don't exist.
+priv fn get_extends_config_path_or_array(
+    value: ConfigValue, base_path: str, config_file_name: str, at: OptionSyntax, mut errors: Vec<Diagnostic>,
+) -> Vec<str> needs { ts.vfs.Fs } {
+    let .Some(extends) = OptionSet.Root.get("extends") else { return todo("extendsOptionDeclaration") }
+    let new_base = if config_file_name != "" { get_directory_path(config_file_name) } else { base_path.clone() }
+    let result: Vec<str> = []
+    if value is .Text(name) {
+        let path = get_extends_config_path(name, new_base, at.value, mut errors)
+        if path != "" { result.push(move path) }
+        return result
+    }
+    if !is_array_value(value) {
+        let _ = convert_json_option(extends.decl(), value, base_path, at, mut errors)
+        return result
+    }
+    let .Array(items) = value else { return result }
+    let .Some(element) = extends.decl().element else { return todo("extendsOptionDeclaration.Elements") }
+    for i in 0..items.len() {
+        let item_at = at.element(i)
+        if items[i] is .Text(name) {
+            let path = get_extends_config_path(name, new_base, item_at.value, mut errors)
+            if path != "" { result.push(move path) }
+        } else {
+            let _ = convert_json_option(element.decl(), items[i], base_path, item_at, mut errors)
+        }
+    }
+    result
+}
+
+/// The absolute path of one extended config file, or "" after reporting that there is none.
+priv fn get_extends_config_path(
+    extended_config: str, base_path: str, at: OptionLocation, mut errors: Vec<Diagnostic>,
+) -> str needs { ts.vfs.Fs } {
+    let name = normalize_slashes(extended_config)
+    if is_network_path_value(name, base_path) {
+        errors.push(at.diagnostic(.Network_path_0_is_not_supported, [name]))
+        return ""
+    }
+    if is_rooted_disk_path(name) || name.starts_with("./") || name.starts_with("../") {
+        let path = to_rooted_path(name, base_path)
+        if ts.vfs.Fs.file_exists(path) || file_extension_is(path, EXTENSION_JSON) { return path }
+        let with_extension = "$path.json"
+        if ts.vfs.Fs.file_exists(with_extension) { return with_extension }
+        errors.push(at.diagnostic(.File_0_not_found, [name]))
+        return ""
+    }
+    // Anything else is resolved like a module.
+    let resolved = provide { ts.module.Cache.Live } {
+        ts.module.resolve_config(name, resolve_in_directory(base_path, "tsconfig.json"))
+    }
+    if resolved.is_resolved() { return resolved.resolved_file_name.clone() }
+    errors.push(if name == "" {
+        at.diagnostic(.Compiler_option_0_cannot_be_given_an_empty_string, ["extends"])
+    } else {
+        at.diagnostic(.File_0_not_found, [name])
+    })
+    ""
+}
+
+// ---- the tree to values
+
+/// Reads one config file's tree. The raw values come back from the functions below; the options they set collect here.
+pub struct ConfigReader {
+    pub base_path: str
+    pub config_file_name: str
+    pub options: ParsedCompilerOptions
+    pub type_acquisition: TypeAcquisition
+    pub extended_config_paths: Vec<str> = []
+    /// The first compiler option written at the top level instead of in `compilerOptions`.
+    pub misplaced_option: str = ""
+    pub misplaced_option_at: OptionLocation = NO_LOCATION
+    pub errors: Vec<Diagnostic> = []
+}
+
+pub fn ConfigReader.new(base_path: str, config_file_name: str) -> ConfigReader {
+    ConfigReader {
+        base_path: base_path.clone(),
+        config_file_name: config_file_name.clone(),
+        options: get_default_compiler_options(config_file_name),
+        type_acquisition: get_default_type_acquisition(config_file_name),
+    }
+}
+
+/// The file's top-level object. With `notify`, each property also goes through `on_property_set`.
+pub fn ConfigReader.convert_config_file_to_object(mut r: ConfigReader, f: TsConfigSourceFile, notify: bool) -> ConfigObject
+    needs { ts.vfs.Fs }
+{
+    let root = f.root_expression()
+    if root.nil() { return ConfigObject.new() }
+    let root_option: Option<OptionId> = if notify { .Some(ROOT_OPTION_ID) } else { .None }
+    if f.parsed.ast.kind(root) == .ObjectLiteralExpression {
+        return r.convert_object_literal_expression_to_json(f, root, root_option, notify)
+    }
+    // The parser turns stray characters around the object into an array of what it found, so an object in an array is
+    // probably the configuration. The syntax errors already say what is wrong then.
+    if f.parsed.ast.kind(root) == .ArrayLiteralExpression {
+        for n in f.parsed.ast.nodes(f.parsed.ast.elements(root)) {
+            if f.parsed.ast.kind(n) == .ObjectLiteralExpression {
+                return r.convert_object_literal_expression_to_json(f, n, root_option, notify)
+            }
+        }
+    }
+    let expected = if is_jsconfig(f.parsed.file.file_name) { "jsconfig.json" } else { "tsconfig.json" }
+    r.errors.push(f.location(root).diagnostic(.The_root_value_of_a_0_file_must_be_an_object, [expected]))
+    ConfigObject.new()
+}
+
+priv fn ConfigReader.convert_object_literal_expression_to_json(
+    mut r: ConfigReader, f: TsConfigSourceFile, node: Node, object_option: Option<OptionId>, notify: bool,
+) -> ConfigObject needs { ts.vfs.Fs } {
+    let result = ConfigObject.new()
+    let members: OptionSet = if object_option is .Some(id) { id.decl().options } else { .None }
+    for element in f.parsed.ast.nodes(f.parsed.ast.properties(node)) {
+        if f.parsed.ast.kind(element) != .PropertyAssignment {
+            r.errors.push(f.full_location(element).diagnostic(.Property_assignment_expected, []))
+            continue
+        }
+        let question = f.parsed.ast.question_token(element)
+        if question.some() {
+            r.errors.push(
+                f.full_location(question).diagnostic(.The_0_modifier_can_only_be_used_in_TypeScript_files, ["?"]),
+            )
+        }
+        let key = property_name_text(f.parsed.ast, f.parsed.ast.name(element))
+        let option: Option<OptionId> = .None
+        if key != "" && members.get(key) is .Some(id) { if id.decl().name == key { option = .Some(id) } }
+        let value = r.convert_property_value_to_json(f, f.parsed.ast.initializer(element), option, notify)
+        if key == "" { continue }
+        if notify { r.on_property_set(f, key, value, element, object_option, option) }
+        result.set(key, move value)
+    }
+    result
+}
+
+pub fn ConfigReader.convert_property_value_to_json(
+    mut r: ConfigReader, f: TsConfigSourceFile, n: Node, option: Option<OptionId>, notify: bool,
+) -> ConfigValue needs { ts.vfs.Fs } {
+    match f.parsed.ast.kind(n) {
+        .TrueKeyword => return .Bool(true),
+        .FalseKeyword => return .Bool(false),
+        .NullKeyword => return .Null,
+        .StringLiteral => return .Text(f.parsed.ast.str(f.parsed.ast.text(n)).to_owned()),
+        .NumericLiteral => return .Number(numeric_literal_value(f.parsed.ast, n)),
+        .PrefixUnaryExpression => {
+            let operand = f.parsed.ast.operand(n)
+            if f.parsed.ast.operator(n) == .MinusToken && f.parsed.ast.kind(operand) == .NumericLiteral {
+                return .Number(-numeric_literal_value(f.parsed.ast, operand))
+            }
+        }
+        .ObjectLiteralExpression => {
+            return .Object(r.convert_object_literal_expression_to_json(f, n, option, notify))
+        }
+        .ArrayLiteralExpression => {
+            let elements = f.parsed.ast.nodes(f.parsed.ast.elements(n))
+            if elements.is_empty() { return .Array([]) }
+            let items: Vec<ConfigValue> = []
+            for element in elements {
+                let item = r.convert_property_value_to_json(f, element, option, false)
+                if !item.is_null() { items.push(move item) }
+            }
+            return if items.is_empty() { .NilArray } else { .Array(move items) }
+        }
+        _ => (),
+    }
+    let at = f.full_location(n)
+    r.errors.push(if option is .Some(id) {
+        let decl = id.decl()
+        at.diagnostic(
+            .Compiler_option_0_requires_a_value_of_type_1,
+            [decl.name.clone(), get_compiler_option_value_type_string(decl)],
+        )
+    } else {
+        at.diagnostic(
+            .Property_value_can_only_be_string_literal_numeric_literal_true_false_null_object_literal_or_array_literal, [],
+        )
+    })
+    .Null
+}
+
+priv fn numeric_literal_value(a: Ast, n: Node) -> f64 {
+    let text = a.str(a.text(n)).to_owned()
+    number_from_string(text)
+}
+
+/// Converts and stores a property of an object whose members are options, and reports a name that isn't one.
+priv fn ConfigReader.on_property_set(
+    mut r: ConfigReader, f: TsConfigSourceFile, key: str, value: ConfigValue, property: Node,
+    parent: Option<OptionId>, option: Option<OptionId>,
+) needs { ts.vfs.Fs } {
+    let .Some(parent_id) = parent else { return }
+    let set = parent_id.decl().options
+    let at = f.option_syntax(property)
+    if set == .Root {
+        if option is .Some(id) {
+            let decl = id.decl()
+            if decl.name == "extends" {
+                r.extended_config_paths =
+                    get_extends_config_path_or_array(value, r.base_path, r.config_file_name, at, mut r.errors)
+            } else {
+                let _ = convert_json_option(decl, value, r.base_path, at, mut r.errors)
+            }
+            return
+        }
+        if key == "excludes" { r.errors.push(at.name.diagnostic(.Unknown_option_excludes_Did_you_mean_exclude, [])) }
+        if r.misplaced_option == "" && is_compiler_only_option(key) {
+            r.misplaced_option = key.clone()
+            r.misplaced_option_at = at.name
+        }
+        return
+    }
+    let .Some(messages) = set.did_you_mean() else { return }
+    if option is .Some(id) {
+        let decl = id.decl()
+        let converted = convert_json_option(decl, value, r.base_path, at, mut r.errors)
+        if set == .Compiler {
+            r.options.parse_option(decl.name, move converted)
+        } else {
+            parse_type_acquisition(decl.name, converted, mut r.type_acquisition)
+        }
+        return
+    }
+    if value.is_null() { return }
+    let possible = set.get(key)
+    if possible.is_none() { possible = set.get_spelling_suggestion(key) }
+    if possible is .Some(id) {
+        let name = id.decl().name
+        if name != key {
+            r.errors.push(at.name.diagnostic(messages.unknown_did_you_mean, [key.clone(), name.clone()]))
+            return
+        }
+    }
+    r.errors.push(at.name.diagnostic(messages.unknown_option, [key.clone()]))
+}
+
+/// Whether `name` is spelled exactly like an option that `tsc --build` doesn't share.
+priv fn is_compiler_only_option(name: str) -> bool {
+    for ix in COMPILER_ONLY_OPTIONS.start..COMPILER_ONLY_OPTIONS.end {
+        if OPTION_TABLE[ix.to_u64()].name == name { return true }
+    }
+    false
+}

@@ -1,0 +1,699 @@
+// From a config file and those it extends to options, root files and project references: the second half of
+// internal/tsoptions/tsconfigparsing.go.
+namespace ts
+
+/// What a config file includes when it has neither `files` nor `include`.
+pub const DEFAULT_INCLUDE_SPEC: str = "**/*"
+
+/// `files`, `include` and `exclude`, without the patterns that were reported as errors.
+pub struct ConfigFileSpecs {
+    /// The absolute paths of `files`.
+    pub validated_file_names: Vec<str> = []
+    /// With `${configDir}` replaced.
+    pub validated_include_specs: Vec<str> = []
+    pub validated_exclude_specs: Vec<str> = []
+    /// `files` and `include` as they were written, index for index.
+    pub validated_files_spec_before_substitution: Vec<str> = []
+    pub validated_include_specs_before_substitution: Vec<str> = []
+    pub is_default_include_spec: bool = false
+}
+
+/// Parses the text of a config file and lists it in `files`, where its diagnostics find it.
+pub fn new_tsconfig_source_file(file_name: str, text: str, mut files: DiagFileList) -> TsConfigSourceFile
+    needs { ts.vfs.Fs }
+{
+    let id = list_config_file(file_name, text, mut files)
+    let path = path_key(file_name, ts.vfs.Fs.use_case_sensitive_file_names())
+    let parsed = parse_source_file(
+        file_name.clone(), move path, text.clone(), ScriptKindJSON, ExternalModuleIndicatorOptions {},
+    )
+    set_diagnostics_file(mut parsed.file.diagnostics, id)
+    TsConfigSourceFile { id, parsed }
+}
+
+/// A config file that several others extend is listed once, so that its repeated errors compare equal.
+priv fn list_config_file(name: str, text: str, mut files: DiagFileList) -> FileId {
+    for i in 0..files.files.len() {
+        if files.files[i].name == name && files.files[i].text == text { return FileId { i: LISTED_FILE + i.to_u32() } }
+    }
+    files.add(name.clone(), text.clone())
+}
+
+/// Reads a config file and what it leads to. `options` are the command line's, which win over the file's, and
+/// `options_raw` is how they were written, under `compilerOptions`. Fails when the file can't be read.
+pub fn get_parsed_command_line_of_config_file(
+    config_file_name: str, options: CompilerOptions, options_raw: ConfigObject, mut files: DiagFileList,
+) -> ParsedCommandLine needs { ts.vfs.Fs } fails { Diagnostic } {
+    let .Some(text) = ts.vfs.Fs.read_file(config_file_name) else {
+        fail new_compiler_diagnostic(.Cannot_read_file_0, [config_file_name.clone()])
+    }
+    let source = new_tsconfig_source_file(config_file_name, text, mut files)
+    parse_json_source_file_config_file_content(
+        source, get_directory_path(config_file_name), options, options_raw, mut files,
+    )
+}
+
+/// The values in the text of a config file, and what is wrong with them: the first syntax error if there is one.
+pub fn parse_config_file_text_to_json(file_name: str, text: str, mut files: DiagFileList) -> (ConfigObject, Vec<Diagnostic>)
+    needs { ts.vfs.Fs }
+{
+    let source = new_tsconfig_source_file(file_name, text, mut files)
+    let reader = ConfigReader.new(get_directory_path(file_name), file_name)
+    let raw = reader.convert_config_file_to_object(source, false)
+    let syntax_errors: view Vec<Diagnostic> = source.parsed.file.diagnostics
+    let errors: Vec<Diagnostic> = if syntax_errors.is_empty() { std.mem.take(mut reader.errors) } else { [syntax_errors[0].clone()] }
+    (raw, errors)
+}
+
+pub fn parse_json_source_file_config_file_content(
+    source: TsConfigSourceFile, base_path: str, existing_options: CompilerOptions,
+    existing_options_raw: ConfigObject, mut files: DiagFileList,
+) -> ParsedCommandLine needs { ts.vfs.Fs } {
+    let errors: Vec<Diagnostic> = []
+    let config = parse_config(source, base_path, [], mut files, mut errors)
+    let file = ConfigFile.new(source)
+    file.extended_source_files = config.extended_source_files.clone()
+    let name = file.file_name.clone()
+    parse_config_file_content(
+        .Some(move file), move config, name, base_path, existing_options, existing_options_raw, move errors,
+    )
+}
+
+/// Reads a configuration that is already plain values. Its errors have no locations.
+pub fn parse_json_config_file_content(
+    move json: ConfigObject, base_path: str, existing_options: CompilerOptions, config_file_name: str,
+    mut files: DiagFileList,
+) -> ParsedCommandLine needs { ts.vfs.Fs } {
+    let errors: Vec<Diagnostic> = []
+    let config = parse_own_config_of_json(move json, base_path, config_file_name, mut errors)
+    config.apply_extended_configs(config_file_name, base_path, [], mut files, mut errors)
+    parse_config_file_content(
+        .None, move config, config_file_name, base_path, existing_options, ConfigObject.new(), move errors,
+    )
+}
+
+// ---- one config file and what it extends
+
+/// What a config file says, together with the files it extends once those are merged in.
+priv struct ParsedTsconfig {
+    raw: ConfigObject
+    options: ParsedCompilerOptions
+    type_acquisition: TypeAcquisition
+    extended_config_paths: Vec<str> = []
+    extended_source_files: Vec<str> = []
+}
+
+priv fn parse_config(
+    source: TsConfigSourceFile, base_path: str, resolution_stack: [str], mut files: DiagFileList,
+    mut errors: Vec<Diagnostic>,
+) -> ParsedTsconfig needs { ts.vfs.Fs } {
+    let name = source.parsed.file.file_name.clone()
+    let reader = ConfigReader.new(base_path, name)
+    let raw = reader.convert_config_file_to_object(source, true)
+    errors.append_move(std.mem.take(mut reader.errors))
+    if reader.misplaced_option != "" && !raw.has("compilerOptions") {
+        errors.push(reader.misplaced_option_at.diagnostic(
+            .X_0_should_be_set_inside_the_compilerOptions_object_of_the_config_json_file,
+            [reader.misplaced_option.clone()],
+        ))
+    }
+    let config = ParsedTsconfig {
+        raw,
+        options: reader.options.clone(),
+        type_acquisition: reader.type_acquisition.clone(),
+        extended_config_paths: reader.extended_config_paths.clone(),
+    }
+    config.apply_extended_configs(name, base_path, resolution_stack, mut files, mut errors)
+    config
+}
+
+priv fn parse_own_config_of_json(
+    move json: ConfigObject, base_path: str, config_file_name: str, mut errors: Vec<Diagnostic>,
+) -> ParsedTsconfig needs { ts.vfs.Fs } {
+    if json.has("excludes") {
+        errors.push(new_compiler_diagnostic(.Unknown_option_excludes_Did_you_mean_exclude, []))
+    }
+    let options = get_default_compiler_options(config_file_name)
+    let type_acquisition = get_default_type_acquisition(config_file_name)
+    if json.get("compilerOptions") is .Some(value) {
+        let converted = convert_options_from_json(.Compiler, value, base_path, mut errors)
+        converted.for_each { name, item => options.parse_option(name, item.clone()) }
+    }
+    if json.get("typeAcquisition") is .Some(value) {
+        let converted = convert_options_from_json(.TypeAcquisition, value, base_path, mut errors)
+        converted.for_each { name, item => parse_type_acquisition(name, item, mut type_acquisition) }
+    }
+    if json.has("compileOnSave") {
+        let value = property_or_null(json, "compileOnSave")
+        let converted =
+            convert_json_option(COMPILE_ON_SAVE_OPTION.decl(), value, base_path, OptionSyntax {}, mut errors)
+        json.set("compileOnSave", move converted)
+    }
+    let extends = property_or_null(json, "extends")
+    let extended_config_paths: Vec<str> = []
+    if !extends.is_null() && extends != .Text("") {
+        extended_config_paths =
+            get_extends_config_path_or_array(extends, base_path, config_file_name, OptionSyntax {}, mut errors)
+    }
+    ParsedTsconfig { raw: move json, options, type_acquisition, extended_config_paths }
+}
+
+priv fn property_or_null(object: ConfigObject, key: str) -> ConfigValue {
+    if object.get(key) is .Some(value) { value.to_owned() } else { .Null }
+}
+
+/// The members of `value` that `set` declares, converted.
+priv fn convert_options_from_json(
+    set: OptionSet, value: ConfigValue, base_path: str, mut errors: Vec<Diagnostic>,
+) -> ConfigObject {
+    let result = ConfigObject.new()
+    let .Object(members) = value else { return result }
+    let .Some(messages) = set.did_you_mean() else { return result }
+    members.for_each { name, item =>
+        if set.get(name) is .Some(id) {
+            let decl = id.decl()
+            if decl.name == name {
+                result.set(name, convert_json_option(decl, item, base_path, OptionSyntax {}, mut errors))
+            } else {
+                errors.push(new_compiler_diagnostic(messages.unknown_did_you_mean, [name.clone(), decl.name.clone()]))
+            }
+        } else if set.get_spelling_suggestion(name) is .Some(possible) {
+            errors.push(
+                new_compiler_diagnostic(messages.unknown_did_you_mean, [name.clone(), possible.decl().name.clone()]),
+            )
+        } else {
+            errors.push(new_compiler_diagnostic(messages.unknown_option, [name.clone()]))
+        }
+    }
+    result
+}
+
+/// Reads a config file that another one extends. `None` when it can't be read, has syntax errors or extends itself.
+priv fn parse_extended_config(
+    file_name: str, resolution_stack: [str], mut files: DiagFileList, mut errors: Vec<Diagnostic>,
+) -> Option<ParsedTsconfig> needs { ts.vfs.Fs } {
+    let .Some(text) = ts.vfs.Fs.read_file(file_name) else {
+        errors.push(new_compiler_diagnostic(.Cannot_read_file_0, [file_name.clone()]))
+        return .None
+    }
+    let source = new_tsconfig_source_file(file_name, text, mut files)
+    if !source.parsed.file.diagnostics.is_empty() {
+        errors.append_cloned(source.parsed.file.diagnostics)
+        return .None
+    }
+    let base_path = get_directory_path(file_name)
+    let resolved_path = path_key(file_name, ts.vfs.Fs.use_case_sensitive_file_names())
+    for i in 0..resolution_stack.len() {
+        if resolution_stack[i] != resolved_path { continue }
+        let cycle = ""
+        for path in resolution_stack[i..] { cycle.push("$path -> ") }
+        cycle.push(resolved_path)
+        errors.push(new_compiler_diagnostic(.Circularity_detected_while_resolving_configuration_Colon_0, [cycle]))
+        // Its values were converted before, but the reference converts them again and repeats their errors.
+        let root = source.root_expression()
+        if root.some() {
+            let reader = ConfigReader.new(base_path, file_name)
+            let _ = reader.convert_property_value_to_json(source, root, .None, false)
+            errors.append_move(std.mem.take(mut reader.errors))
+        }
+        return .None
+    }
+    .Some(parse_config(source, base_path, resolution_stack, mut files, mut errors))
+}
+
+/// Puts what the extended files say underneath what this one says.
+priv fn ParsedTsconfig.apply_extended_configs(
+    mut own: ParsedTsconfig, config_file_name: str, base_path: str, resolution_stack: [str], mut files: DiagFileList,
+    mut errors: Vec<Diagnostic>,
+) needs { ts.vfs.Fs } {
+    // `paths` can be inherited from another directory, so it has to remember its own.
+    if own.options.options.paths.is_some() { own.options.options.paths_base_path = base_path.clone() }
+    if own.extended_config_paths.is_empty() { return }
+
+    let case_sensitive = ts.vfs.Fs.use_case_sensitive_file_names()
+    let resolved_path = path_key(if config_file_name != "" { config_file_name } else { base_path }, case_sensitive)
+    let stack = resolution_stack.to_vec()
+    stack.push(resolved_path.clone())
+
+    let options = ParsedCompilerOptions { unresolved_paths: ConfigObject.new() }
+    let inherited = ConfigObject.new()
+    let extended_source_files: Vec<str> = []
+    for path in own.extended_config_paths {
+        extended_source_files.push(path.clone())
+        let extended = parse_extended_config(path, stack, mut files, mut errors)
+        let .Some(config) = extended else { continue }
+        extended_source_files.append_cloned(config.extended_source_files)
+        let from_here = convert_to_relative_path(get_directory_path(path), base_path, case_sensitive)
+        for name in ["include", "exclude", "files"] {
+            if own.raw.has(name) { continue }
+            let value = property_or_null(config.raw, name)
+            if value is .Array(_) { inherited.set(name, rebase_extended_specs(value, from_here)) }
+        }
+        if config.raw.has("contentMappers") {
+            inherited.set("contentMappers", rebase_content_mappers(property_or_null(config.raw, "contentMappers"), from_here))
+        }
+        let compile_on_save = property_or_null(config.raw, "compileOnSave")
+        if compile_on_save is .Bool(_) { inherited.set("compileOnSave", move compile_on_save) }
+        merge_parsed_compiler_options(mut options, config.options, raw_compiler_options(config.raw))
+    }
+    for name in ["include", "exclude", "files"] {
+        if inherited.has(name) { own.raw.set(name, property_or_null(inherited, name)) }
+    }
+    let content_mappers = property_or_null(inherited, "contentMappers")
+    if content_mappers is .Array(_) && !own.raw.has("contentMappers") {
+        own.raw.set("contentMappers", move content_mappers)
+    }
+    if property_or_null(inherited, "compileOnSave") == .Bool(true) && !own.raw.has("compileOnSave") {
+        own.raw.set("compileOnSave", .Bool(true))
+    }
+
+    extended_source_files.sort_by { a, b => a.cmp(b) }
+    for path in extended_source_files {
+        let is_repeated = own.extended_source_files.contains(path)
+        if !is_repeated && path_key(path, case_sensitive) != resolved_path { own.extended_source_files.push(path.clone()) }
+    }
+    merge_parsed_compiler_options(mut options, own.options, raw_compiler_options(own.raw))
+    own.options = move options
+}
+
+/// The patterns of an extended file, as seen from the directory of the file that extends it.
+priv fn rebase_extended_specs(specs: ConfigValue, from_here: str) -> ConfigValue {
+    let .Array(items) = specs else { return specs.clone() }
+    let result: Vec<ConfigValue> = []
+    for item in items {
+        if item is .Text(spec) && !starts_with_config_dir_template(spec) && !is_rooted_disk_path(spec) {
+            result.push(.Text(combine_paths(from_here, spec)))
+        } else {
+            result.push(item.clone())
+        }
+    }
+    .Array(move result)
+}
+
+priv fn rebase_content_mappers(mappers: ConfigValue, from_here: str) -> ConfigValue {
+    let .Array(items) = mappers else { return .Null }
+    let result: Vec<ConfigValue> = []
+    for item in items {
+        let mapper = item.clone()
+        if mapper is .Object(object) {
+            let include = property_or_null(object, "include")
+            if include is .Array(_) {
+                let rebased = object.clone()
+                rebased.set("include", rebase_extended_specs(include, from_here))
+                result.push(.Object(rebased))
+                continue
+            }
+        }
+        result.push(move mapper)
+    }
+    .Array(move result)
+}
+
+priv fn raw_compiler_options(raw: ConfigObject) -> ConfigObject {
+    if property_or_null(raw, "compilerOptions") is .Object(options) { options.clone() } else { ConfigObject.new() }
+}
+
+/// Puts the options `source` sets over `target`. `raw_options` is how `source` was written: null there unsets an option.
+priv fn merge_parsed_compiler_options(
+    mut target: ParsedCompilerOptions, source: ParsedCompilerOptions, raw_options: ConfigObject,
+) {
+    let explicit_null: Vec<str> = []
+    raw_options.for_each { name, value =>
+        if value.is_null() { explicit_null.push(name.clone()) }
+        target.unresolved_paths.remove(name)
+    }
+    merge_compiler_option_fields(mut target.options, source.options, explicit_null)
+    source.unresolved_paths.for_each { name, value => target.unresolved_paths.set(name, value.clone()) }
+}
+
+/// Replaces `${configDir}` in the options that still have it. `base_path` is the directory of the config file that the
+/// compilation starts from.
+priv fn handle_option_config_dir_template_substitution(mut parsed: ParsedCompilerOptions, base_path: str) {
+    if parsed.options.paths is .Some(paths) {
+        let substituted: Vec<PathMapping> = []
+        for p in paths {
+            substituted.push(PathMapping {
+                pattern: p.pattern.clone(),
+                substitutions: get_substituted_string_array_with_config_dir_template(p.substitutions, base_path),
+            })
+        }
+        parsed.options.paths = .Some(move substituted)
+    }
+    let unresolved = parsed.unresolved_paths.clone()
+    unresolved.for_each { name, value =>
+        let substituted: ConfigValue = if value is .Text(path) {
+            .Text(get_substituted_path_with_config_dir_template(path, base_path))
+        } else {
+            let paths: Vec<ConfigValue> = []
+            for path in parse_string_array(value) ?? [] {
+                paths.push(.Text(get_substituted_path_with_config_dir_template(path, base_path)))
+            }
+            .Array(move paths)
+        }
+        let _ = parsed.options.set_option(name, substituted)
+    }
+    parsed.unresolved_paths = ConfigObject.new()
+}
+
+// ---- files, include, exclude and references
+
+/// An array property of a config file.
+priv struct RawArray {
+    /// `None` when there's no array, or one with nothing but nulls.
+    items: Option<Vec<ConfigValue>> = .None
+    /// The property isn't there, or is null.
+    is_missing: bool = false
+}
+
+/// With `is_json`, a value of the wrong type is an error here. In a config file's tree it has been reported already and
+/// counts as missing.
+priv fn get_prop_from_raw(
+    raw: ConfigObject, name: str, wants_objects: bool, is_json: bool, mut errors: Vec<Diagnostic>,
+) -> RawArray {
+    match property_or_null(raw, name) {
+        .Array(items) => {
+            let is_valid = true
+            for item in items {
+                let fits = if wants_objects { item is .Object(_) } else { item is .Text(_) }
+                if !fits { is_valid = false }
+            }
+            if is_json && !is_valid {
+                let wanted = if wants_objects { "object" } else { "string" }
+                errors.push(
+                    new_compiler_diagnostic(.Compiler_option_0_requires_a_value_of_type_1, [name.clone(), wanted]),
+                )
+            }
+            RawArray { items: .Some(items.clone()) }
+        }
+        .NilArray => RawArray {},
+        .Null => RawArray { is_missing: true },
+        _ => {
+            if !is_json { return RawArray { is_missing: true } }
+            errors.push(new_compiler_diagnostic(.Compiler_option_0_requires_a_value_of_type_1, [name.clone(), "Array"]))
+            RawArray {}
+        }
+    }
+}
+
+priv fn RawArray.is_empty(a: RawArray) -> bool { if a.items is .Some(items) { items.is_empty() } else { true } }
+
+/// The property's items as JSON, for the error about finding no input files.
+priv fn RawArray.to_json(a: RawArray) -> str {
+    if a.items is .Some(items) { stringify_json(.Array(items.clone()), "") } else { "[]" }
+}
+
+/// The reference's `parseJsonConfigFileContentWorker`: everything after the extended files are merged in.
+priv fn parse_config_file_content(
+    move source: Option<ConfigFile>, move config: ParsedTsconfig, config_file_name: str, base_path: str,
+    existing_options: CompilerOptions, existing_options_raw: ConfigObject, move errors: Vec<Diagnostic>,
+) -> ParsedCommandLine needs { ts.vfs.Fs } {
+    let base_directory = if config_file_name != "" { get_directory_path(config_file_name) } else { base_path.clone() }
+    let existing = ParsedCompilerOptions { options: existing_options.clone(), unresolved_paths: ConfigObject.new() }
+    merge_parsed_compiler_options(mut config.options, existing, raw_compiler_options(existing_options_raw))
+    handle_option_config_dir_template_substitution(mut config.options, base_directory)
+    if config_file_name != "" { config.options.options.config_file_path = config_file_name.clone() }
+
+    let is_json = source.is_none()
+    let references = get_prop_from_raw(config.raw, "references", true, is_json, mut errors)
+    let files = get_prop_from_raw(config.raw, "files", false, is_json, mut errors)
+    if files.items.is_some() && files.is_empty() && references.is_empty()
+        && property_or_null(config.raw, "extends").is_null()
+    {
+        let shown = if config_file_name != "" || is_json { config_file_name.clone() } else { "tsconfig.json" }
+        errors.push(
+            property_value_location(source, "files").diagnostic(.The_files_list_in_config_file_0_is_empty, [shown]),
+        )
+    }
+    let include = get_prop_from_raw(config.raw, "include", false, is_json, mut errors)
+    let exclude = get_prop_from_raw(config.raw, "exclude", false, is_json, mut errors)
+    if exclude.is_missing {
+        let outputs: Vec<ConfigValue> = []
+        for directory in [config.options.options.out_dir.clone(), config.options.options.declaration_dir.clone()] {
+            if directory != "" { outputs.push(.Text(directory.clone())) }
+        }
+        if !outputs.is_empty() { exclude = RawArray { items: .Some(move outputs) } }
+    }
+    let is_default_include_spec = files.items.is_none() && include.items.is_none()
+    if is_default_include_spec { include = RawArray { items: .Some([.Text(DEFAULT_INCLUDE_SPEC)]) } }
+
+    let include_specs = validate_specs(include, true, base_directory, source, "include", mut errors)
+    let exclude_specs = validate_specs(exclude, false, base_directory, source, "exclude", mut errors)
+    let files_specs: Vec<str> = []
+    for item in files.items ?? [] {
+        let .Text(spec) = item else { continue }
+        if is_network_path_value(spec, base_directory) {
+            errors.push(spec_location(source, "files", spec).diagnostic(.Network_path_0_is_not_supported, [spec.clone()]))
+        } else {
+            files_specs.push(spec.clone())
+        }
+    }
+    let file_names: Vec<str> = []
+    for spec in get_substituted_string_array_with_config_dir_template(files_specs, base_directory) {
+        file_names.push(to_rooted_path(spec, base_directory))
+    }
+    let specs = ConfigFileSpecs {
+        validated_file_names: move file_names,
+        validated_include_specs: get_substituted_string_array_with_config_dir_template(include_specs, base_directory),
+        validated_exclude_specs: get_substituted_string_array_with_config_dir_template(exclude_specs, base_directory),
+        validated_files_spec_before_substitution: move files_specs,
+        validated_include_specs_before_substitution: move include_specs,
+        is_default_include_spec,
+    }
+
+    if !get_prop_from_raw(config.raw, "contentMappers", true, is_json, mut errors).is_empty() {
+        todo<()>("parseContentMapper")
+    }
+
+    let found = get_file_names_from_config_specs(specs, base_directory, config.options.options)
+    if found.0.is_empty() && !config.raw.has("files") && !config.raw.has("references") {
+        errors.push(new_compiler_diagnostic(
+            .No_inputs_were_found_in_config_file_0_Specified_include_paths_were_1_and_exclude_paths_were_2,
+            [config_file_name.clone(), include.to_json(), exclude.to_json()],
+        ))
+    }
+    let project_references = get_project_references(config.raw, base_directory, source, mut errors)
+    ParsedCommandLine {
+        options: config.options.options.clone(),
+        type_acquisition: config.type_acquisition.clone(),
+        file_names: found.0.clone(),
+        project_references: move project_references,
+        errors: move errors,
+        compile_on_save: .Some(property_or_null(config.raw, "compileOnSave") == .Bool(true)),
+        raw: config.raw.clone(),
+        base_directory: move base_directory,
+        case_sensitive: ts.vfs.Fs.use_case_sensitive_file_names(),
+        config_file: move source,
+        config_file_specs: .Some(move specs),
+        literal_file_names_len: found.1,
+    }
+}
+
+/// The patterns that are fine; reports the others.
+priv fn validate_specs(
+    specs: RawArray, disallow_trailing_recursion: bool, base_path: str, source: Option<ConfigFile>, name: str,
+    mut errors: Vec<Diagnostic>,
+) -> Vec<str> {
+    let result: Vec<str> = []
+    for item in specs.items ?? [] {
+        let .Text(spec) = item else { continue }
+        let msg = spec_to_diagnostic(spec, disallow_trailing_recursion, base_path)
+        if msg == Msg.None {
+            result.push(spec.clone())
+        } else {
+            errors.push(spec_location(source, name, spec).diagnostic(msg, [spec.clone()]))
+        }
+    }
+    result
+}
+
+/// What is wrong with a pattern, or `Msg.None`.
+priv fn spec_to_diagnostic(spec: str, disallow_trailing_recursion: bool, base_path: str) -> Msg {
+    // `?` is a wildcard here, so a `/??/` pattern names local directories and not a device.
+    if get_normalized_absolute_path(spec, base_path).starts_with("//") { return .Network_path_0_is_not_supported }
+    if disallow_trailing_recursion && invalid_trailing_recursion(spec) {
+        return .File_specification_cannot_end_in_a_recursive_directory_wildcard_Asterisk_Asterisk_Colon_0
+    }
+    if invalid_dot_dot_after_recursive_wildcard(spec) {
+        return .File_specification_cannot_contain_a_parent_directory_that_appears_after_a_recursive_directory_wildcard_Asterisk_Asterisk_Colon_0
+    }
+    .None
+}
+
+/// Whether a pattern ends in `**` or `**/`.
+priv fn invalid_trailing_recursion(spec: str) -> bool {
+    let s: view str = if spec.ends_with("/") { spec[..spec.len() - 1] } else { spec[..] }
+    s == "**" || s.ends_with("/**")
+}
+
+/// Whether some `..` segment comes after some `**` segment.
+priv fn invalid_dot_dot_after_recursive_wildcard(s: str) -> bool {
+    let wildcard: u64 = 0
+    if !s.starts_with("**/") { wildcard = std.text.find(s, "/**/") catch { NotFound { .. } => return false } }
+    if s.ends_with("/..") { return s.len() > wildcard }
+    let last_dot = std.text.rfind(s, "/../") catch { NotFound { .. } => return false }
+    last_dot > wildcard
+}
+
+priv fn get_project_references(
+    raw: ConfigObject, base_path: str, source: Option<ConfigFile>, mut errors: Vec<Diagnostic>,
+) -> Option<Vec<ProjectReference>> {
+    let .Some(items) = get_prop_from_raw(raw, "references", true, source.is_none(), mut errors).items else {
+        return .None
+    }
+    let result: Vec<ProjectReference> = []
+    for i in 0..items.len() {
+        let .Object(reference) = items[i] else { continue }
+        let .Text(path) = property_or_null(reference, "path") else {
+            errors.push(project_reference_location(source, i, "path").diagnostic(
+                .Compiler_option_0_requires_a_value_of_type_1, ["reference.path", "string"],
+            ))
+            continue
+        }
+        if path == "" {
+            errors.push(project_reference_location(source, i, "path").diagnostic(
+                .Compiler_option_0_cannot_be_given_an_empty_string, ["reference.path"],
+            ))
+            continue
+        }
+        if is_network_path_value(path, base_path) {
+            errors.push(project_reference_location(source, i, "path").diagnostic(
+                .Network_path_0_is_not_supported, [path.clone()],
+            ))
+            continue
+        }
+        let circular = property_or_null(reference, "circular")
+        if reference.has("circular") && !(circular is .Bool(_)) {
+            errors.push(project_reference_location(source, i, "circular").diagnostic(
+                .Compiler_option_0_requires_a_value_of_type_1, ["reference.circular", "boolean"],
+            ))
+        }
+        result.push(ProjectReference {
+            path: to_rooted_path(path, base_path), original_path: path.clone(), circular: circular == .Bool(true),
+        })
+    }
+    .Some(result)
+}
+
+// ---- where things are in the config file
+
+priv fn property_value_location(source: Option<ConfigFile>, name: str) -> OptionLocation {
+    let .Some(f) = source else { return NO_LOCATION }
+    if f.find_root_property(name) is .Some(i) { f.syntax[i].value } else { NO_LOCATION }
+}
+
+/// Where `spec` is in the array called `name`. A pattern that came from an extended file isn't there.
+priv fn spec_location(source: Option<ConfigFile>, name: str, spec: str) -> OptionLocation {
+    let .Some(f) = source else { return NO_LOCATION }
+    let .Some(array) = f.find_root_property(name) else { return NO_LOCATION }
+    if f.find_element_by_value(array, spec) is .Some(i) { f.syntax[i].value } else { NO_LOCATION }
+}
+
+/// Where a property of a project reference is, or the reference when it doesn't have that property.
+priv fn project_reference_location(source: Option<ConfigFile>, index: u64, name: str) -> OptionLocation {
+    let .Some(f) = source else { return NO_LOCATION }
+    let .Some(array) = f.find_root_property("references") else { return NO_LOCATION }
+    let .Some(reference) = f.find_element(array, index) else { return NO_LOCATION }
+    if f.syntax[reference].kind != .Object { return NO_LOCATION }
+    f.syntax[f.find_property(reference, name) ?? reference].value
+}
+
+// ---- root files
+
+/// The root files and how many of them `files` lists. Those come first, then what `include` finds, then the JSON files
+/// that an `include` ending in `.json` finds.
+priv fn get_file_names_from_config_specs(
+    specs: ConfigFileSpecs, base_path: str, options: CompilerOptions,
+) -> (Vec<str>, u64) needs { ts.vfs.Fs } {
+    let case_sensitive = ts.vfs.Fs.use_case_sensitive_file_names()
+    // By path key, so that spellings of one path count once where case doesn't matter.
+    let literal: std.OrderedMap<str, str> = std.OrderedMap.new()
+    let wildcard: std.OrderedMap<str, str> = std.OrderedMap.new()
+    let wildcard_json: std.OrderedMap<str, str> = std.OrderedMap.new()
+    for name in specs.validated_file_names { literal.insert(path_key(name, case_sensitive), name.clone()) }
+
+    let groups = get_supported_extensions(options, [])
+    if !specs.validated_include_specs.is_empty() {
+        let extensions: Vec<str> = []
+        for group in groups { extensions.append_cloned(group) }
+        if options.get_resolve_json_module() { extensions.push(EXTENSION_JSON.clone()) }
+        let json_specs: Vec<str> = []
+        for spec in specs.validated_include_specs { if spec.ends_with(EXTENSION_JSON) { json_specs.push(spec.clone()) } }
+        let json_matcher = SpecMatcher.new(json_specs, base_path, .Files, case_sensitive)
+        let found = read_directory(
+            base_path, extensions, specs.validated_exclude_specs, specs.validated_include_specs, .None,
+        )
+        for file in found {
+            let key = path_key(file, case_sensitive)
+            if file_extension_is(file, EXTENSION_JSON) {
+                let is_included = if json_matcher is .Some(m) { m.matches(file) } else { false }
+                if is_included && !literal.contains(key) && !wildcard_json.contains(key) {
+                    wildcard_json.insert(move key, file.clone())
+                }
+                continue
+            }
+            // Of `a.ts`, `a.d.ts` and `a.js` in one directory, only the first is a source; the others are its outputs.
+            if has_file_with_higher_priority_extension(file, groups, literal, wildcard, case_sensitive) { continue }
+            remove_wildcard_files_with_lower_priority_extension(file, groups, mut wildcard, case_sensitive)
+            if !literal.contains(key) && !wildcard.contains(key) { wildcard.insert(move key, file.clone()) }
+        }
+    }
+    let files: Vec<str> = []
+    literal.for_each { _, name => files.push(name.clone()) }
+    wildcard.for_each { _, name => files.push(name.clone()) }
+    wildcard_json.for_each { _, name => files.push(name.clone()) }
+    (files, literal.len())
+}
+
+/// The extensions of source files. Each group belongs to one module format and goes from high to low priority.
+pub fn get_supported_extensions(options: CompilerOptions, extra_extensions: [str]) -> Vec<Vec<str>> {
+    let groups: Vec<Vec<str>> = if options.get_allow_js() {
+        [[".ts", ".tsx", ".d.ts", ".js", ".jsx"], [".cts", ".d.cts", ".cjs"], [".mts", ".d.mts", ".mjs"]]
+    } else {
+        [[".ts", ".tsx", ".d.ts"], [".cts", ".d.cts"], [".mts", ".d.mts"]]
+    }
+    let builtin_count = groups.len()
+    for extension in extra_extensions {
+        let is_builtin = false
+        for i in 0..builtin_count { if groups[i].contains(extension) { is_builtin = true } }
+        if !is_builtin { groups.push([extension.clone()]) }
+    }
+    groups
+}
+
+priv fn has_file_with_higher_priority_extension(
+    file: str, groups: Vec<Vec<str>>, literal: std.OrderedMap<str, str>, wildcard: std.OrderedMap<str, str>,
+    case_sensitive: bool,
+) -> bool {
+    for group in groups {
+        if !file_extension_is_one_of(file, group) { continue }
+        for extension in group {
+            // `a.d.ts` ends in `.ts` too, but has the lower priority of `.d.ts`.
+            let is_declaration_as_ts = extension == EXTENSION_TS && file_extension_is(file, EXTENSION_DTS)
+            if file_extension_is(file, extension) && !is_declaration_as_ts { return false }
+            let key = path_key(change_extension(file, extension), case_sensitive)
+            if !literal.contains(key) && !wildcard.contains(key) { continue }
+            // A declaration file doesn't keep out the JavaScript next to it. The reference calls this legacy behavior
+            // that it retains to prevent breakage.
+            let is_js = file_extension_is(file, EXTENSION_JS) || file_extension_is(file, EXTENSION_JSX)
+            if extension == EXTENSION_DTS && is_js { continue }
+            return true
+        }
+    }
+    false
+}
+
+priv fn remove_wildcard_files_with_lower_priority_extension(
+    file: str, groups: Vec<Vec<str>>, mut wildcard: std.OrderedMap<str, str>, case_sensitive: bool,
+) {
+    let g = groups.len()
+    while g > 0 {
+        g -= 1
+        if !file_extension_is_one_of(file, groups[g]) { continue }
+        let e = groups[g].len()
+        while e > 0 {
+            e -= 1
+            if file_extension_is(file, groups[g][e]) { return }
+            let _ = wildcard.remove(path_key(change_extension(file, groups[g][e]), case_sensitive))
+        }
+    }
+}

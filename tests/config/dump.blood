@@ -12,13 +12,14 @@ struct InFile {
 
 @derive(std.Json)
 struct InCase {
-    /// `command`, `build`, `tsconfig` or `read_directory`.
+    /// `command`, `build`, `tsconfig`, `read_directory`, or one of the reference's test functions: `source_file_api`,
+    /// `json_api` and `text_to_json`. Those take `cwd` as the base path and color their errors.
     kind: str
     cwd: str
     case_sensitive: bool
     files: Vec<InFile>
     args: Vec<str>
-    /// The config file, for `tsconfig`.
+    /// The config file, for `tsconfig` and the test functions.
     config: str
     /// For `read_directory`.
     extensions: Vec<str>
@@ -34,6 +35,13 @@ fn errors_text(files: ts.DiagFileList, errors: [ts.Diagnostic]) -> ts.ConfigValu
     .Text(out.into_str_lossy())
 }
 
+fn pretty_errors_text(files: ts.DiagFileList, errors: [ts.Diagnostic], new_line: str, base: str) -> ts.ConfigValue {
+    let out = std.bytes.Bytes.new()
+    let opts = ts.FormattingOptions { new_line: new_line.clone(), current_directory: base.clone() }
+    ts.format_diagnostics_with_color_and_context(mut out, files, errors, opts)
+    .Text(out.into_str_lossy())
+}
+
 fn compiler_options_value(options: ts.CompilerOptions) -> ts.ConfigValue {
     let out = ts.ConfigObject.new()
     for id in ts.OptionSet.Compiler.ids() {
@@ -41,6 +49,8 @@ fn compiler_options_value(options: ts.CompilerOptions) -> ts.ConfigValue {
         let value = options.get_option(name)
         if !value.is_null() { out.set(name, move value) }
     }
+    if options.config_file_path != "" { out.set("configFilePath", .Text(options.config_file_path.clone())) }
+    if options.paths_base_path != "" { out.set("pathsBasePath", .Text(options.paths_base_path.clone())) }
     // `tsc -b` reads this one from the build options.
     if !options.build.is_unknown() { out.set("build", ts.ConfigValue.from_tristate(options.build)) }
     .Object(out)
@@ -57,6 +67,80 @@ fn build_options_value(options: ts.BuildOptions) -> ts.ConfigValue {
     .Object(out)
 }
 
+fn references_value(references: Option<Vec<ts.ProjectReference>>) -> ts.ConfigValue {
+    let .Some(list) = references else { return .Null }
+    let out: Vec<ts.ConfigValue> = []
+    for r in list {
+        let value = ts.ConfigObject.new()
+        value.set("path", .Text(r.path.clone()))
+        if r.original_path != "" { value.set("originalPath", .Text(r.original_path.clone())) }
+        value.set("circular", .Bool(r.circular))
+        out.push(.Object(value))
+    }
+    .Array(out)
+}
+
+fn type_acquisition_value(t: ts.TypeAcquisition) -> ts.ConfigValue {
+    let out = ts.ConfigObject.new()
+    if !t.enable.is_unknown() { out.set("enable", ts.ConfigValue.from_tristate(t.enable)) }
+    if t.include is .Some(names) { out.set("include", ts.ConfigValue.from_strings(names)) }
+    if t.exclude is .Some(names) { out.set("exclude", ts.ConfigValue.from_strings(names)) }
+    if !t.disable_filename_based_type_acquisition.is_unknown() {
+        out.set("disableFilenameBasedTypeAcquisition",
+            ts.ConfigValue.from_tristate(t.disable_filename_based_type_acquisition))
+    }
+    .Object(out)
+}
+
+fn dump_config(c: InCase, mut out: ts.ConfigObject, mut files: ts.DiagFileList) needs { ts.vfs.Fs } {
+    let line = ts.parse_command_line(c.args, c.cwd)
+    let raw = ts.ConfigObject.new()
+    raw.set("compilerOptions", .Object(line.raw.clone()))
+    let config = ts.to_rooted_path(c.config, c.cwd)
+    let parsed = ts.get_parsed_command_line_of_config_file(config, line.options, raw, mut files) catch {
+        d => {
+            out.set("unreadable", errors_text(files, [d]))
+            return
+        }
+    }
+    dump_parsed_config(parsed, mut out, files)
+}
+
+fn dump_test_function(c: InCase, mut out: ts.ConfigObject, mut files: ts.DiagFileList) needs { ts.vfs.Fs } {
+    let text = ts.vfs.Fs.read_file(c.config) ?? ""
+    if c.kind == "text_to_json" {
+        let (raw, errors) = ts.parse_config_file_text_to_json(c.config, text, mut files)
+        out.set("raw", .Object(raw))
+        out.set("prettyErrors", pretty_errors_text(files, errors, "\n", "/"))
+        return
+    }
+    let none = ts.CompilerOptions {}
+    let parsed = if c.kind == "json_api" {
+        let (raw, _) = ts.parse_config_file_text_to_json(c.config, text, mut files)
+        ts.parse_json_config_file_content(move raw, c.cwd, none, c.config, mut files)
+    } else {
+        let source = ts.new_tsconfig_source_file(c.config, text, mut files)
+        ts.parse_json_source_file_config_file_content(source, c.cwd, none, ts.ConfigObject.new(), mut files)
+    }
+    dump_parsed_config(parsed, mut out, files)
+    out.set("prettyErrors", pretty_errors_text(files, parsed.errors, "\r\n", c.cwd))
+}
+
+fn dump_parsed_config(parsed: ts.ParsedCommandLine, mut out: ts.ConfigObject, files: ts.DiagFileList) {
+    let options = compiler_options_value(parsed.options)
+    out.set("options", move options)
+    out.set("typeAcquisition", type_acquisition_value(parsed.type_acquisition))
+    out.set("fileNames", ts.ConfigValue.from_strings(parsed.file_names))
+    out.set("references", references_value(parsed.project_references))
+    let wildcards = ts.ConfigObject.new()
+    for d in parsed.wildcard_directories() { wildcards.set(d.path, .Bool(d.recursive)) }
+    out.set("wildcardDirectories", .Object(wildcards))
+    out.set("extended", ts.ConfigValue.from_strings(parsed.extended_source_files()))
+    if parsed.compile_on_save is .Some(b) { out.set("compileOnSave", .Bool(b)) }
+    out.set("raw", .Object(parsed.raw.clone()))
+    out.set("errors", errors_text(files, parsed.get_config_file_parsing_diagnostics()))
+}
+
 fn dump(c: InCase) -> ts.ConfigValue needs { ts.vfs.Fs } {
     let out = ts.ConfigObject.new()
     let files = ts.DiagFileList {}
@@ -70,6 +154,10 @@ fn dump(c: InCase) -> ts.ConfigValue needs { ts.vfs.Fs } {
         out.set("compilerOptions", compiler_options_value(line.compiler_options))
         out.set("projects", ts.ConfigValue.from_strings(line.projects))
         out.set("errors", errors_text(files, line.errors))
+    } else if c.kind == "tsconfig" {
+        dump_config(c, mut out, mut files)
+    } else if c.config != "" {
+        dump_test_function(c, mut out, mut files)
     } else {
         let line = ts.parse_command_line(c.args, c.cwd)
         out.set("raw", .Object(line.raw.clone()))
