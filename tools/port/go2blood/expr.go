@@ -573,7 +573,12 @@ func (g *gen) binary(e *ast.BinaryExpr) string {
 				}
 			}
 		}
-		if isEnumConst(l) || isEnumConst(r) {
+		if cls(info.TypeOf(e.X)) == cKind && op != token.EQL && op != token.NEQ {
+			return kindIndex(l) + " " + op.String() + " " + kindIndex(r)
+		}
+		if (isEnumConst(l) || isEnumConst(r)) && op != token.EQL && op != token.NEQ {
+			l, r = shortKind(l), shortKind(r)
+		} else if isEnumConst(l) || isEnumConst(r) {
 			l, r = shortKind(l), shortKind(r)
 			if strings.HasPrefix(l, ".") {
 				l, r = r, l
@@ -595,6 +600,18 @@ func (g *gen) binary(e *ast.BinaryExpr) string {
 		return l + " & ~" + g.paren(e.Y)
 	}
 	return l + " " + op.String() + " " + r
+}
+
+// kindIndex is a kind as its number, for ordering: a range marker is a constant of its own.
+func kindIndex(s string) string {
+	if isEnumConst(s) {
+		v := s[strings.IndexByte(s, '.')+1:]
+		if strings.HasPrefix(v, "First") || strings.HasPrefix(v, "Last") {
+			return "Kind" + v
+		}
+		return "Kind." + v + ".ix()"
+	}
+	return s + ".ix()"
 }
 
 func shortKind(s string) string {

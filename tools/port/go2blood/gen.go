@@ -328,9 +328,57 @@ func (g *gen) funcDecl(d *ast.FuncDecl) {
 			}
 		}
 	}
+	g.shadowAssigned(d)
 	g.stmts(d.Body.List, true)
 	g.ind--
 	g.w("}")
+}
+
+// shadowAssigned declares a local for each parameter the body assigns: a Blood parameter is read-only.
+func (g *gen) shadowAssigned(d *ast.FuncDecl) {
+	params := map[types.Object]bool{}
+	for _, f := range d.Type.Params.List {
+		for _, n := range f.Names {
+			params[info.Defs[n]] = true
+		}
+	}
+	done := map[types.Object]bool{}
+	mark := func(e ast.Expr) {
+		id, ok := e.(*ast.Ident)
+		if !ok {
+			return
+		}
+		o := info.Uses[id]
+		if o == nil || !params[o] || done[o] || isCtxType(o.Type()) {
+			return
+		}
+		done[o] = true
+		x := snake(o.Name())
+		if _, ok := o.Type().Underlying().(*types.Slice); ok {
+			x += " = " + x + ".to_vec()"
+		} else if t := tyName(o.Type(), true); t == "view str" {
+			x += ": view str = " + x
+		} else {
+			x += " = " + x
+		}
+		g.w("let %s", x)
+	}
+	ast.Inspect(d.Body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			for _, l := range n.Lhs {
+				mark(l)
+			}
+		case *ast.IncDecStmt:
+			mark(n.X)
+		case *ast.RangeStmt:
+			if n.Tok == token.ASSIGN {
+				mark(n.Key)
+				mark(n.Value)
+			}
+		}
+		return true
+	})
 }
 
 func (g *gen) results(s *types.Signature) string {
