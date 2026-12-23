@@ -1,0 +1,397 @@
+// The types of binding elements and binding patterns (checker.go, getTypeForBindingElement to getTypeOfPrototypeProperty).
+namespace ts
+
+/// Return the inferred type for a binding element
+pub fn Checker.get_type_for_binding_element(mut c: Checker, declaration: Node) -> Type {
+    let check_mode = if c.has_dot_dot_dot_token(declaration) { CheckModeRestBindingElement } else { CheckModeNormal }
+    let parent_type = c.get_type_for_binding_element_parent(c.a.parent(c.a.parent(declaration)), check_mode)
+    if parent_type.some() { return c.get_binding_element_type_from_parent_type(declaration, parent_type, false) }
+    NIL_TYPE
+}
+
+/// Return the type of a binding element parent. We check SymbolLinks first to see if a type has been
+/// assigned by contextual typing.
+pub fn Checker.get_type_for_binding_element_parent(mut c: Checker, node: Node, check_mode: u32) -> Type {
+    if check_mode == CheckModeNormal {
+        // We can use a cached resolved type if no optionality was included in that type.
+        let symbol = c.get_symbol_of_declaration(node)
+        if symbol.some() {
+            let resolved_type = c.value_symbol_links.rows[c.value_symbol_links.peek(symbol.i)].resolved_type
+            if resolved_type.some() && !(c.strict_null_checks && c.is_optional_declaration(node)) { return resolved_type }
+        }
+    }
+    c.get_type_for_variable_like_declaration(node, false, check_mode)
+}
+
+pub fn Checker.get_binding_element_type_from_parent_type(
+    mut c: Checker, declaration: Node, parent_type: Type, no_tuple_bounds_check: bool,
+) -> Type {
+    let parent_type = parent_type
+    // If an any type was inferred for parent, infer that for the binding element
+    if c.is_type_any(parent_type) { return parent_type }
+    let pattern = c.a.parent(declaration)
+    // Relax null check on ambient destructuring parameters, since the parameters have no implementation and are just documentation
+    if c.strict_null_checks && c.a.node_flags(declaration) & NodeFlagsAmbient != 0 && c.a.is_part_of_parameter_declaration(declaration) {
+        parent_type = c.get_non_nullable_type(parent_type)
+    } else if c.strict_null_checks {
+        let initializer = c.a.initializer(c.a.parent(pattern))
+        if initializer.some() {
+            let initializer_type = c.get_type_of_initializer(initializer)
+            if !c.has_type_facts(initializer_type, TypeFactsEQUndefined) {
+                parent_type = c.get_type_with_facts(parent_type, TypeFactsNEUndefined)
+            }
+        }
+    }
+    let access_flags = AccessFlagsExpressionPosition
+    if no_tuple_bounds_check || c.has_default_value(declaration) { access_flags |= AccessFlagsAllowMissing }
+    let t = match c.a.kind(pattern) {
+        .ObjectBindingPattern => c.get_object_binding_element_type(declaration, pattern, parent_type, access_flags)
+        .ArrayBindingPattern => c.get_array_binding_element_type(declaration, pattern, parent_type, access_flags)
+        _ => unreachable("Unhandled case in getBindingElementTypeFromParentType")
+    }
+    // An invalid rest element returns before the initializer is looked at.
+    if t.nil() { return c.error_type }
+    if c.a.initializer(declaration).nil() { return t }
+    if c.a.ty(c.a.walk_up_binding_elements_and_patterns(declaration)).some() {
+        // In strict null checking mode, if a default value of a non-undefined type is specified, remove
+        // undefined from the final type.
+        if c.strict_null_checks {
+            let initializer_type = c.check_declaration_initializer(declaration, CheckModeNormal, NIL_TYPE)
+            if !c.has_type_facts(initializer_type, TypeFactsIsUndefined) { return c.get_non_undefined_type(t) }
+        }
+        return t
+    }
+    let declared_type = c.get_non_undefined_type(t)
+    let initializer_type = c.check_declaration_initializer(declaration, CheckModeNormal, NIL_TYPE)
+    let types = c.list([declared_type, initializer_type])
+    let union_type = c.get_union_type_ex(types, UnionReductionSubtype, NIL_ALIAS, NIL_TYPE)
+    c.widen_type_inferred_from_initializer(declaration, union_type)
+}
+
+/// The `ObjectBindingPattern` case of getBindingElementTypeFromParentType; nil after the error for an invalid rest element.
+priv fn Checker.get_object_binding_element_type(
+    mut c: Checker, declaration: Node, pattern: Node, parent_type: Type, access_flags: u32,
+) -> Type {
+    if c.has_dot_dot_dot_token(declaration) {
+        let parent_type = c.get_reduced_type(parent_type)
+        if c.type_flags(parent_type) & TypeFlagsUnknown != 0 || !c.is_valid_spread_type(parent_type) {
+            c.error(declaration, .Rest_types_may_only_be_created_from_object_types, [])
+            return NIL_TYPE
+        }
+        let elements = c.a.elements(pattern)
+        let literal_members: Vec<Node> = []
+        for i in 0..c.a.len(elements) {
+            let element = c.a.at(elements, i)
+            if !c.has_dot_dot_dot_token(element) { literal_members.push(c.a.property_name_or_name(element)) }
+        }
+        let names = c.list(literal_members)
+        return c.get_rest_type(parent_type, names, c.a.symbol(declaration))
+    }
+    // Use explicitly specified property name ({ p: xxx } form), or otherwise the implied name ({ p } form)
+    let name = c.a.property_name_or_name(declaration)
+    let index_type = c.get_literal_type_from_property_name(name)
+    let declared_type = c.get_indexed_access_type_ex(parent_type, index_type, access_flags, name, NIL_ALIAS)
+    c.get_flow_type_of_destructuring(declaration, declared_type)
+}
+
+/// The `ArrayBindingPattern` case of getBindingElementTypeFromParentType.
+priv fn Checker.get_array_binding_element_type(
+    mut c: Checker, declaration: Node, pattern: Node, parent_type: Type, access_flags: u32,
+) -> Type {
+    // This elementType will be used if the specific property corresponding to this index is not
+    // present (aka the tuple element property). This call also checks that the parentType is in
+    // fact an iterable or array (depending on target language).
+    let is_rest = c.has_dot_dot_dot_token(declaration)
+    let use_ = if is_rest { IterationUseDestructuring } else { IterationUseDestructuring | IterationUsePossiblyOutOfBounds }
+    let undefined_type = c.undefined_type
+    let element_type = c.check_iterated_type_or_element_type(use_, parent_type, undefined_type, pattern)
+    let elements = c.a.elements(pattern)
+    let index: u32 = 0
+    while c.a.at(elements, index) != declaration { index += 1 }
+    if is_rest {
+        // If the parent is a tuple type, the rest element has a tuple type of the
+        // remaining tuple element types. Otherwise, the rest element has an array type with same
+        // element type as the parent type.
+        let base_constraint = c.map_type(parent_type, { mut c, t =>
+            if c.type_flags(t) & TypeFlagsInstantiableNonPrimitive != 0 { c.get_base_constraint_or_type(t) } else { t }
+        })
+        if c.every_type(base_constraint, { mut c, t => c.is_tuple_type(t) }) {
+            return c.map_type_by(base_constraint, NIL_TYPE, index, false, { mut c, _, index, t =>
+                c.slice_tuple_type(t, index.to_i32(), 0)
+            })
+        }
+        return c.create_array_type(element_type)
+    }
+    if c.is_array_like_type(parent_type) {
+        let index_type = c.get_number_literal_type(index.to_f64())
+        let name = c.a.name(declaration)
+        let declared_type = c.get_indexed_access_type_or_undefined(parent_type, index_type, access_flags, name, NIL_ALIAS)
+        if declared_type.nil() { declared_type = c.error_type }
+        return c.get_flow_type_of_destructuring(declaration, declared_type)
+    }
+    element_type
+}
+
+pub fn Checker.get_rest_type(mut c: Checker, source: Type, properties: List<Node>, symbol: Symbol) -> Type {
+    let source = c.filter_type(source, { mut c, t => c.type_flags(t) & TypeFlagsNullable == 0 })
+    if c.type_flags(source) & TypeFlagsNever != 0 { return c.empty_object_type }
+    if c.type_flags(source) & TypeFlagsUnion != 0 {
+        // `x` carries the symbol, and `n` the properties.
+        return c.map_type_by(source, Type { i: symbol.i }, properties.i, false, { mut c, x, n, t =>
+            c.get_rest_type(t, List { i: n }, Symbol { i: x.i })
+        })
+    }
+    let omitted: Vec<Type> = []
+    for i in 0..c.len(properties) { omitted.push(c.get_literal_type_from_property_name(c.at(properties, i))) }
+    let omit_key_types = c.list(omitted)
+    let omit_key_type = c.get_union_type(omit_key_types)
+    let spreadable_properties: Vec<Symbol> = []
+    let unspreadable_to_rest_keys: Vec<Type> = []
+    let source_properties = c.get_properties_of_type(source)
+    for i in 0..c.len(source_properties) {
+        let prop = c.at(source_properties, i)
+        let literal_type_from_property = c.get_literal_type_from_property(prop, TypeFlagsStringOrNumberLiteralOrUnique, false)
+        if !c.is_type_assignable_to(literal_type_from_property, omit_key_type) &&
+            c.get_declaration_modifier_flags_from_symbol(prop) & (ModifierFlagsPrivate | ModifierFlagsProtected) == 0 &&
+            c.is_spreadable_property(prop) {
+            spreadable_properties.push(prop)
+        } else {
+            unspreadable_to_rest_keys.push(literal_type_from_property)
+        }
+    }
+    if c.is_generic_object_type(source) || c.is_generic_index_type(omit_key_type) {
+        if !unspreadable_to_rest_keys.is_empty() {
+            // If the type we're spreading from has properties that cannot
+            // be spread into the rest type (e.g. getters, methods), ensure
+            // they are explicitly omitted, as they would in the non-generic case.
+            let keys: Vec<Type> = [omit_key_type]
+            for key in unspreadable_to_rest_keys { keys.push(key) }
+            let key_types = c.list(keys)
+            omit_key_type = c.get_union_type(key_types)
+        }
+        if c.type_flags(omit_key_type) & TypeFlagsNever != 0 { return source }
+        let omit_type_alias = c.get_global_omit_symbol()
+        if omit_type_alias.nil() { return c.error_type }
+        let type_arguments = c.list([source, omit_key_type])
+        return c.get_type_alias_instantiation(omit_type_alias, type_arguments, NIL_ALIAS)
+    }
+    let members = c.a.new_table()
+    for prop in spreadable_properties {
+        let spread = c.get_spread_symbol(prop, false)
+        c.a.set(members, c.a.sym_name(prop), spread)
+    }
+    let none: List<Signature> = List { i: 0 }
+    let index_infos = c.get_index_infos_of_type(source)
+    let result = c.new_anonymous_type(symbol, members, none, none, index_infos)
+    c.add_object_flags(result, ObjectFlagsObjectRestType)
+    result
+}
+
+/// Determine the control flow type associated with a destructuring declaration or assignment. The following
+/// forms of destructuring are possible:
+///
+///     let { x } = obj;  // BindingElement
+///     let [ x ] = obj;  // BindingElement
+///     { x } = obj;      // ShorthandPropertyAssignment
+///     { x: v } = obj;   // PropertyAssignment
+///     [ x ] = obj;      // Expression
+///
+/// We construct a synthetic element access expression corresponding to 'obj.x' such that the control
+/// flow analyzer doesn't have to handle all the different syntactic forms.
+pub fn Checker.get_flow_type_of_destructuring(mut c: Checker, node: Node, declared_type: Type) -> Type {
+    let reference = c.get_synthetic_element_access(node)
+    if reference.some() { return c.get_flow_type_of_reference(reference, declared_type) }
+    declared_type
+}
+
+/// Return the type implied by a binding pattern. This is the type implied purely by the binding pattern itself
+/// and without regard to its context (i.e. without regard any type annotation or initializer associated with the
+/// declaration in which the binding pattern is contained). For example, the implied type of [x, y] is [any, any]
+/// and the implied type of { x, y: z = 1 } is { x: any; y: number; }. The type implied by a binding pattern is
+/// used as the contextual type of an initializer associated with the binding pattern. Also, for a destructuring
+/// parameter with no type annotation or initializer, the type implied by the binding pattern becomes the type of
+/// the parameter.
+pub fn Checker.get_type_from_binding_pattern(
+    mut c: Checker, pattern: Node, include_pattern_in_type: bool, report_errors: bool,
+) -> Type {
+    if include_pattern_in_type { c.contextual_binding_patterns.push(pattern) }
+    let result = if c.a.is_object_binding_pattern(pattern) {
+        c.get_type_from_object_binding_pattern(pattern, include_pattern_in_type, report_errors)
+    } else {
+        c.get_type_from_array_binding_pattern(pattern, include_pattern_in_type, report_errors)
+    }
+    if include_pattern_in_type { let _ = c.contextual_binding_patterns.pop() ?? NIL }
+    result
+}
+
+/// Return the type implied by an object binding pattern
+pub fn Checker.get_type_from_object_binding_pattern(
+    mut c: Checker, pattern: Node, include_pattern_in_type: bool, report_errors: bool,
+) -> Type {
+    let members = c.a.new_table()
+    let index_infos: List<IndexInfo> = List { i: 0 }
+    let object_flags = ObjectFlagsObjectLiteral | ObjectFlagsContainsObjectOrArrayLiteral
+    let elements = c.a.elements(pattern)
+    for i in 0..c.a.len(elements) {
+        let e = c.a.at(elements, i)
+        if c.has_dot_dot_dot_token(e) {
+            let string_type = c.string_type
+            let any_type = c.any_type
+            let info = c.new_index_info(string_type, any_type, false, NIL, List { i: 0 })
+            index_infos = c.list([info])
+            continue
+        }
+        let expr_type = c.get_literal_type_from_property_name(c.a.property_name_or_name(e))
+        if !c.is_type_usable_as_property_name(expr_type) {
+            // do not include computed properties in the implied type
+            object_flags |= ObjectFlagsObjectLiteralPatternWithComputedProperties
+            continue
+        }
+        let text = c.get_property_name_from_type(expr_type)
+        let flags = if c.a.initializer(e).some() { SymbolFlagsProperty | SymbolFlagsOptional } else { SymbolFlagsProperty }
+        let symbol = c.new_symbol(flags, text)
+        let resolved_type = c.get_type_from_binding_element(e, include_pattern_in_type, report_errors)
+        let links = c.value_symbol_links.at(symbol.i)
+        c.value_symbol_links.rows[links].resolved_type = resolved_type
+        c.a.set(members, text, symbol)
+    }
+    let none: List<Signature> = List { i: 0 }
+    let result = c.new_anonymous_type(NIL_SYMBOL, members, none, none, index_infos)
+    c.add_object_flags(result, object_flags)
+    if include_pattern_in_type {
+        c.pattern_for_type.set(result.i, pattern.i)
+        c.add_object_flags(result, ObjectFlagsContainsObjectOrArrayLiteral)
+    }
+    result
+}
+
+/// Return the type implied by an array binding pattern
+pub fn Checker.get_type_from_array_binding_pattern(
+    mut c: Checker, pattern: Node, include_pattern_in_type: bool, report_errors: bool,
+) -> Type {
+    let elements = c.a.elements(pattern)
+    let length = c.a.len(elements)
+    let rest_element = NIL
+    if length != 0 {
+        let last_element = c.a.at(elements, length - 1)
+        if c.a.is_binding_element(last_element) && c.has_dot_dot_dot_token(last_element) { rest_element = last_element }
+    }
+    if length == 0 || length == 1 && rest_element.some() {
+        // TODO: remove ScriptTargetES2015
+        if c.language_version >= .ES2015 {
+            let any_type = c.any_type
+            return c.create_iterable_type(any_type)
+        }
+        return c.any_array_type
+    }
+    let min_length = length
+    while min_length != 0 {
+        let e = c.a.at(elements, min_length - 1)
+        if !(e == rest_element || c.a.name(e).nil() || c.has_default_value(e)) { break }
+        min_length -= 1
+    }
+    let element_types: Vec<Type> = []
+    let element_infos: Vec<TupleElementInfo> = []
+    for i in 0..length {
+        let e = c.a.at(elements, i)
+        let t = c.any_type
+        if c.a.name(e).some() { t = c.get_type_from_binding_element(e, include_pattern_in_type, report_errors) }
+        let flags = if e == rest_element {
+            ElementFlagsRest
+        } else if i >= min_length {
+            ElementFlagsOptional
+        } else {
+            ElementFlagsRequired
+        }
+        element_types.push(t)
+        element_infos.push(TupleElementInfo.new(flags, NIL))
+    }
+    let types = c.list(element_types)
+    let infos = c.list(element_infos)
+    let result = c.create_tuple_type_ex(types, infos, false)
+    if include_pattern_in_type {
+        result = c.clone_type_reference(result)
+        c.pattern_for_type.set(result.i, pattern.i)
+        c.add_object_flags(result, ObjectFlagsContainsObjectOrArrayLiteral)
+    }
+    result
+}
+
+/// Return the type implied by a binding pattern element. This is the type of the initializer of the element if
+/// one is present. Otherwise, if the element is itself a binding pattern, it is the type implied by the binding
+/// pattern. Otherwise, it is the type any.
+pub fn Checker.get_type_from_binding_element(
+    mut c: Checker, element: Node, include_pattern_in_type: bool, report_errors: bool,
+) -> Type {
+    let name = c.a.name(element)
+    if c.a.initializer(element).some() {
+        // The type implied by a binding pattern is independent of context, so we check the initializer with no
+        // contextual type or, if the element itself is a binding pattern, with the type implied by that binding
+        // pattern.
+        let contextual_type = c.unknown_type
+        if c.a.is_binding_pattern(name) { contextual_type = c.get_type_from_binding_pattern(name, true, false) }
+        let initializer_type = c.check_declaration_initializer(element, CheckModeNormal, contextual_type)
+        let widened = c.get_widened_literal_type_for_initializer(element, initializer_type)
+        return c.add_optionality(widened)
+    }
+    if c.a.is_binding_pattern(name) { return c.get_type_from_binding_pattern(name, include_pattern_in_type, report_errors) }
+    if report_errors && !c.declaration_belongs_to_private_ambient_member(element) {
+        let any_type = c.any_type
+        c.report_implicit_any(element, any_type, WideningKindNormal)
+    }
+    // When we're including the pattern in the type (an indication we're obtaining a contextual type), we
+    // use a non-inferrable any type. Inference will never directly infer this type, but it is possible
+    // to infer a type that contains it, e.g. for a binding pattern like [foo] or { foo }. In such cases,
+    // widening of the binding pattern type substitutes a regular any for the non-inferrable any.
+    if include_pattern_in_type { return c.non_inferrable_any_type }
+    c.any_type
+}
+
+pub fn Checker.get_type_of_prototype_property(mut c: Checker, prototype: Symbol) -> Type {
+    // TypeScript 1.0 spec (April 2014): 8.4
+    // Every class automatically contains a static property member named 'prototype',
+    // the type of which is an instantiation of the class type with type Any supplied as a type argument for each type parameter.
+    // It is an error to explicitly declare a static property member with the name 'prototype'.
+    let parent = c.get_parent_of_symbol(prototype)
+    let class_type = c.get_declared_type_of_symbol(parent)
+    let type_parameters = c.interface_type_parameters(class_type)
+    if c.len(type_parameters) == 0 { return class_type }
+    let type_arguments: Vec<Type> = []
+    for _ in 0..c.len(type_parameters) { type_arguments.push(c.any_type) }
+    let any_types = c.list(type_arguments)
+    c.create_type_reference(class_type, any_types)
+}
+
+pub fn Checker.get_synthetic_element_access(mut c: Checker, node: Node) -> Node {
+    let parent_access = c.get_parent_element_access(node)
+    if parent_access.nil() || c.get_flow_node_of_node(parent_access).nil() { return NIL }
+    let (prop_name, ok) = c.get_destructuring_property_name(node)
+    if !ok { return NIL }
+    let pos = c.a.pos(node)
+    let end = c.a.end(node)
+    let literal = c.a.new_string_literal(prop_name, TokenFlagsNone)
+    c.a.set_range(literal, pos, end)
+    let lhs_expr = parent_access
+    if !c.a.is_left_hand_side_expression(parent_access) {
+        lhs_expr = c.a.new_parenthesized_expression(parent_access)
+        c.a.set_range(lhs_expr, pos, end)
+    }
+    let result = c.a.new_element_access_expression(lhs_expr, NIL, literal, NodeFlagsNone)
+    c.a.set_range(result, pos, end)
+    c.a.set_parent(literal, result)
+    c.a.set_parent(result, node)
+    if lhs_expr != parent_access { c.a.set_parent(lhs_expr, result) }
+    c.a.set_flow_node(result, c.get_flow_node_of_node(parent_access))
+    result
+}
+
+pub fn Checker.get_parent_element_access(mut c: Checker, node: Node) -> Node {
+    let ancestor = c.a.parent(c.a.parent(node))
+    match c.a.kind(ancestor) {
+        .BindingElement | .PropertyAssignment => c.get_synthetic_element_access(ancestor)
+        .ArrayLiteralExpression => c.get_synthetic_element_access(c.a.parent(node))
+        .VariableDeclaration => c.a.initializer(ancestor)
+        .BinaryExpression => c.a.right(ancestor)
+        _ => NIL
+    }
+}
