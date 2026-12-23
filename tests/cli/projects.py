@@ -157,8 +157,8 @@ def read_times(at):
     return {str(f.relative_to(at)): f.stat().st_mtime_ns for f in at.rglob("*") if f.is_file() and "node_modules" not in f.parts}
 
 
-def same_times(at, all_times, step, compiler):
-    if compiler == ORACLE:
+def same_times(at, all_times, step, is_first):
+    if is_first:
         all_times.append(read_times(at))
         return
     for name, ns in all_times[step].items():
@@ -201,22 +201,23 @@ def difference(expected, actual):
     return "\n".join(difflib.unified_diff(expected.splitlines(), actual.splitlines(), "tsc", "tsb", n=1, lineterm=""))
 
 
-def play(at, files, links, steps):
+def play(at, files, links, steps, compilers=(ORACLE, TSB), options=()):
     """Runs the steps with tsc, then from the same start with tsb. A step is the arguments of a compiler, of tsc in both runs
     for "tsc", or the changes to make to files, for "change". Files that are written together may get equal times or not, and
     status messages depend on it, so the second run sets the times that the first one had. Returns "same", or what stopped tsb, or the first difference."""
     seen, all_times = [], []
-    for compiler in (ORACLE, TSB):
+    for compiler in compilers:
+        is_first = not seen
         write_folder(at, files, links)
         results = []
-        same_times(at, all_times, 0, compiler)
+        same_times(at, all_times, 0, is_first)
         for i, (who, args) in enumerate(steps):
             if who == "change":
                 change(at, args)
-                same_times(at, all_times, i + 1, compiler)
+                same_times(at, all_times, i + 1, is_first)
                 continue
             before = read_times(at)
-            output, status, stderr = run(ORACLE if who == "tsc" else compiler, args, at)
+            output, status, stderr = run(ORACLE if who == "tsc" else compiler, [*args, *options], at)
             if "panic: " in stderr:
                 return "stopped", "tsc crashes"
             if compiler == TSB and who != "tsc":
@@ -225,7 +226,7 @@ def play(at, files, links, steps):
             times = read_times(at)
             written = "".join(f"{name}\n" for name in sorted(times) if times[name] != before.get(name))
             results.append((args, output, status, {**read_folder(at), "(files with a new time)": written.encode()}))
-            same_times(at, all_times, i + 1, compiler)
+            same_times(at, all_times, i + 1, is_first)
         seen.append(results)
     for (args, output, status, tree), (_, own_output, own_status, own_tree) in zip(*seen):
         where = " ".join(args)
@@ -238,6 +239,13 @@ def play(at, files, links, steps):
                 texts = [t.get(name, b"(no such file)").decode(errors="replace") for t in (tree, own_tree)]
                 return "files", f"{where}: {name}\n{difference(*texts)}"
     return "same", ""
+
+
+def does_tsc_vary(at, files, links, steps):
+    """Whether tsc's threads race, so that it answers differently from the same start, while tsb answers as tsc does when both use
+    one thread."""
+    return play(at, files, links, steps, options=["--singleThreaded"])[0] == "same" and any(
+        play(at, files, links, steps, (ORACLE, ORACLE))[0] not in ("same", "stopped") for _ in range(10))
 
 
 def clean_output(text):
@@ -418,6 +426,16 @@ FIXED = [
       "lib/deep/shape.d.ts": "export interface Shape { side: number }\n"}, ["lib"],
      [("both", ["-b", "--verbose"]), ("both", ["-b", "--verbose"]), ("change", [("write", "lib/deep/package.json", '{"types": "shape.d.ts"}')]),
       ("both", ["-b", "--verbose"]), ("both", ["-b", "--verbose"])]),
+    # One thread loads first what was asked for last. So b.ts finds q's package.json, though d.ts is printed before it.
+    ({"tsconfig.json": '{"compilerOptions": {"module": "esnext", "moduleResolution": "bundler", "noEmit": true}, "files": ["a.ts", "b.ts"]}',
+      "a.ts": 'import "./d";', "d.ts": 'import "q";', "b.ts": 'import "q";',
+      "node_modules/q/package.json": '{"name": "q", "types": "i.d.ts"}', "node_modules/q/i.d.ts": "export {};"}, [],
+     [("both", ["-p", ".", "--traceResolution", "--singleThreaded"])]),
+    # And f3.ts is the first to ask for the output of lib/v.ts, so it comes right after f0.ts among the importers.
+    ({"lib/tsconfig.json": '{"compilerOptions": {"composite": true}}', "lib/v.ts": "export const v = 1;",
+      "app/tsconfig.json": '{"compilerOptions": {"composite": true}, "references": [{"path": "../lib"}]}',
+      **{f"app/f{i}.ts": f'import {{ v }} from "../lib/v";\nexport const u{i}: number = v;\n' for i in range(4)}}, [],
+     [("tsc", ["-b", "lib"]), ("both", ["-p", "app", "--explainFiles", "--singleThreaded"])]),
 ]
 
 
@@ -454,22 +472,26 @@ def main():
         count = len(FIXED) if group == "fixed" else o.count
         def one(seed):
             files, links, steps = FIXED[seed % len(FIXED)] if group == "fixed" else GROUPS[group](random.Random(f"{group} {seed}"))
-            return seed, *(play_watch if "-w" in steps[0][1] else play)(WORK / f"{group}{seed}", files, links, steps)
+            at, is_watch = WORK / f"{group}{seed}", "-w" in steps[0][1]
+            kind, details = (play_watch if is_watch else play)(at, files, links, steps)
+            if kind not in ("same", "stopped") and not is_watch and does_tsc_vary(at, files, links, steps):
+                kind = "varies"
+            return seed, kind, details
 
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
             results = list(pool.map(one, range(o.seed, o.seed + count)))
         if group == "fixed" and (wrong := writes_again()):
             print(f"after a failed write: {wrong}")
         kinds = collections.Counter(kind for _, kind, _ in results)
-        compared = count - kinds["stopped"]
-        print(f"{group}: {kinds['same']} of {compared} the same, {kinds['stopped']} unanswered")
-        for kind in ("status", "output", "files"):
+        compared = count - kinds["stopped"] - kinds["varies"]
+        print(f"{group}: {kinds['same']} of {compared} the same, {kinds['stopped']} unanswered, {kinds['varies']} where tsc varies")
+        for kind in ("status", "output", "files", "varies"):
             if kinds[kind]:
                 print(f"  {kind}: {kinds[kind]}, seeds {[s for s, k, _ in results if k == kind][:12]}")
         for reason, n in collections.Counter(d.splitlines()[0] for _, k, d in results if k == "stopped").most_common():
             print(f"  {n:4} {reason}")
         if o.v:
-            for seed, kind, details in [x for x in results if x[1] not in ("same", "stopped")][:o.show]:
+            for seed, kind, details in [x for x in results if x[1] not in ("same", "stopped", "varies")][:o.show]:
                 print(f"\n==== {group} {seed}: {kind}: {details}")
 
 
