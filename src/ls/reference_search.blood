@@ -1,0 +1,564 @@
+// The search for a symbol by its name: `refState` of internal/ls/findallreferences.go.
+namespace ts.ls
+
+/// What the search started at. A constructor and a class have references without their name: `super()`, `new this()` and `this`.
+@derive(Copy, Eq)
+enum SpecialSearch { None, Constructor, Class }
+
+/// The side of an import that a search came from, so that it doesn't go back.
+@derive(Copy, Eq)
+enum ComingFrom { Unknown, Import, Export }
+
+/// One symbol to look for. An alias has a search of its own.
+struct SymbolSearch {
+    coming_from: ComingFrom
+    symbol: ts.Symbol
+    text: str
+    /// Only set when looking for implementations: the types whose property the search started at.
+    parents: Vec<ts.Symbol> = []
+    /// What a name may refer to besides `symbol`, such as the property of a base class.
+    all: Vec<ts.Symbol>
+}
+
+/// Everything found so far, and what need not be looked at again.
+struct ReferenceSearch {
+    options: ReferenceOptions
+    meaning: u32
+    special: SpecialSearch
+    result: Vec<SymbolAndEntries> = []
+    /// The row of each symbol in `result`.
+    rows: Map<u32, u64> = Map.new()
+    /// Whether the first symbol inherits from the second, which `inherit_key` joins.
+    inherits: Map<u64, bool> = Map.new()
+    seen_containing_types: Set<u32> = Set.new()
+    seen_re_export_names: Set<u32> = Set.new()
+    /// The symbols that were searched in each file: the file in the upper half, the symbol in the lower.
+    seen_symbols: Set<u64> = Set.new()
+    /// Made when the search first meets an export.
+    imports: Option<DirectImports> = .None
+}
+
+/// `all` is what a name may refer to; when it's empty, only the symbol itself. `text` is the name to look for, or "" for the symbol's.
+fn ReferenceSearch.create_search(
+    s: ReferenceSearch, mut c: ts.Checker, location: ts.Node, symbol: ts.Symbol, coming_from: ComingFrom, text: str, move all: Vec<ts.Symbol>) -> SymbolSearch
+{
+    let name = text.clone()
+    if name == "" {
+        // Note: getLocalSymbolForExportDefault handles `export default class C {}`, but not `export default C` or `export { C as default }`.
+        // The other two forms seem to be handled downstream (e.g. in `skipPastExportOrImportSpecifier`), so special-casing the first form
+        // here appears to be intentional).
+        let named = c.a.get_local_symbol_for_export_default(symbol)
+        if named.nil() { named = get_non_module_symbol_of_merged_module_symbol(c.a, symbol) }
+        if named.nil() { named = symbol }
+        let own = c.a.symbol_name(named)
+        // The name of an ambient module doesn't include its quotes.
+        name = c.a.try_get_ambient_module_name_from_symbol_name(own) ?? c.a.str(own).to_owned()
+    }
+    if all.is_empty() { all.push(symbol) }
+    let parents: Vec<ts.Symbol> = []
+    if s.options.implementations && location.some() { parents = get_parent_symbols_of_property_access(mut c, location, symbol) }
+    SymbolSearch { coming_from, symbol, text: name, parents, all }
+}
+
+/// The row of the symbol's entries, which this makes.
+fn ReferenceSearch.row_of(mut s: ReferenceSearch, symbol: ts.Symbol) -> u64 {
+    if s.rows.lookup(symbol.i) is .Some(row) { return row }
+    let row = s.result.len()
+    s.rows.insert(symbol.i, row)
+    s.result.push(SymbolAndEntries { symbol })
+    row
+}
+
+fn ReferenceSearch.add_entry(mut s: ReferenceSearch, c: ts.Checker, symbol: ts.Symbol, node: ts.Node, kind: EntryKind) {
+    let row = s.row_of(symbol)
+    s.result[row].references.push(new_node_entry(c, node, kind))
+}
+
+fn ReferenceSearch.add_reference(mut s: ReferenceSearch, mut c: ts.Checker, location: ts.Node, symbol: ts.Symbol, kind: EntryKind) {
+    // if rename symbol from default export anonymous function, for example `export default function() {}`, we do not need to add reference
+    if s.options.use_ == .Rename && c.a.kind(location) is .DefaultKeyword { return }
+    if !s.options.implementations { return s.add_entry(c, symbol, location, kind) }
+    let _ = s.row_of(symbol)
+    for node in s.implementations_at(mut c, location) { s.add_entry(c, symbol, node, kind) }
+}
+
+/// What implements the name or type at `node`.
+fn ReferenceSearch.implementations_at(mut s: ReferenceSearch, mut c: ts.Checker, node: ts.Node) -> Vec<ts.Node> {
+    // Check if we found a function/propertyAssignment/method with an implementation or initializer
+    let parent = c.a.parent(node)
+    if c.a.is_declaration_name(node) && is_implementation(c.a, parent) { return [node] }
+    if !c.a.is_identifier(node) { return [] }
+    let out: Vec<ts.Node> = []
+    if c.a.is_shorthand_property_assignment(parent) {
+        // Go ahead and dereference the shorthand assignment by going to its definition
+        let property = c.get_symbol_at_location(node, true)
+        let declaration = if property.some() { c.a.sym_value_declaration(property) } else { ts.NIL }
+        let value = if declaration.some() { c.get_shorthand_assignment_value_symbol(declaration) } else { ts.NIL_SYMBOL }
+        if value.some() {
+            for d in c.a.nodes(c.a.sym_declarations(value)) {
+                if c.a.get_meaning_from_declaration(d) & ts.SemanticMeaningValue != 0 { out.push(d) }
+            }
+        }
+    }
+    // Check if the node is within an extends or implements clause
+    let inheriting = get_containing_node_if_in_heritage_clause(c.a, node)
+    if inheriting.some() {
+        out.push(inheriting)
+        return out
+    }
+    // If we got a type reference, try and see if the reference applies to any expressions that can implement an interface
+    // Find the first node whose parent isn't a type node -- i.e., the highest type node.
+    let type_node = c.a.find_ancestor(node, { n =>
+        let outer = c.a.parent(n)
+        !c.a.is_qualified_name(outer) && !c.a.is_type_node(outer) && !c.a.is_type_element(outer)
+    })
+    if type_node.nil() { return out }
+    let holder = c.a.parent(type_node)
+    if holder.nil() || c.a.ty(holder) != type_node || !s.seen_containing_types.insert(holder.i) { return out }
+    let candidates: Vec<ts.Node> = []
+    if c.a.has_initializer(holder) {
+        candidates.push(c.a.initializer(holder))
+    } else if c.a.is_function_like(holder) && c.a.body(holder).some() {
+        let body = c.a.body(holder)
+        if c.a.is_block(body) { add_returned_expressions(c.a, body, mut candidates) } else { candidates.push(body) }
+    } else if c.a.is_assertion_expression(holder) || c.a.is_satisfies_expression(holder) {
+        candidates.push(c.a.expression(holder))
+    }
+    for each in candidates { if is_implementation_expression(c.a, each) { out.push(each) } }
+    out
+}
+
+fn add_returned_expressions(a: ts.Ast, node: ts.Node, mut out: Vec<ts.Node>) {
+    let statements: Vec<ts.Node> = []
+    let _ = a.for_each_return_statement(node, { n => statements.push(n); false })
+    for statement in statements { if a.expression(statement).some() { out.push(a.expression(statement)) } }
+}
+
+fn ReferenceSearch.get_references_in_container_or_files(
+    mut s: ReferenceSearch, p: ts.LoadedProgram, mut c: ts.Checker, symbol: ts.Symbol, search: SymbolSearch)
+{
+    // Try to get the smallest valid scope that we can limit our search to;
+    // otherwise we'll need to search globally (i.e. include each file).
+    let scope = get_symbol_scope(c, symbol)
+    if scope.some() { return s.get_references_in_container(p, mut c, scope, c.p.file_of(scope), search) }
+    for i in 0..p.program.files.len() { s.search_for_name(p, mut c, ts.FileId { i: i.to_u32() }, search) }
+}
+
+/// Searches a file that has the name, as a name.
+fn ReferenceSearch.search_for_name(mut s: ReferenceSearch, p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, search: SymbolSearch) {
+    let source: view ts.SourceFile = p.program.files[file.i.to_u64()]
+    // The reference makes a table of the names in each file. A match in the text is nearly always a name, so look at the first ones.
+    for node in get_possible_symbol_reference_nodes(mut c.a, source, search.text, ts.NIL) {
+        if c.a.str(c.a.text(node)) == search.text && is_in_name_table(c.a, node) {
+            return s.get_references_in_container(p, mut c, source.node, file, search)
+        }
+    }
+}
+
+fn is_in_name_table(a: ts.Ast, node: ts.Node) -> bool {
+    if a.is_identifier(node) { return !a.is_tag_name(node) }
+    if a.is_private_identifier(node) { return true }
+    a.is_string_or_numeric_literal_like(node) && (a.is_declaration_name(node) || a.kind(a.parent(node)) is .ExternalModuleReference
+        || a.is_argument_of_element_access_expression(node) || a.is_literal_computed_property_declaration_name(node))
+}
+
+/// Looks for the text of a search in a node, and for what each match refers to.
+fn ReferenceSearch.get_references_in_container(
+    mut s: ReferenceSearch, p: ts.LoadedProgram, mut c: ts.Checker, container: ts.Node, file: ts.FileId, search: SymbolSearch)
+{
+    let has_new = false
+    for symbol in search.all { if s.seen_symbols.insert(file.i.to_u64() << 32 | symbol.i.to_u64()) { has_new = true } }
+    if !has_new { return }
+    let source: view ts.SourceFile = p.program.files[file.i.to_u64()]
+    for pos in get_possible_symbol_reference_positions(c.a, source, search.text, container) {
+        let location = get_touching_property_name(mut c.a, source, pos)
+        if is_valid_reference_position(c.a, location, search.text) { s.get_references_at_location(p, mut c, location, search) }
+    }
+}
+
+fn ReferenceSearch.get_references_at_location(
+    mut s: ReferenceSearch, p: ts.LoadedProgram, mut c: ts.Checker, location: ts.Node, search: SymbolSearch)
+{
+    if get_meaning_from_location(mut c, p.program.files[file_of(c, location).i.to_u64()], location) & s.meaning == 0 { return }
+    let symbol = c.get_symbol_at_location(location, true)
+    if symbol.nil() { return }
+    let parent = c.a.parent(location)
+    // This is added through `single_references` in ImportsResult. If we happen to see it again, don't add it again.
+    if c.a.is_import_specifier(parent) && c.a.property_name(parent) == location { return }
+    if c.a.is_export_specifier(parent) { return s.get_references_at_export_specifier(p, mut c, location, symbol, parent, search, true, false) }
+    let (related, kind) = s.get_related_symbol(mut c, search, symbol, location)
+    if related.nil() { return s.get_reference_for_shorthand_property(mut c, symbol, search) }
+    match s.special {
+        .None => s.add_reference(mut c, location, related, kind),
+        .Constructor => s.add_constructor_references(p, mut c, location, related, search),
+        .Class => s.add_class_static_this_references(mut c, location, related, search),
+    }
+    // Use the parent symbol if the location is commonjs require syntax on javascript files only.
+    if c.a.is_in_js_file(location) && c.a.is_binding_element(parent)
+        && c.a.is_variable_declaration_initialized_to_bare_or_accessed_require(c.a.parent(c.a.parent(parent))) {
+        symbol = c.a.symbol(parent)
+        // The parent will not have a symbol if it's an ObjectBindingPattern (when destructuring is used).  In
+        // this case, just skip it, since the bound identifiers are not an alias of the import.
+        if symbol.nil() { return }
+    }
+    // Go through the import or export at the name to the other files.
+    match get_import_or_export_symbol(mut c, location, symbol, search.coming_from == .Export) {
+        .Some(.Import(imported)) => if !s.options.is_rename_with_aliases() { s.search_for_imported_symbol(p, mut c, imported) },
+        .Some(.Export(exported, info)) => s.search_for_imports_of_export(p, mut c, location, exported, info),
+        .None => {}
+    }
+}
+
+fn get_class_constructor_symbol(a: ts.Ast, class: ts.Symbol) -> ts.Symbol { a.get(a.sym_members(class), ts.Atom.INTERNAL_CONSTRUCTOR) }
+
+/// Every node of the kind below `node`.
+fn add_descendants_of_kind(a: ts.Ast, node: ts.Node, kind: ts.Kind, mut out: Vec<ts.Node>) {
+    let it = a.child_cursor(node)
+    loop {
+        let child = a.next_child(mut it)
+        if child.nil() { return }
+        if a.kind(child) == kind { out.push(child) }
+        add_descendants_of_kind(a, child, kind, mut out)
+    }
+}
+
+fn ReferenceSearch.add_constructor_references(
+    mut s: ReferenceSearch, p: ts.LoadedProgram, mut c: ts.Checker, location: ts.Node, symbol: ts.Symbol, search: SymbolSearch)
+{
+    if c.a.is_new_expression_target(location, false, false) { s.add_reference(mut c, location, symbol, .Node) }
+    if c.a.is_class_like(c.a.parent(location)) {
+        // This is the class declaration containing the constructor.
+        let constructor = get_class_constructor_symbol(c.a, search.symbol)
+        let source: view ts.SourceFile = p.program.files[file_of(c, location).i.to_u64()]
+        for d in if constructor.some() { c.a.nodes(c.a.sym_declarations(constructor)) } else { [] } {
+            if !c.a.is_constructor_declaration(d) { continue }
+            let keyword = find_child_of_kind(mut c.a, source, d, .ConstructorKeyword)
+            if keyword.some() { s.add_entry(c, search.symbol, keyword, .Node) }
+        }
+        // `new this()` in static methods
+        let exports = c.a.sym_exports(search.symbol)
+        for i in 0..c.a.table_len(exports) {
+            let d = c.a.sym_value_declaration(c.a.table_symbol_at(exports, i))
+            if d.nil() || !c.a.is_method_declaration(d) || c.a.body(d).nil() { continue }
+            let found: Vec<ts.Node> = []
+            add_descendants_of_kind(c.a, c.a.body(d), .ThisKeyword, mut found)
+            for n in found { if c.a.is_new_expression_target(n, false, false) { s.add_entry(c, search.symbol, n, .Node) } }
+        }
+        return
+    }
+    // If this class appears in `extends C`, then the extending class' "super" calls are references.
+    let extending = c.a.try_get_class_extending_expression_with_type_arguments(c.a.parent(c.a.climb_past_property_access(location)))
+    if extending.nil() { return }
+    let class = c.a.symbol(extending)
+    let constructor = get_class_constructor_symbol(c.a, class)
+    if constructor.nil() {
+        // A class without a constructor inherits that of its base, so whatever makes one calls it.
+        let inherited = s.create_search(mut c, ts.NIL, class, .Unknown, "", [])
+        return s.get_references_in_container_or_files(p, mut c, class, inherited)
+    }
+    for d in c.a.nodes(c.a.sym_declarations(constructor)) {
+        if !c.a.is_constructor_declaration(d) || c.a.body(d).nil() { continue }
+        let found: Vec<ts.Node> = []
+        add_descendants_of_kind(c.a, c.a.body(d), .SuperKeyword, mut found)
+        for n in found { if c.a.is_call_expression_target(n, false, false) { s.add_entry(c, search.symbol, n, .Node) } }
+    }
+}
+
+fn ReferenceSearch.add_class_static_this_references(
+    mut s: ReferenceSearch, mut c: ts.Checker, location: ts.Node, symbol: ts.Symbol, search: SymbolSearch)
+{
+    s.add_reference(mut c, location, symbol, .Node)
+    let class = c.a.parent(location)
+    if s.options.use_ == .Rename || !c.a.is_class_like(class) { return }
+    let _ = s.row_of(search.symbol)
+    for member in c.a.nodes(c.a.members(class)) {
+        if !(c.a.kind(member) is .MethodDeclaration | .GetAccessor | .SetAccessor) || !c.a.has_static_modifier(member) { continue }
+        if c.a.body(member).nil() { continue }
+        let found: Vec<ts.Node> = []
+        add_own_this_keywords(c.a, c.a.body(member), mut found)
+        for n in found { s.add_entry(c, search.symbol, n, .Node) }
+    }
+}
+
+/// Each `this` in a body that means that of the member, not that of a function or class inside.
+fn add_own_this_keywords(a: ts.Ast, node: ts.Node, mut out: Vec<ts.Node>) {
+    if a.kind(node) is .ThisKeyword {
+        out.push(node)
+        return
+    }
+    if a.is_function_like(node) || a.is_class_like(node) { return }
+    let it = a.child_cursor(node)
+    loop {
+        let child = a.next_child(mut it)
+        if child.nil() { return }
+        add_own_this_keywords(a, child, mut out)
+    }
+}
+
+/// `always_get_references` is for a rename that starts at the specifier.
+fn ReferenceSearch.get_references_at_export_specifier(
+    mut s: ReferenceSearch, p: ts.LoadedProgram, mut c: ts.Checker, location: ts.Node, symbol: ts.Symbol, specifier: ts.Node, search: SymbolSearch,
+    add_references_here: bool, always_get_references: bool)
+{
+    let has_module_specifier = c.a.module_specifier(c.a.parent(c.a.parent(specifier))).some()
+    let property_name = c.a.property_name(specifier)
+    let name = c.a.name(specifier)
+    let local = c.get_local_symbol_for_export_specifier(location, symbol, specifier)
+    if !always_get_references && !search.all.contains(local) { return }
+    let is_rename = s.options.use_ == .Rename
+    let adds = if property_name.nil() {
+        // Don't rename at `export { default } from "m";`. (but do continue to search for imports of the re-export)
+        !(is_rename && c.a.module_export_name_is_default(name))
+    } else if location == property_name {
+        // For `export { foo as bar } from "baz"`, "`foo`" will be added from the singleReferences for import searches of the original export.
+        // For `export { foo as bar };`, where `foo` is a local, so add it now.
+        !has_module_specifier
+    } else {
+        s.seen_re_export_names.insert(location.i)
+    }
+    if adds && add_references_here { s.add_reference(mut c, location, local, .Node) }
+    let exported = c.a.symbol(specifier)
+    assert exported.some()
+    if location == property_name && add_references_here && !is_rename && s.seen_re_export_names.insert(name.i) {
+        s.add_reference(mut c, name, exported, .Node)
+    }
+    // For `export { foo as bar }`, rename `foo`, but not `bar`.
+    if !s.options.is_rename_with_aliases() || always_get_references {
+        let is_default = c.a.module_export_name_is_default(location) || c.a.module_export_name_is_default(name)
+        if get_export_info(mut c, exported, if is_default { .Default } else { .Named }) is .Some(info) {
+            s.search_for_imports_of_export(p, mut c, location, exported, info)
+        }
+    }
+    // At `export { x } from "foo"`, also search for the imported symbol `"foo".x`.
+    if search.coming_from != .Export && has_module_specifier && property_name.nil() && !s.options.is_rename_with_aliases() {
+        let imported = c.get_export_specifier_local_target_symbol(specifier)
+        if imported.some() { s.search_for_imported_symbol(p, mut c, imported) }
+    }
+}
+
+/// Go to the symbol we imported from and find references for it.
+fn ReferenceSearch.search_for_imported_symbol(mut s: ReferenceSearch, p: ts.LoadedProgram, mut c: ts.Checker, symbol: ts.Symbol) {
+    for declaration in c.a.nodes(c.a.sym_declarations(symbol)) {
+        let file = c.p.file_of(declaration)
+        let search = s.create_search(mut c, declaration, symbol, .Import, "", [])
+        s.get_references_in_container(p, mut c, p.program.files[file.i.to_u64()].node, file, search)
+    }
+}
+
+/// Search for all imports of a given exported symbol.
+fn ReferenceSearch.search_for_imports_of_export(
+    mut s: ReferenceSearch, p: ts.LoadedProgram, mut c: ts.Checker, location: ts.Node, symbol: ts.Symbol, info: ExportInfo)
+{
+    let all = std.mem.take(mut s.imports) ?? get_direct_imports(p, mut c)
+    let r = get_import_searches(p, mut c, all, symbol, info, s.options.use_ == .Rename)
+    s.imports = .Some(move all)
+    // For `import { foo as bar }` just add the reference to `foo`, and don't otherwise search in the file.
+    if !r.single_references.is_empty() { let _ = s.row_of(symbol) }
+    for n in r.single_references { if s.should_add_single_reference(p, mut c, n) { s.add_entry(c, symbol, n, .Node) } }
+    // For each import, find all references to that import in its source file.
+    for (at, imported) in r.import_searches {
+        let file = c.p.file_of(at)
+        let search = s.create_search(mut c, at, imported, .Export, "", [])
+        s.get_references_in_container(p, mut c, p.program.files[file.i.to_u64()].node, file, search)
+    }
+    if r.indirect_users.is_empty() || info.kind == .ExportEquals { return }
+    // Search for a property access to '.default'. This can't be renamed.
+    if info.kind == .Default && s.options.use_ == .Rename { return }
+    let search = s.create_search(mut c, location, symbol, .Export, if info.kind == .Default { "default" } else { "" }, [])
+    for user in r.indirect_users { s.search_for_name(p, mut c, user, search) }
+}
+
+fn ReferenceSearch.should_add_single_reference(s: ReferenceSearch, p: ts.LoadedProgram, mut c: ts.Checker, node: ts.Node) -> bool {
+    if get_meaning_from_location(mut c, p.program.files[file_of(c, node).i.to_u64()], node) & s.meaning == 0 { return false }
+    if s.options.use_ != .Rename { return true }
+    let is_in_specifier = c.a.kind(c.a.parent(node)) is .ImportSpecifier | .ExportSpecifier
+    // Don't rename an import type `import("./module-name")` when renaming `name` in `export = name;`
+    if !c.a.is_identifier(node) && !is_in_specifier { return false }
+    // At `default` in `import { default as x }` or `export { default as x }`, do add a reference, but do not rename.
+    !(is_in_specifier && c.a.module_export_name_is_default(node))
+}
+
+fn ReferenceSearch.get_reference_for_shorthand_property(mut s: ReferenceSearch, mut c: ts.Checker, symbol: ts.Symbol, search: SymbolSearch) {
+    let declaration = c.a.sym_value_declaration(symbol)
+    if c.a.sym_flags(symbol) & ts.SymbolFlagsTransient != 0 || declaration.nil() { return }
+    let value = c.get_shorthand_assignment_value_symbol(declaration)
+    let name = c.a.get_name_of_declaration(declaration)
+    // Because in short-hand property assignment, an identifier which stored as name of the short-hand property assignment
+    // has two meanings: property name and property value. Therefore when we do findAllReference at the position where
+    // an identifier is declared, the language service should return the position of the variable declaration as well as
+    // the position in short-hand property assignment excluding property accessing. However, if we do findAllReference at the
+    // position of property accessing, the referenceEntry of such position will be handled in the first case.
+    if name.some() && value.some() && search.all.contains(value) { s.add_reference(mut c, name, value, .Node) }
+}
+
+/// What `for_each_related_symbol` is asked: to collect the symbols, or to find the first that `search` has.
+struct Related {
+    collected: Option<Vec<ts.Symbol>>
+    /// The symbol that the question is about.
+    symbol: ts.Symbol
+}
+
+/// Everything that a name may refer to when it refers to the symbol at `location`.
+fn ReferenceSearch.populate_search_symbol_set(mut s: ReferenceSearch, mut c: ts.Checker, symbol: ts.Symbol, location: ts.Node) -> Vec<ts.Symbol> {
+    if location.nil() { return [symbol] }
+    let is_rename = s.options.use_ == .Rename
+    let r = Related { collected: .Some([]), symbol }
+    let nothing = SymbolSearch { coming_from: .Unknown, symbol, text: "", all: [] }
+    let _ = s.for_each_related_symbol(mut c, mut r, nothing, location, is_rename, !(is_rename && s.options.use_aliases_for_rename))
+    std.mem.take(mut r.collected) ?? []
+}
+
+/// The symbol under which a reference to `symbol` counts for the search, or nil when it doesn't.
+fn ReferenceSearch.get_related_symbol(
+    mut s: ReferenceSearch, mut c: ts.Checker, search: SymbolSearch, symbol: ts.Symbol, location: ts.Node) -> (ts.Symbol, EntryKind)
+{
+    let r = Related { collected: .None, symbol }
+    s.for_each_related_symbol(mut c, mut r, search, location, false, s.options.use_ != .Rename || s.options.use_aliases_for_rename)
+}
+
+/// Takes in one symbol, with the root it stands for and the base that this overrides. Nil when the walk goes on.
+fn Related.visit(mut r: Related, c: ts.Checker, search: SymbolSearch, symbol: ts.Symbol, root: ts.Symbol, base: ts.Symbol) -> ts.Symbol {
+    // static method/property and instance method/property might have the same name. Only include static or only include instance.
+    let has_base = base.some() && is_static_symbol(c.a, r.symbol) == is_static_symbol(c.a, base)
+    let searched = if has_base { base } else if root.some() { root } else { symbol }
+    if r.collected is .Some(_) {
+        let all = std.mem.take(mut r.collected) ?? []
+        all.push(searched)
+        r.collected = .Some(move all)
+        return ts.NIL_SYMBOL
+    }
+    if searched.nil() || !search.all.contains(searched) { return ts.NIL_SYMBOL }
+    // For a base type, use the symbol for the derived type. For a synthetic (e.g. union) property, use the union symbol.
+    if root.some() && c.a.sym_check_flags(symbol) & ts.CheckFlagsSynthetic == 0 { root } else { symbol }
+}
+
+/// Visits what the symbol stands for.
+/// If this is a union property:
+///   - When collecting, this adds all the symbols from all its source symbols in all unioned types.
+///   - When finding, it uses the union symbol if any source symbol is included in the search.
+/// If the symbol is an instantiation from a another symbol (e.g. widened symbol):
+///   - When collecting, it adds the root.
+///   - When finding, it returns the source symbol if that is in the search. (Do not return the instantiation symbol.)
+fn ReferenceSearch.visit_roots(mut s: ReferenceSearch, mut c: ts.Checker, mut r: Related, search: SymbolSearch, symbol: ts.Symbol) -> ts.Symbol {
+    let roots = c.get_root_symbols(symbol)
+    for i in 0..c.len(roots) {
+        let root = c.at(roots, i)
+        let found = r.visit(c, search, symbol, root, ts.NIL_SYMBOL)
+        if found.some() { return found }
+        // Add symbol of properties/methods of the same name in base classes and implemented interfaces definitions
+        let owner = c.a.sym_parent(root)
+        if owner.nil() || c.a.sym_flags(owner) & (ts.SymbolFlagsClass | ts.SymbolFlagsInterface) == 0 { continue }
+        let allows_base_types = !s.options.implementations
+        if r.collected.is_none() {
+            allows_base_types = search.parents.is_empty()
+            for parent in search.parents { if !allows_base_types && s.explicitly_inherits_from(mut c, owner, parent) { allows_base_types = true } }
+        }
+        if !allows_base_types { continue }
+        for base in get_property_symbols_from_base_types(mut c, owner, c.a.sym_name(root)) {
+            let found = r.visit(c, search, symbol, root, base)
+            if found.some() { return found }
+        }
+    }
+    ts.NIL_SYMBOL
+}
+
+fn ReferenceSearch.for_each_related_symbol(
+    mut s: ReferenceSearch, mut c: ts.Checker, mut r: Related, search: SymbolSearch, location: ts.Node, is_for_rename_populate_search_symbol_set: bool,
+    only_include_binding_element_at_reference_location: bool) -> (ts.Symbol, EntryKind)
+{
+    let symbol = r.symbol
+    let none = ts.NIL_SYMBOL
+    let element = get_containing_object_literal_element(c.a, location)
+    if element.some() {
+        // Because in short-hand property assignment, location has two meaning : property name and as value of the property
+        // When we do findAllReference at the position of the short-hand property assignment, we would want to have references to position of
+        // property name and variable declaration of the identifier.
+        // Like in below example, when querying for all references for an identifier 'name', of the property assignment, the language service
+        // should show both 'name' in 'obj' and 'name' in variable declaration
+        //      const name = "Foo";
+        //      const obj = { name };
+        // In order to do that, we will populate the search set with the value symbol of the identifier as a value of the property assignment
+        // so that when matching with potential reference symbol, both symbols from property declaration and variable declaration
+        // will be included correctly.
+        let value = c.get_shorthand_assignment_value_symbol(c.a.parent(location))
+        // When renaming 'x' in `const o = { x }`, just rename the local variable, not the property.
+        if value.some() && is_for_rename_populate_search_symbol_set {
+            return (r.visit(c, search, value, none, none), .SearchedLocalFoundProperty)
+        }
+        // If the location is in a context sensitive location (i.e. in an object literal) try
+        // to get a contextual type for it, and add the property symbol from the contextual
+        // type to the search set
+        let contextual = c.get_contextual_type_for_services(c.a.parent(element), ts.ContextFlagsNone)
+        if contextual.some() {
+            let properties = c.get_property_symbols_from_contextual_type(element, contextual, true)
+            for i in 0..c.len(properties) {
+                let found = s.visit_roots(mut c, mut r, search, c.at(properties, i))
+                if found.some() { return (found, .SearchedPropertyFoundLocal) }
+            }
+        }
+        // If the location is name of property symbol from object literal destructuring pattern
+        // Search the property symbol
+        //      for ( { property: p2 } of elems) { }
+        let property = c.get_property_symbol_of_destructuring_assignment(location)
+        if property.some() {
+            let found = r.visit(c, search, property, none, none)
+            if found.some() { return (found, .SearchedPropertyFoundLocal) }
+        }
+        if value.some() {
+            let found = r.visit(c, search, value, none, none)
+            if found.some() { return (found, .SearchedLocalFoundProperty) }
+        }
+    }
+    let aliased = get_merged_aliased_symbol_of_namespace_export_declaration(mut c, location, symbol)
+    if aliased.some() {
+        // In case of UMD module and global merging, search for global as well
+        let found = r.visit(c, search, aliased, none, none)
+        if found.some() { return (found, .Node) }
+    }
+    let found = s.visit_roots(mut c, mut r, search, symbol)
+    if found.some() { return (found, .Node) }
+    let declaration = c.a.sym_value_declaration(symbol)
+    if declaration.some() && c.a.is_parameter_property_declaration(declaration, c.a.parent(declaration)) {
+        let (parameter, property) = c.get_symbols_of_parameter_property_declaration(declaration, c.a.sym_name(symbol))
+        let other = if c.a.sym_flags(symbol) & ts.SymbolFlagsFunctionScopedVariable != 0 { property } else { parameter }
+        return (s.visit_roots(mut c, mut r, search, other), .Node)
+    }
+    let specifier = c.a.get_declaration_of_kind(symbol, .ExportSpecifier)
+    if specifier.some() && (!is_for_rename_populate_search_symbol_set || c.a.property_name(specifier).nil()) {
+        let local = c.get_export_specifier_local_target_symbol(specifier)
+        if local.some() {
+            let found = r.visit(c, search, local, none, none)
+            if found.some() { return (found, .Node) }
+        }
+    }
+    // symbolAtLocation for a binding element is the local symbol. See if the search symbol is the property.
+    // Don't do this when populating search set for a rename when prefix and suffix text will be provided -- just rename the local.
+    let property = none
+    if is_for_rename_populate_search_symbol_set || !only_include_binding_element_at_reference_location {
+        if !is_for_rename_populate_search_symbol_set || only_include_binding_element_at_reference_location {
+            property = get_property_symbol_of_object_binding_pattern_without_property_name(mut c, symbol)
+        }
+    } else if is_object_binding_element_without_property_name(c.a, c.a.parent(location)) {
+        property = get_property_symbol_from_binding_element(mut c, c.a.parent(location))
+    }
+    if property.nil() { return (none, .None) }
+    (s.visit_roots(mut c, mut r, search, property), .SearchedPropertyFoundLocal)
+}
+
+fn ReferenceSearch.explicitly_inherits_from(mut s: ReferenceSearch, mut c: ts.Checker, symbol: ts.Symbol, parent: ts.Symbol) -> bool {
+    if symbol == parent { return true }
+    let key = symbol.i.to_u64() << 32 | parent.i.to_u64()
+    if s.inherits.lookup(key) is .Some(known) { return known }
+    // Set to false initially to prevent infinite recursion
+    s.inherits.insert(key, false)
+    for declaration in c.a.nodes(c.a.sym_declarations(symbol)) {
+        for base_node in get_all_super_type_nodes(c.a, declaration) {
+            let base = c.get_type_at_location(base_node)
+            if base.some() && c.type_symbol(base).some() && s.explicitly_inherits_from(mut c, c.type_symbol(base), parent) {
+                s.inherits.insert(key, true)
+                return true
+            }
+        }
+    }
+    false
+}

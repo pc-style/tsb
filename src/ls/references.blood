@@ -1,0 +1,604 @@
+// Every place that refers to a symbol: internal/ls/findallreferences.go.
+//
+// The reference passes the files to search around. Here a search always covers the whole program.
+namespace ts.ls
+
+@derive(Copy, Eq)
+pub enum ReferenceUse { References, Rename }
+
+@derive(Copy)
+pub struct ReferenceOptions {
+    pub use_: ReferenceUse = .References
+    /// Look for what implements the symbol.
+    pub implementations: bool = false
+    /// A rename may write `{ a: b }` or `a as b`, so that it needn't touch the names on the other side.
+    pub use_aliases_for_rename: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum DefinitionKind { Symbol, Label, Keyword, This, String, TripleSlashReference }
+
+/// A symbol, or something else that was searched for, with the places that refer to it.
+pub struct SymbolAndEntries {
+    pub kind: DefinitionKind = .Symbol
+    pub symbol: ts.Symbol = ts.NIL_SYMBOL
+    pub node: ts.Node = ts.NIL
+    pub references: Vec<ReferenceEntry> = []
+}
+
+@derive(Copy, Eq)
+pub enum EntryKind {
+    None
+    /// A place without a node of its own.
+    Range
+    Node
+    StringLiteral
+    /// The search was for a local, and `{ a }` also names a property.
+    SearchedLocalFoundProperty
+    /// The search was for a property, and `{ a }` also names a local.
+    SearchedPropertyFoundLocal
+}
+
+@derive(Copy)
+pub struct ReferenceEntry {
+    pub kind: EntryKind
+    pub node: ts.Node = ts.NIL
+    /// What to show around it.
+    pub context: ts.Node = ts.NIL
+    pub place: FileRange
+}
+
+/// The file of a node, which may be a token that isn't in the tree.
+fn file_of(c: ts.Checker, node: ts.Node) -> ts.FileId { c.p.file_of(if c.a.owns(node) { c.a.get_source_file_of_node(node) } else { node }) }
+
+/// The entry of a node, or of its name if it has one: the range is without the quotes of a string.
+fn new_node_entry(c: ts.Checker, node: ts.Node, kind: EntryKind) -> ReferenceEntry {
+    let name = c.a.name(node)
+    let shown = if name.some() { name } else { node }
+    let file = file_of(c, node)
+    let (pos, end) = get_range_of_node(c.a, c.p.files[file.i.to_u64()], shown)
+    ReferenceEntry { kind, node: shown, context: get_context_node_for_node_entry(c.a, node), place: FileRange { file, pos, end } }
+}
+
+/// The places that refer to what is at `pos`: `ProvideReferences`.
+pub fn get_references(
+    p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, pos: u32, include_declaration: bool) -> Vec<FileRange>
+{
+    let node = get_touching_property_name(mut c.a, p.program.files[file.i.to_u64()], pos)
+    let out: Vec<FileRange> = []
+    let seen: Set<FileRange> = Set.new()
+    for found in get_referenced_symbols_for_node(p, mut c, file, pos, node, ReferenceOptions {}) {
+        for entry in found.references {
+            if !include_declaration && is_declaration_of_symbol(c.a, entry.node, found.symbol) { continue }
+            if seen.insert(entry.place) { out.push(entry.place) }
+        }
+    }
+    out
+}
+
+/// Implementations of the interface, class or member at `pos`: `ProvideImplementations`.
+pub fn get_implementations(p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, pos: u32) -> Definitions {
+    let node = get_touching_property_name(mut c.a, p.program.files[file.i.to_u64()], pos)
+    let out = Definitions { has_origin: false }
+    if c.a.is_source_file(node) { return out }
+    let options = ReferenceOptions { implementations: true }
+    let seen: Set<u32> = Set.new()
+    let queue: Vec<ReferenceEntry> = []
+    let next = 0u64
+    let searched = node
+    let searched_file = file
+    let searched_pos = pos
+    loop {
+        for found in get_referenced_symbols_for_node(p, mut c, searched_file, searched_pos, searched, options) {
+            for entry in found.references { if seen.insert(entry.node.i) { queue.push(entry) } }
+        }
+        while next < queue.len() && queue[next].node.nil() { next += 1 }
+        if next == queue.len() { break }
+        searched = queue[next].node
+        searched_file = queue[next].place.file
+        searched_pos = c.a.pos(searched)
+        next += 1
+    }
+    for entry in queue {
+        let place = entry.place
+        let context = (place.pos, place.end)
+        if entry.node.some() {
+            context = to_context_range(c.a, c.p.files[place.file.i.to_u64()], context, entry.context) ?? context
+        }
+        out.links.push(DefinitionLink { name: place, context })
+    }
+    out
+}
+
+/// What to show around a reference.
+fn get_context_node_for_node_entry(a: ts.Ast, node: ts.Node) -> ts.Node {
+    if a.is_declaration(node) { return get_context_node(a, node) }
+    let parent = a.parent(node)
+    if parent.nil() { return ts.NIL }
+    if a.is_declaration(parent) || a.is_export_assignment(parent) {
+        let is_part = a.name(parent) == node || a.kind(parent) is .Constructor | .ExportAssignment
+            // Property name of the import export specifier or binding pattern, use parent
+            || a.kind(parent) is .ImportSpecifier | .ExportSpecifier | .BindingElement && a.property_name(parent) == node
+            // Is default export
+            || a.kind(node) is .DefaultKeyword && a.has_syntactic_modifier(parent, ts.ModifierFlagsExportDefault)
+        return if is_part { get_context_node(a, parent) } else { ts.NIL }
+    }
+    // Special property assignment in javascript
+    if a.is_in_js_file(node) {
+        let outer = a.parent(parent)
+        let is_left = a.is_access_expression(parent) && a.is_binary_expression(outer) && a.left(outer) == parent
+        let binary = if a.is_binary_expression(parent) { parent } else if is_left { outer } else { ts.NIL }
+        if binary.some() && a.get_assignment_declaration_kind(binary) != ts.JSDeclarationKindNone { return get_context_node(a, binary) }
+    }
+    match a.kind(parent) {
+        .JsxOpeningElement | .JsxClosingElement => return a.parent(parent),
+        .JsxSelfClosingElement | .LabeledStatement | .BreakStatement | .ContinueStatement => return parent,
+        _ => {}
+    }
+    // Handle computed property name
+    let computed = a.find_ancestor_kind(node, .ComputedPropertyName)
+    if computed.some() { get_context_node(a, a.parent(computed)) } else { ts.NIL }
+}
+
+fn is_declaration_of_symbol(a: ts.Ast, node: ts.Node, target: ts.Symbol) -> bool {
+    if node.nil() || target.nil() { return false }
+    let source = a.get_declaration_from_name(node)
+    if source.nil() {
+        if a.kind(node) is .DefaultKeyword {
+            source = a.parent(node)
+        } else if a.is_literal_computed_property_declaration_name(node)
+            || a.kind(node) is .ConstructorKeyword && a.is_constructor_declaration(a.parent(node)) {
+            source = a.parent(a.parent(node))
+        }
+    }
+    source.some() && a.nodes(a.sym_declarations(target)).contains(source)
+}
+
+/// Whether the node at a match of the search text is a name, and all of it: names with escapes in them have another length.
+fn is_valid_reference_position(a: ts.Ast, node: ts.Node, name: str) -> bool {
+    let parent = a.parent(node)
+    let has_length = match a.kind(node) {
+        .PrivateIdentifier | .Identifier => true,
+        .NoSubstitutionTemplateLiteral | .StringLiteral =>
+            is_literal_name_of_property_declaration_or_index_access(a, node)
+                || is_name_of_module_declaration(a, node)
+                || is_expression_of_external_module_import_equals_declaration(a, node)
+                || a.is_call_expression(parent) && a.is_bindable_object_define_property_call(parent) && a.at(a.arguments(parent), 1) == node
+                || a.kind(parent) is .ImportSpecifier | .ExportSpecifier,
+        .NumericLiteral => is_literal_name_of_property_declaration_or_index_access(a, node),
+        .DefaultKeyword => return name.len() == 7,
+        _ => false,
+    }
+    has_length && a.atoms.bytes(a.text(node)).len() == name.len()
+}
+
+fn ReferenceOptions.is_rename_with_aliases(o: ReferenceOptions) -> bool { o.use_ == .Rename && o.use_aliases_for_rename }
+
+/// The symbol to search for in place of `symbol`, or nil for itself.
+fn skip_past_export_or_import_specifier_or_union(
+    mut c: ts.Checker, symbol: ts.Symbol, node: ts.Node, use_local_symbol_for_export_specifier: bool) -> ts.Symbol
+{
+    if node.nil() { return ts.NIL_SYMBOL }
+    let parent = c.a.parent(node)
+    if c.a.is_export_specifier(parent) && use_local_symbol_for_export_specifier {
+        return c.get_local_symbol_for_export_specifier(node, symbol, parent)
+    }
+    // If the symbol is declared as part of a declaration like `{ type: "a" } | { type: "b" }`, use the property on the union type to get more references.
+    for declaration in c.a.nodes(c.a.sym_declarations(symbol)) {
+        let literal = c.a.parent(declaration)
+        if literal.nil() {
+            // Ignore UMD module and global merge and CJS module end exports symbols
+            if c.a.sym_flags(symbol) & (ts.SymbolFlagsTransient | ts.SymbolFlagsModuleExports) != 0 { continue }
+            // Assertions for GH#21814. We should be handling SourceFile symbols in `getReferencedSymbolsForModule` instead of getting here.
+            return ts.unreachable("Unexpected symbol")
+        }
+        if c.a.is_type_literal_node(literal) && c.a.is_union_type_node(c.a.parent(literal)) {
+            let union = c.get_type_from_type_node(c.a.parent(literal))
+            let property = c.get_property_of_type(union, c.a.sym_name(symbol))
+            if property.some() { return property }
+        }
+    }
+    ts.NIL_SYMBOL
+}
+
+/// The part of the program where the symbol can be named, or nil for all of it.
+fn get_symbol_scope(c: ts.Checker, symbol: ts.Symbol) -> ts.Node {
+    let a: view ts.Ast = c.a
+    // If this is the symbol of a named function expression or named class expression,
+    // then named references are limited to its own scope.
+    let value = a.sym_value_declaration(symbol)
+    if value.some() && a.kind(value) is .FunctionExpression | .ClassExpression { return value }
+    let declarations = a.nodes(a.sym_declarations(symbol))
+    if declarations.is_empty() { return ts.NIL }
+    let flags = a.sym_flags(symbol)
+    // If this is private property or method, the scope is the containing class
+    if flags & (ts.SymbolFlagsProperty | ts.SymbolFlagsMethod) != 0 {
+        for d in declarations {
+            if a.has_modifier(d, ts.ModifierFlagsPrivate) || a.is_private_identifier_class_element_declaration(d) {
+                return a.find_ancestor_kind(d, .ClassDeclaration)
+            }
+        }
+        // Else this is a public property and could be accessed from anywhere.
+        return ts.NIL
+    }
+    // If symbol is of object binding pattern element without property name we would want to
+    // look for property too and that could be anywhere
+    for d in declarations { if is_object_binding_element_without_property_name(a, d) { return ts.NIL } }
+    // If the symbol has a parent, it's globally visible unless:
+    // - It's a private property (handled above).
+    // - It's a type parameter.
+    // - The parent is an external module: then we should only search in the module (and recurse on the export later).
+    // - But if the parent has `export as namespace`, the symbol is globally visible through that namespace.
+    let parent = a.sym_parent(symbol)
+    let is_exposed_by_parent = parent.some() && flags & ts.SymbolFlagsTypeParameter == 0
+    if is_exposed_by_parent {
+        let is_only_of_module = c.is_external_module_symbol(parent) && !has_global_exports(c, a.sym_value_declaration(parent))
+        if !is_only_of_module { return ts.NIL }
+    }
+    let scope = ts.NIL
+    for d in declarations {
+        let container = get_container_node(a, d)
+        // Different declarations have different containers, bail out
+        if scope.some() && scope != container { return ts.NIL }
+        // This is a global variable and not an external module, any declaration defined
+        // within this scope is visible outside the file
+        if container.nil() || a.is_source_file(container) && !a.is_external_or_commonjs_module(container) { return ts.NIL }
+        scope = container
+    }
+    // If symbol.parent, this means we are in an export of an external module. (Otherwise we would have returned above.)
+    // For an export of a module, we may be in a declaration file, and it may be accessed elsewhere. E.g.:
+    //     declare module "a" { export type T = number; }
+    //     declare module "b" { import { T } from "a"; export const x: T; }
+    // So we must search the whole source file. (Because we will mark the source file as seen, we we won't return to it when searching for imports.)
+    if is_exposed_by_parent { a.get_source_file_of_node(scope) } else { scope }
+}
+
+pub fn get_referenced_symbols_for_node(
+    p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, pos: u32, node: ts.Node, options: ReferenceOptions) -> Vec<SymbolAndEntries>
+{
+    let node = get_adjusted_location(mut c.a, p.program.files[file.i.to_u64()], node, options.use_ == .Rename)
+    if c.a.is_source_file(node) {
+        let .Some(reference) = get_reference_at_position(p, mut c.a, file, pos) else { return [] }
+        let .Some(referenced) = reference.file else { return [] }
+        let module = c.get_merged_symbol(c.a.symbol(p.program.files[referenced.i.to_u64()].node))
+        // The reference doesn't look for the places that lead to a file that isn't a module.
+        if module.nil() { return [SymbolAndEntries { kind: .TripleSlashReference }] }
+        return get_referenced_symbols_for_module(p, mut c, module, false)
+    }
+    if !options.implementations { if get_referenced_symbols_special(p, mut c, node) is .Some(special) { return special } }
+    // constructors should use the class symbol, detected by name, if present
+    let parent = c.a.parent(node)
+    let is_named_constructor = c.a.is_constructor_declaration(node) && c.a.name(parent).some()
+    let symbol = c.get_symbol_at_location(if is_named_constructor { c.a.name(parent) } else { node }, true)
+    if symbol.nil() {
+        // String literal might be a property (and thus have a symbol), so do this here rather than in getReferencedSymbolsSpecial.
+        if !options.implementations && c.a.is_string_literal_like(node) { return [get_references_for_string_literal(p, mut c, node)] }
+        return []
+    }
+    if c.a.sym_name(symbol) == ts.Atom.EXPORT_EQUALS {
+        let module = c.a.sym_parent(symbol)
+        return if module.nil() { [] } else { get_referenced_symbols_for_module(p, mut c, module, false) }
+    }
+    let of_module = get_referenced_symbols_for_module_if_declared_by_source_file(p, mut c, symbol, options)
+    if of_module.is_some() && c.a.sym_flags(symbol) & ts.SymbolFlagsTransient == 0 { return of_module ?? [] }
+    let aliased = get_merged_aliased_symbol_of_namespace_export_declaration(mut c, node, symbol)
+    let of_export_target = get_referenced_symbols_for_module_if_declared_by_source_file(p, mut c, aliased, options)
+    let merged = of_module ?? []
+    merge_references(mut merged, get_referenced_symbols_for_symbol(p, mut c, symbol, node, options))
+    merge_references(mut merged, of_export_target ?? [])
+    merged
+}
+
+/// Adds the entries of `more`: those of a symbol that `into` has too go among its own, in the order of the program.
+fn merge_references(mut into: Vec<SymbolAndEntries>, move more: Vec<SymbolAndEntries>) {
+    if into.is_empty() {
+        into = move more
+        return
+    }
+    for each in move more {
+        let same: Option<u64> = .None
+        if each.kind == .Symbol {
+            for i in 0..into.len() { if into[i].kind == .Symbol && into[i].symbol == each.symbol && same.is_none() { same = .Some(i) } }
+        }
+        let .Some(row) = same else {
+            into.push(move each)
+            continue
+        }
+        into[row].references.append_move(std.mem.take(mut each.references))
+        into[row].references.sort_by { x, y =>
+            let (x, y) = (x.place, y.place)
+            if x.file != y.file { x.file.i.cmp(y.file.i) } else if x.pos != y.pos { x.pos.cmp(y.pos) } else { x.end.cmp(y.end) }
+        }
+    }
+}
+
+fn get_references_for_string_literal(p: ts.LoadedProgram, mut c: ts.Checker, node: ts.Node) -> SymbolAndEntries {
+    let t = get_contextual_type_from_parent_or_ancestor_type_node(mut c, node)
+    let text = c.a.text(node)
+    let out = SymbolAndEntries { kind: .String, node }
+    for i in 0..p.program.files.len() {
+        let source: view ts.SourceFile = p.program.files[i]
+        for found in get_possible_symbol_reference_nodes(mut c.a, source, c.a.str(text).to_owned(), ts.NIL) {
+            if !c.a.is_string_literal_like(found) || c.a.text(found) != text { continue }
+            if t.some() {
+                let own = get_contextual_type_from_parent_or_ancestor_type_node(mut c, found)
+                if t == c.string_type || !(t == own || is_string_literal_property_reference(mut c, found)) { continue }
+            } else if c.a.is_no_substitution_template_literal(found) {
+                let start = c.a.get_token_pos_of_node(source, found, false)
+                if ts.compute_line_of_position(source.line_starts, start) != ts.compute_line_of_position(source.line_starts, c.a.end(found)) { continue }
+            }
+            out.references.push(new_node_entry(c, found, .StringLiteral))
+        }
+    }
+    out
+}
+
+fn is_string_literal_property_reference(mut c: ts.Checker, node: ts.Node) -> bool {
+    let parent = c.a.parent(node)
+    if !c.a.is_property_signature_declaration(parent) { return false }
+    let t = c.get_type_at_location(c.a.parent(parent))
+    c.get_property_of_type(t, c.a.text(node)).some()
+}
+
+/// The references of a module's file. `.None` when the symbol isn't such a module.
+fn get_referenced_symbols_for_module_if_declared_by_source_file(
+    p: ts.LoadedProgram, mut c: ts.Checker, symbol: ts.Symbol, options: ReferenceOptions) -> Option<Vec<SymbolAndEntries>>
+{
+    if symbol.nil() || c.a.sym_flags(symbol) & ts.SymbolFlagsModule == 0 { return .None }
+    if !c.a.nodes(c.a.sym_declarations(symbol)).any({ d => c.a.is_source_file(d) }) { return .None }
+    let export_equals = c.a.get(c.a.sym_exports(symbol), ts.Atom.EXPORT_EQUALS)
+    // If exportEquals != nil, we're about to add references to `import("mod")` anyway, so don't double-count them.
+    let found = get_referenced_symbols_for_module(p, mut c, symbol, export_equals.some())
+    if export_equals.some() && c.a.sym_flags(export_equals) & ts.SymbolFlagsAlias != 0 {
+        let target = c.resolve_alias(export_equals)
+        merge_references(mut found, get_referenced_symbols_for_symbol(p, mut c, target, ts.NIL, options))
+    }
+    .Some(move found)
+}
+
+/// References that no symbol explains: keywords, labels, `this` and `super`. `.None` when a symbol does.
+fn get_referenced_symbols_special(p: ts.LoadedProgram, mut c: ts.Checker, node: ts.Node) -> Option<Vec<SymbolAndEntries>> {
+    let kind = c.a.kind(node)
+    let parent = c.a.parent(node)
+    if is_type_keyword(kind) {
+        // A void expression (i.e., `void foo()`) is not special, but the `void` type is.
+        if kind is .VoidKeyword && c.a.kind(parent) is .VoidExpression { return .None }
+        // A modifier readonly (like on a property declaration) is not special;
+        // a readonly type keyword (like `readonly string[]`) is.
+        if kind is .ReadonlyKeyword && !is_readonly_type_operator(c.a, node) { return .None }
+        // Likewise, when we *are* looking for a special keyword, make sure we
+        // *don't* include readonly member modifiers.
+        let references: Vec<ReferenceEntry> = []
+        for i in 0..p.program.files.len() {
+            let source: view ts.SourceFile = p.program.files[i]
+            for found in get_possible_symbol_reference_nodes(mut c.a, source, ts.token_to_string(kind), source.node) {
+                if c.a.kind(found) == kind && (!(kind is .ReadonlyKeyword) || is_readonly_type_operator(c.a, found)) {
+                    references.push(new_node_entry(c, found, .Node))
+                }
+            }
+        }
+        return keyword_entries(move references)
+    }
+    if c.a.is_import_meta(parent) && c.a.name(parent) == node {
+        let references: Vec<ReferenceEntry> = []
+        for i in 0..p.program.files.len() {
+            let source: view ts.SourceFile = p.program.files[i]
+            for found in get_possible_symbol_reference_nodes(mut c.a, source, "meta", source.node) {
+                let meta = c.a.parent(found)
+                if c.a.is_import_meta(meta) { references.push(new_node_entry(c, meta, .Node)) }
+            }
+        }
+        return keyword_entries(move references)
+    }
+    if kind is .StaticKeyword && c.a.is_class_static_block_declaration(parent) { return keyword_entries([new_node_entry(c, node, .Node)]) }
+    // Labels
+    if c.a.is_jump_statement_target(node) {
+        // if we have a label definition, look within its statement for references, if not, then
+        // the label is undefined and we have no results..
+        let label = get_target_label(c.a, parent, c.a.text(node))
+        return if label.some() { .Some([get_label_references(p, mut c, label)]) } else { .None }
+    }
+    // it is a label definition and not a target, search within the parent labeledStatement
+    if c.a.is_label_of_labeled_statement(node) { return .Some([get_label_references(p, mut c, node)]) }
+    if is_this(c.a, node) { return get_references_for_this_keyword(p, mut c, node) }
+    if kind is .SuperKeyword { return get_references_for_super_keyword(p, mut c, node) }
+    .None
+}
+
+fn keyword_entries(move references: Vec<ReferenceEntry>) -> Option<Vec<SymbolAndEntries>> {
+    if references.is_empty() { return .None }
+    .Some([SymbolAndEntries { kind: .Keyword, node: references[0].node, references }])
+}
+
+fn get_label_references(p: ts.LoadedProgram, mut c: ts.Checker, label: ts.Node) -> SymbolAndEntries {
+    let name = c.a.text(label)
+    let source: view ts.SourceFile = p.program.files[c.p.file_of(label).i.to_u64()]
+    let out = SymbolAndEntries { kind: .Label, node: label }
+    for found in get_possible_symbol_reference_nodes(mut c.a, source, c.a.str(name).to_owned(), c.a.parent(label)) {
+        // Only pick labels that are either the target label, or have a target that is the target label
+        if found == label || c.a.is_jump_statement_target(found) && get_target_label(c.a, found, name) == label {
+            out.references.push(new_node_entry(c, found, .Node))
+        }
+    }
+    out
+}
+
+fn get_references_for_this_keyword(p: ts.LoadedProgram, mut c: ts.Checker, this_keyword: ts.Node) -> Option<Vec<SymbolAndEntries>> {
+    let space = c.a.get_this_container(this_keyword, false, false)
+    // Whether 'this' occurs in a static context within a class.
+    let is_static = false
+    match c.a.kind(space) {
+        .MethodDeclaration | .MethodSignature | .PropertyDeclaration | .PropertySignature | .Constructor | .GetAccessor | .SetAccessor => {
+            is_static = c.a.modifier_flags(space) & ts.ModifierFlagsStatic != 0
+            // The owning class or object literal
+            space = c.a.parent(space)
+        }
+        .SourceFile => if c.a.is_external_module(space) || is_parameter_name(c.a, this_keyword) { return .None },
+        // Computed properties in classes are not handled here because references to this are illegal,
+        // so there is no point finding references to them.
+        .FunctionDeclaration | .FunctionExpression => {}
+        _ => return .None,
+    }
+    let own = c.a.symbol(space)
+    let is_whole_program = c.a.is_source_file(space)
+    let out = SymbolAndEntries { kind: .This, node: this_keyword, symbol: own }
+    let has_parameter = false
+    for i in 0..p.program.files.len() {
+        if !is_whole_program && c.p.file_of(space).i.to_u64() != i { continue }
+        let source: view ts.SourceFile = p.program.files[i]
+        for found in get_possible_symbol_reference_nodes(mut c.a, source, "this", if is_whole_program { source.node } else { space }) {
+            if !is_this(c.a, found) { continue }
+            let container = c.a.get_this_container(found, false, false)
+            if !c.a.can_have_symbol(container) { continue }
+            let owner = c.a.parent(container)
+            let is_same = match c.a.kind(space) {
+                .FunctionExpression | .FunctionDeclaration => own == c.a.symbol(container),
+                // Make sure the container belongs to the same class/object literals
+                // and has the appropriate static modifier from the original container.
+                .ClassExpression | .ClassDeclaration | .ObjectLiteralExpression =>
+                    owner.some() && c.a.can_have_symbol(owner) && own == c.a.symbol(owner) && c.a.is_static(container) == is_static,
+                .SourceFile => c.a.is_source_file(container) && !c.a.is_external_module(container) && !is_parameter_name(c.a, found),
+                _ => false,
+            }
+            if !is_same { continue }
+            out.references.push(new_node_entry(c, found, .Node))
+            if !has_parameter && c.a.is_parameter_declaration(c.a.parent(found)) {
+                has_parameter = true
+                out.node = found
+            }
+        }
+    }
+    .Some([move out])
+}
+
+fn is_parameter_name(a: ts.Ast, node: ts.Node) -> bool {
+    a.is_identifier(node) && a.is_parameter_declaration(a.parent(node)) && a.name(a.parent(node)) == node
+}
+
+fn get_references_for_super_keyword(p: ts.LoadedProgram, mut c: ts.Checker, super_keyword: ts.Node) -> Option<Vec<SymbolAndEntries>> {
+    let member = c.a.get_super_container(super_keyword, false)
+    if member.nil() { return .None }
+    if !(c.a.kind(member) is .PropertyDeclaration | .PropertySignature | .MethodDeclaration | .MethodSignature | .Constructor | .GetAccessor
+        | .SetAccessor) { return .None }
+    // Whether 'super' occurs in a static context within a class.
+    let is_static = c.a.modifier_flags(member) & ts.ModifierFlagsStatic != 0
+    let class = c.a.parent(member)
+    let own = c.a.symbol(class)
+    let source: view ts.SourceFile = p.program.files[c.p.file_of(class).i.to_u64()]
+    let out = SymbolAndEntries { symbol: own }
+    for found in get_possible_symbol_reference_nodes(mut c.a, source, "super", class) {
+        if !(c.a.kind(found) is .SuperKeyword) { continue }
+        // If we have a 'super' container, we must have an enclosing class.
+        // Now make sure the owning class is the same as the search-space
+        // and has the same static qualifier as the original 'super's owner.
+        let container = c.a.get_super_container(found, false)
+        if container.some() && c.a.is_static(container) == is_static && c.a.symbol(c.a.parent(container)) == own {
+            out.references.push(new_node_entry(c, found, .Node))
+        }
+    }
+    .Some([move out])
+}
+
+/// The first JSX element or fragment of a file.
+fn find_first_jsx_node(a: ts.Ast, node: ts.Node) -> ts.Node {
+    if a.kind(node) is .JsxElement | .JsxSelfClosingElement | .JsxFragment { return node }
+    let it = a.child_cursor(node)
+    loop {
+        let child = a.next_child(mut it)
+        if child.nil() { return ts.NIL }
+        let found = find_first_jsx_node(a, child)
+        if found.some() { return found }
+    }
+}
+
+/// The global module that `export as namespace` names, when it was merged with something.
+fn get_merged_aliased_symbol_of_namespace_export_declaration(mut c: ts.Checker, node: ts.Node, symbol: ts.Symbol) -> ts.Symbol {
+    if !c.a.is_namespace_export_declaration(c.a.parent(node)) { return ts.NIL_SYMBOL }
+    let aliased = c.resolve_alias(symbol)
+    if aliased == c.unknown_symbol { return ts.NIL_SYMBOL }
+    let target = c.get_merged_symbol(aliased)
+    if aliased != target { target } else { ts.NIL_SYMBOL }
+}
+
+fn get_referenced_symbols_for_module(
+    p: ts.LoadedProgram, mut c: ts.Checker, symbol: ts.Symbol, exclude_import_type_of_export_equals: bool) -> Vec<SymbolAndEntries>
+{
+    assert c.a.sym_value_declaration(symbol).some()
+    let references: Vec<ReferenceEntry> = []
+    for reference in find_module_references(p, mut c, symbol) {
+        match reference {
+            .Import(literal) => {
+                let parent = c.a.parent(literal)
+                let import_type = c.a.parent(parent)
+                // import("foo") with no qualifier will reference the `export =` of the module, which may be referenced anyway.
+                let is_whole_module = c.a.is_literal_type_node(parent) && c.a.is_import_type_node(import_type) && c.a.qualifier(import_type).nil()
+                if !(exclude_import_type_of_export_equals && is_whole_module) { references.push(new_node_entry(c, literal, .Node)) }
+            }
+            .Implicit(file, is_helpers) => {
+                // For implicit references (e.g., JSX runtime imports), show the first JSX node,
+                // the first statement, or the whole file
+                let root = p.program.files[file.i.to_u64()].node
+                let shown = if is_helpers { ts.NIL } else { find_first_jsx_node(c.a, root) }
+                if shown.nil() { shown = if c.a.len(c.a.statements(root)) != 0 { c.a.at(c.a.statements(root), 0) } else { root } }
+                references.push(new_node_entry(c, shown, .Node))
+            }
+            .Reference(place) => references.push(ReferenceEntry { kind: .Range, place }),
+        }
+    }
+    // Add references to the module declarations themselves, but not to a whole file.
+    // The symbol may be merged with something else (e.g. a class merged with a namespace).
+    for declaration in c.a.nodes(c.a.sym_declarations(symbol)) {
+        if c.a.is_module_declaration(declaration) { references.push(new_node_entry(c, c.a.name(declaration), .Node)) }
+    }
+    // Handle export equals declarations
+    let exported = c.a.get(c.a.sym_exports(symbol), ts.Atom.EXPORT_EQUALS)
+    let declarations: Vec<ts.Node> = if exported.some() { c.a.nodes(c.a.sym_declarations(exported)) } else { [] }
+    for declaration in declarations {
+        let node = ts.NIL
+        if c.a.is_binary_expression(declaration) && c.a.is_property_access_expression(c.a.left(declaration)) {
+            // At `module.exports = ...`, reference node is `module`
+            node = c.a.expression(c.a.left(declaration))
+        } else if c.a.is_export_assignment(declaration) {
+            node = find_child_of_kind(mut c.a, p.program.files[p.program.file_of(declaration).i.to_u64()], declaration, .ExportKeyword)
+            assert node.some()
+        } else {
+            node = c.a.get_name_of_declaration(declaration)
+            if node.nil() { node = declaration }
+        }
+        references.push(new_node_entry(c, node, .Node))
+    }
+    if references.is_empty() { [] } else { [SymbolAndEntries { symbol, references }] }
+}
+
+fn get_referenced_symbols_for_symbol(
+    p: ts.LoadedProgram, mut c: ts.Checker, original_symbol: ts.Symbol, node: ts.Node, options: ReferenceOptions) -> Vec<SymbolAndEntries>
+{
+    let symbol = skip_past_export_or_import_specifier_or_union(mut c, original_symbol, node, !options.is_rename_with_aliases())
+    if symbol.nil() { symbol = original_symbol }
+    // Compute the meaning from the location and the symbol it references
+    let meaning = ts.SemanticMeaningAll
+    if options.use_ != .Rename && node.some() { meaning = get_intersecting_meaning_from_declarations(mut c, p.program.files[file_of(c, node).i.to_u64()], node, symbol, meaning) }
+    let special: SpecialSearch = if node.nil() { .None } else {
+        match c.a.kind(node) {
+            .Constructor | .ConstructorKeyword => .Constructor,
+            .Identifier => if c.a.is_class_like(c.a.parent(node)) { .Class } else { .None },
+            _ => .None,
+        }
+    }
+    let s = ReferenceSearch { options, meaning, special }
+    let specifier = if options.is_rename_with_aliases() { c.a.get_declaration_of_kind(symbol, .ExportSpecifier) } else { ts.NIL }
+    if specifier.some() {
+        // When renaming at an export specifier, rename the export and not the thing being exported.
+        let search = s.create_search(mut c, node, original_symbol, .Unknown, "", [])
+        s.get_references_at_export_specifier(p, mut c, c.a.name(specifier), symbol, specifier, search, true, true)
+    } else if node.some() && c.a.kind(node) is .DefaultKeyword && c.a.sym_name(symbol) == ts.Atom.KW_DEFAULT && c.a.sym_parent(symbol).some() {
+        s.add_reference(mut c, node, symbol, .Node)
+        s.search_for_imports_of_export(p, mut c, node, symbol, ExportInfo { module: c.a.sym_parent(symbol), kind: .Default })
+    } else {
+        let all = s.populate_search_symbol_set(mut c, symbol, node)
+        let search = s.create_search(mut c, node, symbol, .Unknown, "", move all)
+        s.get_references_in_container_or_files(p, mut c, symbol, search)
+    }
+    s.result
+}
+

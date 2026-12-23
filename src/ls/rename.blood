@@ -1,0 +1,244 @@
+// Renaming a symbol everywhere: internal/ls/rename.go.
+//
+// Renaming a file through an import path isn't ported, so it is refused as it is for an editor that can't rename files.
+namespace ts.ls
+
+/// What a rename would rename.
+pub struct RenameTarget {
+    pub name: str
+    pub pos: u32
+    pub end: u32
+}
+
+pub struct RenameEdit { pub place: FileRange, pub text: str }
+
+/// What can be renamed at `pos`, or why nothing can: `GetRenameInfo`.
+pub fn get_rename_target(p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, pos: u32) -> Result<RenameTarget, ts.Msg> {
+    let node = get_node_to_rename(p, mut c, file, pos)
+    if !node_is_eligible_for_rename(c.a, node) { return .Err(.You_cannot_rename_this_element) }
+    get_rename_target_of_node(p, mut c, file, node)
+}
+
+/// The edits that rename what is at `pos`: `ProvideRename`. `.None` when it can't be renamed.
+pub fn get_rename_edits(p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, pos: u32, new_name: str) -> Option<Vec<RenameEdit>> {
+    let node = get_node_to_rename(p, mut c, file, pos)
+    if !node_is_eligible_for_rename(c.a, node) || get_rename_target_of_node(p, mut c, file, node).is_err() { return .None }
+    let options = ReferenceOptions { use_: .Rename, use_aliases_for_rename: true }
+    let quote = get_quote_preference(c.a, p.program.files[file.i.to_u64()])
+    let is_name = ts.is_identifier_text(new_name, false)
+    let entries: Vec<ReferenceEntry> = []
+    for found in get_referenced_symbols_for_node(p, mut c, file, pos, node, options) {
+        // A non-identifier name cannot be bound as a local, so `import { foo }` becomes
+        // `import { "new-name" as foo }` and uses of the local `foo` are left alone.
+        if !is_name && found.symbol.some() {
+            let specifier = c.a.get_declaration_of_kind(found.symbol, .ImportSpecifier)
+            if specifier.some() && c.a.property_name(specifier).nil() && !is_renaming_import_specifier_local(mut c, node, specifier) {
+                for entry in found.references {
+                    if entry.kind != .Range && c.get_reparsed_node_for_node(entry.node) == c.a.name(specifier) { entries.push(entry) }
+                }
+                continue
+            }
+        }
+        for entry in found.references { entries.push(entry) }
+    }
+    let edits: Vec<RenameEdit> = []
+    let rows: Map<FileRange, u64> = Map.new()
+    for entry in entries {
+        let place = entry.place
+        let text = ""
+        if entry.kind != .Range && c.a.is_string_literal(entry.node) && c.a.is_jsx_attribute(c.a.parent(entry.node)) {
+            // JSX attribute strings have no escapes, so a name the quotes cannot hold replaces the whole initializer.
+            let source: view ts.SourceFile = p.program.files[place.file.i.to_u64()]
+            let start = c.a.get_token_pos_of_node(source, entry.node, false)
+            let own: [u8] = source.text
+            if jsx_attribute_string_can_contain(new_name, own[start.to_u64()]) {
+                text = new_name.clone()
+            } else {
+                place = FileRange { file: place.file, pos: start, end: c.a.end(entry.node) }
+                text = jsx_attribute_initializer_text(c.a, source, new_name)
+            }
+        } else {
+            text = get_text_for_rename(p, mut c, node, entry, new_name, quote)
+        }
+        // The same place twice is fine when both edits agree.
+        if rows.lookup(place) is .Some(row) {
+            if edits[row].text != text { return .None }
+            continue
+        }
+        rows.insert(place, edits.len())
+        edits.push(RenameEdit { place, text })
+    }
+    .Some(move edits)
+}
+
+/// The name at `pos`, or the one that a keyword or modifier there belongs to.
+fn get_node_to_rename(p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, pos: u32) -> ts.Node {
+    let source: view ts.SourceFile = p.program.files[file.i.to_u64()]
+    let node = get_touching_property_name(mut c.a, source, pos)
+    get_adjusted_location(mut c.a, source, node, true)
+}
+
+fn node_is_eligible_for_rename(a: ts.Ast, node: ts.Node) -> bool {
+    if node.nil() { return false }
+    match a.kind(node) {
+        .Identifier | .PrivateIdentifier | .StringLiteral | .NoSubstitutionTemplateLiteral | .ThisKeyword => true,
+        .NumericLiteral => is_literal_name_of_property_declaration_or_index_access(a, node),
+        _ => false,
+    }
+}
+
+fn get_rename_target_of_node(p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, node: ts.Node) -> Result<RenameTarget, ts.Msg> {
+    let refused: Result<RenameTarget, ts.Msg> = .Err(.You_cannot_rename_this_element)
+    let symbol = c.get_symbol_at_location(node, true)
+    let is_string = c.a.is_string_literal_like(node)
+    let name = c.a.str(c.a.text(node)).to_owned()
+    if symbol.nil() {
+        if is_string {
+            // Allow renaming of string literal types with contextual string literal types
+            let t = get_contextual_type_from_parent_or_ancestor_type_node(mut c, node)
+            if t.nil() { return refused }
+            let types: Vec<ts.Type> = if c.type_flags(t) & ts.TypeFlagsUnion != 0 { c.vec(c.type_types(t)) } else { [t] }
+            for each in types { if c.type_flags(each) & ts.TypeFlagsStringLiteral == 0 { return refused } }
+        } else if !c.a.is_label_name(node) {
+            return refused
+        }
+    } else {
+        // Only allow a symbol to be renamed if it actually has at least one declaration.
+        let declarations = c.a.nodes(c.a.sym_declarations(symbol))
+        if declarations.is_empty() { return refused }
+        for d in declarations {
+            let own = c.p.file_of(d)
+            if p.program.is_source_file_default_library(own) && p.program.files[own.i.to_u64()].is_declaration_file {
+                return .Err(.You_cannot_rename_elements_that_are_defined_in_the_standard_TypeScript_library)
+            }
+        }
+        // Cannot rename `default` as in `import { default as foo } from "./someModule"`
+        let parent = c.a.sym_parent(symbol)
+        if c.a.is_identifier(node) && name == "default" && parent.some() && c.a.sym_flags(parent) & ts.SymbolFlagsModule != 0 { return refused }
+        if would_rename_in_other_node_modules(p, file, declarations) is .Some(why) { return .Err(why) }
+        // The path of an import is a file, not a name.
+        if is_string && c.a.try_get_import_from_module_specifier(node).some() {
+            if !ts.is_external_module_name_relative(name) { return .Err(.You_cannot_rename_a_module_via_a_global_import) }
+            return .Err(.File_rename_is_not_supported_by_the_editor)
+        }
+        name = c.symbol_to_string(symbol)
+    }
+    let (start, end) = create_range_from_node(c.a, p.program.files[file.i.to_u64()], node)
+    // Exclude the quotes
+    if is_string { .Ok(RenameTarget { name, pos: start + 1, end: end - 1 }) } else { .Ok(RenameTarget { name, pos: start, end }) }
+}
+
+/// Why renaming the declarations would change an installed package, if it would.
+fn would_rename_in_other_node_modules(p: ts.LoadedProgram, file: ts.FileId, declarations: [ts.Node]) -> Option<ts.Msg> {
+    let own = ts.module.node_module_package_root_for_file(p.program.files[file.i.to_u64()].file_name)
+    for d in declarations {
+        let name: view str = p.program.files[p.program.file_of(d).i.to_u64()].file_name
+        if own == "" {
+            let lower = ts.to_lower(name)
+            if std.bytes.find(lower, 0, lower.len(), "/node_modules/") < lower.len() { return .Some(.You_cannot_rename_elements_that_are_defined_in_a_node_modules_folder) }
+        } else {
+            let other = ts.module.node_module_package_root_for_file(name)
+            if other != "" && other != own { return .Some(.You_cannot_rename_elements_that_are_defined_in_another_node_modules_folder) }
+        }
+    }
+    .None
+}
+
+/// What takes the place of one name. `original` is the one that was asked about.
+fn get_text_for_rename(p: ts.LoadedProgram, mut c: ts.Checker, original: ts.Node, entry: ReferenceEntry, new_name: str, quote: u8) -> str {
+    if entry.kind == .Range { return new_name.clone() }
+    let own = entry.node
+    if c.a.is_identifier(original) || c.a.is_string_literal_like(original) {
+        let node = c.get_reparsed_node_for_node(own)
+        let parent = c.a.parent(node)
+        let name = c.a.str(c.a.text(original)).to_owned()
+        let property = quote_non_identifier_name(new_name, quote)
+        let is_shorthand = c.a.is_shorthand_property_assignment(parent)
+        let is_short_binding = !is_shorthand && is_object_binding_element_without_property_name(c.a, parent) && c.a.name(parent) == node
+            && c.a.dot_dot_dot_token(parent).nil()
+        if is_shorthand || is_short_binding {
+            if entry.kind == .SearchedLocalFoundProperty { return "$name: $new_name" }
+            if entry.kind == .SearchedPropertyFoundLocal { return "$property: $name" }
+            // In `const o = { x }; o.x`, symbolAtLocation at `x` in `{ x }` is the property symbol.
+            // For a binding element `const { x } = o;`, symbolAtLocation at `x` is the property symbol.
+            let literal = c.a.parent(parent)
+            let assignment = c.a.parent(literal)
+            let is_exports = is_shorthand && c.a.is_object_literal_expression(literal) && c.a.is_binary_expression(assignment)
+                && c.a.is_module_exports_access_expression(c.a.left(assignment))
+            return if is_shorthand && !is_exports { "$property: $name" } else { "$name: $new_name" }
+        }
+        if c.a.is_import_specifier(parent) && c.a.property_name(parent).nil() {
+            // If the original symbol was using this alias, just rename the alias.
+            if is_renaming_import_specifier_local(mut c, original, parent) { return "$name as $new_name" }
+            return if property != new_name { "$property as $name" } else { new_name.clone() }
+        }
+        if c.a.is_export_specifier(parent) && c.a.property_name(parent).nil() {
+            // If the symbol for the node is same as declared node symbol use prefix text
+            let use_prefix = original == own || c.get_symbol_at_location(original, true) == c.get_symbol_at_location(own, true)
+            if c.a.is_string_literal_like(node) {
+                // For `export { "a b" } from "m"`, the edit range covers the literal's contents
+                // between its quotes, so the text closes and reopens them around " as ".
+                let q = quote_of_literal(c.a, node)
+                let q_text = quote_text(q)
+                let first = escape_string(if use_prefix { name.clone() } else { new_name.clone() }, q)
+                let second = escape_string(if use_prefix { new_name.clone() } else { name.clone() }, q)
+                return string_literal_rename_text(p, c, node, "$first$q_text as $q_text$second")
+            }
+            return if use_prefix { "$name as $property" } else { "$property as $name" }
+        }
+    }
+    if c.a.is_string_literal_like(own) { return string_literal_rename_text(p, c, own, escape_string(new_name, quote_of_literal(c.a, own))) }
+    if c.a.is_numeric_literal(own) {
+        // If the node is a numerical indexing literal, then add quotes around the property access.
+        if c.a.is_access_expression(c.a.parent(own)) { return quote_string(new_name, quote) }
+        // A numeric property name, as in `{ 0: x }`, keeps a new name that is a non-negative number
+        // and must be quoted when the new name is not an identifier.
+        if c.a.is_declaration_name(own) {
+            if !new_name.starts_with("-") && ts.is_numeric_literal_name(new_name) { return new_name.clone() }
+            return quote_non_identifier_name(new_name, quote)
+        }
+    }
+    if c.a.is_identifier(own) && is_module_export_name_of_specifier(c.a, own) { return quote_non_identifier_name(new_name, quote) }
+    new_name.clone()
+}
+
+fn is_renaming_import_specifier_local(mut c: ts.Checker, original: ts.Node, specifier: ts.Node) -> bool {
+    let parent = c.a.parent(original)
+    let symbol = if c.a.is_export_specifier(parent) { c.get_export_specifier_local_target_symbol(parent) } else { c.get_symbol_at_location(original, true) }
+    symbol.some() && c.a.nodes(c.a.sym_declarations(symbol)).contains(specifier)
+}
+
+/// Whether node names a module export, which may be
+/// written as a string literal: `a` in `import { a as b }` and `export { b as a }`, and both
+/// names in `export { a as b } from "m"`.
+fn is_module_export_name_of_specifier(a: ts.Ast, node: ts.Node) -> bool {
+    let parent = a.parent(node)
+    match a.kind(parent) {
+        .ImportSpecifier => a.property_name(parent) == node,
+        .ExportSpecifier => a.name(parent) == node || a.module_specifier(a.parent(a.parent(parent))).some(),
+        .NamespaceExport => true,
+        _ => false,
+    }
+}
+
+fn quote_of_literal(a: ts.Ast, node: ts.Node) -> u8 {
+    if a.is_no_substitution_template_literal(node) { return '`' }
+    if a.token_flags(node) & ts.TokenFlagsSingleQuote != 0 { '\'' } else { '"' }
+}
+
+fn quote_text(quote: u8) -> str { if quote == '`' { "`" } else if quote == '\'' { "'" } else { "\"" } }
+
+fn quote_non_identifier_name(name: str, quote: u8) -> str {
+    if ts.is_identifier_text(name, false) { return name.clone() }
+    quote_string(name, quote)
+}
+
+/// The edit text that gives a string literal the
+/// already escaped contents. The rename range of an empty literal includes its
+/// quotes, so the text includes them too.
+fn string_literal_rename_text(p: ts.LoadedProgram, c: ts.Checker, node: ts.Node, contents: str) -> str {
+    let start = c.a.get_token_pos_of_node(p.program.files[file_of(c, node).i.to_u64()], node, false)
+    if c.a.end(node) > start + 2 { return contents.clone() }
+    let quote = quote_text(quote_of_literal(c.a, node))
+    "$quote$contents$quote"
+}

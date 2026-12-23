@@ -1,0 +1,529 @@
+// Which files import a module and its exports: internal/ls/importTracker.go.
+//
+// The reference passes the set of files to search around. Here a search always covers the whole program.
+namespace ts.ls
+
+@derive(Copy, Eq)
+enum ExportKind { Named, Default, ExportEquals }
+
+/// How a module exports a symbol.
+@derive(Copy)
+struct ExportInfo { module: ts.Symbol, kind: ExportKind }
+
+/// What a name that is part of an import or an export stands for on the other side.
+enum ImportExportSymbol { Import(ts.Symbol), Export(ts.Symbol, ExportInfo) }
+
+struct ImportsResult {
+    /// Names that imports give the export, to search for in their files.
+    import_searches: Vec<(ts.Node, ts.Symbol)> = []
+    /// Names of the export in imports that give it another name.
+    single_references: Vec<ts.Node> = []
+    /// Files that may use the export through the module.
+    indirect_users: Vec<ts.FileId> = []
+}
+
+/// The import statements that name a module, by the module's symbol.
+struct DirectImports { by_module: Map<u32, Vec<ts.Node>> }
+
+fn DirectImports.of(d: DirectImports, module: ts.Symbol) -> Vec<ts.Node> { d.by_module.get_cloned(module.i) ?? [] }
+
+fn get_direct_imports(p: ts.LoadedProgram, mut c: ts.Checker) -> DirectImports {
+    let by_module: Map<u32, Vec<ts.Node>> = Map.new()
+    for i in 0..p.program.files.len() {
+        for (declaration, specifier) in imports_of(p, c.a, ts.FileId { i: i.to_u32() }) {
+            let module = c.get_symbol_at_location(specifier, true)
+            if module.some() { by_module.push_entry(module.i, declaration) }
+        }
+    }
+    DirectImports { by_module }
+}
+
+/// Each import, re-export and `require` of a file, and those that the options add, with its module specifier: `forEachImport`.
+fn imports_of(p: ts.LoadedProgram, a: ts.Ast, file: ts.FileId) -> Vec<(ts.Node, ts.Node)> {
+    let source: view ts.SourceFile = p.program.files[file.i.to_u64()]
+    let out: Vec<(ts.Node, ts.Node)> = []
+    let added = [p.program.get_jsx_runtime_import_specifier(file), p.program.get_import_helpers_import_specifier(file)]
+    let is_module = source.external_module_indicator.some() || !source.imports.is_empty() || added[0].some() || added[1].some()
+    if !is_module {
+        for statement in possible_import_or_export_statements(a, source.node) {
+            if a.kind(statement) is .ImportEqualsDeclaration {
+                if is_external_module_import_equals(a, statement) { out.push((statement, a.expression(a.module_reference(statement)))) }
+            } else if a.kind(statement) is .ExportDeclaration | .ImportDeclaration | .JSImportDeclaration {
+                let specifier = a.module_specifier(statement)
+                if specifier.some() && a.is_string_literal(specifier) { out.push((statement, specifier)) }
+            }
+        }
+        return out
+    }
+    for specifier in source.imports { out.push((a.import_from_module_specifier(specifier), specifier)) }
+    for specifier in added { if specifier.some() { out.push((a.import_from_module_specifier(specifier), specifier)) } }
+    out
+}
+
+/// The statements of a file or an ambient module, and those of the ambient modules among them.
+fn possible_import_or_export_statements(a: ts.Ast, file_like: ts.Node) -> Vec<ts.Node> {
+    let holder = if a.is_source_file(file_like) { file_like } else { a.body(file_like) }
+    let out: Vec<ts.Node> = []
+    if holder.nil() { return out }
+    for statement in a.nodes(a.statements(holder)) {
+        out.push(statement)
+        if is_ambient_module_declaration(a, statement) { out.append_move(possible_import_or_export_statements(a, statement)) }
+    }
+    out
+}
+
+/// The file or the ambient module around an import.
+fn get_source_file_like_for_import_declaration(a: ts.Ast, node: ts.Node) -> ts.Node {
+    if a.kind(node) is .CallExpression | .JSDocImportTag { return a.get_source_file_of_node(node) }
+    let parent = a.parent(node)
+    if a.is_source_file(parent) { return parent }
+    assert a.is_module_block(parent) && is_ambient_module_declaration(a, a.parent(parent))
+    a.parent(parent)
+}
+
+fn is_ambient_module_declaration(a: ts.Ast, node: ts.Node) -> bool { a.is_module_declaration(node) && a.is_string_literal(a.name(node)) }
+
+fn has_global_exports(c: ts.Checker, node: ts.Node) -> bool {
+    node.some() && c.a.is_source_file(node) && c.file(node).global_exports.some()
+}
+
+/// The importers of one export, while they are being collected: the closure of `getImportersForExport`.
+struct Importers {
+    info: ExportInfo
+    /// `export as namespace` lets any file use the module.
+    is_available_through_global: bool
+    direct_imports: Vec<ts.Node> = []
+    indirect_users: Vec<ts.Node> = []
+    seen_direct: Set<u32> = Set.new()
+    seen_indirect: Set<u32> = Set.new()
+}
+
+/// Every use of an export in the import statements of the program: a call of `ImportTracker`.
+fn get_import_searches(
+    p: ts.LoadedProgram, mut c: ts.Checker, all: DirectImports, export_symbol: ts.Symbol, info: ExportInfo, for_rename: bool) -> ImportsResult
+{
+    let i = Importers { info, is_available_through_global: has_global_exports(c, c.a.sym_value_declaration(info.module)) }
+    i.handle_direct_imports(mut c, all, info.module)
+    let result = ImportsResult {}
+    if i.is_available_through_global {
+        for f in 0..p.program.files.len() { result.indirect_users.push(ts.FileId { i: f.to_u32() }) }
+    } else {
+        // Module augmentations may use this module's exports without importing it.
+        for declaration in c.a.nodes(c.a.sym_declarations(info.module)) {
+            if c.a.is_external_module_augmentation(declaration) { i.add_indirect_user(mut c, all, declaration, false) }
+        }
+        for user in i.indirect_users { result.indirect_users.push(c.p.file_of(user)) }
+    }
+    for declaration in i.direct_imports { result.search_import(mut c, declaration, export_symbol, info.kind, for_rename) }
+    result
+}
+
+/// Adds a module and, with `add_transitive_dependencies`, those that import it as possible indirect users.
+fn Importers.add_indirect_user(mut i: Importers, mut c: ts.Checker, all: DirectImports, file_like: ts.Node, add_transitive_dependencies: bool) {
+    if i.is_available_through_global || !i.seen_indirect.insert(file_like.i) { return }
+    i.indirect_users.push(file_like)
+    if !add_transitive_dependencies { return }
+    let module = c.get_merged_symbol(c.a.symbol(file_like))
+    if module.nil() { return }
+    assert c.a.sym_flags(module) & ts.SymbolFlagsModule != 0
+    for direct in all.of(module) {
+        if c.a.is_import_type_node(direct) { continue }
+        i.add_indirect_user(mut c, all, get_source_file_like_for_import_declaration(c.a, direct), true)
+    }
+}
+
+fn is_exported(a: ts.Ast, node: ts.Node, stop_at_ambient_module: bool) -> bool {
+    let at = node
+    while at.some() && !(stop_at_ambient_module && is_ambient_module_declaration(a, at)) {
+        if a.has_syntactic_modifier(at, ts.ModifierFlagsExport) { return true }
+        at = a.parent(at)
+    }
+    false
+}
+
+fn Importers.handle_namespace_import(
+    mut i: Importers, mut c: ts.Checker, all: DirectImports, declaration: ts.Node, name: ts.Node, is_re_export: bool, already_added_direct: bool)
+{
+    if i.info.kind == .ExportEquals {
+        // This is a direct import, not import-as-namespace.
+        if !already_added_direct { i.direct_imports.push(declaration) }
+    } else if !i.is_available_through_global {
+        let file_like = get_source_file_like_for_import_declaration(c.a, declaration)
+        let is_passed_on = is_re_export || find_namespace_re_exports(mut c, file_like, name)
+        i.add_indirect_user(mut c, all, file_like, is_passed_on)
+    }
+}
+
+fn Importers.handle_direct_imports(mut i: Importers, mut c: ts.Checker, all: DirectImports, module: ts.Symbol) {
+    for direct in all.of(module) {
+        if !i.seen_direct.insert(direct.i) { continue }
+        match c.a.kind(direct) {
+            .CallExpression => {
+                let parent = c.a.parent(direct)
+                if c.a.is_import_call(direct) {
+                    let top = c.a.find_ancestor(direct, { n => is_ambient_module_declaration(c.a, n) })
+                    if top.nil() { top = c.a.get_source_file_of_node(direct) }
+                    let is_passed_on = is_exported(c.a, direct, true)
+                    i.add_indirect_user(mut c, all, top, is_passed_on)
+                } else if !i.is_available_through_global && i.info.kind == .ExportEquals && c.a.is_variable_declaration(parent) {
+                    let name = c.a.name(parent)
+                    if c.a.is_identifier(name) { i.direct_imports.push(name) }
+                }
+            }
+            .Identifier => {}
+            .ImportEqualsDeclaration => {
+                let is_re_export = c.a.has_syntactic_modifier(direct, ts.ModifierFlagsExport)
+                i.handle_namespace_import(mut c, all, direct, c.a.name(direct), is_re_export, false)
+            }
+            .ImportDeclaration | .JSImportDeclaration | .JSDocImportTag => {
+                i.direct_imports.push(direct)
+                let clause = c.a.import_clause(direct)
+                let bindings = if clause.some() { c.a.named_bindings(clause) } else { ts.NIL }
+                if bindings.some() && c.a.is_namespace_import(bindings) {
+                    i.handle_namespace_import(mut c, all, direct, c.a.name(bindings), false, true)
+                } else if !i.is_available_through_global && c.a.is_default_import(direct) {
+                    i.add_indirect_user(mut c, all, get_source_file_like_for_import_declaration(c.a, direct), false)
+                }
+            }
+            .ExportDeclaration => {
+                let clause = c.a.export_clause(direct)
+                if clause.nil() {
+                    // This is `export * from "foo"`, so imports of this module may import the export too.
+                    let own = c.get_merged_symbol(c.a.symbol(get_source_file_like_for_import_declaration(c.a, direct)))
+                    i.handle_direct_imports(mut c, all, own)
+                } else if c.a.is_namespace_export(clause) {
+                    // `export * as foo from "foo"` add to indirect uses
+                    i.add_indirect_user(mut c, all, get_source_file_like_for_import_declaration(c.a, direct), true)
+                } else {
+                    // This is `export { foo } from "foo"` and creates an alias symbol, so recursive search will get handle re-exports.
+                    i.direct_imports.push(direct)
+                }
+            }
+            .ImportType => {
+                // Only check for typeof import('xyz')
+                let is_whole_module = c.a.is_type_of(direct) && c.a.qualifier(direct).nil()
+                if !i.is_available_through_global && is_whole_module && is_exported(c.a, direct, false) {
+                    i.add_indirect_user(mut c, all, c.a.get_source_file_of_node(direct), true)
+                }
+                i.direct_imports.push(direct)
+            }
+            _ => return ts.unreachable("Unexpected import kind."),
+        }
+    }
+}
+
+/// Whether the namespace `name` is exported again from this module, and not only used locally.
+fn find_namespace_re_exports(mut c: ts.Checker, file_like: ts.Node, name: ts.Node) -> bool {
+    let namespace_import = c.get_symbol_at_location(name, true)
+    for statement in possible_import_or_export_statements(c.a, file_like) {
+        if !c.a.is_export_declaration(statement) || c.a.module_specifier(statement).some() { continue }
+        let clause = c.a.export_clause(statement)
+        if clause.nil() || !c.a.is_named_exports(clause) { continue }
+        for element in c.a.nodes(c.a.elements(clause)) {
+            if c.get_export_specifier_local_target_symbol(element) == namespace_import { return true }
+        }
+    }
+    false
+}
+
+/// Whether an import of `name` can mean the export.
+fn is_name_match(a: ts.Ast, name: ts.Atom, export_symbol: ts.Symbol, kind: ExportKind) -> bool {
+    // Use name of "default" even in `export =` case because we may have allowSyntheticDefaultImports
+    name == a.sym_name(export_symbol) || kind != .Named && name == ts.Atom.KW_DEFAULT
+}
+
+/// Adds what to search for because of one import statement.
+fn ImportsResult.search_import(
+    mut r: ImportsResult, mut c: ts.Checker, declaration: ts.Node, export_symbol: ts.Symbol, kind: ExportKind, for_rename: bool)
+{
+    match c.a.kind(declaration) {
+        .ImportEqualsDeclaration => {
+            if is_external_module_import_equals(c.a, declaration) {
+                r.search_namespace_import(mut c, c.a.name(declaration), export_symbol, kind, for_rename)
+            }
+            return
+        }
+        .Identifier => return r.search_namespace_import(mut c, declaration, export_symbol, kind, for_rename),
+        .ImportType => {
+            let qualifier = c.a.qualifier(declaration)
+            if qualifier.some() {
+                let first = c.a.get_first_identifier(qualifier)
+                if c.a.text(first) == c.a.symbol_name(export_symbol) { r.single_references.push(first) }
+            } else if kind == .ExportEquals {
+                r.single_references.push(c.a.literal(c.a.argument(declaration)))
+            }
+            return
+        }
+        _ => {}
+    }
+    // Ignore if there's a grammar error
+    if !c.a.is_string_literal(c.a.module_specifier(declaration)) { return }
+    if c.a.is_export_declaration(declaration) {
+        let clause = c.a.export_clause(declaration)
+        if clause.some() && c.a.is_named_exports(clause) { r.search_named_imports(mut c, clause, export_symbol, kind, for_rename) }
+        return
+    }
+    let clause = c.a.import_clause(declaration)
+    if clause.nil() { return }
+    let bindings = c.a.named_bindings(clause)
+    if bindings.some() && c.a.is_namespace_import(bindings) {
+        r.search_namespace_import(mut c, c.a.name(bindings), export_symbol, kind, for_rename)
+    } else if bindings.some() && kind != .ExportEquals {
+        // 'default' might be accessed as a named import `{ default as foo }`.
+        r.search_named_imports(mut c, bindings, export_symbol, kind, for_rename)
+    }
+    // `export =` might be imported by a default import if `--allowSyntheticDefaultImports` is on, so this handles both ExportKind.Default and ExportKind.ExportEquals.
+    // If a default import has the same name as the default export, allow to rename it.
+    // Given `import f` and `export default function f`, we will rename both, but for `import g` we will rename just that.
+    let name = c.a.name(clause)
+    if name.some() && kind != .Named && (!for_rename || c.a.text(name) == symbol_name_no_default(c.a, export_symbol)) {
+        r.import_searches.push((name, c.get_symbol_at_location(name, true)))
+    }
+}
+
+/// `import x = require("./x")` or `import * as x from "./x"`.
+/// An `export =` may be imported by this syntax, so it may be a direct import.
+/// If it's not a direct import, it will be in `indirect_users`, so we don't have to do anything here.
+fn ImportsResult.search_namespace_import(
+    mut r: ImportsResult, mut c: ts.Checker, name: ts.Node, export_symbol: ts.Symbol, kind: ExportKind, for_rename: bool)
+{
+    // Don't rename an import that already has a different name than the export.
+    if kind == .ExportEquals && (!for_rename || is_name_match(c.a, c.a.text(name), export_symbol, kind)) {
+        r.import_searches.push((name, c.get_symbol_at_location(name, true)))
+    }
+}
+
+fn ImportsResult.search_named_imports(
+    mut r: ImportsResult, mut c: ts.Checker, bindings: ts.Node, export_symbol: ts.Symbol, kind: ExportKind, for_rename: bool)
+{
+    for element in c.a.nodes(c.a.elements(bindings)) {
+        let name = c.a.name(element)
+        let property_name = c.a.property_name(element)
+        if !is_name_match(c.a, c.a.text(c.a.property_name_or_name(element)), export_symbol, kind) { continue }
+        if property_name.some() {
+            // This is `import { foo as bar } from "./a"` or `export { foo as bar } from "./a"`. `foo` isn't a local in the file, so just add it as a single reference.
+            r.single_references.push(property_name)
+            // If renaming `{ foo as bar }`, don't touch `bar`, just `foo`.
+            // But do rename `foo` in ` { default as foo }` if that's the original export name.
+            if for_rename && c.a.text(name) != c.a.sym_name(export_symbol) { continue }
+        }
+        // Search locally for `bar`.
+        r.import_searches.push((name, c.get_symbol_at_location(name, true)))
+    }
+}
+
+/// What the name at `node` imports, or how it is exported. `.None` when it's neither.
+fn get_import_or_export_symbol(mut c: ts.Checker, node: ts.Node, symbol: ts.Symbol, coming_from_export: bool) -> Option<ImportExportSymbol> {
+    let found = get_export_at(mut c, node, symbol, coming_from_export)
+    if found.is_some() || coming_from_export { return found }
+    get_import_at(mut c, node, symbol)
+}
+
+fn exported(mut c: ts.Checker, symbol: ts.Symbol, kind: ExportKind) -> Option<ImportExportSymbol> {
+    let info = get_export_info(mut c, symbol, kind)?
+    .Some(ImportExportSymbol.Export(symbol, info))
+}
+
+fn get_export_at(mut c: ts.Checker, node: ts.Node, symbol: ts.Symbol, coming_from_export: bool) -> Option<ImportExportSymbol> {
+    let parent = c.a.parent(node)
+    let grandparent = c.a.parent(parent)
+    let export_symbol = c.a.sym_export_symbol(symbol)
+    if export_symbol.some() {
+        if !c.a.is_property_access_expression(parent) { return exported(mut c, export_symbol, export_kind_of(c.a, parent)) }
+        // When accessing an export of a JS module, there's no alias. The symbol will still be flagged as an export even though we're at the use.
+        // So check that we are at the declaration.
+        if c.a.is_binary_expression(grandparent) && c.a.nodes(c.a.sym_declarations(symbol)).contains(parent) {
+            return get_special_property_export(mut c, grandparent, symbol)
+        }
+        return .None
+    }
+    let export_node = get_export_node(c.a, parent, node)
+    let is_exported = export_node.some()
+        && (c.a.has_syntactic_modifier(export_node, ts.ModifierFlagsExport) || c.a.is_implicitly_exported_jsdoc_declaration(export_node))
+    if is_exported {
+        if c.a.is_import_equals_declaration(export_node) && c.a.module_reference(export_node) == node {
+            // We're at `Y` in `export import X = Y`. This is not the exported symbol, the left-hand-side is. So treat this as an import statement.
+            if coming_from_export { return .None }
+            return .Some(ImportExportSymbol.Import(c.get_symbol_at_location(c.a.name(export_node), true)))
+        }
+        return exported(mut c, symbol, export_kind_of(c.a, export_node))
+    }
+    if c.a.is_namespace_export(parent) { return exported(mut c, symbol, .Named) }
+    for assignment in [parent, grandparent] {
+        if !c.a.is_export_assignment(assignment) { continue }
+        // Get the symbol for the `export =` node; its parent is the module it's the export of.
+        let module = c.a.sym_parent(c.a.symbol(assignment))
+        if module.nil() { return .None }
+        let kind: ExportKind = if c.a.is_export_equals(assignment) { .ExportEquals } else { .Default }
+        return .Some(ImportExportSymbol.Export(symbol, ExportInfo { module, kind }))
+    }
+    if c.a.is_binary_expression(parent) { return get_special_property_export(mut c, parent, c.a.symbol(parent)) }
+    if c.a.is_binary_expression(grandparent) { return get_special_property_export(mut c, grandparent, c.a.symbol(grandparent)) }
+    if c.a.kind(parent) is .JSDocTypedefTag | .JSDocCallbackTag { return exported(mut c, symbol, .Named) }
+    .None
+}
+
+/// Not meant for use with export specifiers or export assignment.
+fn export_kind_of(a: ts.Ast, node: ts.Node) -> ExportKind {
+    if a.has_syntactic_modifier(node, ts.ModifierFlagsDefault) { .Default } else { .Named }
+}
+
+/// `exports.a = ...` and `module.exports = ...`
+fn get_special_property_export(mut c: ts.Checker, node: ts.Node, symbol: ts.Symbol) -> Option<ImportExportSymbol> {
+    let kind = c.a.get_assignment_declaration_kind(node)
+    if symbol.nil() { return .None }
+    if kind == ts.JSDeclarationKindExportsProperty { return exported(mut c, symbol, .Named) }
+    if kind == ts.JSDeclarationKindModuleExports { return exported(mut c, symbol, .ExportEquals) }
+    .None
+}
+
+fn get_import_at(mut c: ts.Checker, node: ts.Node, symbol: ts.Symbol) -> Option<ImportExportSymbol> {
+    if !is_node_import(c.a, node) { return .None }
+    // JS destructuring from `require(...)` is import-like for references, but the binding element
+    // itself is still a local variable symbol rather than an alias.
+    let is_alias = c.a.sym_flags(symbol) & ts.SymbolFlagsAlias != 0
+    let imported = if is_alias { c.get_immediate_aliased_symbol(symbol) } else { get_property_symbol_of_object_binding_pattern_without_property_name(mut c, symbol) }
+    if imported.nil() { return .None }
+    // Search on the local symbol in the exporting module, not the exported symbol.
+    imported = skip_export_specifier_symbol(mut c, imported)
+    if imported.nil() { return .None }
+    // Similarly, skip past the symbol for 'export ='
+    if c.a.sym_name(imported) == ts.Atom.EXPORT_EQUALS {
+        imported = get_export_equals_local_symbol(mut c, imported)
+        if imported.nil() { return .None }
+    }
+    // If the import has a different name than the export, do not continue searching.
+    // If the imported name is empty, do continue searching as the export is anonymous.
+    // (All imports returned from this function will be ignored anyway if we are in rename and this is a not a named export.)
+    let name = symbol_name_no_default(c.a, imported)
+    if name.i == 0 || name == ts.Atom.KW_DEFAULT || name == c.a.sym_name(symbol) { return .Some(ImportExportSymbol.Import(imported)) }
+    .None
+}
+
+fn get_export_info(mut c: ts.Checker, export_symbol: ts.Symbol, kind: ExportKind) -> Option<ExportInfo> {
+    let parent = c.a.sym_parent(export_symbol)
+    // Parent can be nil if an `export` is not at the top-level (which is a compile error).
+    if parent.nil() { return .None }
+    let module = c.get_merged_symbol(parent)
+    // `export` may appear in a namespace. In that case, just rely on global search.
+    if c.is_external_module_symbol(module) { .Some(ExportInfo { module, kind }) } else { .None }
+}
+
+/// If a reference is a class expression, the exported node would be its parent.
+/// If a reference is a variable declaration, the exported node would be the variable statement.
+fn get_export_node(a: ts.Ast, parent: ts.Node, node: ts.Node) -> ts.Node {
+    let declaration = if a.is_binding_element(parent) { a.walk_up_binding_elements_and_patterns(parent) } else { parent }
+    if !a.is_variable_declaration(parent) && !a.is_binding_element(parent) { return parent }
+    let statement = a.parent(a.parent(declaration))
+    if a.name(parent) == node && !a.is_catch_clause(a.parent(declaration)) && a.is_variable_statement(statement) { statement } else { ts.NIL }
+}
+
+fn is_node_import(a: ts.Ast, node: ts.Node) -> bool {
+    let parent = a.parent(node)
+    match a.kind(parent) {
+        .ImportEqualsDeclaration => a.name(parent) == node && is_external_module_import_equals(a, parent),
+        // For a rename import `{ foo as bar }`, don't search for the imported symbol. Just find local uses of `bar`.
+        .ImportSpecifier => a.property_name(parent).nil(),
+        .ImportClause | .NamespaceImport => true,
+        .BindingElement => a.is_in_js_file(node) && a.is_variable_declaration_initialized_to_bare_or_accessed_require(a.parent(a.parent(parent))),
+        _ => false,
+    }
+}
+
+fn is_external_module_import_equals(a: ts.Ast, node: ts.Node) -> bool {
+    let reference = a.module_reference(node)
+    a.is_external_module_reference(reference) && a.is_string_literal(a.expression(reference))
+}
+
+/// If at an export specifier, go to the symbol it refers to.
+fn skip_export_specifier_symbol(mut c: ts.Checker, symbol: ts.Symbol) -> ts.Symbol {
+    // For `export { foo } from './bar", there's nothing to skip, because it does not create a new alias. But `export { foo } does.
+    for declaration in c.a.nodes(c.a.sym_declarations(symbol)) {
+        let outer = c.a.parent(c.a.parent(declaration))
+        match c.a.kind(declaration) {
+            .ExportSpecifier => {
+                if c.a.property_name(declaration).nil() && c.a.module_specifier(outer).nil() {
+                    let local = c.get_export_specifier_local_target_symbol(declaration)
+                    return if local.some() { local } else { symbol }
+                }
+            }
+            .PropertyAccessExpression => {
+                // Export of form 'module.exports.propName = expr';
+                if c.a.is_module_exports_access_expression(c.a.expression(declaration)) && !c.a.is_private_identifier(c.a.name(declaration)) {
+                    return c.get_symbol_at_location(declaration, true)
+                }
+            }
+            .ShorthandPropertyAssignment => {
+                if c.a.is_binary_expression(outer) && c.a.get_assignment_declaration_kind(outer) == ts.JSDeclarationKindModuleExports {
+                    return c.get_export_specifier_local_target_symbol(c.a.name(declaration))
+                }
+            }
+            _ => {}
+        }
+    }
+    symbol
+}
+
+fn get_export_equals_local_symbol(mut c: ts.Checker, imported: ts.Symbol) -> ts.Symbol {
+    if c.a.sym_flags(imported) & ts.SymbolFlagsAlias != 0 { return c.get_immediate_aliased_symbol(imported) }
+    let declaration = c.a.sym_value_declaration(imported)
+    assert declaration.some()
+    match c.a.kind(declaration) {
+        .ExportAssignment => c.a.symbol(c.a.expression(declaration)),
+        .BinaryExpression => c.a.symbol(c.a.right(declaration)),
+        .SourceFile => c.a.symbol(declaration),
+        _ => ts.NIL_SYMBOL,
+    }
+}
+
+/// The name of the symbol, or for `default` that of its declaration. Nil when that has none.
+fn symbol_name_no_default(a: ts.Ast, symbol: ts.Symbol) -> ts.Atom {
+    if a.sym_name(symbol) != ts.Atom.KW_DEFAULT { return a.sym_name(symbol) }
+    for declaration in a.nodes(a.sym_declarations(symbol)) {
+        let name = a.get_name_of_declaration(declaration)
+        if name.some() && a.is_identifier(name) { return a.text(name) }
+    }
+    ts.Atom { i: 0 }
+}
+
+/// Where a file refers to a module.
+enum ModuleReference {
+    /// The module specifier of an import.
+    Import(ts.Node)
+    /// An import that the options add to the file. Holds whether it's that of the helpers.
+    Implicit(ts.FileId, bool)
+    /// A `/// <reference>`, by its place in the file.
+    Reference(FileRange)
+}
+
+/// Every import and `/// <reference>` in the program that leads to a module.
+fn find_module_references(p: ts.LoadedProgram, mut c: ts.Checker, module: ts.Symbol) -> Vec<ModuleReference> {
+    let out: Vec<ModuleReference> = []
+    let declaration = c.a.sym_value_declaration(module)
+    let target: Option<ts.FileId> = if declaration.some() && c.a.is_source_file(declaration) { .Some(c.p.file_of(declaration)) } else { .None }
+    for i in 0..p.program.files.len() {
+        let file = ts.FileId { i: i.to_u32() }
+        let source: view ts.SourceFile = p.program.files[i]
+        if target is .Some(searched) {
+            for row in 0..source.referenced_files.len() {
+                let r: view ts.FileReference = source.referenced_files[row]
+                if file_included_by(p, .ReferenceFile, source.path, row) is .Some(found) && found == searched {
+                    out.push(ModuleReference.Reference(FileRange { file, pos: r.pos, end: r.end }))
+                }
+            }
+            let name: view str = p.program.files[searched.i.to_u64()].file_name
+            for row in 0..source.type_reference_directives.len() {
+                let r: view ts.FileReference = source.type_reference_directives[row]
+                if p.program.facts[i].type_references[row].resolved.resolved_file_name == name {
+                    out.push(ModuleReference.Reference(FileRange { file, pos: r.pos, end: r.end }))
+                }
+            }
+        }
+        for (importing, specifier) in imports_of(p, c.a, file) {
+            if c.get_symbol_at_location(specifier, true) != module { continue }
+            let is_added = c.a.node_is_synthesized(importing)
+            out.push(if is_added { ModuleReference.Implicit(file, c.a.str(c.a.text(specifier)) == "tslib") } else { ModuleReference.Import(specifier) })
+        }
+    }
+    out
+}
