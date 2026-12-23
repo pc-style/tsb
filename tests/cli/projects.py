@@ -511,6 +511,13 @@ FIXED = [
                                             ("tsc", ["-b", "lib"]), ("change", [("append", "app/tsconfig.json", "\n")]), ("both", ["-b", "app", "--verbose"])]),
     # The .tsbuildinfo of app says that the text of the declarations is still the same.
     (referring({"composite": True}), [], [("tsc", ["-b", "app"]), ("change", [("touch", "lib/a.d.ts")]), ("both", ["-b", "app", "--verbose"])]),
+    # The type of B can't be written, which is found twice. The .tsbuildinfo says it once.
+    ({"tsconfig.json": '{"compilerOptions": {"composite": true, "noEmitOnError": true}}', "b.ts": "import { A } from './a';\nexport const B = A;\n",
+      "a.ts": "type T = { readonly A: unique symbol };\nexport const A: T = 0 as any;\n"}, [], [("both", ["-p", "."])]),
+    # Printing b.ts would miss a global type. But its error from the first build is still there, so the second doesn't print it.
+    ({"tsconfig.json": '{"compilerOptions": {"composite": true, "noEmitOnError": true, "target": "es2022", "module": "nodenext"}}', "c.ts": "export let c = 1;",
+      "b.ts": 'import source a from "./a.wasm";\nconst b: AbstractModuleSource = a;\n'}, [],
+     [("both", ["-p", "."]), ("change", [("write", "c.ts", "export let c = 2;")]), ("both", ["-p", "."])]),
     # Tools that don't keep to the protocol. A build that couldn't start its tool isn't up to date.
     *(mapped(*wrong) for wrong in (("none", ""), ("initialize", "error"), ("transform", "array"), ("transform", "no result"), ("transform", "null first"))),
 ]
