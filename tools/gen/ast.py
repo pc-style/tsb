@@ -302,9 +302,9 @@ pub fn slot_class(k: Kind, slot: u32) -> u8 { SLOT_CLASS[SLOT_START[k.ix()].to_u
         for f in order:
             o.write(f"    a.extra.push({given.get(f, '0')})\n")
         if mask == "all":
-            o.write("    a.flags[n.i - a.lo] = flags\n")
+            o.write("    a.links[n.i - a.lo].flags = flags\n")
         elif mask:
-            o.write(f"    a.flags[n.i - a.lo] = flags & {mask}\n")
+            o.write(f"    a.links[n.i - a.lo].flags = flags & {mask}\n")
         o.write("    n\n}\n\n")
         for x in ks:
             assert [f for f, _ in layouts[x]] == order

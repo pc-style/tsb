@@ -47,6 +47,13 @@ in visit order, then values, then the binder's fields. `SLOT_<field>` maps a kin
 `a.expression(n)` works for any kind and gives nil when the kind has no such field. Because the layout is a table, visiting
 children, shifting handles and setting parents are each one loop, not one function per kind.
 
+What every node has lies in three columns of eight-byte records, each pairing what is read together: `heads` (where the slots
+start, and the kind), `links` (flags and parent) and `spans` (start and end). Eight bytes is what one instruction can address.
+
+The parser doesn't set parents. `Ast.adopt_from` does it for all nodes of a file at once when the tree is complete, so nothing that
+runs during parsing, JSDoc and reparsing included, may call `a.parent(n)` on a node of that file. Code that adds nodes to a finished
+tree sets their parents itself, with `set_parent` or `adopt_children`.
+
 Children are visited with `let it = a.child_cursor(n)` and `a.next_child(mut it)`. The cursor holds no borrow, so the loop body
 may change the store or the checker.
 
