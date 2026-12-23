@@ -14,6 +14,8 @@ sig = {}
 for f in glob.glob('src/**/*.blood', recursive=True):
     for m in re.finditer(r'fn Checker\.(\w+)(?:<[^>]*>)?\(\s*(mut c|c): Checker', open(f).read()):
         sig[m.group(1)] = m.group(2) == 'mut c'
+    for m in re.finditer(r'fn Ast\.(\w+)(?:<[^>]*>)?\(\s*(mut a|a): Ast', open(f).read()):
+        sig['a.' + m.group(1)] = m.group(2) == 'mut a'
 
 def close(s, i):
     """The index of the bracket that closes the one at i, stepping over strings."""
@@ -32,7 +34,7 @@ def close(s, i):
 
 def one(text, lines):
     """The first replacement to make: (start, end, new text)."""
-    for m in re.finditer(r'\bc\.(\w+)\(', text):
+    for m in re.finditer(r'\bc\.((?:a\.)?\w+)\(', text):
         name = m.group(1)
         if name not in sig: continue
         line_start = text.rfind('\n', 0, m.start()) + 1
@@ -41,10 +43,11 @@ def one(text, lines):
         a, b = m.end() - 1, close(text, m.end() - 1)
         args = text[a:b]
         if not sig[name]:
-            for n in re.finditer(r'\bc\.(\w+)\(', args):
+            for n in re.finditer(r'\bc\.((?:a\.)?\w+)\(', args):
                 if not sig.get(n.group(1)): continue
                 before = args[1:n.start()]
-                if '{' in before or '(' in before: continue
+                # Lifting out of a closure, a block or the right side of `&&` would change whether the call happens.
+                if re.search(r'\{|&&|\|\|', before): continue
                 e = close(args, n.end() - 1) + 1
                 if '\n' in args[:e]: continue
                 inner = args[n.start():e]
