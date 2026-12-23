@@ -167,7 +167,8 @@ def same_times(at, all_times, step, is_first):
 
 
 def change(at, edits):
-    """Applies ("write", file, text), ("append", file, text), ("remove", file), ("touch", file) and ("age", file)."""
+    """Applies ("write", file, text), ("append", file, text), ("replace", file, text), which is one event for --watch and not two,
+    ("remove", file), ("touch", file) and ("age", file)."""
     time.sleep(0.02)
     for kind, name, *text in edits:
         for file in [at / name] if "*" not in name else sorted(at.glob(name)):
@@ -176,6 +177,10 @@ def change(at, edits):
                 file.write_text(text[0])
             elif not file.exists():
                 continue
+            elif kind == "replace":
+                new = at.parent / f"{at.name}.new"
+                new.write_text(text[0])
+                new.replace(file)
             elif kind == "append":
                 file.write_text(file.read_text() + text[0])
             elif kind == "remove":
@@ -476,6 +481,9 @@ FIXED = [
       "node_modules/tslib/package.json": '{"name": "tslib", "types": "i.d.ts"}', "node_modules/tslib/i.d.ts": "export {};"}, [],
      [("both", ["-p", ".", "-w"]), *(("change", [("write", "tsconfig.json", with_options(**more))]) for more in (
          {"importHelpers": True}, {"importHelpers": True, "jsx": "react-jsx"}, {"jsx": "react-jsx", "jsxImportSource": "b"}, {}))]),
+    # The files that --watch writes don't make it build again, which would say nothing about them.
+    ({"tsconfig.json": '{"compilerOptions": {"incremental": true, "listEmittedFiles": true}}', "a.ts": "export let a = 1;"}, [],
+     [("both", ["-p", ".", "-w"]), ("change", [("replace", "a.ts", "export let a = 2;")])]),
     # Tools that don't keep to the protocol. A build that couldn't start its tool isn't up to date.
     *(mapped(*wrong) for wrong in (("none", ""), ("initialize", "error"), ("transform", "array"), ("transform", "no result"), ("transform", "null first"))),
 ]
