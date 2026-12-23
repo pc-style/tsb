@@ -54,7 +54,7 @@ struct FilesParser {
     root_tasks: u32 = 0
     data: Vec<ParseTaskData> = []
     data_by_path: Map<str, u32> = Map.new()
-    results: Vec<Option<LoadedFile>> = []
+    results: Vec<Option<Box<LoadedFile>>> = []
     includes: FileIncludeData = FileIncludeData {}
     libs: Vec<LibResolution> = []
     parsed: Vec<ParsedLib> = []
@@ -272,14 +272,14 @@ fn FilesParser.parse(mut w: FilesParser, l: FileLoader, config: ParsedCommandLin
         // What `load_ahead` leaves out: files that depend on how deep in packages they are, and what those ask for.
         let rest: Vec<LoadJob> = []
         for job in jobs { if !files.rows.contains(job.key()) { rest.push(job.clone()) } }
-        files.add(rest, std.tasks.par_map_dynamic(rest, 1) { job => l.load(job, true) })
+        files.add(rest, std.tasks.par_map_dynamic(rest, 1) { job => Box.new(l.load(job, true)) })
         for job in jobs {
             let loaded = files.take(job)
-            if loaded.too_deep && l.on_worker {
+            if loaded.view().too_deep && l.on_worker {
                 w.is_too_deep = true
                 return
             }
-            w.finish(job.task, if loaded.too_deep { l.load(job, false) } else { move loaded }, l.case_sensitive)
+            w.finish(job.task, if loaded.view().too_deep { Box.new(l.load(job, false)) } else { move loaded }, l.case_sensitive)
         }
         let next: Vec<(u32, u32)> = []
         for v in visits {
@@ -307,16 +307,16 @@ fn LoadJob.key(job: LoadJob) -> str {
     "${if job.is_lib_file { "lib" } else if job.is_for_automatic_type_directive { "types" } else { "file" }} ${job.path}\n${job.file_name}"
 }
 
-/// Loaded files by the key of their job.
-struct LoadedFiles { rows: Map<str, u64> = Map.new(), files: Vec<Option<LoadedFile>> = [] }
+/// Loaded files by the key of their job. Each has its own box: at over 1 KB apiece, a vector of them costs a lot to grow.
+struct LoadedFiles { rows: Map<str, u64> = Map.new(), files: Vec<Option<Box<LoadedFile>>> = [] }
 
-fn LoadedFiles.add(mut f: LoadedFiles, jobs: [LoadJob], move loaded: Vec<LoadedFile>) {
+fn LoadedFiles.add(mut f: LoadedFiles, jobs: [LoadJob], move loaded: Vec<Box<LoadedFile>>) {
     for job in jobs { f.rows.insert(job.key(), f.rows.len()) }
     for one in move loaded { f.files.push(.Some(move one)) }
 }
 
 /// Each file is asked for once.
-fn LoadedFiles.take(mut f: LoadedFiles, job: LoadJob) -> LoadedFile {
+fn LoadedFiles.take(mut f: LoadedFiles, job: LoadJob) -> Box<LoadedFile> {
     let row = f.rows.lookup(job.key()) ?? unreachable("a job that was not loaded")
     std.mem.take(mut f.files[row]) ?? unreachable("a file that was taken before")
 }
@@ -390,16 +390,16 @@ fn FileLoader.load_ahead(l: FileLoader, roots: Vec<LoadJob>) -> LoadedFiles
 /// What one worker does until all files are loaded. There is a permit for each file that waits, and in the end one for each worker.
 fn FileLoader.load_from_queue(
     l: FileLoader, queue: view std.sync.Mutex<LoadQueue>, waiting: view std.sync.Semaphore, workers: u64,
-) -> (Vec<LoadJob>, Vec<LoadedFile>) needs { ts.vfs.Fs, ts.module.Cache } {
+) -> (Vec<LoadJob>, Vec<Box<LoadedFile>>) needs { ts.vfs.Fs, ts.module.Cache } {
     let jobs: Vec<LoadJob> = []
-    let files: Vec<LoadedFile> = []
+    let files: Vec<Box<LoadedFile>> = []
     loop {
         waiting.acquire(1)
         let next = queue.with { mut q => q.pop() }
         let .Some(job) = move next else { break }
-        let loaded = l.load(job, true)
+        let loaded = Box.new(l.load(job, true))
         let (new, all_done) = queue.with { mut q =>
-            let new = q.finish(job, loaded)
+            let new = q.finish(job, loaded.view())
             (new, q.unfinished == 0)
         }
         waiting.release(if all_done { workers } else { new })
@@ -452,8 +452,8 @@ fn FilesParser.visit(mut w: FilesParser, t: u32, depth: u32, mut jobs: Vec<LoadJ
 }
 
 /// Files what a task loaded, and makes a task of each file it asks for.
-fn FilesParser.finish(mut w: FilesParser, t: u32, move loaded: LoadedFile, case_sensitive: bool) {
-    if loaded.redirect is .Some((file_name, path)) {
+fn FilesParser.finish(mut w: FilesParser, t: u32, move loaded: Box<LoadedFile>, case_sensitive: bool) {
+    if loaded.view().redirect is .Some((file_name, path)) {
         // The output counts as included for the same reason. Its depth is the source's, not one more.
         let (lib_file, include_reason) = (w.tasks[t].lib_file.clone(), w.tasks[t].include_reason)
         w.tasks[t].redirected = w.tasks.len().to_u32()
@@ -461,9 +461,9 @@ fn FilesParser.finish(mut w: FilesParser, t: u32, move loaded: LoadedFile, case_
         w.tasks.push(ParseTask { file_name: file_name.clone(), path: path.clone(), lib_file, include_reason })
         return
     }
-    let problems = std.mem.take(mut loaded.problems)
-    let refs = std.mem.take(mut loaded.refs)
-    let libs = std.mem.take(mut loaded.libs)
+    let problems = std.mem.take(mut loaded.slot[0].problems)
+    let refs = std.mem.take(mut loaded.slot[0].refs)
+    let libs = std.mem.take(mut loaded.slot[0].libs)
     for p in move problems {
         let LoadProblem { reason, msg, args } = move p
         let id = match move reason {
@@ -478,7 +478,7 @@ fn FilesParser.finish(mut w: FilesParser, t: u32, move loaded: LoadedFile, case_
         w.tasks[t].sub_tasks.push(w.tasks.len().to_u32())
         w.tasks.push(ParseTask { file_name, path, lib_file, include_reason, package_id, increase_depth, elide_on_depth })
     }
-    for source in std.mem.take(mut loaded.supplemental) {
+    for source in std.mem.take(mut loaded.slot[0].supplemental) {
         let file_name = source.info.virtual_file_name.clone()
         let include_reason = w.includes.add_reason(FileIncludeReason {
             kind: .ContentMapperSupplemental, file: source.info.canonical_path.clone(),
@@ -489,7 +489,7 @@ fn FilesParser.finish(mut w: FilesParser, t: u32, move loaded: LoadedFile, case_
         })
     }
     for lib in move libs { w.libs.push(move lib) }
-    if std.mem.take(mut loaded.parsed) is .Some(parsed) { w.parsed.push(move parsed) }
+    if std.mem.take(mut loaded.slot[0].parsed) is .Some(parsed) { w.parsed.push(parsed.take()) }
     w.tasks[t].result = w.results.len().to_u32()
     w.results.push(.Some(move loaded))
 }
@@ -506,8 +506,8 @@ fn FilesParser.get_load_times(w: FilesParser) -> Vec<(str, str, LoadTimes)> {
         if seen[t] { continue }
         seen[t] = true
         let r = w.tasks[t].result
-        if r != NO_TASK && w.results[r] is .Some(loaded) && loaded.times.started != 0 {
-            out.push((w.tasks[t].file_name.clone(), w.tasks[t].path.clone(), loaded.times))
+        if r != NO_TASK && w.results[r] is .Some(loaded) && loaded.view().times.started != 0 {
+            out.push((w.tasks[t].file_name.clone(), w.tasks[t].path.clone(), loaded.view().times))
         }
         for sub in w.tasks[t].sub_tasks { next.push(sub) }
     }
