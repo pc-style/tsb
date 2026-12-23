@@ -1,0 +1,122 @@
+// Call hierarchies as the protocol's JSON: the `Provide...` functions of internal/ls/callhierarchy.go.
+namespace ts.lsp
+
+/// A folder that the client has open.
+pub struct WorkspaceFolder { pub path: str, pub name: str }
+
+/// A call with places as the client knows them.
+struct ProtocolCall { uri: str, item: ts.ls.CallHierarchyItem, places: Vec<(Position, Position)> }
+
+/// The folders in the parameters of `initialize`.
+fn workspace_folders(params: [u8]) -> Vec<WorkspaceFolder> {
+    let out: Vec<WorkspaceFolder> = []
+    if field(params, "workspaceFolders") is .Some(folders) && folders != b"null" {
+        for f in elements(folders) {
+            out.push(WorkspaceFolder { path: file_name_of_uri(string_at(f, "uri") ?? ""), name: string_at(f, "name") ?? "" })
+        }
+        return out
+    }
+    let root = string_at(params, "rootUri") ?? ""
+    let path = if root.starts_with("file://") { file_name_of_uri(root) } else { string_at(params, "rootPath") ?? "" }
+    if ts.path_is_absolute(path) { out.push(WorkspaceFolder { name: ts.get_base_file_name(path), path }) }
+    out
+}
+
+/// How to show a directory: relative to the innermost folder that has it, whose name is in front when there are others.
+fn shown_directory(directory: str, folders: [WorkspaceFolder], case_sensitive: bool) -> str {
+    let innermost: Option<u64> = .None
+    for i in 0..folders.len() {
+        let path: view str = folders[i].path
+        // Like workspace.asRelativePath, resolve a workspace directory through its parent.
+        let is_folder = ts.compare_rooted_paths(path, directory, case_sensitive) == .Equal
+        let inner = if is_folder { ts.get_directory_path(directory) } else { directory.clone() }
+        if !ts.contains_path(path, inner, case_sensitive) { continue }
+        if innermost is .Some(other) {
+            let known: view str = folders[other].path
+            if ts.compare_rooted_paths(known, path, case_sensitive) == .Equal || !ts.contains_path(known, path, case_sensitive) { continue }
+        }
+        innermost = .Some(i)
+    }
+    let .Some(i) = innermost else { return directory.clone() }
+    let relative = (ts.relative_path_within_directory(folders[i].path, directory, case_sensitive) ?? "").to_owned()
+    if folders.len() > 1 && folders[i].name != "" { "${folders[i].name}/$relative" } else { relative }
+}
+
+fn Converter.push_call_hierarchy_item<F: ts.DiagFiles>(mut v: Converter<F>, mut w: JsonWriter, item: ts.ls.CallHierarchyItem, folders: [WorkspaceFolder]) {
+    let (range, selection) = (item.range, item.selection)
+    let file_name = v.files.diag_file_name(range.file).to_owned()
+    let detail = if item.is_source_file { shown_directory(ts.get_directory_path(file_name), folders, v.documents.case_sensitive) } else { item.container.clone() }
+    w.open('{')
+    w.string_field("name", item.name)
+    w.number_field("kind", item.kind.number())
+    if detail != "" { w.string_field("detail", detail) }
+    w.string_field("uri", v.documents.uri_of(file_name))
+    w.key("range")
+    v.push_range(mut w, range.file, range.pos, range.end)
+    w.key("selectionRange")
+    v.push_range(mut w, selection.file, selection.pos, selection.end)
+    w.close('}')
+}
+
+fn Converter.push_call_hierarchy_items<F: ts.DiagFiles>(
+    mut v: Converter<F>, mut w: JsonWriter, mut c: ts.Checker, file: ts.FileId, pos: u32, folders: [WorkspaceFolder],
+) {
+    let items: Vec<ts.ls.CallHierarchyItem> = []
+    for d in ts.ls.get_call_hierarchy_declarations(mut c, file, pos, false) {
+        let item = ts.ls.create_call_hierarchy_item(mut c, d)
+        if !items.any({ known => known.selection == item.selection }) { items.push(item) }
+    }
+    if items.is_empty() { return w.raw("null") }
+    w.open('[')
+    for item in items { v.push_call_hierarchy_item(mut w, item, folders) }
+    w.close(']')
+}
+
+/// Adds the calls of one declaration, by file and place. A call of an item that is there already only adds its new places.
+fn Converter.add_calls<F: ts.DiagFiles>(mut v: Converter<F>, mut into: Vec<ProtocolCall>, move calls: Vec<ts.ls.HierarchyCall>) {
+    let sorted: Vec<ProtocolCall> = []
+    for call in move calls {
+        let ts.ls.HierarchyCall { item, file, places } = move call
+        let shown: Vec<(Position, Position)> = []
+        for (pos, end) in places { shown.push((v.position(file, pos), v.position(file, end))) }
+        let uri = v.documents.uri_of(v.files.diag_file_name(item.range.file).to_owned())
+        sorted.push(ProtocolCall { uri, item, places: shown })
+    }
+    sorted.sort_by { x, y =>
+        let (first, other) = (x.places[0].0, y.places[0].0)
+        if x.uri != y.uri { x.uri.cmp(y.uri) } else if first.line != other.line { first.line.cmp(other.line) }
+        else { first.character.cmp(other.character) }
+    }
+    for call in move sorted {
+        let known = into.len()
+        for i in 0..into.len() { if into[i].item.selection == call.item.selection { known = i } }
+        if known == into.len() {
+            into.push(move call)
+            continue
+        }
+        for place in call.places { if !into[known].places.contains(place) { into[known].places.push(place) } }
+    }
+}
+
+/// The calls to or from the item at `pos`, as `CallHierarchyIncomingCall`s or `CallHierarchyOutgoingCall`s.
+fn Converter.push_calls<F: ts.DiagFiles>(
+    mut v: Converter<F>, mut w: JsonWriter, p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, pos: u32, incoming: bool, folders: [WorkspaceFolder],
+) {
+    let calls: Vec<ProtocolCall> = []
+    for d in ts.ls.get_call_hierarchy_declarations(mut c, file, pos, true) {
+        v.add_calls(mut calls, if incoming { ts.ls.get_incoming_calls(p, mut c, d) } else { ts.ls.get_outgoing_calls(mut c, d) })
+    }
+    if calls.is_empty() { return w.raw("null") }
+    w.open('[')
+    for call in calls {
+        w.open('{')
+        w.key(if incoming { "from" } else { "to" })
+        v.push_call_hierarchy_item(mut w, call.item, folders)
+        w.key("fromRanges")
+        w.open('[')
+        for (start, end) in call.places { push_positions(mut w, start, end) }
+        w.close(']')
+        w.close('}')
+    }
+    w.close(']')
+}

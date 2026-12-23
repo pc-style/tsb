@@ -1,0 +1,179 @@
+// The declarations of a project that go by a name: `ProvideWorkspaceSymbols` in internal/ls/symbols.go, and
+// `computeDeclarationMap` in internal/ast/ast.go.
+namespace ts.ls
+
+const MAX_WORKSPACE_SYMBOLS: u64 = 256
+
+pub struct WorkspaceSymbol {
+    pub name: str
+    pub kind: SymbolKind
+    /// What the declaration is in, if that has a name.
+    pub container: str
+    pub place: FileRange
+}
+
+/// A declaration, and how many characters of its name the query doesn't have.
+@derive(Copy)
+struct FoundDeclaration { name: ts.Atom, score: u32, file: ts.FileId, node: ts.Node }
+
+struct DeclarationSearch {
+    query: Vec<u32>
+    file: ts.FileId = ts.NO_FILE
+    found: Vec<FoundDeclaration> = []
+    /// `get_match_score` of the names so far.
+    scores: Map<ts.Atom, Option<u32>> = Map.new()
+    /// The row in `found` of the last declaration of each name in this file.
+    last: Map<ts.Atom, u64> = Map.new()
+}
+
+/// The best matches first.
+pub fn get_workspace_symbols(p: ts.LoadedProgram, a: ts.Ast, query: str, exclude_library_symbols: bool) -> Vec<WorkspaceSymbol> {
+    let program: view ts.Program = p.program
+    let s = DeclarationSearch { query: runes_of(query) }
+    let has_ts_file = program.files.any({ f => !f.is_declaration_file && ts.has_ts_file_extension(f.file_name) })
+    for i in 0..program.files.len() {
+        let file: view ts.SourceFile = program.files[i]
+        s.file = ts.FileId { i: i.to_u32() }
+        if file.is_declaration_file && !has_ts_file { continue }
+        if exclude_library_symbols && (is_inside_node_modules(file.file_name) || program.is_source_file_default_library(s.file)) { continue }
+        s.last.clear()
+        s.visit_children(a, file.node)
+    }
+    s.found.sort_by { x, y =>
+        if x.score != y.score { x.score.cmp(y.score) }
+        else if x.name != y.name { ts.compare_strings_case_insensitive_then_sensitive(a.str(x.name), a.str(y.name)) }
+        else if x.file != y.file { program.files[x.file.i.to_u64()].path.cmp(program.files[y.file.i.to_u64()].path) }
+        else { a.pos(x.node).cmp(a.pos(y.node)) }
+    }
+    let out: Vec<WorkspaceSymbol> = []
+    for d in s.found {
+        if out.len() == MAX_WORKSPACE_SYMBOLS { break }
+        let name = a.get_name_of_declaration(d.node)
+        let pos = get_start_of_node(a, program.files[d.file.i.to_u64()], name, false)
+        out.push(WorkspaceSymbol {
+            name: a.str(d.name).to_owned(), kind: get_symbol_kind_from_node(a, d.node),
+            container: a.str(a.get_declaration_name(get_container_node(a, d.node))).to_owned(),
+            place: FileRange { file: d.file, pos, end: a.end(name) },
+        })
+    }
+    out
+}
+
+fn is_inside_node_modules(file_name: str) -> bool {
+    let lower = ts.to_lower(file_name)
+    std.bytes.find(lower, 0, lower.len(), "/node_modules/") < lower.len()
+}
+
+fn runes_of(text: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let r = ts.decode_rune(text, at)
+        out.push(r.ch)
+        at += r.size.to_u64()
+    }
+    out
+}
+
+/// Go's `unicode.IsUpper`, for letters that have a lower case: not the titlecase ones, nor Roman numerals and letters in circles.
+fn is_upper(ch: u32) -> bool {
+    if ch < 0x100 { return ts.rune_to_lower(ch) != ch }
+    let is_titlecase = ch is 0x1c5 | 0x1c8 | 0x1cb | 0x1f2 | 0x1fbc | 0x1fcc | 0x1ffc || ch >= 0x1f88 && ch < 0x1fb0 && ch & 8 != 0
+    let is_symbol = ch >= 0x2160 && ch < 0x2170 || ch >= 0x24b6 && ch < 0x24d0
+    ts.rune_to_lower(ch) != ch && !is_titlecase && !is_symbol
+}
+
+/// Return a score for matching `name` against `query`. In order to match, `name` must contain each of the characters in `query` in
+/// the same order. Upper case characters in `query` must match exactly, whereas lower case characters match either case. The score
+/// is the number of characters in `name` that weren't matched before the last one that was.
+fn get_match_score(name: [u8], query: [u32]) -> Option<u32> {
+    let score: u32 = 0
+    let at: u64 = 0
+    for wanted in query {
+        let exact = is_upper(wanted)
+        loop {
+            if at >= name.len() { return .None }
+            let r = ts.decode_rune(name, at)
+            at += r.size.to_u64()
+            if r.ch == wanted || !exact && ts.rune_to_lower(r.ch) == ts.rune_to_lower(wanted) { break }
+            score += 1
+        }
+    }
+    .Some(score)
+}
+
+fn DeclarationSearch.add(mut s: DeclarationSearch, a: ts.Ast, node: ts.Node) {
+    let name = a.get_declaration_name(node)
+    if name == ts.Atom.EMPTY { return }
+    let known = s.scores.lookup(name)
+    if known.is_none() {
+        known = .Some(get_match_score(a.str(name), s.query))
+        s.scores.insert(name, known ?? .None)
+    }
+    let .Some(.Some(score)) = known else { return }
+    s.last.insert(name, s.found.len())
+    s.found.push(FoundDeclaration { name, score, file: s.file, node })
+}
+
+/// Adds a function, unless it's an overload of the last declaration of that name. An implementation takes the place of the overloads.
+fn DeclarationSearch.add_function(mut s: DeclarationSearch, a: ts.Ast, node: ts.Node) {
+    if s.last.lookup(a.get_declaration_name(node)) is .Some(row) {
+        let last = s.found[row].node
+        if a.parent(last) == a.parent(node) && a.symbol(last) == a.symbol(node) {
+            if a.body(node).some() && a.body(last).nil() { s.found[row].node = node }
+            return
+        }
+    }
+    s.add(a, node)
+}
+
+fn DeclarationSearch.visit_children(mut s: DeclarationSearch, a: ts.Ast, node: ts.Node) {
+    let children = a.child_cursor(node)
+    loop {
+        let child = a.next_child(mut children)
+        if child.nil() { return }
+        s.visit(a, child)
+    }
+}
+
+fn DeclarationSearch.visit(mut s: DeclarationSearch, a: ts.Ast, node: ts.Node) {
+    match a.kind(node) {
+        .FunctionDeclaration | .FunctionExpression | .MethodDeclaration | .MethodSignature => {
+            s.add_function(a, node)
+            s.visit_children(a, node)
+        }
+        .ClassDeclaration | .ClassExpression | .InterfaceDeclaration | .TypeAliasDeclaration | .EnumDeclaration | .ModuleDeclaration
+            | .ImportEqualsDeclaration | .ImportClause | .NamespaceImport | .GetAccessor | .SetAccessor | .TypeLiteral => {
+            s.add(a, node)
+            s.visit_children(a, node)
+        }
+        .ImportSpecifier | .ExportSpecifier => if a.property_name(node).some() { s.add(a, node) },
+        // Only consider parameter properties
+        .Parameter if !a.has_syntactic_modifier(node, ts.ModifierFlagsParameterPropertyModifier) => {}
+        .Parameter | .VariableDeclaration | .BindingElement => {
+            let name = a.name(node)
+            if a.is_binding_pattern(name) { return s.visit_children(a, name) }
+            if name.nil() { return }
+            if a.initializer(node).some() { s.visit(a, a.initializer(node)) }
+            s.add(a, node)
+        }
+        .EnumMember | .PropertyDeclaration | .PropertySignature => s.add(a, node),
+        // Handle named exports case e.g.:
+        //    export {a, b as B} from "mod";
+        .ExportDeclaration => if a.is_named_exports(a.export_clause(node)) { s.visit_children(a, a.export_clause(node)) },
+        // The name of a default import isn't there: the reference adds the identifier, which isn't a declaration.
+        .ImportDeclaration => {
+            let clause = a.import_clause(node)
+            let bindings = if clause.some() { a.named_bindings(clause) } else { ts.NIL }
+            if a.is_namespace_import(bindings) { s.add(a, bindings) } else if bindings.some() { s.visit_children(a, bindings) }
+        }
+        .BinaryExpression => {
+            let kind = a.get_assignment_declaration_kind(node)
+            if kind == ts.JSDeclarationKindExportsProperty || kind == ts.JSDeclarationKindThisProperty || kind == ts.JSDeclarationKindProperty {
+                s.add(a, node)
+            }
+            s.visit_children(a, node)
+        }
+        _ => s.visit_children(a, node),
+    }
+}

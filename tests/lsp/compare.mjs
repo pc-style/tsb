@@ -36,6 +36,8 @@ const atIdentifiers = {
     references: ["textDocument/references", p => ({ position: p, context: { includeDeclaration: true } })],
     referencesOnly: ["textDocument/references", p => ({ position: p, context: { includeDeclaration: false } })],
     documentHighlight: ["textDocument/documentHighlight", position],
+    linkedEditingRange: ["textDocument/linkedEditingRange", position],
+    prepareCallHierarchy: ["textDocument/prepareCallHierarchy", position],
     prepareRename: ["textDocument/prepareRename", position],
     rename: ["textDocument/rename", p => ({ position: p, newName: "renamed" })],
     renameQuoted: ["textDocument/rename", p => ({ position: p, newName: "not a \"name\"" })],
@@ -65,6 +67,7 @@ const atFiles = {
     formatting: ["textDocument/formatting", () => ({ options: formattingOptions })],
     diagnostic: ["textDocument/diagnostic", () => ({})],
     documentSymbol: ["textDocument/documentSymbol", () => ({})],
+    codeLens: ["textDocument/codeLens", () => ({})],
     inlayHint: ["textDocument/inlayHint", text => ({ range: { start: { line: 0, character: 0 }, end: { line: text.split(/\r\n|\r|\n/).length, character: 0 } } })],
     foldingRange: ["textDocument/foldingRange", () => ({})],
     semanticTokens: ["textDocument/semanticTokens/full", () => ({})],
@@ -105,6 +108,12 @@ function supported(kind, answer) {
     return { result: items.length ? { ...answer.result, items } : null };
 }
 
+/** Calls in an order of their own: the reference has none for those whose first places are the same. */
+function inOrder(answer) {
+    if (!answer.result) return answer;
+    return { result: answer.result.map(call => [canonical(call), call]).sort(([a], [b]) => a < b ? -1 : 1).map(([, call]) => call) };
+}
+
 async function ask(server, root, file, text) {
     const client = server === "tsb" ? new Client(resolve(options.tsb), ["--lsp", "--stdio"], root) : new Client(options.ref, ["--lsp", "--stdio"], root);
     if (options.settings) client.settings = JSON.parse(options.settings);
@@ -134,6 +143,22 @@ async function ask(server, root, file, text) {
             const items = list.result?.items ?? [];
             for (const item of new Set([items[0], items[Math.floor(items.length / 2)], items.at(-1)])) {
                 if (item) answers.set(`completionDetails ${at.line + 1}:${at.character + 1} ${name} ${item.label}`, await client.request("completionItem/resolve", item));
+            }
+        }
+    }
+    // Of what the servers found themselves: who calls each function, what it calls, and what each lens counts.
+    for (const [key, { result }] of [...answers]) {
+        if (key.startsWith("prepareCallHierarchy")) {
+            for (const item of result ?? []) {
+                for (const calls of ["incomingCalls", "outgoingCalls"]) {
+                    if (wanted(calls)) answers.set(`${calls} ${key.split(" ").slice(1).join(" ")} ${item.name}`, inOrder(await client.request(`callHierarchy/${calls}`, { item })));
+                }
+            }
+        }
+        if (key === "codeLens" && wanted("codeLensResolve")) {
+            for (const lens of result ?? []) {
+                const { line, character } = lens.range.start;
+                answers.set(`codeLensResolve ${line + 1}:${character + 1} ${lens.data.kind}`, await client.request("codeLens/resolve", lens));
             }
         }
     }

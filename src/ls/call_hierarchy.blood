@@ -1,0 +1,426 @@
+// Who calls a function, and what a function calls: internal/ls/callhierarchy.go.
+//
+// A call hierarchy item is a source file, a module declaration, a `static` block, or something callable that has a name: a class,
+// a function, an arrow function that a constant or a property is set to, a method or an accessor. A call from any other function
+// counts for the item around it.
+namespace ts.ls
+
+pub struct CallHierarchyItem {
+    pub name: str
+    pub is_source_file: bool
+    /// What the item is in. The server works out the directory of a source file, which depends on the client's folders.
+    pub container: str = ""
+    pub kind: SymbolKind
+    pub range: FileRange
+    pub selection: FileRange
+}
+
+/// An item that calls or is called, and the places of the calls in `file`, in order.
+pub struct HierarchyCall {
+    pub item: CallHierarchyItem
+    pub file: ts.FileId
+    pub places: Vec<(u32, u32)>
+}
+
+/// A call, and the item that makes it or that it calls.
+@derive(Copy)
+struct CallSite { declaration: ts.Node, place: FileRange }
+
+/// Indicates whether a node is named function or class expression.
+fn is_named_expression(a: ts.Ast, node: ts.Node) -> bool {
+    a.kind(node) is .FunctionExpression | .ClassExpression && a.is_identifier(a.name(node))
+}
+
+fn is_property_or_variable(a: ts.Ast, node: ts.Node) -> bool { a.kind(node) is .PropertyDeclaration | .VariableDeclaration }
+
+/// Indicates whether a node is a function, arrow, or class expression assigned to a constant variable or class property.
+fn is_assigned_expression(a: ts.Ast, node: ts.Node) -> bool {
+    if !(a.kind(node) is .FunctionExpression | .ArrowFunction | .ClassExpression) || a.name(node).some() { return false }
+    let parent = a.parent(node)
+    is_property_or_variable(a, parent) && a.initializer(parent) == node && a.is_identifier(a.name(parent))
+        && (a.get_combined_node_flags(parent) & ts.NodeFlagsConst != 0 || a.is_property_declaration(parent))
+}
+
+/// Indicates whether a node could possibly be a call hierarchy declaration.
+fn is_possible_call_hierarchy_declaration(a: ts.Ast, node: ts.Node) -> bool {
+    a.kind(node) is .SourceFile | .ModuleDeclaration | .FunctionDeclaration | .FunctionExpression | .ClassDeclaration | .ClassExpression
+        | .ClassStaticBlockDeclaration | .MethodDeclaration | .MethodSignature | .GetAccessor | .SetAccessor
+}
+
+/// Indicates whether a node is a valid a call hierarchy declaration.
+fn is_valid_call_hierarchy_declaration(a: ts.Ast, node: ts.Node) -> bool {
+    match a.kind(node) {
+        .SourceFile | .FunctionDeclaration | .ClassDeclaration | .ClassStaticBlockDeclaration | .MethodDeclaration | .MethodSignature
+            | .GetAccessor | .SetAccessor => true,
+        .ModuleDeclaration => a.is_identifier(a.name(node)),
+        _ => is_named_expression(a, node) || is_assigned_expression(a, node),
+    }
+}
+
+fn get_default_modifier(a: ts.Ast, node: ts.Node) -> ts.Node {
+    for m in a.nodes(a.modifiers(node)) { if a.kind(m) is .DefaultKeyword { return m } }
+    ts.NIL
+}
+
+/// Gets the node that can be used as a reference to a call hierarchy declaration.
+fn get_call_hierarchy_declaration_reference_node(a: ts.Ast, node: ts.Node) -> ts.Node {
+    if a.is_source_file(node) { return node }
+    if a.name(node).some() { return a.name(node) }
+    if is_assigned_expression(a, node) { return a.name(a.parent(node)) }
+    get_default_modifier(a, node)
+}
+
+/// Gets the symbol for a call hierarchy declaration.
+fn get_symbol_of_call_hierarchy_declaration(mut c: ts.Checker, node: ts.Node) -> ts.Symbol {
+    if c.a.is_class_static_block_declaration(node) { return ts.NIL_SYMBOL }
+    let location = get_call_hierarchy_declaration_reference_node(c.a, node)
+    if location.nil() { ts.NIL_SYMBOL } else { c.get_api_symbol_at_location(location) }
+}
+
+fn source_of_node(c: ts.Checker, node: ts.Node) -> view ts.SourceFile from { c } { c.p.files[file_of(c, node).i.to_u64()] }
+
+/// Where the declaration starts after its modifiers.
+fn start_past_modifiers(c: ts.Checker, node: ts.Node) -> u32 {
+    let modifiers = c.a.modifiers(node)
+    let len = c.a.len(modifiers)
+    ts.skip_trivia(source_of_node(c, node).text, if len > 0 { c.a.end(c.a.at(modifiers, len - 1)) } else { c.a.pos(node) })
+}
+
+/// Gets the text and range for the name of a call hierarchy declaration.
+fn get_call_hierarchy_item_name(mut c: ts.Checker, node: ts.Node) -> (str, u32, u32) {
+    if c.a.is_source_file(node) { return (ts.get_base_file_name(source_of_node(c, node).file_name), 0, 0) }
+    let kind = c.a.kind(node)
+    if kind is .FunctionDeclaration | .ClassDeclaration && c.a.name(node).nil() {
+        let default = get_default_modifier(c.a, node)
+        if default.some() { return ("default", ts.skip_trivia(source_of_node(c, node).text, c.a.pos(default)), c.a.end(default)) }
+    }
+    if kind is .ClassStaticBlockDeclaration {
+        let pos = start_past_modifiers(c, node)
+        let symbol = c.get_api_symbol_at_location(c.a.parent(node))
+        let prefix = if symbol.nil() { "" } else { "${c.symbol_to_string(symbol)} " }
+        return ("${prefix}static {}", pos, pos + 6)
+    }
+    let name = if is_assigned_expression(c.a, node) { c.a.name(c.a.parent(node)) } else { c.a.get_name_of_declaration(node) }
+    if name.nil() || !c.a.node_is_present(name) {
+        let keyword = start_past_modifiers(c, node)
+        if kind is .FunctionDeclaration | .FunctionExpression { return ("(anonymous)", keyword, keyword + 8) }
+        if kind is .ClassDeclaration | .ClassExpression { return ("(anonymous)", keyword, keyword + 5) }
+        if name.nil() { return ts.unreachable("Expected call hierarchy item to have a name") }
+    }
+    let text = get_text_of_call_hierarchy_name(mut c, name, node)
+    (text, ts.skip_trivia(source_of_node(c, node).text, c.a.pos(name)), c.a.end(name))
+}
+
+/// The text of a name. `printed` is shown for one that is an expression without a symbol.
+fn get_text_of_call_hierarchy_name(mut c: ts.Checker, name: ts.Node, printed: ts.Node) -> str {
+    if c.a.is_identifier(name) || c.a.is_string_or_numeric_literal_like(name) { return c.str(c.a.text(name)) }
+    if c.a.is_computed_property_name(name) {
+        let expression = c.a.expression(name)
+        if c.a.is_string_or_numeric_literal_like(expression) { return c.str(c.a.text(expression)) }
+    }
+    let symbol = c.get_api_symbol_at_location(name)
+    if symbol.some() {
+        let text = c.symbol_to_string(symbol)
+        if text != "" { return text }
+    }
+    let writer = ts.TextWriter.new_single_line()
+    let options = ts.PrinterOptions { remove_comments: true }
+    ts.print_node(ts.PrintContext { a: c.a, e: c.e, p: c.p }, printed, file_of(c, printed), options, mut writer)
+    writer.take()
+}
+
+/// The name of the namespace whose block `block` is, or "".
+fn name_of_namespace_block(a: ts.Ast, block: ts.Node) -> str {
+    let name = a.name(a.parent(block))
+    if a.is_module_block(block) && a.is_module_declaration(a.parent(block)) && a.is_identifier(name) { a.str(a.text(name)).to_owned() } else { "" }
+}
+
+fn get_call_hierarchy_item_container_name(mut c: ts.Checker, node: ts.Node) -> str {
+    let parent = c.a.parent(node)
+    if is_assigned_expression(c.a, node) {
+        let outer = c.a.parent(parent)
+        if c.a.is_property_declaration(parent) && c.a.is_class_like(outer) {
+            let name = if c.a.is_class_expression(outer) { c.a.get_assigned_name(outer) } else { c.a.name(outer) }
+            if name.some() { return get_text_of_call_hierarchy_name(mut c, name, name) }
+        }
+        return name_of_namespace_block(c.a, c.a.parent(c.a.parent(outer)))
+    }
+    match c.a.kind(node) {
+        .GetAccessor | .SetAccessor | .MethodDeclaration => {
+            let name = if c.a.is_object_literal_expression(parent) { c.a.get_assigned_name(parent) } else { ts.NIL }
+            if name.nil() { name = c.a.get_name_of_declaration(parent) }
+            if name.nil() { "" } else { get_text_of_call_hierarchy_name(mut c, name, name) }
+        }
+        .FunctionDeclaration | .ClassDeclaration | .ModuleDeclaration => name_of_namespace_block(c.a, parent),
+        _ => "",
+    }
+}
+
+/// Finds the implementation of a function-like declaration, if one exists.
+fn find_implementation(mut c: ts.Checker, node: ts.Node) -> ts.Node {
+    if !c.a.is_function_like_declaration(node) || c.a.body(node).some() { return node }
+    if c.a.is_constructor_declaration(node) { return c.a.get_first_constructor_with_body(c.a.parent(node)) }
+    if c.a.kind(node) is .FunctionDeclaration | .MethodDeclaration {
+        let symbol = get_symbol_of_call_hierarchy_declaration(mut c, node)
+        let value = if symbol.some() { c.a.sym_value_declaration(symbol) } else { ts.NIL }
+        if c.a.is_function_like_declaration(value) && c.a.body(value).some() { return value }
+    }
+    ts.NIL
+}
+
+fn find_all_initial_declarations(mut c: ts.Checker, node: ts.Node) -> Vec<ts.Node> {
+    let symbol = get_symbol_of_call_hierarchy_declaration(mut c, node)
+    if symbol.nil() { return [] }
+    let sorted: Vec<(str, u32, ts.Node)> = []
+    for d in c.a.nodes(c.a.sym_declarations(symbol)) { sorted.push((source_of_node(c, d).file_name.clone(), c.a.pos(d), d)) }
+    sorted.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.cmp(y.1) } }
+    let out: Vec<ts.Node> = []
+    let last = ts.NIL
+    for (_, _, d) in sorted {
+        if !is_valid_call_hierarchy_declaration(c.a, d) { continue }
+        // Overloads right after each other are one item.
+        if last.nil() || c.a.parent(last) != c.a.parent(d) || c.a.end(last) != c.a.pos(d) { out.push(d) }
+        last = d
+    }
+    out
+}
+
+/// Find the implementation or the first declaration for a call hierarchy declaration.
+fn find_implementation_or_all_initial_declarations(mut c: ts.Checker, node: ts.Node) -> Vec<ts.Node> {
+    if c.a.is_class_static_block_declaration(node) { return [node] }
+    if c.a.is_function_like_declaration(node) {
+        let implementation = find_implementation(mut c, node)
+        if implementation.some() { return [implementation] }
+    }
+    let declarations = find_all_initial_declarations(mut c, node)
+    if declarations.is_empty() { [node] } else { declarations }
+}
+
+/// Resolves the call hierarchy declarations for a node: none, or several for a function that is only declared, or a merged one.
+fn resolve_call_hierarchy_declaration(mut c: ts.Checker, location: ts.Node) -> Vec<ts.Node> {
+    let location = location
+    let following_symbol = false
+    while location.some() {
+        let named = if c.a.is_declaration_name(location) { c.a.parent(location) } else { ts.NIL }
+        for at in [location, named] {
+            if at.nil() { continue }
+            if is_valid_call_hierarchy_declaration(c.a, at) { return find_implementation_or_all_initial_declarations(mut c, at) }
+            if is_possible_call_hierarchy_declaration(c.a, at) {
+                let ancestor = c.a.find_ancestor(at, { n => is_valid_call_hierarchy_declaration(c.a, n) })
+                if ancestor.some() { return find_implementation_or_all_initial_declarations(mut c, ancestor) }
+            }
+        }
+        let parent = c.a.parent(location)
+        if named.some() {
+            let initializer = if is_property_or_variable(c.a, parent) { c.a.initializer(parent) } else { ts.NIL }
+            return if is_assigned_expression(c.a, initializer) { [initializer] } else { [] }
+        }
+        if c.a.is_constructor_declaration(location) {
+            return if is_valid_call_hierarchy_declaration(c.a, parent) { [parent] } else { [] }
+        }
+        if c.a.kind(location) is .StaticKeyword && c.a.is_class_static_block_declaration(parent) {
+            location = parent
+            continue
+        }
+        // #39453
+        if c.a.is_variable_declaration(location) && is_assigned_expression(c.a, c.a.initializer(location)) {
+            return [c.a.initializer(location)]
+        }
+        if following_symbol { return [] }
+        let symbol = c.get_api_symbol_at_location(location)
+        if symbol.some() && c.a.sym_flags(symbol) & ts.SymbolFlagsAlias != 0 { symbol = c.get_aliased_symbol(symbol) }
+        if symbol.nil() { return [] }
+        following_symbol = true
+        location = c.a.sym_value_declaration(symbol)
+    }
+    []
+}
+
+/// Creates a `CallHierarchyItem` for a call hierarchy declaration.
+pub fn create_call_hierarchy_item(mut c: ts.Checker, node: ts.Node) -> CallHierarchyItem {
+    let (name, name_pos, name_end) = get_call_hierarchy_item_name(mut c, node)
+    let container = get_call_hierarchy_item_container_name(mut c, node)
+    let file = file_of(c, node)
+    let start = ts.skip_trivia_ex(source_of_node(c, node).text, c.a.pos(node), ts.SkipTriviaOptions { stop_at_comments: true })
+    CallHierarchyItem {
+        name, is_source_file: c.a.is_source_file(node), container, kind: get_symbol_kind_from_node(c.a, node),
+        range: FileRange { file, pos: start, end: c.a.end(node) }, selection: FileRange { file, pos: name_pos, end: name_end },
+    }
+}
+
+/// The items at a position. Position 0 is the source file, which only the items that the client got here may lead to.
+pub fn get_call_hierarchy_declarations(mut c: ts.Checker, file: ts.FileId, pos: u32, allow_source_file: bool) -> Vec<ts.Node> {
+    let i = file.i.to_u64()
+    let node = if pos != 0 { get_touching_property_name(mut c.a, c.p.files[i], pos) } else { c.p.files[i].node }
+    if node.nil() || !allow_source_file && c.a.is_source_file(node) { return [] }
+    let out: Vec<ts.Node> = []
+    for d in resolve_call_hierarchy_declaration(mut c, node) { if !out.contains(d) { out.push(d) } }
+    out
+}
+
+/// One call for each declaration of the sites, in the order of their first sites.
+fn group_call_sites(mut c: ts.Checker, sites: [CallSite]) -> Vec<HierarchyCall> {
+    let rows: Map<u32, u64> = Map.new()
+    let out: Vec<HierarchyCall> = []
+    for site in sites {
+        let place = site.place
+        if rows.lookup(site.declaration.i) is .Some(row) {
+            out[row].places.push((place.pos, place.end))
+            continue
+        }
+        rows.insert(site.declaration.i, out.len())
+        out.push(HierarchyCall { item: create_call_hierarchy_item(mut c, site.declaration), file: place.file, places: [(place.pos, place.end)] })
+    }
+    for call in mut out { call.places.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.cmp(y.1) } } }
+    out
+}
+
+fn call_place(c: ts.Checker, node: ts.Node) -> FileRange {
+    FileRange { file: file_of(c, node), pos: ts.skip_trivia(source_of_node(c, node).text, c.a.pos(node)), end: c.a.end(node) }
+}
+
+// ---- Incoming calls
+
+fn is_call_site(a: ts.Ast, node: ts.Node) -> bool {
+    a.is_call_or_new_expression_target(node, true, true) || a.is_tagged_template_tag(node, true, true)
+        || a.is_decorator_target(node, true, true) || a.is_jsx_opening_like_element_tag_name(node, true, true)
+        || a.is_right_side_of_property_access(node) || a.is_argument_expression_of_element_access(node)
+}
+
+/// Gets the call sites that call into the provided call hierarchy declaration.
+pub fn get_incoming_calls(p: ts.LoadedProgram, mut c: ts.Checker, declaration: ts.Node) -> Vec<HierarchyCall> {
+    // Source files and modules have no incoming calls.
+    if c.a.kind(declaration) is .SourceFile | .ModuleDeclaration | .ClassStaticBlockDeclaration { return [] }
+    let location = get_call_hierarchy_declaration_reference_node(c.a, declaration)
+    if location.nil() { return [] }
+    let file = file_of(c, location)
+    let pos = get_start_of_node(c.a, c.p.files[file.i.to_u64()], location, false)
+    let node = get_touching_property_name(mut c.a, c.p.files[file.i.to_u64()], pos)
+    let sites: Vec<CallSite> = []
+    for found in get_referenced_symbols_for_node(p, mut c, all_files(p), file, pos, node, ReferenceOptions {}) {
+        for entry in found.references {
+            if entry.kind != .Node || !is_call_site(c.a, entry.node) { continue }
+            let caller = c.a.find_ancestor(entry.node, { n => is_valid_call_hierarchy_declaration(c.a, n) })
+            sites.push(CallSite { declaration: caller, place: call_place(c, entry.node) })
+        }
+    }
+    group_call_sites(mut c, sites)
+}
+
+// ---- Outgoing calls
+
+struct CallSiteCollector { sites: Vec<CallSite> = [] }
+
+fn CallSiteCollector.record_call_site(mut s: CallSiteCollector, mut c: ts.Checker, node: ts.Node) {
+    let target = match c.a.kind(node) {
+        .TaggedTemplateExpression => c.a.tag(node),
+        .JsxOpeningElement | .JsxSelfClosingElement => c.a.tag_name(node),
+        .PropertyAccessExpression | .ElementAccessExpression => node,
+        _ => c.a.expression(node),
+    }
+    let place = call_place(c, target)
+    for declaration in resolve_call_hierarchy_declaration(mut c, target) { s.sites.push(CallSite { declaration, place }) }
+}
+
+fn CallSiteCollector.collect_children(mut s: CallSiteCollector, mut c: ts.Checker, node: ts.Node) {
+    let children = c.a.child_cursor(node)
+    loop {
+        let child = c.a.next_child(mut children)
+        if child.nil() { return }
+        s.collect(mut c, child)
+    }
+}
+
+fn CallSiteCollector.collect_all(mut s: CallSiteCollector, mut c: ts.Checker, list: ts.NodeList) {
+    for n in c.a.nodes(list) { s.collect(mut c, n) }
+}
+
+fn CallSiteCollector.collect(mut s: CallSiteCollector, mut c: ts.Checker, node: ts.Node) {
+    // do not descend into ambient nodes.
+    if node.nil() || c.a.node_flags(node) & ts.NodeFlagsAmbient != 0 { return }
+    // do not descend into other call site declarations, other than class member names
+    if is_valid_call_hierarchy_declaration(c.a, node) {
+        if c.a.is_class_like(node) {
+            for member in c.a.nodes(c.a.members(node)) {
+                if c.a.is_computed_property_name(c.a.name(member)) { s.collect(mut c, c.a.expression(c.a.name(member))) }
+            }
+        }
+        return
+    }
+    match c.a.kind(node) {
+        // do not descend into nodes that cannot contain callable nodes
+        .Identifier | .ImportEqualsDeclaration | .ImportDeclaration | .ExportDeclaration | .InterfaceDeclaration | .TypeAliasDeclaration => {}
+        // do not descend into the type side of an assertion
+        .TypeAssertionExpression | .AsExpression | .SatisfiesExpression => s.collect(mut c, c.a.expression(node)),
+        // do not descend into the type of a variable or parameter declaration
+        .VariableDeclaration | .Parameter => {
+            s.collect(mut c, c.a.name(node))
+            s.collect(mut c, c.a.initializer(node))
+        }
+        // do not descend into the type arguments of a call
+        .CallExpression | .NewExpression => {
+            s.record_call_site(mut c, node)
+            s.collect(mut c, c.a.expression(node))
+            s.collect_all(mut c, c.a.arguments(node))
+        }
+        .TaggedTemplateExpression => {
+            s.record_call_site(mut c, node)
+            s.collect(mut c, c.a.tag(node))
+            s.collect(mut c, c.a.template(node))
+        }
+        .JsxOpeningElement | .JsxSelfClosingElement => {
+            s.record_call_site(mut c, node)
+            s.collect(mut c, c.a.tag_name(node))
+            s.collect(mut c, c.a.attributes(node))
+        }
+        .Decorator => {
+            s.record_call_site(mut c, node)
+            s.collect(mut c, c.a.expression(node))
+        }
+        .PropertyAccessExpression | .ElementAccessExpression => {
+            s.record_call_site(mut c, node)
+            s.collect_children(mut c, node)
+        }
+        // do not descend into types
+        _ => if !c.a.is_part_of_type_node(node) { s.collect_children(mut c, node) },
+    }
+}
+
+/// Gets the call sites that call out of the provided call hierarchy declaration.
+pub fn get_outgoing_calls(mut c: ts.Checker, declaration: ts.Node) -> Vec<HierarchyCall> {
+    let node = declaration
+    if c.a.node_flags(node) & ts.NodeFlagsAmbient != 0 || c.a.is_method_signature_declaration(node) { return [] }
+    let s = CallSiteCollector {}
+    match c.a.kind(node) {
+        .SourceFile => s.collect_all(mut c, c.a.statements(node)),
+        .ModuleDeclaration => {
+            let body = c.a.body(node)
+            if !c.a.has_syntactic_modifier(node, ts.ModifierFlagsAmbient) && c.a.is_module_block(body) { s.collect_all(mut c, c.a.statements(body)) }
+        }
+        .ClassDeclaration | .ClassExpression => {
+            s.collect_all(mut c, c.a.modifiers(node))
+            let heritage = c.a.get_class_extends_heritage_element(node)
+            if heritage.some() { s.collect(mut c, c.a.expression(heritage)) }
+            for member in c.a.nodes(c.a.members(node)) {
+                if c.a.can_have_modifiers(member) { s.collect_all(mut c, c.a.modifiers(member)) }
+                match c.a.kind(member) {
+                    .PropertyDeclaration => s.collect(mut c, c.a.initializer(member)),
+                    .Constructor if c.a.body(member).some() => {
+                        s.collect_all(mut c, c.a.parameters(member))
+                        s.collect(mut c, c.a.body(member))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .ClassStaticBlockDeclaration => s.collect(mut c, c.a.body(node)),
+        _ => {
+            let implementation = find_implementation(mut c, node)
+            if implementation.some() {
+                s.collect_all(mut c, c.a.parameters(implementation))
+                s.collect(mut c, c.a.body(implementation))
+            }
+        }
+    }
+    group_call_sites(mut c, s.sites)
+}
