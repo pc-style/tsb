@@ -181,7 +181,8 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   `getReferencedSymbolsForNode` answers with the symbols that other requests have, where `tsc` gives those of another checker new ids.
   When a program is loaded again, `tsb` reads all its files from the disk, and `tsc` only those that the client named as changed. After a
   change of `importModuleSpecifierEnding`, `tsc` offers prepared imports with the old ending. The hash of a file that a content mapper
-  translated is another one. `tsb` takes about twice as long to update snapshots and to build, because each project has a process of its
+  translated is another one. For the type `[a: { value: V }]` of an argument, `typeToTypeNode` can name the place of `V` in the source in
+  `tsc`, and no place in `tsb`. `tsb` takes about twice as long to update snapshots and to build, because each project has a process of its
   own.
 
 ## Missing

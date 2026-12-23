@@ -16,6 +16,8 @@ SKIP_FILES = ("_test.go", "options_generated.go", "kind_generated.go", "stringer
 RENAME = {"nodebuilder": lambda n: "NodeBuilder" + n if n.startswith(("Flags", "InternalFlags")) else n}
 INT = re.compile(r"^type\s+(\w+)\s+(u?int\w*)\b")
 known, seen = {}, {}
+# The flags of these types go to API clients. `ObjectFlagsOfReference` and so on have all that the reference knows, which leaves out ours.
+SHOWN = {"checker": ["ObjectFlags", "SignatureFlags"]}
 
 
 def py(e):
@@ -109,6 +111,13 @@ for where, pkgs in PKGS.items():
             if t == "u32":
                 v &= 0xFFFFFFFF
             lines.append(f"pub const {name}: {t} = {v}" + (f"  // {comment}" if comment else ""))
+        for shown in SHOWN.get(pkg, []):
+            # Not by their type, which some don't name.
+            every = 0
+            for name, _, v, _, _ in items:
+                if name.startswith(shown):
+                    every |= v
+            lines.append(f"\n/// Every flag of `{shown}` in the reference.\npub const {shown}OfReference: u32 = {every}")
     path = f"{ROOT}/src/{where}/flags_gen.blood"
     os.makedirs(os.path.dirname(path), exist_ok=True)
     open(path, "w").write(HEAD + "\n".join(lines) + "\n")
