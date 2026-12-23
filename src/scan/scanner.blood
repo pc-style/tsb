@@ -53,12 +53,19 @@ struct ScannerState {
 pub struct ScannerMark { priv state: ScannerState, priv built: u64, priv errors: u64, priv directives: u64 }
 
 pub fn Scanner.new(text: [u8]) -> Scanner {
-    Scanner { text: text.to_vec(), end: text.len(), state: ScannerState { text_end: text.len() } }
+    Scanner { text: copy_text(text), end: text.len(), state: ScannerState { text_end: text.len() } }
+}
+
+/// `to_vec` copies one byte at a time, which took a seventh of the time to scan a file.
+priv fn copy_text(text: [u8]) -> Vec<u8> {
+    let copy: Vec<u8> = Vec.with_capacity(text.len())
+    copy.push_bytes(text)
+    copy
 }
 
 /// Starts over on other text, keeping the options. Marks taken before are void.
 pub fn Scanner.set_text(mut s: Scanner, text: [u8]) {
-    s.text = text.to_vec()
+    s.text = copy_text(text)
     s.end = text.len()
     s.state = ScannerState { text_end: text.len() }
     s.built.clear()
@@ -239,11 +246,74 @@ fn Scanner.finish_value(mut s: Scanner, b: ValueBuilder, end: u64) {
     }
 }
 
+/// What a byte says on its own about the token it starts: the kind of punctuation no later byte can change, `.Identifier`
+/// for what starts a word, a trivia kind for ASCII white space, and `.Unknown` when more has to be read.
+priv const FIRST_BYTE: [Kind; 256] = first_byte_kinds()
+
+priv fn first_byte_kinds() -> [Kind; 256] {
+    let kinds: [Kind; 256] = [.Unknown; 256]
+    for b in 'a'..='z' { kinds[b] = .Identifier }
+    for b in 'A'..='Z' { kinds[b] = .Identifier }
+    kinds['_'] = .Identifier
+    kinds['$'] = .Identifier
+    kinds['\t'] = .WhitespaceTrivia
+    kinds[0x0b] = .WhitespaceTrivia
+    kinds[0x0c] = .WhitespaceTrivia
+    kinds[' '] = .WhitespaceTrivia
+    kinds['\n'] = .NewLineTrivia
+    kinds['\r'] = .NewLineTrivia
+    kinds['('] = .OpenParenToken
+    kinds[')'] = .CloseParenToken
+    kinds['['] = .OpenBracketToken
+    kinds[']'] = .CloseBracketToken
+    kinds['{'] = .OpenBraceToken
+    kinds['}'] = .CloseBraceToken
+    kinds[','] = .CommaToken
+    kinds[':'] = .ColonToken
+    kinds[';'] = .SemicolonToken
+    kinds['@'] = .AtToken
+    kinds['~'] = .TildeToken
+    kinds
+}
+
+/// Passes over white space and scans the token after it when `FIRST_BYTE` decides what it is, as it does for most.
+/// Otherwise returns false with the position at the first byte that needs a closer look.
+@inline
+priv fn scan_common(text: [u8], mut t: ScannerState) -> bool {
+    let at = t.pos
+    while at < text.len() {
+        let kind = FIRST_BYTE[text[at].to_u64()]
+        match kind {
+            .WhitespaceTrivia => { at += 1 }
+            .NewLineTrivia => {
+                t.token_flags |= TokenFlagsPrecedingLineBreak
+                at = skip_ascii_white_space(text, at + 1)
+            }
+            .Identifier => {
+                t.pos = at
+                t.token_start = at
+                return scan_ascii_word(text, mut t)
+            }
+            .Unknown => { break }
+            _ => {
+                t.token_start = at
+                t.pos = at + 1
+                t.token = kind
+                return true
+            }
+        }
+    }
+    t.pos = at
+    false
+}
+
 /// Scans the next token and returns its kind.
 pub fn Scanner.scan(mut s: Scanner) -> Kind {
     s.state.full_start_pos = s.state.pos
     s.state.token_flags = 0
+    let end = s.state.text_end
     loop {
+        if s.skip_trivia && scan_common(s.text.view_range(0, end), mut s.state) { break }
         let start = s.state.pos
         s.state.token_start = start
         if start >= s.end {
@@ -253,21 +323,16 @@ pub fn Scanner.scan(mut s: Scanner) -> Kind {
         let ch = s.text[start]
         match ch {
             '\t' | 0x0b | 0x0c | ' ' => {
-                s.state.pos = start + 1
-                if s.skip_trivia { continue }
                 s.skip_white_space_single_line()
                 s.state.token = .WhitespaceTrivia
             }
             '\n' | '\r' => {
                 s.state.token_flags |= TokenFlagsPrecedingLineBreak
-                if s.skip_trivia {
-                    s.state.pos = skip_ascii_white_space(s.source(), start + 1)
-                    continue
-                }
                 s.punctuation(if ch == '\r' && s.char_at(1) == '\n' { 2 } else { 1 }, .NewLineTrivia)
             }
             'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g' | 'h' | 'i' | 'j' | 'k' | 'l' | 'm' | 'n' | 'o' | 'p' | 'q' | 'r' | 's' | 't' | 'u' | 'v' | 'w' | 'x' | 'y' | 'z' => s.scan_word(),
             'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'G' | 'H' | 'I' | 'J' | 'K' | 'L' | 'M' | 'N' | 'O' | 'P' | 'Q' | 'R' | 'S' | 'T' | 'U' | 'V' | 'W' | 'X' | 'Y' | 'Z' | '_' | '$' => s.scan_word(),
+            '(' | ')' | '[' | ']' | '{' | '}' | ',' | ':' | ';' | '@' | '~' => s.punctuation(1, FIRST_BYTE[ch.to_u64()]),
             '!' => {
                 if s.char_at(1) != '=' {
                     s.punctuation(1, .ExclamationToken)
@@ -293,8 +358,6 @@ pub fn Scanner.scan(mut s: Scanner) -> Kind {
                     s.punctuation(1, .AmpersandToken)
                 }
             }
-            '(' => s.punctuation(1, .OpenParenToken),
-            ')' => s.punctuation(1, .CloseParenToken),
             '*' => {
                 let next = s.char_at(1)
                 if next == '=' {
@@ -322,7 +385,6 @@ pub fn Scanner.scan(mut s: Scanner) -> Kind {
                     s.punctuation(1, .PlusToken)
                 }
             }
-            ',' => s.punctuation(1, .CommaToken),
             '-' => {
                 let next = s.char_at(1)
                 if next == '=' {
@@ -362,8 +424,6 @@ pub fn Scanner.scan(mut s: Scanner) -> Kind {
             }
             '0' => { s.state.token = s.scan_number_with_specifier() }
             '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => { s.state.token = s.scan_number() }
-            ':' => s.punctuation(1, .ColonToken),
-            ';' => s.punctuation(1, .SemicolonToken),
             '<' => {
                 let next = s.char_at(1)
                 if next == '<' {
@@ -418,10 +478,7 @@ pub fn Scanner.scan(mut s: Scanner) -> Kind {
                     s.punctuation(1, .QuestionToken)
                 }
             }
-            '[' => s.punctuation(1, .OpenBracketToken),
-            ']' => s.punctuation(1, .CloseBracketToken),
             '^' => if s.char_at(1) == '=' { s.punctuation(2, .CaretEqualsToken) } else { s.punctuation(1, .CaretToken) },
-            '{' => s.punctuation(1, .OpenBraceToken),
             '|' => {
                 let next = s.char_at(1)
                 if next == '|' {
@@ -439,9 +496,6 @@ pub fn Scanner.scan(mut s: Scanner) -> Kind {
                     s.punctuation(1, .BarToken)
                 }
             }
-            '}' => s.punctuation(1, .CloseBraceToken),
-            '~' => s.punctuation(1, .TildeToken),
-            '@' => s.punctuation(1, .AtToken),
             '#' => {
                 if s.char_at(1) == '!' {
                     if start == 0 {
@@ -593,7 +647,5 @@ priv fn Scanner.process_comment_directive(mut s: Scanner, start: u64, end: u64, 
 }
 
 /// Appends source text to `built`.
-fn Scanner.push_source(mut s: Scanner, start: u64, end: u64) { push_range(mut s.built, s.text, start, end) }
-
 @inline
-priv fn push_range(mut out: Vec<u8>, text: [u8], start: u64, end: u64) { out.push_bytes(text[start..end]) }
+fn Scanner.push_source(mut s: Scanner, start: u64, end: u64) { s.built.push_bytes(s.text[start..end]) }

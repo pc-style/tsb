@@ -328,7 +328,7 @@ func main() {
 		if err != nil {
 			panic(err)
 		}
-		names = append(names, strings.Fields(string(data))...)
+		names = append(names, strings.Split(strings.TrimSpace(string(data)), "\n")...)
 	}
 	w, err := os.Create(*outPath)
 	if err != nil {

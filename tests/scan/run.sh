@@ -3,18 +3,22 @@
 # usage: tests/scan/run.sh [parse|raw|fuzz|regex...]     (all four by default; needs Go 1.26 or later, 2 GB in $OUT)
 #
 # The oracle (tests/scan/oracle) is the reference scanner with its public entry points traced. `parse` records what the
-# reference parser asks of it on every file of the reference's test corpus, `raw` plain scans of the same files, `fuzz`
-# random operations on mutated pieces of them, `regex` generated regular expressions. SEED and COUNT vary the last two.
+# reference parser asks of it on every file of the reference's test corpus, its copy of TypeScript's own compiler and the
+# library files, `raw` plain scans of the same files, `fuzz` random operations on mutated pieces of them, `regex` generated
+# regular expressions. SEED and COUNT vary the last two.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 REF="$HOME/ref/ts/tsc"; OUT="${OUT:-/tmp/scantrace}"; GO="$(command -v go || echo "$HOME/go-sdk/go/bin/go")"
 SEED="${SEED:-1}"
-[ -d "$REF/testdata/tests" ] || git -C "$HOME/ref/ts" sparse-checkout add tsc/testdata/tests
+[ -d "$REF/testdata/tests" ] && [ -d "$REF/testdata/fixtures" ] || git -C "$HOME/ref/ts" sparse-checkout add tsc/testdata/tests tsc/testdata/fixtures
 mkdir -p "$OUT"
 python3 tests/scan/oracle/instrument.py "$REF" "$OUT"
 (cd "$REF" && "$GO" build -overlay "$OUT/overlay.json" -o "$OUT/scantrace" ./cmd/scantrace)
 blood build tsb_scan.main -o "$OUT/replay" >/dev/null
-find "$REF/testdata/tests" -type f | sort > "$OUT/files.txt"
+{
+  find "$REF/testdata/tests" -type f
+  find "$REF/testdata/fixtures" "$REF/internal/bundled" -type f \( -name '*.ts' -o -name '*.tsx' -o -name '*.js' \)
+} | sort > "$OUT/files.txt"
 status=0
 [ $# -gt 0 ] || set -- parse raw fuzz regex
 for m in "$@"; do
