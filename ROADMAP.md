@@ -12,6 +12,7 @@ measured results.
 - [x] Several checkers at once, with the same errors in the same order as with one.
 - [x] `ts.api`, a library for linters, codemods and editor tools, with two examples.
 - [x] `tsb -b` for a first build, `--clean` and `--dry`, and `--incremental` without edits.
+- [x] Completions in the editor, with the details of each. Check: `tests/lsp/compare.mjs --only completion,completionDetails`.
 
 ## 1. Builds after an edit
 
@@ -26,7 +27,6 @@ measured results.
 ## 2. Editors
 
 - [ ] The language server (26): diagnostics, hover (29), definitions, references, rename.
-- [ ] The details of one completion (20).
 - [ ] Signature help and inlay hints (22).
 - [ ] The 18 `@checkOrder: editorfirst` cases (22).
 
