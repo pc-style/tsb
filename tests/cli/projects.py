@@ -614,6 +614,30 @@ def notices_edits():
     return None
 
 
+def waits_for_saves():
+    """Says where a build under --watch reads tsconfig.json while a program saves it, which puts outputs beside the sources."""
+    at = WORK / "saves"
+    for args in (["-w"], ["-b", "-w"]):
+        write_folder(at, {"tsconfig.json": '{"compilerOptions": {"outDir": "out"}}', "a.ts": "export const a = 1;"}, [])
+        with open(at.parent / "saves.log", "wb") as log:
+            p = subprocess.Popen([str(TSB), *args], cwd=at, stdout=log)
+        builds = lambda: (at.parent / "saves.log").read_bytes().count(b"Watching for file changes")
+        end = time.time() + 20
+        while not builds() and time.time() < end:
+            time.sleep(0.05)
+        # Programs like Node empty the file first.
+        with open(at / "tsconfig.json", "w") as file:
+            time.sleep(0.01)
+            file.write('{"compilerOptions": {"outDir": "out", "removeComments": true}}')
+        while builds() < 2 and time.time() < end:
+            time.sleep(0.05)
+        p.kill()
+        p.wait()
+        if (at / "a.js").is_file():
+            return f"{args}: there is an a.js beside a.ts"
+    return None
+
+
 def updates_enums():
     """Says where the JavaScript of another file keeps the value of an enum that isn't constant any more, as it does with tsc."""
     at = WORK / "enums"
@@ -647,7 +671,7 @@ def main():
 
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
             results = list(pool.map(one, range(o.seed, o.seed + count)))
-        for check in (writes_again, misses_edits, notices_edits, updates_enums) if group == "fixed" else ():
+        for check in (writes_again, misses_edits, notices_edits, waits_for_saves, updates_enums) if group == "fixed" else ():
             if wrong := check():
                 print(f"{check.__name__}: {wrong}")
         kinds = collections.Counter(kind for _, kind, _ in results)
