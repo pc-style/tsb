@@ -355,3 +355,39 @@ test "with dbg" (seed: u64, mut t: std.Tape) { assert small(t.pick(2)) }   // re
 
 The parser and the printer reach `ts.todo`, which calls `dbg`. A test without parameters that makes its tapes with
 `std.tape.fresh(seed)` runs natively.
+
+## Passing on an element of a constant array copies the whole array
+
+```blood
+const NAMES: [str; 100] = ["a", "b"]  // and so on
+fn same(a: str, b: str) -> bool { a.len() == b.len() && a == b }
+fn find(name: str) -> u64 { for i in 0u64..100 { if same(NAMES[i], name) { return i } }; 999 }
+```
+
+Each call retains and drops all 100 strings, also with `--release`: a search takes 36 µs, and 350 µs in a table of 162 structs
+of which `same` gets one field. Looking up the options in a config file spent 5 to 20 ms on that. `NAMES[i] == name`,
+`NAMES[i].clone()` and `for n in NAMES` don't copy the array. Neither does a slice of it, which is what tsb uses:
+`let names: [str] = NAMES`, then `same(names[i], name)`. An array of numbers or plain enums isn't affected.
+
+## A worker can't call a closure that comes from outside
+
+```blood
+fn each(mut xs: Vec<u32>, f: |mut [u32]| -> () from {}) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut xs, 10) { _, part => f(mut part) }
+}
+```
+
+`rejected worker_violation: parallel callbacks can only read captures`, so nothing of our own can wrap `par_map` or
+`par_for_chunks_mut` and take a callback. The other way round works: call the wrapper inside the callback, with a closure
+written there. `Ast.merged` does it once for each column.
+
+## A slice of a field can't go beside another field passed `mut` in a struct that holds a view
+
+```blood
+struct Store { up: Option<view Store>, names: Vec<u32> = [], index: Vec<u32> = [] }
+fn fill(names: [u32], mut index: Vec<u32>) { index[0] = names[0] }
+fn Store.put(mut a: Store) { fill(a.names, mut a.index) }
+```
+
+`BIR ownership rule LenderKilled: lender was overwritten or dropped while a loan was live`. It works without the view field, and
+when `fill` takes `names: Vec<u32>`.
