@@ -26,12 +26,12 @@ On zod, tsb runs 12.2 billion instructions where tsrs runs 6.0. No function take
 
 | Part | Thread | tsb and tsrs on zod at bcf4a34, million instructions |
 |---|---|---|
-| Member resolution | 28 | 2999, 1030 |
+| Member resolution | 28; properties of unions and intersections 20 | 2999, 1030 |
 | Instantiation | 22 | 2024, 1018 |
 | Symbols, names, sorting | lead | 1714, 400 |
 | Relations; unions and intersections | 27 | 2030, 1077 |
 | Expressions, statements, contextual types, calls | 23 | 1257, 666 |
-| Control flow; binding | 10 | 735, 434 |
+| Control flow; binding | 15b; 10 | 735, 434 |
 | Parsing and scanning | 08 | 705, 405 |
 | Inference, conditional types | 25 | 782, 320 |
 | Indexed and property access | 26 | 543, 190 |

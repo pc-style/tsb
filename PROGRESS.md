@@ -40,25 +40,26 @@ error and needs a message to go on.
 
 ## Who owns what
 
-A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-23T15:30Z; the others are done:
+A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-23T16:10Z; the others are done:
 
 **The goal since 15:00Z is to be faster than tsrs.** The table under "Speed" in ROADMAP.md says which thread has which part of the work.
 
 - Lead: symbols and names; also huge pages for malloc.
-- 22: the speed of instantiation. The import adder is done, and 29 lands it.
+- 22: the speed of instantiation.
 - 28: the speed of member resolution. Reusing mapped members is done (5b2b602); next is what each call costs. research/tsrs-gap.md has the comparison.
 - 27: the speed of unions, then of relations.
 - 01: the pages of `PagedMap`, then the CPU time of `-b`. Parsed declaration files are shared (d310d8e), which saves 7% CPU time.
 - 07: what loading keeps in memory, and loading speed.
 - 08: the speed of parsing and scanning.
-- 10: the speed of control flow and binding.
+- 10: the speed of binding.
+- 15b: the speed of control flow. Config, command line and `--watch` are done on Linux.
 - 17: the speed of `--incremental`.
 - 23: the speed of expressions, statements, contextual types and calls.
 - 24: a run of the whole suite after landings, then the speed of writing files.
 - 31: four checkers: page faults and memory.
 - 18: the pass list of the editor tests. Of the 13 bugs that random edits and requests found, 26 has fixed its eight (b030011) and 20 four of its five (6375d82). Left: `tests/lsp/findings/files-listed-before-open.json`.
 - 26: the speed of indexed and property access. Its open list for the language server is done (b030011).
-- 20: edits that change imports. Left: a file created after its import, and closing one.
+- 20: the speed of properties of unions and intersections. Edits that change imports are done; five findings of random edits are open.
 - 21: the `--api` server: symbols, types and signatures next. Then code that nothing calls in `src/ls`, once the editor threads are done.
 - 25: the speed of inference and conditional types. Content mappers in the language server are done (db62362).
 - 32: why many requests at the same time can get different answers, then a model of what an edit makes stale.
@@ -67,6 +68,7 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
     `src/ls/format*.blood` and `src/ls/organize_imports.blood` stay with 08.
   - 15: import fixes in code actions.
   - 27: the change tracker, and code actions other than import fixes and organizing imports.
+  - 29: implementing an interface or an abstract class, the preferences for new import paths, and titles of code actions in the user's language.
 
 macOS and Windows wait: testing on a Mac needs a machine that costs money.
 
