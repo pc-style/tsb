@@ -33,10 +33,12 @@ sh install.sh --version 0.0.19
 Then, in this folder:
 
 ```
-blood --db /tmp/tsb-db build --release --lto thin -o build/tsb
+blood --db /tmp/tsb-db build --release --lto thin --symbols -o build/tsb
+strip -S build/tsb
 ```
 
-The binary needs nothing else: TypeScript's library declarations are inside it. It takes the same command line as `tsc`: `build/tsb -p PROJECT`, or `build/tsb FILE.ts`. [examples/](examples)
+With `--symbols`, a crash report names the functions that led to it; `strip -S` takes out the debug information, which that
+doesn't need. The binary needs nothing else: TypeScript's library declarations are inside it. It takes the same command line as `tsc`: `build/tsb -p PROJECT`, or `build/tsb FILE.ts`. [examples/](examples)
 has small projects to try, and a linter and a codemod written with tsb as a library.
 
 `tools/release.sh` builds a faster binary, and takes about four times as long. It records an instrumented tsb while that compiles

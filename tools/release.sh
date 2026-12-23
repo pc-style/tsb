@@ -95,6 +95,8 @@ step "3/4 merging the profiles with $profdata"
 
 step "4/4 building with the profile"
 mkdir -p "$(dirname "$out")"
-blood --db "$work/db-release" build --release --lto thin --pgo use="$work/tsb.profdata" -o "$out" >"$work/log" 2>&1 \
+# With symbols, a crash report names the functions that led to it. The debug information, half of the file, adds nothing to that.
+blood --db "$work/db-release" build --release --lto thin --symbols --pgo use="$work/tsb.profdata" -o "$out" >"$work/log" 2>&1 \
   || { tail -20 "$work/log" >&2; fail "the build with the profile failed"; }
+strip -S "$out"
 step "built $out"
