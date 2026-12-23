@@ -68,6 +68,46 @@ pub fn SourceFile.canonical_path(f: SourceFile) -> view str {
     if f.is_content_mapped() && !f.content_mapper[0].canonical_path.is_empty() { f.content_mapper[0].canonical_path } else { f.path }
 }
 
+/// Which parts of a file that a content mapper made come from where, unless the mapper failed.
+pub fn SourceFile.span_map(f: SourceFile) -> Option<view ts.contentmapper.SpanMap> {
+    if !f.is_content_mapped() { return .None }
+    match f.content_mapper[0].span_map { .Some(map) => .Some(map), .None => .None }
+}
+
+/// Where a range of the text is in the original. With a feature, only the parts of the file count that take part in it.
+pub fn SourceFile.original_range(f: SourceFile, pos: u32, end: u32, feature: Option<i64>) -> (u32, u32, ts.contentmapper.Fidelity) {
+    let .Some(map) = f.span_map() else { return (pos, end, .Exact) }
+    let (from, to, fidelity) = if feature is .Some(wanted) {
+        map.virtual_to_original_span_for_feature(pos.to_i64(), end.to_i64(), wanted)
+    } else { map.virtual_to_original_span(pos.to_i64(), end.to_i64()) }
+    (from.to_u32(), to.to_u32(), fidelity)
+}
+
+/// The id by which `DiagFiles` gives the original text of a file, under the name that the file system has for it. It's the same
+/// one for all files that were made from one. A file that no content mapper made keeps its id.
+pub fn Program.original_file(p: Program, file: FileId) -> FileId {
+    if file.i >= VIRTUAL_TEXT { return file }
+    let f: view SourceFile = p.files[file.i.to_u64()]
+    if !f.has_span_map() { return file }
+    FileId { i: p.canonical_file(file).i | ORIGINAL_TEXT }
+}
+
+/// For a supplemental file, the one that its content mapper made it with. Other files stay as they are.
+pub fn Program.canonical_file(p: Program, file: FileId) -> FileId {
+    let f: view SourceFile = p.files[file.i.to_u64()]
+    if f.is_content_mapper_supplemental() { p.get_source_file_by_path(f.canonical_path()) ?? file } else { file }
+}
+
+/// The file itself and the supplemental files that its content mapper made from it.
+pub fn Program.files_made_from(p: Program, file: FileId) -> Vec<FileId> {
+    let out: Vec<FileId> = [file]
+    let f: view SourceFile = p.files[file.i.to_u64()]
+    if f.is_content_mapped() {
+        for name in f.content_mapper[0].supplemental_files { out.push(p.get_source_file(name) ?? continue) }
+    }
+    out
+}
+
 /// Lets the loader find the files that the content mappers of the program and of the projects it refers to handle.
 fn FileLoader.use_content_mappers(mut l: FileLoader, config: ParsedCommandLine) {
     if !config.content_mappers.is_empty() {
@@ -95,48 +135,90 @@ fn FileLoader.use_content_mappers(mut l: FileLoader, config: ParsedCommandLine) 
     }
 }
 
+/// What a mapper made of a file that a language server had in its last program.
+pub struct KnownTransform { identity: str, content: str, sources: Vec<MappedSource> }
+
 /// The mappers of a program while it's loaded.
 @derive(Default)
 struct ContentMapping {
+    /// The program's own config comes first, and then the projects that it refers to if the program has their sources.
+    configs: Vec<ConfigMapping> = []
+    /// Errors that aren't about one file: `contentMapperDiagnostics`.
+    diagnostics: Vec<Diagnostic> = []
+    has_files: bool = false
+    /// What a language server keeps for its next program, by path.
+    transformed: Map<str, KnownTransform> = Map.new()
+}
+
+/// The mappers of one config file.
+@derive(Default)
+struct ConfigMapping {
     /// `None` when they may not run.
     project: Option<ts.contentmapper.Project> = .None
     /// By mapper: it couldn't be started, or may not be.
     unavailable: Vec<bool> = []
     failures: Vec<u32> = []
-    /// Errors that aren't about one file: `contentMapperDiagnostics`.
-    diagnostics: Vec<Diagnostic> = []
 }
 
-fn ContentMapping.new(config: ParsedCommandLine) -> ContentMapping needs { ts.contentmapper.Tools } {
+fn ConfigMapping.new(config: ParsedCommandLine, allows_external_code: bool) -> ConfigMapping needs { ts.contentmapper.Tools } {
     let count = config.content_mappers.len()
-    ContentMapping {
-        project: ts.contentmapper.Project.acquire(config.config_name(), config.content_mappers, config.options),
+    ConfigMapping {
+        project: ts.contentmapper.Project.acquire(config.config_name(), config.content_mappers, config.options, allows_external_code),
         unavailable: Vec.filled(count, false), failures: Vec.filled(count, 0),
     }
+}
+
+/// `newContentMapperProjects`
+fn ContentMapping.new(config: ParsedCommandLine, references: ProjectReferences) -> ContentMapping needs { ts.contentmapper.Tools } {
+    let m = ContentMapping { configs: [ConfigMapping.new(config, config.allows_external_code)] }
+    if !references.uses_sources { return m }
+    for p in references.projects {
+        // References can lead back to the program's own config.
+        m.configs.push(if p.file_name == config.config_name() { ConfigMapping {} } else { ConfigMapping.new(p.config, config.allows_external_code) })
+    }
+    m
+}
+
+fn ContentMapping.has_mappers(m: ContentMapping) -> bool { m.configs.any({ c => !c.unavailable.is_empty() }) }
+
+/// The row in `ContentMapping.configs` of the config that says how the file is mapped, unless the program gets the output of a
+/// referenced project in place of the file: `getContentMapperConfigForSource`.
+fn ProjectReferences.find_mapping_config(r: ProjectReferences, path: str, own_config: str) -> Option<u64> {
+    let .Some(file) = r.find_source(path) else { return .Some(0) }
+    if !r.uses_sources { return .None }
+    let project = r.files[file.to_u64()].project.to_u64()
+    .Some(if r.projects[project].file_name == own_config { 0 } else { project + 1 })
 }
 
 /// Transforms the content-mapped files among `jobs`. Their supplemental files are loaded with them.
 fn ContentMapping.transform(mut m: ContentMapping, l: FileLoader, config: ParsedCommandLine, mut jobs: Vec<LoadJob>)
     needs { ts.vfs.Fs, ts.contentmapper.Tools }
 {
-    if config.content_mappers.is_empty() { return }
+    if !m.has_mappers() { return }
     // The last file first, as in the reference with `--singleThreaded`. It decides which files a mapper fails on before it's given up.
     for k in 0..jobs.len() {
         let i = jobs.len() - 1 - k
         if jobs[i].is_for_automatic_type_directive || jobs[i].mapped.is_some() { continue }
-        // The program gets the output of a referenced project's file.
-        if l.references.find_source(jobs[i].path).is_some() { continue }
-        let .Some((mapper, _)) = l.content_mapper_matcher.find(jobs[i].file_name) else { continue }
+        let .Some(row) = l.references.find_mapping_config(jobs[i].path, config.config_name()) else { continue }
+        let .Some(mapper) = l.find_content_mapper(row, jobs[i].file_name) else { continue }
         let file_name = jobs[i].file_name.clone()
         let path = jobs[i].path.clone()
         let .Some(content) = ts.vfs.Fs.read_file(file_name) else { continue }
-        jobs[i].mapped = .Some(m.transform_file(config, mapper, file_name, path, content))
+        let owner: view ParsedCommandLine = if row == 0 { config } else { l.references.projects[row - 1].config }
+        m.has_files = true
+        jobs[i].mapped = .Some(m.transform_file(l, owner, row, mapper, file_name, path, content))
     }
+}
+
+/// The place in its config of the mapper for a file. `row` is that of the config in `ContentMapping.configs`.
+fn FileLoader.find_content_mapper(l: FileLoader, row: u64, file_name: str) -> Option<u64> {
+    if row == 0 { return .Some(l.content_mapper_matcher.find(file_name)?.0) }
+    match l.references.projects[row - 1].resolver.file_matcher { .Some(matcher) => .Some(matcher.find(file_name)?.0), .None => .None }
 }
 
 /// The virtual file first, then the supplemental ones.
 fn ContentMapping.transform_file(
-    mut m: ContentMapping, config: ParsedCommandLine, mapper: u64, file_name: str, path: str, content: str,
+    mut m: ContentMapping, l: FileLoader, config: ParsedCommandLine, row: u64, mapper: u64, file_name: str, path: str, content: str,
 ) -> Vec<MappedSource> needs { ts.vfs.Fs, ts.contentmapper.Tools } {
     let definition: view ts.contentmapper.Mapper = config.content_mappers[mapper]
     let info = ContentMapperInfo {
@@ -144,30 +226,32 @@ fn ContentMapping.transform_file(
         virtual_file_name: "$file_name${EXTENSION_TS}", original_text: content.clone(),
         original_line_starts: compute_ecma_line_starts(content),
     }
-    let .Some(project) = std.mem.take(mut m.project) else {
-        if !m.unavailable[mapper] {
-            m.unavailable[mapper] = true
+    let .Some(project) = std.mem.take(mut m.configs[row].project) else {
+        if !m.configs[row].unavailable[mapper] {
+            m.configs[row].unavailable[mapper] = true
             m.diagnostics.push(content_mappers_location(config).diagnostic(
                 .Content_mappers_require_the_runExternalCode_command_line_flag_to_be_enabled, [],
             ))
         }
         return [MappedSource { text: "", info }]
     }
-    let out = m.transform_in(mut project, config, mapper, file_name, path, content, move info)
-    m.project = .Some(move project)
+    let out = m.transform_in(mut project, l, config, row, mapper, file_name, path, content, move info)
+    m.configs[row].project = .Some(move project)
     out
 }
 
 fn ContentMapping.transform_in(
-    mut m: ContentMapping, mut project: ts.contentmapper.Project, config: ParsedCommandLine, mapper: u64, file_name: str, path: str,
-    content: str, move info: ContentMapperInfo,
+    mut m: ContentMapping, mut project: ts.contentmapper.Project, l: FileLoader, config: ParsedCommandLine, row: u64, mapper: u64,
+    file_name: str, path: str, content: str, move info: ContentMapperInfo,
 ) -> Vec<MappedSource> needs { ts.vfs.Fs, ts.contentmapper.Tools } {
     let definition: view ts.contentmapper.Mapper = config.content_mappers[mapper]
     let label = definition.diagnostic_name()
     let identity = project.identity(mapper)
     if identity is .Ok(known) { info.transform_identity = known.clone() }
-    if m.unavailable[mapper] || m.failures[mapper] >= MAX_CONTENT_MAPPER_FAILURES { return [MappedSource { text: "", info }] }
-    let result: std.Result<ts.contentmapper.TransformResult, ts.contentmapper.TransformProblem> = if identity is .Err(problem) {
+    if m.configs[row].unavailable[mapper] || m.configs[row].failures[mapper] >= MAX_CONTENT_MAPPER_FAILURES { return [MappedSource { text: "", info }] }
+    let known: Vec<MappedSource> = []
+    if l.earlier is .Some(earlier) { known = earlier.find_transform(path, info.transform_identity, content) }
+    let result: std.Result<Vec<MappedSource>, ts.contentmapper.TransformProblem> = if !known.is_empty() { .Ok(known) } else if identity is .Err(problem) {
         // The reference doesn't say more when the tool of a mapper with `dynamicConfig` can't be started.
         if problem is .File(_) { .Err(problem.clone()) } else {
             .Err(ts.contentmapper.TransformProblem.File(
@@ -175,12 +259,19 @@ fn ContentMapping.transform_in(
             ))
         }
     } else {
-        project.transform(mapper, file_name, content)
+        match project.transform(mapper, file_name, content) {
+            .Ok(files) => .Ok(mapped_sources(files, info, file_name, path)),
+            .Err(e) => .Err(e.clone()),
+        }
     }
     let problem = match result {
-        .Ok(files) => {
-            let sources = mapped_sources(files, info, file_name, path)
-            let .Some(taken) = find_existing_file(sources) else { return sources }
+        .Ok(sources) => {
+            let .Some(taken) = find_existing_file(sources) else {
+                if l.earlier.is_some() {
+                    m.transformed.insert(path.clone(), KnownTransform { identity: info.transform_identity.clone(), content: content.clone(), sources: sources.clone() })
+                }
+                return sources.clone()
+            }
             ts.contentmapper.TransformProblem.File(new_compiler_diagnostic(
                 .Content_mapper_supplemental_output_file_0_conflicts_with_an_existing_file, [taken],
             ))
@@ -189,7 +280,7 @@ fn ContentMapping.transform_in(
     }
     let shown: Diagnostic = match problem {
         .Initialize(d) => {
-            m.unavailable[mapper] = true
+            m.configs[row].unavailable[mapper] = true
             m.diagnostics.push(ts.contentmapper.could_not_be_initialized(definition, d))
             return [MappedSource { text: "", info }]
         }
@@ -200,8 +291,8 @@ fn ContentMapping.transform_in(
         }
         .Mapping(e) => content_mapper_mapping_diagnostic(label, e),
     }
-    m.failures[mapper] += 1
-    if m.failures[mapper] == MAX_CONTENT_MAPPER_FAILURES {
+    m.configs[row].failures[mapper] += 1
+    if m.configs[row].failures[mapper] == MAX_CONTENT_MAPPER_FAILURES {
         m.diagnostics.push(new_compiler_diagnostic(
             .The_content_mapper_0_failed_1_times_and_will_not_be_used, [label.clone(), "$MAX_CONTENT_MAPPER_FAILURES"],
         ))
@@ -275,26 +366,37 @@ pub struct ContentMapperInputs {
 }
 
 /// The tools get no more requests after this.
-fn ContentMapping.finish(mut m: ContentMapping) -> ContentMapperInputs needs { ts.contentmapper.Tools } {
-    let .Some(project) = std.mem.take(mut m.project) else { return ContentMapperInputs {} }
-    let identities = project.identities()
-    let watched_files = project.watched_files()
-    project.release()
+///
+/// With `asks_all`, every tool with `dynamicConfig` is asked which files it reads, also when it had nothing to transform.
+fn ContentMapping.finish(mut m: ContentMapping, asks_all: bool) -> ContentMapperInputs needs { ts.contentmapper.Tools } {
+    let identities: std.Result<Vec<str>, Diagnostic> = .Ok([])
+    let watched_files: Vec<str> = []
+    for i in 0..m.configs.len() {
+        let .Some(project) = std.mem.take(mut m.configs[i].project) else { continue }
+        if asks_all {
+            let found = project.identities()
+            if i == 0 { identities = move found }
+        }
+        watched_files.append_move(project.watched_files())
+        project.release()
+    }
     ContentMapperInputs { identities, watched_files }
 }
 
 pub fn content_mapper_inputs(config: ParsedCommandLine) -> ContentMapperInputs needs { ts.contentmapper.Tools } {
-    let m = ContentMapping.new(config)
-    m.finish()
+    let m = ContentMapping.new(config, ProjectReferences {})
+    m.finish(true)
 }
 
 /// What the mappers have against their options, once every file is loaded.
-fn ContentMapping.option_diagnostics(m: ContentMapping, config: ParsedCommandLine) -> Vec<Diagnostic> {
+fn ContentMapping.option_diagnostics(m: ContentMapping, config: ParsedCommandLine, references: ProjectReferences) -> Vec<Diagnostic> {
     let out: Vec<Diagnostic> = []
-    if m.project is .Some(project) {
+    for row in 0..m.configs.len() {
+        let .Some(project) = m.configs[row].project else { continue }
+        let owner: view ParsedCommandLine = if row == 0 { config } else { references.projects[row - 1].config }
         for o in project.option_diagnostics() {
             let d = o.diagnostic.clone()
-            let at = content_mapper_option_location(config, o.mapper, o.path)
+            let at = content_mapper_option_location(owner, o.mapper, o.path)
             d.file = at.file
             d.pos = at.pos
             d.end = at.end
@@ -416,6 +518,22 @@ fn Program.diagnostic_to_show(p: Program, move d: Diagnostic) -> Diagnostic {
     d.pos = pos.to_u32()
     d.end = end.to_u32()
     d
+}
+
+/// Moves a diagnostic to the original text of its file, for an editor. One about code that the mapper made up goes to the start of
+/// the file, and the answer is false.
+pub fn Program.restore_diagnostic(p: Program, mut d: Diagnostic) -> bool {
+    if !d.has_file() || d.file.i >= VIRTUAL_TEXT { return true }
+    let f: view SourceFile = p.files[d.file.i.to_u64()]
+    let .Some(map) = f.span_map() else { return true }
+    d.file = p.original_file(d.file)
+    if d.external.is_some() { return true }
+    restore_alias(f, map, mut d)
+    let (pos, end, fidelity) = f.original_range(d.pos, d.end, .None)
+    let is_there = fidelity != .None
+    d.pos = if is_there { pos } else { 0 }
+    d.end = if is_there { end } else { 0 }
+    is_there
 }
 
 /// Puts the name that the original text has into a message about an alias.

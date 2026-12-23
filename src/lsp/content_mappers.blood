@@ -1,0 +1,330 @@
+// Content mappers in the editor: the parts of internal/lsp/server.go and internal/project that are about them.
+namespace ts.lsp
+
+/// Whether the answer has the places of the original text. The others would lead to wrong places or change them.
+fn is_mapped_request(method: str) -> bool {
+    match method {
+        "textDocument/formatting" => false,
+        "textDocument/onTypeFormatting" => false,
+        "textDocument/rangeFormatting" => false,
+        _ => true,
+    }
+}
+
+/// The directories that the client opened, which it can say in three ways: `getInitialWorkspaceRoots`.
+fn workspace_roots(params: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    if field(params, "workspaceFolders") is .Some(folders) && folders != b"null" {
+        for folder in elements(folders) { add_workspace_root(string_at(folder, "uri") ?? "", mut out) }
+    } else if string_at(params, "rootUri") is .Some(uri) && uri.starts_with("file://") {
+        add_workspace_root(uri, mut out)
+    } else if string_at(params, "rootPath") is .Some(path) && ts.path_is_absolute(path) {
+        out.push(ts.normalize_path(path))
+    }
+    out
+}
+
+fn add_workspace_root(uri: str, mut out: Vec<str>) {
+    if uri.starts_with("file://") { out.push(file_name_of_uri(uri)) }
+}
+
+/// What a mapper must allow for a part of the file so that the request finds something there.
+fn mapped_feature_of(method: str) -> i64 {
+    match method {
+        "textDocument/hover" => ts.contentmapper.FEATURE_HOVER,
+        "textDocument/linkedEditingRange" => ts.contentmapper.FEATURE_LINKED_EDITING,
+        "textDocument/definition" | "custom/textDocument/sourceDefinition" => ts.contentmapper.FEATURE_DEFINITION,
+        "textDocument/typeDefinition" => ts.contentmapper.FEATURE_TYPE_DEFINITION,
+        "textDocument/implementation" => ts.contentmapper.FEATURE_IMPLEMENTATION,
+        "textDocument/references" | "textDocument/_vs_references" | "callHierarchy/incomingCalls" => ts.contentmapper.FEATURE_REFERENCES,
+        "textDocument/documentHighlight" | "custom/textDocument/multiDocumentHighlight" => ts.contentmapper.FEATURE_DOCUMENT_HIGHLIGHTS,
+        "textDocument/prepareRename" | "textDocument/rename" => ts.contentmapper.FEATURE_RENAME,
+        "textDocument/signatureHelp" => ts.contentmapper.FEATURE_SIGNATURE_HELP,
+        "textDocument/completion" => ts.contentmapper.FEATURE_COMPLETION,
+        "textDocument/prepareCallHierarchy" | "$/findDeclarations" => ts.contentmapper.FEATURE_CALL_HIERARCHY,
+        _ => ts.contentmapper.ALL_FEATURES,
+    }
+}
+
+// ---- Which files the client should watch and ask about
+
+/// A project tells the server with this what its content mappers handle and read.
+const CONTENT_MAPPERS: str = "$/contentMappers"
+
+/// Files that a content mapper handles, as a client looks for them: `ContentMapperSelector`.
+struct MapperSelector {
+    /// The directory that the pattern starts from, or "" for any.
+    base: str
+    pattern: str
+    extension: str
+}
+
+fn mapper_extension_pattern(extension: str) -> str { "**/*$extension" }
+
+fn MapperSelector.cmp(a: MapperSelector, b: MapperSelector) -> Ordering {
+    if a.base != b.base { a.base.cmp(b.base) } else if a.pattern != b.pattern { a.pattern.cmp(b.pattern) } else { a.extension.cmp(b.extension) }
+}
+
+/// `collectConfiguredContentMappers`
+fn add_mapper_selectors(config: ts.ParsedCommandLine, mut out: Vec<MapperSelector>) {
+    for m in config.content_mappers {
+        let .Some(include) = m.include else {
+            for extension in m.extensions { out.push(MapperSelector { base: "", pattern: mapper_extension_pattern(extension), extension: extension.clone() }) }
+            continue
+        }
+        for spec in include {
+            let absolute = ts.get_normalized_absolute_path(spec, config.base_directory)
+            for extension in m.extensions {
+                if mapper_selector_pattern(absolute, extension) is .Some(pattern) {
+                    out.push(MapperSelector.new(config.base_directory, pattern, extension))
+                }
+            }
+        }
+    }
+}
+
+/// A pattern may match too much, because the server looks again which files are mapped.
+fn mapper_selector_pattern(include: str, extension: str) -> Option<str> {
+    let pattern = ts.normalize_slashes(include)
+    if ts.is_implicit_glob(ts.get_base_file_name(pattern)) { pattern = ts.combine_paths(pattern, "**/*") }
+    for special in ["[", "]", "{", "}"] { pattern = std.text.replace(pattern, special, "?") }
+    if std.text.lower(pattern).ends_with(std.text.lower(extension)) { return .Some(pattern) }
+    if !pattern.contains("*") && !pattern.contains("?") { return .None }
+    if pattern.ends_with("*") {
+        let last = ts.get_base_file_name(pattern)
+        if ts.is_implicit_glob(last[..last.len() - 1]) { return .Some("$pattern$extension") }
+    }
+    .Some(pattern)
+}
+
+fn MapperSelector.new(directory: str, pattern: str, extension: str) -> MapperSelector {
+    let bytes: [u8] = pattern
+    let length = ts.get_root_length(pattern)
+    for i in 0..bytes.len() {
+        if bytes[i] is '*' | '?' { break }
+        if bytes[i] == '/' { length = std.num.max(length, i) }
+    }
+    if length == 0 { return MapperSelector { base: directory.clone(), pattern: pattern.clone(), extension: extension.clone() } }
+    let rest = pattern[length..].clone()
+    MapperSelector {
+        base: ts.resolve_in_directory(directory, pattern[..length].clone()),
+        pattern: if rest.starts_with("/") { rest[1..].clone() } else { rest }, extension: extension.clone(),
+    }
+}
+
+/// Notes which files the tools read, and tells the server if anything about the mappers changed.
+fn Project.report_content_mappers(mut p: Project, loaded: ts.LoadedProgram, output: i32) needs { std.os.Libc } {
+    let watched: Vec<str> = loaded.content_mapper_inputs.watched_files.clone()
+    let selectors: Vec<MapperSelector> = []
+    add_mapper_selectors(loaded.config, mut selectors)
+    add_mapper_packages(loaded.config, mut watched)
+    for r in loaded.program.references.projects {
+        add_mapper_selectors(r.config, mut selectors)
+        if loaded.program.references.uses_sources { add_mapper_packages(r.config, mut watched) }
+    }
+    p.watched_files = []
+    for name in watched { p.watched_files.push(ts.path_key(name, p.documents.case_sensitive)) }
+    let w = JsonWriter.new()
+    w.open('{')
+    w.key("selectors")
+    w.open('[')
+    for s in selectors {
+        w.open('{')
+        w.string_field("base", s.base)
+        w.string_field("pattern", s.pattern)
+        w.string_field("extension", s.extension)
+        w.close('}')
+    }
+    w.close(']')
+    w.key("watchedFiles")
+    w.open('[')
+    for name in watched { w.string(name) }
+    w.close(']')
+    w.close('}')
+    let state = w.out.into_str_lossy()
+    if state == p.reported_mappers { return }
+    let _ = write_frame(output, call_message("", CONTENT_MAPPERS, state))
+    p.reported_mappers = move state
+}
+
+fn add_mapper_packages(config: ts.ParsedCommandLine, mut out: Vec<str>) {
+    for m in config.content_mappers {
+        if m.contribution == "" && m.package_directory != "" { out.push(ts.resolve_in_directory(m.package_directory, "package.json")) }
+    }
+}
+
+/// Lets the tools look at the project again when a file changed that they read: `refreshContentMapperProjectForChanges`. Returns
+/// whether one did.
+fn Project.refresh_content_mappers(p: Project, params: [u8], program: Option<view ts.Program>) -> bool needs { ts.contentmapper.Tools } {
+    if p.watched_files.is_empty() { return false }
+    let is_affected = false
+    for change in elements(field(params, "changes") ?? b"[]") {
+        let path = ts.path_key(file_name_of_uri(string_at(change, "uri") ?? ""), p.documents.case_sensitive)
+        if p.watched_files.contains(path) { is_affected = true }
+    }
+    if !is_affected { return false }
+    ts.contentmapper.refresh_project(p.config_name)
+    if program is .Some(known) { for r in known.references.projects { ts.contentmapper.refresh_project(r.file_name) } }
+    true
+}
+
+// ---- In the server
+
+/// What the client was told about content-mapped files.
+@derive(Default)
+struct MapperRegistrations {
+    /// The extensions that the projects' mappers handle.
+    extensions: Vec<str> = []
+    /// The options of the last registrations, or "" when there are none.
+    selector: str = ""
+    watchers: str = ""
+}
+
+/// The requests that a client sends for content-mapped files once they are registered: the rows of `RegisterContentMapperSelectors`
+/// that this server answers. The end of the id, the method, the client's capability, and the options besides the files.
+fn mapped_requests() -> Vec<(str, str, str, str)> {
+    [
+        ("did-open", "textDocument/didOpen", "synchronization", ""),
+        ("did-change", "textDocument/didChange", "synchronization", "\"syncKind\":2"),
+        ("did-close", "textDocument/didClose", "synchronization", ""),
+        ("diagnostic", "textDocument/diagnostic", "diagnostic", DIAGNOSTIC_OPTIONS),
+        ("hover", "textDocument/hover", "hover", ""),
+        ("signature-help", "textDocument/signatureHelp", "signatureHelp", SIGNATURE_HELP_OPTIONS),
+        ("definition", "textDocument/definition", "definition", ""),
+        ("type-definition", "textDocument/typeDefinition", "typeDefinition", ""),
+        ("implementation", "textDocument/implementation", "implementation", ""),
+        ("references", "textDocument/references", "references", ""),
+        ("document-highlight", "textDocument/documentHighlight", "documentHighlight", ""),
+        ("completion", "textDocument/completion", "completion", COMPLETION_OPTIONS),
+        ("rename", "textDocument/rename", "rename", RENAME_OPTIONS),
+        ("semantic-tokens", "textDocument/semanticTokens", "semanticTokens", ""),
+        ("document-symbol", "textDocument/documentSymbol", "documentSymbol", ""),
+        ("folding-range", "textDocument/foldingRange", "foldingRange", ""),
+        ("selection-range", "textDocument/selectionRange", "selectionRange", ""),
+        ("inlay-hint", "textDocument/inlayHint", "inlayHint", ""),
+        ("code-lens", "textDocument/codeLens", "codeLens", CODE_LENS_OPTIONS),
+        ("code-action", "textDocument/codeAction", "codeAction", ""),
+        ("linked-editing", "textDocument/linkedEditingRange", "linkedEditingRange", ""),
+        ("call-hierarchy", "textDocument/prepareCallHierarchy", "callHierarchy", ""),
+    ]
+}
+
+/// Tells the client about the mappers of all projects, when they aren't what it was told last.
+fn Server.update_content_mappers(mut s: Server) needs { std.os.Libc } {
+    let selectors: Vec<MapperSelector> = []
+    let globs: Vec<str> = []
+    for extension in s.client.contributions.extensions {
+        selectors.push(MapperSelector { base: "", pattern: mapper_extension_pattern(extension), extension: extension.clone() })
+    }
+    for w in s.workers {
+        if !w.alive { continue }
+        for one in elements(field(w.content_mappers, "selectors") ?? b"[]") {
+            selectors.push(MapperSelector {
+                base: string_at(one, "base") ?? "", pattern: string_at(one, "pattern") ?? "", extension: string_at(one, "extension") ?? "",
+            })
+        }
+        for name in elements(field(w.content_mappers, "watchedFiles") ?? b"[]") { globs.push(std.json.Cursor.new(name).as_str() ?? continue) }
+    }
+    selectors.sort_by { a, b => a.cmp(b) }
+    let extensions: Vec<str> = []
+    for one in selectors { if !extensions.contains(one.extension) { extensions.push(one.extension.clone()) } }
+    for extension in extensions { globs.push(mapper_extension_pattern(extension)) }
+    globs.sort()
+    globs.dedup()
+    s.mapper_registrations.extensions = extensions.clone()
+    s.watch_content_mapper_files(globs)
+    // Documents are only synchronized for content mappers that can run.
+    if s.client.allows_external_code && true_at(s.client.capabilities, "textDocument.synchronization.dynamicRegistration") {
+        s.register_content_mappers(selectors, extensions)
+    }
+}
+
+/// The client watches the files that `register_for_changes` names in any case.
+fn Server.watch_content_mapper_files(mut s: Server, globs: Vec<str>) needs { std.os.Libc } {
+    if !true_at(s.client.capabilities, "workspace.didChangeWatchedFiles.dynamicRegistration") { return }
+    let w = JsonWriter.new()
+    w.open('[')
+    for glob in globs {
+        w.open('{')
+        w.string_field("globPattern", glob)
+        w.close('}')
+    }
+    w.close(']')
+    let watchers = if globs.is_empty() { "" } else { w.out.into_str_lossy() }
+    if watchers == s.mapper_registrations.watchers { return }
+    let named = "\"id\":\"content-mapper-file-watch-id\",\"method\":\"workspace/didChangeWatchedFiles\""
+    if s.mapper_registrations.watchers != "" { s.ask_client("client/unregisterCapability", "{\"unregisterations\":[{$named}]}") }
+    if watchers != "" {
+        s.ask_client("client/registerCapability", "{\"registrations\":[{$named,\"registerOptions\":{\"watchers\":$watchers}}]}")
+    }
+    s.mapper_registrations.watchers = watchers
+}
+
+/// `RegisterContentMapperSelectors`
+fn Server.register_content_mappers(mut s: Server, selectors: Vec<MapperSelector>, extensions: Vec<str>) needs { std.os.Libc } {
+    let w = JsonWriter.new()
+    w.open('[')
+    let relative = true_at(s.client.capabilities, "textDocument.filters.relativePatternSupport")
+    for i in 0..selectors.len() {
+        let one: view MapperSelector = selectors[i]
+        if i > 0 && one.cmp(selectors[i - 1]) == .Equal { continue }
+        w.open('{')
+        if one.base == "" || !relative {
+            w.string_field("pattern", if one.base == "" { one.pattern.clone() } else { ts.combine_paths(one.base, one.pattern) })
+        } else {
+            w.key("pattern")
+            w.open('{')
+            w.string_field("baseUri", s.documents.uri_of(one.base))
+            w.string_field("pattern", one.pattern)
+            w.close('}')
+        }
+        w.close('}')
+    }
+    w.close(']')
+    let selector = if selectors.is_empty() { "" } else { w.out.into_str_lossy() }
+    if selector == s.mapper_registrations.selector { return }
+    let had = s.mapper_registrations.selector != ""
+    s.mapper_registrations.selector = selector.clone()
+    let old: Vec<str> = []
+    let new: Vec<str> = []
+    for (id, method, capability, options) in mapped_requests() {
+        if !true_at(s.client.capabilities, "textDocument.$capability.dynamicRegistration") { continue }
+        let named = "\"id\":\"content-mapper-$id\",\"method\":\"$method\""
+        old.push("{$named}")
+        let more = options.clone()
+        if capability is "semanticTokens" | "codeAction" {
+            let provider = JsonWriter.new()
+            if capability == "codeAction" { push_code_action_options(mut provider) } else { push_semantic_tokens_options(mut provider, s.client) }
+            let object = provider.out.into_str_lossy()
+            more = object[1..object.len() - 1].clone()
+        }
+        if more != "" { more = ",$more" }
+        new.push("{$named,\"registerOptions\":{\"documentSelector\":$selector$more}}")
+    }
+    if true_at(s.client.capabilities, "workspace.fileOperations.dynamicRegistration") && s.client.asks_before_renames {
+        let named = "\"id\":\"content-mapper-will-rename-files\",\"method\":\"$WILL_RENAME_FILES\""
+        old.push("{$named}")
+        let filters: Vec<str> = []
+        for extension in extensions {
+            let glob = JsonWriter.new()
+            glob.string(mapper_extension_pattern(extension))
+            filters.push("{\"scheme\":\"file\",\"pattern\":{\"glob\":${glob.out.into_str_lossy()}}}")
+        }
+        new.push("{$named,\"registerOptions\":{\"filters\":[${std.text.join(filters, ",")}]}}")
+    }
+    if had { s.ask_client("client/unregisterCapability", "{\"unregisterations\":[${std.text.join(old, ",")}]}") }
+    if selector != "" { s.ask_client("client/registerCapability", "{\"registrations\":[${std.text.join(new, ",")}]}") }
+}
+
+/// Sends a request whose answer doesn't matter.
+fn Server.ask_client(mut s: Server, method: str, params: str) needs { std.os.Libc } {
+    s.send(call_message("\"ts${s.next_id}\"", method, params))
+    s.next_id += 1
+}
+
+/// A client asks again about the other files when one changes that it knows as TypeScript. A content-mapped file isn't one, so the
+/// server has to say it.
+fn Server.refresh_after_change(mut s: Server, file_name: str) needs { std.os.Libc } {
+    if !true_at(s.client.capabilities, "workspace.diagnostics.refreshSupport") { return }
+    if ts.file_extension_is_one_of(file_name, s.mapper_registrations.extensions) { s.ask_client("workspace/diagnostic/refresh", "{}") }
+}

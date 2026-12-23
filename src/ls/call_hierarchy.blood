@@ -15,12 +15,8 @@ pub struct CallHierarchyItem {
     pub selection: FileRange
 }
 
-/// An item that calls or is called, and the places of the calls in `file`, in order.
-pub struct HierarchyCall {
-    pub item: CallHierarchyItem
-    pub file: ts.FileId
-    pub places: Vec<(u32, u32)>
-}
+/// An item that calls or is called, and the places of the calls, which are all in one file, in order.
+pub struct HierarchyCall { pub item: CallHierarchyItem, pub places: Vec<FileRange> }
 
 /// A call, and the item that makes it or that it calls.
 @derive(Copy)
@@ -88,7 +84,7 @@ fn start_past_modifiers(c: ts.Checker, node: ts.Node) -> u32 {
 
 /// Gets the text and range for the name of a call hierarchy declaration.
 fn get_call_hierarchy_item_name(mut c: ts.Checker, node: ts.Node) -> (str, u32, u32) {
-    if c.a.is_source_file(node) { return (ts.get_base_file_name(source_of_node(c, node).file_name), 0, 0) }
+    if c.a.is_source_file(node) { return (ts.get_base_file_name(c.p.diag_file_name(c.p.original_file(file_of(c, node)))), 0, 0) }
     let kind = c.a.kind(node)
     if kind is .FunctionDeclaration | .ClassDeclaration && c.a.name(node).nil() {
         let default = get_default_modifier(c.a, node)
@@ -236,42 +232,56 @@ fn resolve_call_hierarchy_declaration(mut c: ts.Checker, location: ts.Node) -> V
     []
 }
 
-/// Creates a `CallHierarchyItem` for a call hierarchy declaration.
-pub fn create_call_hierarchy_item(mut c: ts.Checker, node: ts.Node) -> CallHierarchyItem {
+/// Creates a `CallHierarchyItem` for a call hierarchy declaration, if its name is in the original text.
+pub fn create_call_hierarchy_item(mut c: ts.Checker, node: ts.Node) -> Option<CallHierarchyItem> {
     let (name, name_pos, name_end) = get_call_hierarchy_item_name(mut c, node)
     let container = get_call_hierarchy_item_container_name(mut c, node)
     let file = file_of(c, node)
     let start = ts.skip_trivia_ex(source_of_node(c, node).text, c.a.pos(node), ts.SkipTriviaOptions { stop_at_comments: true })
-    CallHierarchyItem {
-        name, is_source_file: c.a.is_source_file(node), container, kind: get_symbol_kind_from_node(c.a, node),
-        range: FileRange { file, pos: start, end: c.a.end(node) }, selection: FileRange { file, pos: name_pos, end: name_end },
-    }
+    let feature = ts.contentmapper.FEATURE_CALL_HIERARCHY
+    let selection = get_single_place(c.p, FileRange { file, pos: name_pos, end: name_end }, feature) ?? return .None
+    let (range, fidelity) = get_original_place(c.p, FileRange { file, pos: start, end: c.a.end(node) }, .Some(feature))
+    // The original text may have the name somewhere else than the rest.
+    let is_inside = range.pos <= selection.pos && selection.end <= range.end
+    if fidelity == .None || selection.file != file && !is_inside { range = selection }
+    .Some(CallHierarchyItem {
+        name, is_source_file: c.a.is_source_file(node), container, kind: get_symbol_kind_from_node(c.a, node), range, selection,
+    })
 }
 
 /// The items at a position. Position 0 is the source file, which only the items that the client got here may lead to.
-pub fn get_call_hierarchy_declarations(mut c: ts.Checker, file: ts.FileId, pos: u32, allow_source_file: bool) -> Vec<ts.Node> {
-    let i = file.i.to_u64()
-    let node = if pos != 0 { get_touching_property_name(mut c.a, c.p.files[i], pos) } else { c.p.files[i].node }
-    if node.nil() || !allow_source_file && c.a.is_source_file(node) { return [] }
+pub fn get_call_hierarchy_declarations(mut c: ts.Checker, positions: [MappedPosition], allow_source_file: bool) -> Vec<ts.Node> {
     let out: Vec<ts.Node> = []
-    for d in resolve_call_hierarchy_declaration(mut c, node) { if !out.contains(d) { out.push(d) } }
+    for at in positions {
+        let i = at.file.i.to_u64()
+        let node = if at.pos != 0 { get_touching_property_name(mut c.a, c.p.files[i], at.pos) } else { c.p.files[i].node }
+        if node.nil() || !allow_source_file && c.a.is_source_file(node) { continue }
+        for d in resolve_call_hierarchy_declaration(mut c, node) { if !out.contains(d) { out.push(d) } }
+    }
     out
 }
 
-/// One call for each declaration of the sites, in the order of their first sites.
+/// One call for each declaration of the sites, in the order of their first sites. Sites that the original text doesn't have are
+/// left out.
 fn group_call_sites(mut c: ts.Checker, sites: [CallSite]) -> Vec<HierarchyCall> {
     let rows: Map<u32, u64> = Map.new()
-    let out: Vec<HierarchyCall> = []
+    let groups: Vec<(ts.Node, Vec<FileRange>)> = []
     for site in sites {
-        let place = site.place
-        if rows.lookup(site.declaration.i) is .Some(row) {
-            out[row].places.push((place.pos, place.end))
-            continue
+        let row = rows.lookup(site.declaration.i) ?? groups.len()
+        if row == groups.len() {
+            rows.insert(site.declaration.i, row)
+            groups.push((site.declaration, []))
         }
-        rows.insert(site.declaration.i, out.len())
-        out.push(HierarchyCall { item: create_call_hierarchy_item(mut c, site.declaration), file: place.file, places: [(place.pos, place.end)] })
+        let (place, fidelity) = get_original_place(c.p, site.place, .Some(ts.contentmapper.FEATURE_CALL_HIERARCHY))
+        if fidelity != .None { groups[row].1.push(place) }
     }
-    for call in mut out { call.places.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.cmp(y.1) } } }
+    let out: Vec<HierarchyCall> = []
+    for (declaration, places) in move groups {
+        let item = create_call_hierarchy_item(mut c, declaration) ?? continue
+        if places.is_empty() { continue }
+        places.sort_by { x, y => if x.pos != y.pos { x.pos.cmp(y.pos) } else { x.end.cmp(y.end) } }
+        out.push(HierarchyCall { item, places })
+    }
     out
 }
 
@@ -287,16 +297,18 @@ fn is_call_site(a: ts.Ast, node: ts.Node) -> bool {
         || a.is_right_side_of_property_access(node) || a.is_argument_expression_of_element_access(node)
 }
 
-/// Where to look for references to what is declared at `pos`: the first half of `getIncomingCalls`.
-pub fn get_places_to_find_callers(mut c: ts.Checker, file: ts.FileId, pos: u32) -> Vec<FileRange> {
+/// Where to look for references to what is declared at the positions: the first half of `getIncomingCalls`.
+pub fn get_places_to_find_callers(mut c: ts.Checker, positions: [MappedPosition]) -> Vec<FileRange> {
     let out: Vec<FileRange> = []
-    for d in get_call_hierarchy_declarations(mut c, file, pos, true) {
+    for d in get_call_hierarchy_declarations(mut c, positions, true) {
         // Source files and modules have no incoming calls.
         if c.a.kind(d) is .SourceFile | .ModuleDeclaration | .ClassStaticBlockDeclaration { continue }
         let location = get_call_hierarchy_declaration_reference_node(c.a, d)
         if location.nil() { continue }
         let file = file_of(c, location)
-        out.push(FileRange { file, pos: get_start_of_node(c.a, c.p.files[file.i.to_u64()], location, false), end: c.a.end(location) })
+        let pos = get_start_of_node(c.a, c.p.files[file.i.to_u64()], location, false)
+        let (start, fidelity) = get_original_place(c.p, FileRange { file, pos, end: pos }, .Some(ts.contentmapper.FEATURE_CALL_HIERARCHY))
+        if fidelity != .None { out.push(start) }
     }
     out
 }

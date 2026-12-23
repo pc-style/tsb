@@ -36,6 +36,9 @@ pub struct Project {
     imports_are_stale: bool = false
     /// Files that weren't there before or aren't there any more, which the config file may include.
     come_or_gone: Vec<str> = []
+    /// The path keys of the files that the tools of content mappers read, and what the server was told about the mappers.
+    watched_files: Vec<str> = []
+    reported_mappers: str = ""
     /// The files of the program that only got another text.
     edited: Vec<ts.FileId> = []
 }
@@ -83,6 +86,8 @@ pub fn Project.answer_messages(mut p: Project, libs: view ts.ParsedLibs, message
     needs { std.os.Libc, ts.vfs.Fs, std.tasks.Tasks, ts.contentmapper.Tools }
 {
     p.translation = ts.Translation.for_locale(p.client.locale)
+    ts.contentmapper.Tools.use_node(p.client.node_executable)
+    ts.contentmapper.Tools.use_locale(ts.canonical_locale(p.client.locale))
     // As in the reference, the files that a config file includes are listed when its project is opened, and again only when one
     // that it may include has come or gone. Their order depends on which of them are open at that time.
     let config_files = ts.DiagFileList {}
@@ -136,10 +141,15 @@ fn Project.serve(
                 config.clone(), mut files, ts.vfs.LIB_PATH, .Some(libs), .Some(p.parsed), .None, std.mem.take(mut kept), true,
             )
         }
+        ts.contentmapper.Tools.end_unused_tools()
         p.parsed.add(std.mem.take(mut loaded.parsed))
+        p.parsed.transformed = std.mem.take(mut loaded.transformed)
+        p.report_content_mappers(loaded, output)
         loop {
             let reported = ts.ReportedFiles { program: loaded.program, others: files }
-            if p.client.push_diagnostics && p.config_name != "" { p.publish(ts.ls.get_project_diagnostics(loaded, reported), reported, output) }
+            if p.client.push_diagnostics && p.config_name != "" {
+                p.publish(ts.ls.diagnostics_in_original(loaded.program, ts.ls.get_project_diagnostics(loaded, reported), false), reported, output)
+            }
             // Some types print differently after a checker has done something else, so diagnostics have one of their own, as in the
             // reference's `checkerPool`.
             let c = ts.Checker.interruptible(loaded.program, interrupt)
@@ -183,7 +193,7 @@ fn Project.text_of(p: Project, path: str, file_name: str) -> Option<str> needs {
 /// Takes in messages up to the next request. `.None` when the server is gone.
 fn Project.next_request(
     mut p: Project, messages: view std.sync.Channel<Message>, interrupt: view ts.Interrupt, program: Option<view ts.Program>,
-) -> Option<Message> needs { ts.vfs.Fs } {
+) -> Option<Message> needs { ts.vfs.Fs, ts.contentmapper.Tools } {
     loop {
         let m = try { messages.recv()? } catch { std.sync.ChannelClosed { .. } => return .None }
         if !m.id.is_empty() {
@@ -194,13 +204,33 @@ fn Project.next_request(
     }
 }
 
-fn Project.notice(mut p: Project, m: Message, program: Option<view ts.Program>) needs { ts.vfs.Fs } {
+fn Project.notice(mut p: Project, m: Message, program: Option<view ts.Program>) needs { ts.vfs.Fs, ts.contentmapper.Tools } {
     match m.method {
-        "workspace/didChangeWatchedFiles" => { for change in changes_on_disk(m) { p.notice_change_on_disk(change, program) } }
+        "workspace/didChangeWatchedFiles" => {
+            if p.refresh_content_mappers(m.params(), program) {
+                ts.vfs.Fs.clear_cache()
+                p.stale = true
+                p.config_is_stale = true
+            }
+            for change in changes_on_disk(m) { p.notice_change_on_disk(change, program) }
+        }
         "workspace/didChangeConfiguration" => {
-            let before = p.client.locale.clone()
+            let before = ts.canonical_locale(p.client.locale)
             p.client.take_settings(Settings.new(field(m.params(), "settings") ?? b"{}"))
-            if p.client.locale != before { p.translation = ts.Translation.for_locale(p.client.locale) }
+            let locale = ts.canonical_locale(p.client.locale)
+            if locale != before {
+                p.translation = ts.Translation.for_locale(locale)
+                ts.contentmapper.Tools.use_locale(locale)
+                if p.client.allows_external_code {
+                    p.parsed.transformed = Map.new()
+                    p.stale = true
+                }
+            }
+        }
+        "custom/setContentMapperContributions" => {
+            if read_contributions(m.params()) is .Ok(found) { p.client.contributions = found.clone() }
+            p.stale = true
+            p.config_is_stale = true
         }
         "$/setRoots" => {
             p.roots = []
@@ -250,7 +280,7 @@ fn Project.notice_text(mut p: Project, program: ts.Program, id: ts.FileId) -> bo
     let file: view ts.SourceFile = program.files[id.i.to_u64()]
     let text = p.text_of(file.path, file.file_name)
     // Opening or closing a file changes nothing when the program has the same text.
-    if text is .Some(now) && now == file.text { return true }
+    if text is .Some(now) && now == file.original_text() { return true }
     // One that is gone must not be taken for the file it was.
     if !p.edited.contains(id) { p.edited.push(id) }
     text.is_some()
@@ -292,12 +322,16 @@ fn is_script(file_name: str) -> bool { ts.has_ts_file_extension(file_name) || ts
 
 fn Project.parse_config(p: Project, mut files: ts.DiagFileList) -> ts.ParsedCommandLine needs { ts.vfs.Fs } {
     let open = p.documents.open_files()
-    provide { ts.vfs.Fs.Editor(open) } { p.parse_config_with_open_files(mut files) }
+    let config = provide { ts.vfs.Fs.Editor(open) } { p.parse_config_with_open_files(mut files) }
+    config.allows_external_code = p.client.allows_external_code
+    config
 }
 
 fn Project.parse_config_with_open_files(p: Project, mut files: ts.DiagFileList) -> ts.ParsedCommandLine needs { ts.vfs.Fs } {
     if p.config_name == "" {
-        return ts.ParsedCommandLine.new(p.inferred.clone(), p.roots.clone(), p.base_directory)
+        let config = ts.ParsedCommandLine.new(p.inferred.clone(), p.roots.clone(), p.base_directory)
+        config.content_mappers = p.client.contributions.mappers.clone()
+        return config
     }
     ts.get_parsed_command_line_of_config_file(p.config_name, ts.CompilerOptions {}, ts.ConfigObject.new(), mut files) catch {
         unreadable => {
@@ -348,6 +382,18 @@ fn Project.answer(p: Project, loaded: ts.LoadedProgram, files: ts.ReportedFiles,
     provide { ts.vfs.Fs.Editor(open) } { p.answer_with_open_files(loaded, files, mut c, m) }
 }
 
+/// The file that a completion or a code lens was made for: `sourceFileForSupplementalFileIndex`.
+fn file_of_origin(p: ts.Program, file: ts.FileId, params: [u8]) -> Option<ts.FileId> {
+    let made = p.files_made_from(file)
+    let i = (number_at(params, "data.supplementalFileIndex") ?? -1) + 1
+    if i < 0 || i.to_u64() >= made.len() { .None } else { .Some(made[i.to_u64()]) }
+}
+
+fn no_origin_message(m: Message) -> std.bytes.Bytes {
+    let i = number_at(m.params(), "data.supplementalFileIndex") ?? -1
+    error_message(m.id, .InternalError, "InternalError: supplemental source file index not found: $i")
+}
+
 fn Project.answer_with_open_files(
     p: Project, loaded: ts.LoadedProgram, files: ts.ReportedFiles, mut c: ts.Checker, m: Message,
 ) -> std.bytes.Bytes needs { ts.vfs.Fs } {
@@ -374,7 +420,11 @@ fn Project.answer_with_open_files(
     }
     let v = Converter { files, documents: p.documents }
     let w = JsonWriter.new()
-    let source: view ts.SourceFile = loaded.program.files[file.i.to_u64()]
+    let program: view ts.Program = loaded.program
+    let source: view ts.SourceFile = program.files[file.i.to_u64()]
+    // The file with the text that the client has. A content mapper may have made another one of it.
+    let shown = program.original_file(file)
+    if source.is_content_mapped() && !is_mapped_request(m.method) { return error_message(m.id, .InvalidRequest, "InvalidRequest") }
     // These need no types, and editors ask for them first.
     let needs_types = !(m.method is "textDocument/documentSymbol" | "textDocument/foldingRange" | "textDocument/formatting"
         | "textDocument/onTypeFormatting" | "textDocument/rangeFormatting" | "textDocument/selectionRange")
@@ -384,8 +434,9 @@ fn Project.answer_with_open_files(
             let .Some(position) = position_at(params, "item.selectionRange.start") else {
                 return error_message(m.id, .InvalidParams, "InvalidParams: no selectionRange")
             }
+            let places = ts.ls.get_mapped_positions(program, file, v.offset(shown, position), ts.contentmapper.FEATURE_CALL_HIERARCHY)
             let lists: Vec<Vec<str>> = []
-            for d in ts.ls.get_call_hierarchy_declarations(mut c, file, v.offset(file, position), true) {
+            for d in ts.ls.get_call_hierarchy_declarations(mut c, places, true) {
                 let found = JsonWriter.new()
                 v.push_calls(mut found, ts.ls.get_outgoing_calls(mut c, d), "to", p.client.folders)
                 lists.push(combine_calls([found.out.into_str_lossy()], "to"))
@@ -397,15 +448,20 @@ fn Project.answer_with_open_files(
             let name = string_at(params, "data.name") ?? ""
             let origin = string_at(params, "data.source") ?? ""
             let markdown = p.client.completions.markdown
+            let made = file_of_origin(program, file, params) ?? return no_origin_message(m)
             let details = provide { ts.module.Cache.Live } {
-                ts.ls.get_completion_details(loaded, mut c, file, position, name, origin, p.client.completion_options(), markdown)
+                ts.ls.get_completion_details(loaded, mut c, made, position, name, origin, p.client.completion_options(), markdown)
             }
+            details.move_to_original(program)
             v.push_completion_details(mut w, params, details, markdown)
         }
         "textDocument/_vs_onAutoInsert" => {
             let .Some(position) = position_at(params, "_vs_position") else { return error_message(m.id, .InvalidParams, "InvalidParams: no position") }
             let wanted = p.client.settings.auto_closing_tags && string_at(params, "_vs_ch") == .Some(">")
-            let tag = if wanted { ts.ls.get_missing_closing_tag(mut c.a, source, v.offset(file, position)) } else { "" }
+            let places = ts.ls.get_mapped_positions(program, file, v.offset(shown, position), ts.contentmapper.FEATURE_AUTO_INSERT)
+            let tag = if wanted && places.len() == 1 && places[0].is_exact {
+                ts.ls.get_missing_closing_tag(mut c.a, program.files[places[0].file.i.to_u64()], places[0].pos)
+            } else { "" }
             push_auto_insert(mut w, field(params, "_vs_position") ?? b"null", tag)
         }
         "textDocument/codeAction" => {
@@ -416,29 +472,32 @@ fn Project.answer_with_open_files(
             }
         }
         "textDocument/codeLens" => {
-            v.push_code_lenses(mut w, c.a, source, file, string_at(params, "textDocument.uri") ?? "", p.client.settings.code_lenses)
+            v.push_code_lenses(mut w, program, c.a, file, string_at(params, "textDocument.uri") ?? "", p.client.settings.code_lenses)
         }
         "textDocument/diagnostic" => {
             w.open('{')
             w.string_field("kind", "full")
             w.key("items")
-            let found = ts.ls.get_all_diagnostics(loaded, mut c, file)
+            let found = ts.ls.diagnostics_in_original(program, ts.ls.get_all_diagnostics(loaded, mut c, file), true)
             v.push_diagnostics(mut w, found, p.translation, p.client.pull_related_information, p.client.pull_tags, true)
             w.close('}')
         }
         "textDocument/documentSymbol" => {
             let symbols = ts.ls.get_document_symbols(loaded.program, file)
             if p.client.hierarchical_symbols {
-                v.push_symbols(mut w, file, symbols)
+                v.push_symbols(mut w, shown, symbols)
             } else {
                 w.open('[')
-                v.push_flat_symbols(mut w, file, symbols, .None)
+                v.push_flat_symbols(mut w, shown, symbols, .None)
                 w.close(']')
             }
         }
         "textDocument/foldingRange" => {
             let ranges = ts.ls.get_folding_ranges(mut c.a, source, p.client.folding)
-            v.push_folding_ranges(mut w, file, ranges)
+            let made = program.files_made_from(file)
+            for i in 1..made.len() { ranges.append_move(ts.ls.get_folding_ranges(mut c.a, program.files[made[i].i.to_u64()], p.client.folding)) }
+            if made.len() > 1 { ranges = ts.ls.sort_folding_ranges(source.original_text(), ranges) }
+            v.push_folding_ranges(mut w, shown, ranges)
         }
         "textDocument/formatting" => match p.client.settings.for_formatting(params) {
             .None => w.raw("null"),
@@ -447,9 +506,9 @@ fn Project.answer_with_open_files(
         "textDocument/inlayHint" => {
             let .Some(start) = position_at(params, "range.start") else { return error_message(m.id, .InvalidParams, "InvalidParams: no range") }
             let .Some(end) = position_at(params, "range.end") else { return error_message(m.id, .InvalidParams, "InvalidParams: no range") }
-            let (from, to) = (v.offset(file, start), v.offset(file, end))
+            let ranges = ts.ls.get_mapped_ranges(program, file, v.offset(shown, start), v.offset(shown, end), ts.contentmapper.FEATURE_INLAY_HINTS)
             if p.client.settings.inlay_hints.is_any_enabled() {
-                v.push_inlay_hints(mut w, file, ts.ls.get_inlay_hints(loaded, mut c, file, from, to, p.client.settings.inlay_hints))
+                v.push_inlay_hints(mut w, shown, ts.ls.get_inlay_hints_in_ranges(loaded, mut c, file, ranges, p.client.settings.inlay_hints))
             } else {
                 w.raw("null")
             }
@@ -469,28 +528,35 @@ fn Project.answer_with_open_files(
                 let at = Position {
                     line: (number_at(position, "line") ?? 0).to_u32(), character: (number_at(position, "character") ?? 0).to_u32(),
                 }
-                let ranges = ts.ls.get_smart_selection_range(mut c.a, source, v.offset(file, at))
-                v.push_selection_range(mut w, file, ranges)
+                let found = ts.ls.get_mapped_positions(program, file, v.offset(shown, at), ts.contentmapper.FEATURE_SELECTION_RANGES)
+                if found.len() != 1 { return result_message(m.id, "null") }
+                let ranges = ts.ls.get_smart_selection_range(mut c.a, program.files[found[0].file.i.to_u64()], found[0].pos)
+                v.push_selection_range(mut w, shown, ts.ls.selection_in_original(program, found[0].file, ranges))
             }
             w.close(']')
         }
         "textDocument/semanticTokens/full" | "textDocument/semanticTokens/range" => {
-            let start: u32 = 0
-            let end = source.text.len().to_u32()
+            let ranges: Vec<ts.ls.FileRange> = []
             if m.method == "textDocument/semanticTokens/range" {
                 let .Some(from) = position_at(params, "range.start") else { return error_message(m.id, .InvalidParams, "InvalidParams: no range") }
                 let .Some(to) = position_at(params, "range.end") else { return error_message(m.id, .InvalidParams, "InvalidParams: no range") }
-                start = v.offset(file, from)
-                end = v.offset(file, to)
+                ranges = ts.ls.get_mapped_ranges(program, file, v.offset(shown, from), v.offset(shown, to), ts.contentmapper.FEATURE_SEMANTIC_TOKENS)
+            } else {
+                for each in program.files_made_from(file) {
+                    ranges.push(ts.ls.FileRange { file: each, pos: 0, end: program.files[each.i.to_u64()].text.len().to_u32() })
+                }
             }
-            let tokens = ts.ls.get_semantic_tokens(loaded, mut c, file, start, end)
-            v.push_semantic_tokens(mut w, file, tokens, p.client)
+            match ts.ls.get_semantic_tokens_in_ranges(loaded, mut c, ranges) {
+                .Some(tokens) => v.push_semantic_tokens(mut w, shown, tokens, p.client),
+                .None => w.raw("null"),
+            }
         }
         method => {
             let .Some(position) = position_at(params, "position") else {
                 return error_message(m.id, .InvalidParams, "InvalidParams: no position")
             }
-            let pos = v.offset(file, position)
+            // There is one place, or in a content-mapped file one for each piece of the made text that has the position.
+            let places = ts.ls.get_mapped_positions(program, file, v.offset(shown, position), mapped_feature_of(method))
             match method {
                 "custom/textDocument/multiDocumentHighlight" => {
                     let wanted: Vec<ts.FileId> = []
@@ -499,67 +565,78 @@ fn Project.answer_with_open_files(
                         let known = loaded.program.get_source_file_by_path(ts.path_key(name, p.documents.case_sensitive)) ?? continue
                         if !wanted.contains(known) { wanted.push(known) }
                     }
-                    if wanted.is_empty() { wanted.push(file) }
-                    v.push_file_highlights(mut w, ts.ls.get_document_highlights(loaded, mut c, file, pos, wanted))
+                    v.push_file_highlights(mut w, ts.ls.get_document_highlights_at(loaded, mut c, places, wanted))
                 }
-                "custom/textDocument/sourceDefinition" => p.push_source_definitions(mut w, loaded, files, mut c, file, pos),
+                "custom/textDocument/sourceDefinition" => p.push_source_definitions(mut w, loaded, files, mut c, shown, places),
                 "textDocument/completion" => {
                     let typed = string_at(params, "context.triggerCharacter") ?? ""
                     let trigger: Option<u8> = if typed == "" { .None } else { .Some(typed.byte(0)) }
                     let options = p.client.completion_options()
+                    // Text that isn't in the file as it is can't be completed there.
+                    if places.is_empty() || !places[0].is_exact { return result_message(m.id, "null") }
+                    let at = places[0]
                     let found = provide { ts.module.Cache.Live } {
-                        ts.ls.get_completions_at_position(loaded, mut c, file, pos, options, trigger)
+                        ts.ls.get_completions_at_position(loaded, mut c, at.file, at.pos, options, trigger)
                     }
+                    let cursor = ts.ls.get_original_place(program, ts.ls.FileRange { file: at.file, pos: at.pos, end: at.pos }, .None).0.pos
+                    let origin = CompletionOrigin.new(program, file, at)
                     match found {
-                        .Some(list) => v.push_completions(mut w, file, pos, list, p.client.completions),
+                        .Some(list) => v.push_completions(mut w, shown, cursor, list.in_original(program, at), p.client.completions, origin),
                         .None => w.raw("null"),
                     }
                 }
                 "textDocument/definition" => {
                     if p.client.settings.prefers_source_definitions {
-                        p.push_source_definitions(mut w, loaded, files, mut c, file, pos)
+                        p.push_source_definitions(mut w, loaded, files, mut c, shown, places)
                     } else {
-                        v.push_definitions(mut w, file, ts.ls.get_definitions(loaded, mut c, file, pos), p.client.definition_links)
+                        v.push_definitions(mut w, shown, ts.ls.get_definitions_at(loaded, mut c, places, mapped_feature_of(method)), p.client.definition_links)
                     }
                 }
                 "textDocument/documentHighlight" => {
-                    let found = ts.ls.get_document_highlights(loaded, mut c, file, pos, [file])
-                    if found.is_empty() { w.raw("[]") } else { v.push_highlights(mut w, file, found[0].highlights) }
+                    let found = ts.ls.get_document_highlights_at(loaded, mut c, places, [])
+                    if found.is_empty() { v.push_highlights(mut w, shown, []) } else { v.push_highlights(mut w, shown, found[0].highlights) }
                 }
                 "textDocument/hover" => {
                     let level = std.num.max(number_at(params, "verbosityLevel") ?? 0, 0).to_u32()
-                    match ts.ls.get_hover(loaded, mut c, file, pos, p.client.markdown_hovers, level, p.client.settings.maximum_hover_length, p.client.in_colors) {
+                    match ts.ls.get_hover_at(
+                        loaded, mut c, places, p.client.markdown_hovers, level, p.client.settings.maximum_hover_length, p.client.in_colors,
+                    ) {
                         .None => w.raw("null"),
-                        .Some(hover) => v.push_hover(mut w, file, hover, p.client),
+                        .Some(hover) => v.push_hover(mut w, shown, hover, p.client),
                     }
                 }
-                "textDocument/linkedEditingRange" => v.push_linked_editing_ranges(mut w, file, ts.ls.get_linked_editing_ranges(mut c.a, source, pos)),
+                "textDocument/linkedEditingRange" => {
+                    let linked = ts.ls.get_linked_editing_ranges_at(program, mut c.a, places)
+                    v.push_linked_editing_ranges(mut w, shown, linked)
+                }
                 "textDocument/onTypeFormatting" => match p.client.settings.for_formatting(params) {
                     .None => w.raw("null"),
                     .Some(settings) => {
                         let key = string_at(params, "ch") ?? ""
-                        v.push_text_changes(mut w, file, ts.ls.format_after_key(mut c.a, source, pos, key, settings))
+                        v.push_text_changes(mut w, file, ts.ls.format_after_key(mut c.a, source, places[0].pos, key, settings))
                     }
                 }
-                "textDocument/prepareCallHierarchy" => v.push_call_hierarchy_items(mut w, mut c, file, pos, p.client.folders),
-                "textDocument/prepareRename" => match ts.ls.get_rename_target(loaded, mut c, file, pos, "", p.client.rename_settings()) {
+                "textDocument/prepareCallHierarchy" => v.push_call_hierarchy_items(mut w, mut c, places, p.client.folders),
+                "textDocument/prepareRename" => match ts.ls.get_rename_target_at(loaded, mut c, places, "", p.client.rename_settings()) {
                     .Err(why) => return error_message(m.id, .RequestFailed, p.translation.text(why)),
                     .Ok(target) => {
                         w.open('{')
                         w.key("range")
-                        v.push_range(mut w, file, target.pos, target.end)
+                        v.push_range(mut w, shown, target.pos, target.end)
                         w.string_field("placeholder", target.name)
                         w.close('}')
                     }
                 }
                 "textDocument/signatureHelp" => {
-                    match ts.ls.get_signature_help(loaded, mut c, file, pos, signature_help_trigger(params), p.client.signature_markdown, p.client.in_colors) {
+                    match ts.ls.get_signature_help_at(
+                        loaded, mut c, places, signature_help_trigger(params), p.client.signature_markdown, p.client.in_colors,
+                    ) {
                         .Some(help) => v.push_signature_help(mut w, help, p.client),
                         .None => w.raw("null"),
                     }
                 }
                 "textDocument/typeDefinition" => {
-                    v.push_definitions(mut w, file, ts.ls.get_type_definitions(loaded, mut c, file, pos), p.client.type_definition_links)
+                    v.push_definitions(mut w, shown, ts.ls.get_definitions_at(loaded, mut c, places, mapped_feature_of(method)), p.client.type_definition_links)
                 }
                 _ => return error_message(m.id, .InvalidRequest, "InvalidRequest"),
             }
@@ -582,6 +659,7 @@ fn Project.rename_files(p: Project, loaded: ts.LoadedProgram, files: ts.Reported
         let old = file_name_of_uri(string_at(renamed, "oldUri") ?? "")
         let new = file_name_of_uri(string_at(renamed, "newUri") ?? "")
         let changes = ts.ls.get_edits_for_file_rename(loaded, mut c, config_text, old, new)
+        changes.edits = ts.ls.whole_edits_in_original(loaded.program, std.mem.take(mut changes.edits))
         v.push_file_rename_edits(mut w, changes)
     }
     w.close(']')

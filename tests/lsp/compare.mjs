@@ -5,6 +5,7 @@
 // Every file is opened in a directory of its own with a tsconfig.json, unless --root names a project that has it.
 // --open names other files, with commas, that the client opens first, such as those of other projects.
 // --locale is the client's language, which the setting "locale" overrides.
+// --init '{"runExternalCode": true}' adds to the initialization options, here so that content mappers may run.
 // --vs asks as Visual Studio does, which gets colored text besides the plain one.
 // The reference answers questions side by side, and an answer can depend on what a checker was asked before. --serial waits for
 // each answer before it asks again.
@@ -14,7 +15,7 @@ import { basename, join, resolve } from "node:path";
 import { canonical, capabilities as clientCapabilities, Client, uriOf } from "./client.mjs";
 import { compareAnswers, followUps, questions } from "./questions.mjs";
 
-const options = { format: '{"tabSize": 4, "insertSpaces": true}', tsb: "build/tsb", ref: `${process.env.HOME}/ref/tsc/node_modules/.bin/tsc`, only: "", root: "", options: "{}", settings: "", locale: undefined, open: "", width: "600" };
+const options = { format: '{"tabSize": 4, "insertSpaces": true}', tsb: "build/tsb", ref: `${process.env.HOME}/ref/tsc/node_modules/.bin/tsc`, only: "", root: "", options: "{}", settings: "", init: "{}", locale: undefined, open: "", width: "600" };
 const files = [];
 let showDiff = false, serial = false, vs = false;
 for (let i = 2; i < process.argv.length; i++) {
@@ -32,6 +33,7 @@ const table = questions(JSON.parse(options.format));
 const wanted = name => options.only === "" || options.only.split(",").includes(name);
 
 const initializationOptions = {
+    ...JSON.parse(options.init),
     userPreferences: {
         includeInlayParameterNameHints: "all", includeInlayFunctionParameterTypeHints: true, includeInlayVariableTypeHints: true,
         includeInlayPropertyDeclarationTypeHints: true, includeInlayFunctionLikeReturnTypeHints: true, includeInlayEnumMemberValueHints: true,
@@ -42,7 +44,7 @@ async function ask(server, root, file, text) {
     const client = server === "tsb" ? new Client(resolve(options.tsb), ["--lsp", "--stdio"], root) : new Client(options.ref, ["--lsp", "--stdio"], root);
     if (options.settings) client.settings = JSON.parse(options.settings);
     await client.initialize(root, options.settings
-        ? { capabilities: { ...capabilities, workspace: { ...capabilities.workspace, configuration: true } }, locale: options.locale }
+        ? { capabilities: { ...capabilities, workspace: { ...capabilities.workspace, configuration: true } }, initializationOptions: JSON.parse(options.init), locale: options.locale }
         : { capabilities, initializationOptions, locale: options.locale });
     for (const other of options.open.split(",").filter(Boolean)) client.open(resolve(other), readFileSync(other, "utf8"));
     client.open(file, text);

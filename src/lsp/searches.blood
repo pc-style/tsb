@@ -535,13 +535,23 @@ fn Project.search(p: Project, loaded: ts.LoadedProgram, files: ts.ReportedFiles,
     }
     for i in 0..places.len() {
         let path = ts.path_key(file_name_of_uri(string_at(places[i], "uri") ?? ""), p.documents.case_sensitive)
-        let file = loaded.program.get_source_file_by_path(path) ?? continue
-        let pos = v.offset(file, position_at(places[i], "position") ?? continue)
+        let program: view ts.Program = loaded.program
+        let file = program.get_source_file_by_path(path) ?? continue
+        let pos = v.offset(program.original_file(file), position_at(places[i], "position") ?? continue)
+        let of_lens = method == "codeLens/resolve" && string_at(params, "data.kind") == .Some("implementations")
+        let feature = if of_lens { ts.contentmapper.FEATURE_IMPLEMENTATION } else if method == "codeLens/resolve" { ts.contentmapper.FEATURE_REFERENCES }
+            else { mapped_feature_of(method) }
+        let positions = ts.ls.get_mapped_positions(program, file, pos, feature)
+        if method == "codeLens/resolve" && is_default {
+            // The file may have changed since the client got the lens.
+            let made = file_of_origin(program, file, params) ?? continue
+            positions = [ts.ls.MappedPosition { file: made, pos: (number_at(params, "data.position") ?? 0).to_u32() }]
+        }
         c.start()
         let settings = p.client.rename_settings()
         let new_name = string_at(params, "newName") ?? ""
         let is_rename = method == "textDocument/rename"
-        if is_rename && is_default && ts.ls.get_rename_target(loaded, mut c, file, pos, new_name, settings) is .Ok(target)
+        if is_rename && is_default && ts.ls.get_rename_target_at(loaded, mut c, positions, new_name, settings) is .Ok(target)
             && target.file is .Some(renamed) {
             w.key("fileRenames")
             w.raw(renamed_files_json(p.documents.uri_of(renamed.0), p.documents.uri_of(renamed.1)))
@@ -553,32 +563,33 @@ fn Project.search(p: Project, loaded: ts.LoadedProgram, files: ts.ReportedFiles,
             w.raw_field("answer", "null")
             w.key("declarations")
             w.open('[')
-            for d in ts.ls.get_places_to_find_callers(mut c, file, pos) { w.raw(v.place_of_range(d)) }
+            for d in ts.ls.get_places_to_find_callers(mut c, positions) { w.raw(v.place_of_range(d)) }
             w.close(']')
             w.close('}')
             return result_message(m.id, w.out)
         }
-        let of_lens = method == "codeLens/resolve" && string_at(params, "data.kind") == .Some("implementations")
-        // The file may have changed since the client got the lens.
-        if method == "codeLens/resolve" && is_default { pos = (number_at(params, "data.position") ?? 0).to_u32() }
         let options = if is_rename { settings.search_options() }
             else { ts.ls.ReferenceOptions { implementations: of_lens || method == "textDocument/implementation" } }
-        let found = ts.ls.find_symbols_and_entries(loaded, mut c, file, pos, options)
+        let found = ts.ls.find_symbols_and_entries_at(loaded, mut c, positions, options)
         w.key("answer")
         match method {
             "callHierarchy/incomingCalls" => v.push_calls(mut w, ts.ls.get_incoming_calls(mut c, found), "from", p.client.folders),
             "textDocument/_vs_references" => {
                 let project_name = if p.config_name == "" { INFERRED_PROJECT.clone() } else { ts.path_key(p.config_name, p.documents.case_sensitive) }
-                v.push_reference_groups(mut w, ts.ls.get_reference_groups(loaded, mut c, file, pos, found, p.client.in_colors), project_name)
+                v.push_reference_groups(mut w, ts.ls.get_reference_groups_at(loaded, mut c, positions, found, p.client.in_colors), project_name)
             }
-            "textDocument/implementation" => v.push_definitions(mut w, file, ts.ls.get_implementation_links(c, found), p.client.implementation_links),
-            "textDocument/rename" => match ts.ls.get_rename_edits_of(loaded, mut c, file, pos, found, new_name, settings) {
+            "textDocument/implementation" => {
+                let links = ts.ls.get_implementation_links(c, found).in_original(program, file, ts.contentmapper.FEATURE_IMPLEMENTATION)
+                v.push_definitions(mut w, file, [links], p.client.implementation_links)
+            }
+            "textDocument/rename" => match ts.ls.get_rename_edits_at(loaded, mut c, positions, found, new_name, settings) {
                 .None => w.raw("null"),
                 .Some(edits) => v.push_workspace_edit(mut w, edits),
             }
             _ => {
-                let places = if of_lens { ts.ls.get_implementations_elsewhere(c.a, found, pos) }
-                    else { ts.ls.get_reference_places(c.a, found, true_at(params, "context.includeDeclaration")) }
+                let places: Vec<ts.ls.FileRange> = if of_lens && !positions.is_empty() {
+                    ts.ls.get_implementations_elsewhere(program, c.a, found, positions[0].pos)
+                } else { ts.ls.get_original_reference_places(program, c.a, found, true_at(params, "context.includeDeclaration")) }
                 let seen: Set<str> = Set.new()
                 w.open('[')
                 for place in places {
@@ -593,17 +604,17 @@ fn Project.search(p: Project, loaded: ts.LoadedProgram, files: ts.ReportedFiles,
         w.key("originals")
         w.open('[')
         for d in ts.ls.get_declaration_places(c, found) {
-            let f: view ts.SourceFile = loaded.program.files[d.file.i.to_u64()]
+            let f: view ts.SourceFile = program.files[d.file.i.to_u64()]
             if ts.is_declaration_file_name(f.file_name) { if v.source_of_range(d) is .Some(source) { w.raw(source) } }
-            else if loaded.program.references.has_source(f.path) { w.raw(v.place_of_range(d)) }
+            else if program.references.has_source(f.path) && ts.ls.get_original_start(program, d) is .Some(start) { w.raw(v.place_of_range(start)) }
         }
         w.close(']')
         if is_default && ts.ls.get_non_local_definition(mut c, found) is .Some(d) {
             w.key("definition")
             w.open('[')
-            w.raw(v.place_of_range(d))
+            w.raw(v.place_of_range(ts.ls.get_original_start(program, d) ?? d))
             if v.source_of_range(d) is .Some(source) { w.raw(source) }
-            if v.output_of_range(loaded.program, d) is .Some(output) { w.raw(output) }
+            if v.output_of_range(program, d) is .Some(output) { w.raw(output) }
             w.close(']')
         }
         w.close('}')

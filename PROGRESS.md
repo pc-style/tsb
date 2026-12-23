@@ -130,7 +130,7 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   file on disk. This also changes where they sort, among other errors and in the `referencedMap` of a `.tsbuildinfo` file.
 - `--clean` leaves a file alone that `tsc` deletes although no build writes it, and a failed write is tried again by the next
   build. COMPATIBILITY.md has both, under "Known differences in files, exit codes and statistics".
-- `--extendedDiagnostics` has no "Bind time", because each file is bound right after it is parsed, and no times of content mappers.
+- `--extendedDiagnostics` has no "Bind time", because each file is bound right after it is parsed.
   The traces of `--generateTrace` have no `bindSourceFiles` for the same reason, and miss some short events.
 - `tsc --watch` keeps its old answer when a program imports its own `package.json` and an edit changes `exports` or `type` there.
   `tsb --watch` reports what a fresh run of either compiler reports.
@@ -142,7 +142,10 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 - `changeFileSet` in a `.tsbuildinfo` had another order after one edit sequence with `--incremental --noEmit`. We don't know why, or
   whether `tsc`'s own order is stable there.
 - `--outDir` with bytes that aren't UTF-8 writes to a folder with another name.
-- A content mapper with `dynamicConfig` gets `openProject` up to three times in a build, where `tsc` sends it once.
+- In the editor, each project starts its own tools for content mappers, where `tsc` shares one tool between projects. When the server
+  ends, a tool has a second to answer `closeProject`; `tsc` waits without a limit. And `tsb` notices when a missing mapper package is
+  installed, while `tsc` keeps the error.
+- Content mappers get a retired language code from `--locale`, such as `iw`, as it is. `tsc` sends `he`.
 - References in zod: `tsc` also lists an empty range in a `.js` file of a package.
 - `--extendedDiagnostics` prints fewer `Symbols`: 623,481 for zod, where `tsc` prints 831,429. When an interface extends a mapped type,
   `tsc` makes the members of that type again for every type argument, and `tsb` makes them when they are asked for. `Types` and
@@ -152,7 +155,7 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 ## Missing
 
 - The editor: of the code actions, `tsb --lsp` leaves out import fixes and implementing an interface whose members need an import,
-  with a line on standard error. Content mappers are missing too, and a new import loads the whole program again.
+  with a line on standard error. Content-mapped files can't be formatted, and a new import loads the whole program again.
 - Completions in the editor don't import names. A class member that needs an import gets `import("./a").T`, and such `case` clauses stay out.
 - The language server doesn't download type packages for JavaScript files (`js/ts.tsserver.automaticTypeAcquisition.enabled`, on by
   default). `tsc` runs `npm` for them, so names of an untyped package get types there and stay `any` in `tsb`.

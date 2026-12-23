@@ -1,5 +1,4 @@
 // Which parts of the TypeScript that a content mapper made come from which parts of the original file: internal/spanmap.
-// Of the lookups from the original to the virtual text, which only editors need, only that of exact positions is ported.
 namespace ts.contentmapper
 
 @derive(Copy, Eq)
@@ -12,6 +11,26 @@ pub enum SegmentKind {
     Alias
 }
 
+// What editors ask for, as the bits of `Segment.features`. A mapper can keep a part of the file out of any of them.
+pub const FEATURE_HOVER: i64 = 1
+pub const FEATURE_SIGNATURE_HELP: i64 = 2
+pub const FEATURE_COMPLETION: i64 = 4
+pub const FEATURE_DEFINITION: i64 = 8
+pub const FEATURE_TYPE_DEFINITION: i64 = 16
+pub const FEATURE_IMPLEMENTATION: i64 = 32
+pub const FEATURE_REFERENCES: i64 = 64
+pub const FEATURE_DOCUMENT_HIGHLIGHTS: i64 = 128
+pub const FEATURE_RENAME: i64 = 256
+pub const FEATURE_CALL_HIERARCHY: i64 = 512
+pub const FEATURE_CODE_ACTIONS: i64 = 1024
+pub const FEATURE_INLAY_HINTS: i64 = 4096
+pub const FEATURE_SEMANTIC_TOKENS: i64 = 8192
+pub const FEATURE_FOLDING_RANGES: i64 = 16384
+pub const FEATURE_SELECTION_RANGES: i64 = 32768
+pub const FEATURE_LINKED_EDITING: i64 = 65536
+pub const FEATURE_AUTO_INSERT: i64 = 131072
+pub const FEATURE_DOCUMENT_SYMBOLS: i64 = 262144
+pub const FEATURE_CODE_LENS: i64 = 524288
 /// Every editor feature: `FeatureAll`.
 pub const ALL_FEATURES: i64 = 1_048_575
 
@@ -39,6 +58,9 @@ pub enum Fidelity {
     /// The mapper made it up. The result is where it would go in the original.
     None
 }
+
+/// The place is within one segment.
+pub fn Fidelity.is_single_segment(f: Fidelity) -> bool { f == .Exact || f == .Atom }
 
 pub struct SpanMap {
     /// Sorted by virtual start. What no segment covers has no original.
@@ -190,6 +212,111 @@ pub fn SpanMap.original_to_virtual_positions_exact(m: SpanMap, pos: i64) -> Vec<
         if s.kind != .Some(.Verbatim) || pos < s.original_start || pos > s.original_end { continue }
         let at = std.num.min(s.virtual_start + (pos - s.original_start), s.virtual_end)
         if !out.contains(at) { out.push(at) }
+    }
+    out
+}
+
+// ---- For editors
+
+/// Maps a range of the virtual text for one feature. The fidelity is `None` unless segments with that feature cover all of it.
+pub fn SpanMap.virtual_to_original_span_for_feature(m: SpanMap, pos: i64, end: i64, feature: i64) -> (i64, i64, Fidelity) {
+    let (start, stop, fidelity) = m.virtual_to_original_span(pos, end)
+    (start, stop, if m.virtual_span_supports(pos, end, feature) { fidelity } else { .None })
+}
+
+priv fn Segment.supports(s: Segment, feature: i64) -> bool { s.features & feature != 0 }
+
+priv fn SpanMap.virtual_span_supports(m: SpanMap, pos: i64, end: i64, feature: i64) -> bool {
+    let (found, is_inside) = m.segment_index_at(pos)
+    let .Some(i) = found else { return false }
+    if !is_inside { return false }
+    if end <= pos { return m.segments[i].supports(feature) }
+    let covered = pos
+    while i < m.segments.len() && covered < end {
+        let s = m.segments[i]
+        if s.virtual_start > covered || s.virtual_end <= covered || !s.supports(feature) { return false }
+        covered = s.virtual_end
+        i += 1
+    }
+    covered >= end
+}
+
+/// Every place in the virtual text that a position of the original is mapped to for a feature, in order. A position where two
+/// segments meet belongs to both.
+pub fn SpanMap.original_to_virtual_positions(m: SpanMap, pos: i64, feature: i64) -> Vec<(i64, Fidelity)> {
+    let touching: Vec<Segment> = []
+    for s in m.segments { if s.supports(feature) && s.original_start <= pos && pos <= s.original_end { touching.push(s) } }
+    touching.sort_by { a, b =>
+        if a.original_start != b.original_start { a.original_start.cmp(b.original_start) }
+        else if a.original_end != b.original_end { a.original_end.cmp(b.original_end) }
+        else { a.virtual_start.cmp(b.virtual_start) }
+    }
+    let out: Vec<(i64, Fidelity)> = []
+    for s in touching {
+        let mapped: (i64, Fidelity) = if s.kind == .Some(.Verbatim) { (s.virtual_start + (pos - s.original_start), .Exact) }
+            else if pos == s.original_end && pos != s.original_start { (s.virtual_end, .Atom) }
+            else { (s.virtual_start, .Atom) }
+        if !out.contains(mapped) { out.push(mapped) }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+priv fn Segment.has_original(s: Segment, pos: i64) -> bool { s.original_start == pos || s.original_start < pos && pos < s.original_end }
+
+/// Every part of the virtual text that stands for a whole range of the original, for a feature. A range within one segment is
+/// mapped through each segment that has it. Otherwise its ends are mapped, and each start goes with the nearest end after it.
+pub fn SpanMap.original_to_virtual_spans(m: SpanMap, pos: i64, end: i64, feature: i64) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    if end <= pos {
+        for (at, _) in m.original_to_virtual_positions(pos, feature) { out.push((at, at)) }
+        return out
+    }
+    let starts: Vec<i64> = []
+    let ends: Vec<i64> = []
+    for s in m.segments {
+        if !s.supports(feature) { continue }
+        let is_verbatim = s.kind == .Some(.Verbatim)
+        let shift = s.virtual_start - s.original_start
+        let from = if is_verbatim { pos + shift } else { s.virtual_start }
+        let to = if is_verbatim { std.num.min(end + shift, s.virtual_end) } else { s.virtual_end }
+        if s.has_original(pos) {
+            starts.push(from)
+            if end <= s.original_end { out.push((from, to)) }
+        }
+        if s.has_original(end - 1) { ends.push(to) }
+    }
+    if !out.is_empty() {
+        out.sort_by { a, b => a.0.cmp(b.0) }
+        return out
+    }
+    starts.sort_by { a, b => a.cmp(b) }
+    ends.sort_by { a, b => a.cmp(b) }
+    for i in 0..starts.len() {
+        for to in ends {
+            if to < starts[i] { continue }
+            if i + 1 == starts.len() || starts[i + 1] > to { out.push((starts[i], to)) }
+            break
+        }
+    }
+    out
+}
+
+/// The parts of the virtual text that a range of the original is mapped to for a feature. The ends of the range may lie outside
+/// of all segments: editors ask about what they show, whatever it is.
+pub fn SpanMap.original_to_virtual_intersecting_spans(m: SpanMap, pos: i64, end: i64, feature: i64) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    if pos == end {
+        for (at, _) in m.original_to_virtual_positions(pos, feature) { out.push((at, at)) }
+        return out
+    }
+    for s in m.segments {
+        if !s.supports(feature) { continue }
+        let from = std.num.max(pos, s.original_start)
+        let to = std.num.min(end, s.original_end)
+        if from >= to { continue }
+        let shift = s.virtual_start - s.original_start
+        out.push(if s.kind == .Some(.Verbatim) { (from + shift, to + shift) } else { (s.virtual_start, s.virtual_end) })
     }
     out
 }

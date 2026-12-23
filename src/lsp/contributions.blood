@@ -1,0 +1,100 @@
+// Content mappers that extensions of the editor bring along, for files without a config file: `handleSetContentMapperContributions` in
+// internal/lsp/server.go.
+namespace ts.lsp
+
+pub const SET_CONTRIBUTIONS: str = "custom/setContentMapperContributions"
+
+@derive(Default)
+pub struct Contributions {
+    pub mappers: Vec<ts.contentmapper.Mapper> = []
+    pub extensions: Vec<str> = []
+}
+
+/// `parseContentMapperContributions`. The error says what the client got wrong.
+fn read_contributions(params: [u8]) -> Result<Contributions, str> needs { ts.vfs.Fs } {
+    let out = Contributions {}
+    let claimed: Vec<str> = []
+    let values = elements(field(params, "contributions") ?? b"[]")
+    for i in 0..values.len() {
+        let value: view str = values[i]
+        let contributor = string_at(value, "contributorId") ?? ""
+        if contributor == "" { return .Err("content mapper contribution requires a contributorId") }
+        let id = "$contributor[$i]"
+        let is_for_projects = field(value, "inferredProjectContribution") is .Some(own) && own != b"null"
+        let manifest = field(value, "inferredProjectContribution.manifest") ?? b"{}"
+        let extensions = strings(field(value, "extensions") ?? b"[]")
+        if extensions.is_empty() { extensions = strings(field(manifest, "extensions") ?? b"[]") }
+        for e in extensions {
+            if ts.contentmapper.is_valid_extension(e) && !ts.contentmapper.has_reserved_source_extension(e) { continue }
+            return .Err("content mapper contribution \"$id\" has invalid extension \"$e\"")
+        }
+        if !is_for_projects { continue }
+        let mapper = ts.contentmapper.Mapper {
+            package: id.clone(), contribution: id.clone(), extensions, name: string_at(manifest, "name") ?? "", version: string_at(manifest, "version") ?? "",
+            exec: strings(field(manifest, "exec") ?? b"[]"), compiler_options: strings(field(manifest, "compilerOptions") ?? b"[]"),
+            dynamic_config: true_at(manifest, "dynamicConfig"), package_directory: string_at(manifest, "cwd") ?? "",
+        }
+        if mapper.name == "" || mapper.exec.is_empty() { return .Err("content mapper contribution \"$id\" requires a manifest name and exec") }
+        for option in mapper.compiler_options {
+            if ts.OptionSet.Compiler.get(option).is_none() {
+                return .Err("content mapper contribution \"$id\" requests unknown compiler option \"$option\"")
+            }
+        }
+        for (source, raw) in members(field(manifest, "outputExtensions") ?? b"{}") {
+            let output = std.json.Cursor.new(raw).as_str() ?? ""
+            if !ts.contentmapper.is_valid_extension(source) || !ts.contentmapper.is_valid_extension(output) {
+                return .Err("content mapper contribution \"$id\" has invalid output extension mapping from \"$source\" to \"$output\"")
+            }
+            mapper.output_extensions.push(ts.contentmapper.OutputExtension { source: source.clone(), output })
+        }
+        mapper.output_extensions.sort_by { a, b => a.source.cmp(b.source) }
+        for e in mapper.extensions {
+            let key = ts.canonicalize(e, false)
+            if claimed.contains(key) { return .Err("content mapper contributions both claim extension \"$e\"") }
+            claimed.push(key)
+            out.extensions.push(e.clone())
+        }
+        if mapper.package_directory != "" && !ts.path_is_absolute(mapper.package_directory) {
+            return .Err("content mapper contribution \"$id\" has non-absolute cwd")
+        }
+        let options = std.text.from_utf8_lossy(field(value, "inferredProjectContribution.options") ?? b"{}")
+        let files = ts.DiagFileList {}
+        mapper.options = .Some(ts.parse_config_file_text_to_json("", options, mut files).0)
+        out.mappers.push(move mapper)
+    }
+    out.extensions.sort()
+    .Ok(out)
+}
+
+/// Takes over the contributions of all extensions at once. The client also names its open documents that they could be for. They may
+/// belong to projects whose config files name content mappers, and those are loaded now, so that the client learns about their files.
+fn Server.set_contributions(mut s: Server, m: Message, libs: view ts.ParsedLibs)
+    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    let found = match read_contributions(m.params()) {
+        .Ok(found) => found.clone(),
+        .Err(why) => return s.send(error_message(m.id, .InternalError, why)),
+    }
+    if s.client.allows_external_code {
+        s.client.contributions = move found
+        for i in 0..s.workers.len() {
+            if !s.workers[i].alive || s.workers[i].config_name != "" { continue }
+            s.workers[i].queue.push(Queued { id: "", method: SET_CONTRIBUTIONS.clone(), body: call_message("", SET_CONTRIBUTIONS, m.params()) })
+            s.pump(i)
+        }
+        s.homes.clear()
+        for document in elements(field(m.params(), "openDocuments") ?? b"[]") {
+            let file_name = file_name_of_uri(string_at(document, "uri") ?? "")
+            let _ = s.search_upwards(file_name, ts.path_key(file_name, s.documents.case_sensitive), false, libs)
+        }
+        s.find_homes(libs)
+        s.update_content_mappers()
+    }
+    s.send(result_message(m.id, "null"))
+}
+
+/// Whether the project of files without a config file takes it: `isSupportedInInferredProject`.
+fn Server.needs_no_config(s: Server, file_name: str) -> bool {
+    file_name.starts_with("^/") || ts.get_script_kind_from_file_name(file_name) != ts.ScriptKindUnknown
+        || !ts.get_base_file_name(file_name).contains(".") || ts.file_extension_is_one_of(file_name, s.client.contributions.extensions)
+}
