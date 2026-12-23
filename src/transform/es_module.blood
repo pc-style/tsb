@@ -1,0 +1,154 @@
+namespace ts
+
+/// Finishes a file that stays an ES module: `import x = require()`, extensions of specifiers, and helpers
+/// (moduletransforms/esmodule.go).
+pub struct ESModuleTransformer {
+    /// The import and the variable that define `__require`, once something needs it, and that name.
+    require_statements: Vec<Node> = []
+    require_helper_name: Node = NIL
+}
+
+impl Visitor for ESModuleTransformer {
+    fn visit_as(mut tx: Self, mut c: EmitContext, how: VisitorKind, n: Node) -> Node {
+        match c.a.kind(n) {
+            .SourceFile => tx.visit_source_file(mut c, n),
+            .ImportDeclaration => {
+                if !c.p.options.rewrite_relative_import_extensions.is_true() { return n }
+                let clause = visit_node(mut tx, mut c, .Visit, c.a.import_clause(n))
+                let specifier = c.rewrite_module_specifier(c.a.module_specifier(n))
+                let attributes = visit_node(mut tx, mut c, .Visit, c.a.attributes(n))
+                c.update(n, c.a.new_import_declaration(c.a.kind(n), NIL_LIST, clause, specifier, attributes))
+            }
+            .ImportEqualsDeclaration => tx.visit_import_equals_declaration(mut c, n),
+            .ExportAssignment => {
+                if !c.a.is_export_equals(n) { return visit_each_child(mut tx, mut c, .Visit, n) }
+                // `export =` is illegal in an ES module.
+                if c.p.options.get_emit_module_kind() != .Preserve { return NIL }
+                let value = visit_node(mut tx, mut c, .Visit, c.a.expression(n))
+                let target = c.new_property_access(c.new_identifier("module"), c.new_identifier("exports"))
+                let statement = c.a.new_expression_statement(c.new_assignment_expression(target, value))
+                c.set_original(statement, n)
+                statement
+            }
+            .ExportDeclaration => tx.visit_export_declaration(mut c, n),
+            .CallExpression => {
+                if !c.call_needs_extension_rewrite(n) || c.a.len(c.a.arguments(n)) == 0 { return visit_each_child(mut tx, mut c, .Visit, n) }
+                let expression = visit_node(mut tx, mut c, .Visit, c.a.expression(n))
+                let old = c.a.nodes(c.a.arguments(n))
+                let arguments: Vec<Node> = [c.rewrite_module_specifier_argument(old[0])]
+                push_nodes(mut arguments, visit_slice(mut tx, mut c, .Visit, old[1..]))
+                let list = c.new_node_list_like(arguments, c.a.arguments(n))
+                c.update(n, c.a.new_call_expression(expression, c.a.question_dot_token(n), NIL_LIST, list, c.a.node_flags(n)))
+            }
+            _ => visit_each_child(mut tx, mut c, .Visit, n),
+        }
+    }
+}
+
+priv fn ESModuleTransformer.visit_source_file(mut tx: ESModuleTransformer, mut c: EmitContext, n: Node) -> Node {
+    let is_external_module = c.source().external_module_indicator.some()
+    if c.source().is_declaration_file || !(is_external_module || c.p.options.get_isolated_modules()) { return n }
+    let result = visit_each_child(mut tx, mut c, .Visit, n)
+    let helpers = c.read_emit_helpers()
+    c.e.add_emit_helper(result, helpers)
+
+    let inserted: Vec<Node> = []
+    let external_helpers = c.create_external_helpers_import_declaration_if_needed(result)
+    // Visiting it turns `import tslib = require("tslib")` into a call.
+    if external_helpers.some() { inserted.push(visit_node(mut tx, mut c, .Visit, external_helpers)) }
+    push_nodes(mut inserted, tx.require_statements)
+    if !inserted.is_empty() { result = c.insert_after_prologue(result, inserted) }
+
+    if is_external_module && c.p.options.get_emit_module_kind() != .Preserve {
+        let statements = c.a.nodes(c.a.statements(result))
+        let is_marked = false
+        for s in statements { if c.a.is_external_module_indicator(s) { is_marked = true } }
+        if !is_marked {
+            // `export {};` keeps the file a module when all its imports and exports are gone.
+            statements.push(c.a.new_export_declaration(NIL_LIST, false, c.a.new_named_exports(c.new_node_list([])), NIL, NIL))
+            let list = c.new_node_list_like(statements, c.a.statements(result))
+            result = c.update(result, c.a.new_source_file(list, c.a.end_of_file_token(n)))
+        }
+    }
+    result
+}
+
+/// `import x = require("mod")` as `const x = __require("mod")`. ES modules can't have it, but Node's can call `require`.
+priv fn ESModuleTransformer.visit_import_equals_declaration(mut tx: ESModuleTransformer, mut c: EmitContext, n: Node) -> Node {
+    if c.p.options.get_emit_module_kind().value() < ModuleKind.Node16.value() { return NIL }
+    // `import m = n` was turned into a variable before.
+    assert c.a.is_external_module_import_equals_declaration(n)
+    let name = c.clone_node(c.a.name(n))
+    let variable = c.a.new_variable_declaration(name, NIL, NIL, tx.create_require_call(mut c, n))
+    let statements: Vec<Node> = [c.replace_statement(c.new_variables([variable], NodeFlagsConst), n)]
+    if c.a.has_syntactic_modifier(n, ModifierFlagsExport) {
+        statements.push(c.new_external_module_export(c.clone_node(c.a.name(n))))
+    }
+    c.single_or_many(statements)
+}
+
+priv fn ESModuleTransformer.create_require_call(mut tx: ESModuleTransformer, mut c: EmitContext, n: Node) -> Node {
+    if c.p.options.get_emit_module_kind() == .Preserve { return c.create_require_call(n) }
+    if tx.require_helper_name.nil() {
+        //  import { createRequire as _createRequire } from "module";
+        //  const __require = _createRequire(import.meta.url);
+        let options = AutoGenerateOptions { flags: GeneratedIdentifierFlagsOptimistic | GeneratedIdentifierFlagsFileLevel }
+        let create_require = c.new_unique_name_ex("_createRequire", options)
+        let specifier = c.a.new_import_specifier(false, c.new_identifier("createRequire"), create_require)
+        let clause = c.a.new_import_clause(.Unknown, NIL, c.a.new_named_imports(c.new_node_list([specifier])))
+        let import = c.a.new_import_declaration(.ImportDeclaration, NIL_LIST, clause, c.new_string_literal("module"), NIL)
+        c.add_emit_flags(import, EFCustomPrologue)
+        tx.require_helper_name = c.new_unique_name_ex("__require", options)
+        let url = c.new_property_access(c.a.new_meta_property(.ImportKeyword, c.new_identifier("meta")), c.new_identifier("url"))
+        let call = c.new_call(c.clone_node(create_require), [url])
+        let variable = c.new_variables([c.a.new_variable_declaration(tx.require_helper_name, NIL, NIL, call)], NodeFlagsConst)
+        c.add_emit_flags(variable, EFCustomPrologue)
+        tx.require_statements = [import, variable]
+    }
+    let arguments: Vec<Node> = []
+    let name = c.get_external_module_name_literal(n)
+    if name.some() { arguments.push(c.rewrite_module_specifier(name)) }
+    c.new_call(c.clone_node(tx.require_helper_name), arguments)
+}
+
+priv fn ESModuleTransformer.visit_export_declaration(mut tx: ESModuleTransformer, mut c: EmitContext, n: Node) -> Node {
+    if c.a.module_specifier(n).nil() { return n }
+    let specifier = c.rewrite_module_specifier(c.a.module_specifier(n))
+    let clause = c.a.export_clause(n)
+    let attributes = visit_node(mut tx, mut c, .Visit, c.a.attributes(n))
+    if c.p.options.module.value() > ModuleKind.ES2015.value() || clause.nil() || !c.a.is_namespace_export(clause) {
+        return c.update(n, c.a.new_export_declaration(NIL_LIST, false, clause, specifier, attributes))
+    }
+    // ES2015 has no `export * as ns from "mod"`:
+    //  import * as ns_1 from "mod";
+    //  export { ns_1 as ns };
+    let name = c.a.name(clause)
+    let local_name = c.new_generated_name_for_node(name)
+    let import_clause = c.a.new_import_clause(.Unknown, NIL, c.a.new_namespace_import(local_name))
+    let import = c.a.new_import_declaration(.ImportDeclaration, NIL_LIST, import_clause, specifier, attributes)
+    c.set_original(import, clause)
+    let export = if c.a.is_export_namespace_as_default_declaration(n) {
+        c.new_export_default(local_name)
+    } else {
+        let names = c.a.new_named_exports(c.new_node_list([c.a.new_export_specifier(false, local_name, name)]))
+        c.a.new_export_declaration(NIL_LIST, false, names, NIL, NIL)
+    }
+    c.set_original(export, n)
+    c.new_syntax_list([import, export])
+}
+
+/// Turns the imports and exports into what the file's module format has (`getModuleTransformer`, moduletransforms/impliedmodule.go).
+pub fn EmitContext.transform_module(mut c: EmitContext, n: Node) -> Node {
+    let format = match c.p.options.get_emit_module_kind() {
+        .Preserve => ModuleKind.Preserve,
+        .ESNext | .ES2022 | .ES2020 | .ES2015 | .Node20 | .Node18 | .Node16 | .NodeNext | .CommonJS =>
+            c.p.get_emit_module_format_of_file(c.file),
+        _ => ModuleKind.CommonJS,
+    }
+    if format.value() >= ModuleKind.ES2015.value() {
+        let tx = ESModuleTransformer {}
+        return visit_node(mut tx, mut c, .Visit, n)
+    }
+    let tx = CommonJSModuleTransformer { info: ExternalModuleInfo {} }
+    visit_node(mut tx, mut c, .Visit, n)
+}

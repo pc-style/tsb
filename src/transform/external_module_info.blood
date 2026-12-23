@@ -1,0 +1,284 @@
+namespace ts
+
+/// What a module imports and exports, for turning it into CommonJS (moduletransforms/externalmoduleinfo.go).
+pub struct ExternalModuleInfo {
+    /// The specifiers in `export { a as b }` for each local name, without those that export from another module.
+    pub export_specifiers: Map<Atom, Vec<Node>> = Map.new()
+    /// The names under which each declaration is exported.
+    pub exported_bindings: Map<Node, Vec<Node>> = Map.new()
+    /// All exported names, here or from another module, except those of functions declared in the file.
+    pub exported_names: Vec<Node> = []
+    pub exported_functions: Vec<Node> = []
+    /// The `export =` declaration, or nil.
+    pub export_equals: Node = NIL
+    priv unique_exports: Set<Atom> = Set.new()
+    priv has_export_default: bool = false
+}
+
+pub fn ExternalModuleInfo.bindings_of(info: ExternalModuleInfo, declaration: Node) -> Vec<Node> {
+    info.exported_bindings.get_cloned(declaration) ?? []
+}
+pub fn ExternalModuleInfo.specifiers_of(info: ExternalModuleInfo, name: Atom) -> Vec<Node> { info.export_specifiers.get_cloned(name) ?? [] }
+
+pub fn EmitContext.collect_external_module_info(mut c: EmitContext, file: Node) -> ExternalModuleInfo {
+    let info = ExternalModuleInfo {}
+    for n in c.a.nodes(c.a.statements(file)) {
+        let is_exported = c.a.can_have_modifiers(n) && c.a.has_syntactic_modifier(n, ModifierFlagsExport)
+        match c.a.kind(n) {
+            .NotEmittedStatement => {
+                // `declare export = x` was erased, but counts.
+                let original = c.most_original(n)
+                if c.a.is_export_assignment(original) { info.add_export_equals(c, original) }
+            }
+            .ExportAssignment => info.add_export_equals(c, n),
+            .ExportDeclaration => {
+                let clause = c.a.export_clause(n)
+                if c.a.is_named_exports(clause) {
+                    // export { x, y }
+                    // export { x, y } from "mod"
+                    info.add_exported_names_for_export_declaration(mut c, n)
+                } else if clause.some() {
+                    // export * as ns from "mod"
+                    let name = c.a.name(clause)
+                    if info.add_unique_export(c.a.text(name)) {
+                        info.add_exported_binding(c, n, name)
+                        info.exported_names.push(name)
+                    }
+                }
+            }
+            .VariableStatement => {
+                if !is_exported { continue }
+                for d in c.a.nodes(c.a.declarations(c.a.declaration_list(n))) { info.collect_exported_variable_info(c, d) }
+            }
+            .FunctionDeclaration => {
+                if is_exported { info.add_exported_function_declaration(mut c, n, NIL, c.a.has_syntactic_modifier(n, ModifierFlagsDefault)) }
+            }
+            .ClassDeclaration => {
+                if !is_exported { continue }
+                let name = c.a.name(n)
+                if c.a.has_syntactic_modifier(n, ModifierFlagsDefault) {
+                    // export default class { }
+                    if info.has_export_default { continue }
+                    info.has_export_default = true
+                    if name.nil() { name = c.new_generated_name_for_node(n) }
+                    info.add_exported_binding(c, n, name)
+                } else if name.some() && info.add_unique_export(c.a.text(name)) {
+                    // export class x { }
+                    info.add_exported_binding(c, n, name)
+                    info.exported_names.push(name)
+                }
+            }
+            _ => {}
+        }
+    }
+    info
+}
+
+/// Whether the name is new.
+priv fn ExternalModuleInfo.add_unique_export(mut info: ExternalModuleInfo, name: Atom) -> bool {
+    if info.unique_exports.contains(name) { return false }
+    info.unique_exports.insert(name)
+    true
+}
+
+priv fn ExternalModuleInfo.add_exported_binding(mut info: ExternalModuleInfo, c: EmitContext, declaration: Node, name: Node) {
+    let original = c.most_original(declaration)
+    let names = info.bindings_of(original)
+    names.push(name)
+    info.exported_bindings.insert(original, names)
+}
+
+priv fn ExternalModuleInfo.add_export_equals(mut info: ExternalModuleInfo, c: EmitContext, n: Node) {
+    if c.a.is_export_equals(n) && info.export_equals.nil() { info.export_equals = n }
+}
+
+priv fn ExternalModuleInfo.add_exported_names_for_export_declaration(mut info: ExternalModuleInfo, mut c: EmitContext, n: Node) {
+    for specifier in c.a.nodes(c.a.elements(c.a.export_clause(n))) {
+        let exported = c.a.name(specifier)
+        if !info.add_unique_export(c.a.text(exported)) { continue }
+        let name = c.a.property_name_or_name(specifier)
+        if !c.a.is_string_literal(name) {
+            if c.a.module_specifier(n).nil() {
+                let specifiers = info.specifiers_of(c.a.text(name))
+                specifiers.push(specifier)
+                info.export_specifiers.insert(c.a.text(name), specifiers)
+            }
+            let declaration = c.get_referenced_import_declaration(name)
+            if declaration.nil() { declaration = c.get_referenced_value_declaration(name) }
+            if c.a.is_function_declaration(declaration) {
+                let _ = info.unique_exports.remove(c.a.text(exported))
+                info.add_exported_function_declaration(mut c, declaration, exported, c.a.module_export_name_is_default(exported))
+                continue
+            }
+            if declaration.some() { info.add_exported_binding(c, declaration, exported) }
+        }
+        info.exported_names.push(exported)
+    }
+}
+
+/// `name` is nil when the function is exported where it is declared.
+priv fn ExternalModuleInfo.add_exported_function_declaration(
+    mut info: ExternalModuleInfo, mut c: EmitContext, n: Node, name: Node, is_default: bool,
+) {
+    let original = c.most_original(n)
+    if !info.exported_functions.contains(original) { info.exported_functions.push(original) }
+    if is_default {
+        // export default function() { }
+        // function x() { } + export { x as default };
+        if info.has_export_default { return }
+        info.has_export_default = true
+        let exported = if name.some() { name } else { c.new_generated_name_for_node(n) }
+        info.add_exported_binding(c, n, exported)
+        return
+    }
+    // export function x() { }
+    // function x() { } + export { x }
+    let name = if name.some() { name } else { c.a.name(n) }
+    if info.add_unique_export(c.a.text(name)) { info.add_exported_binding(c, n, name) }
+}
+
+priv fn ExternalModuleInfo.collect_exported_variable_info(mut info: ExternalModuleInfo, c: EmitContext, n: Node) {
+    let name = c.a.name(n)
+    if name.nil() { return }
+    if c.a.is_binding_pattern(name) {
+        for e in c.a.nodes(c.a.elements(name)) { info.collect_exported_variable_info(c, e) }
+    } else if !c.is_generated_identifier(name) && info.add_unique_export(c.a.text(name)) {
+        info.exported_names.push(name)
+        if c.is_local_name(name) { info.add_exported_binding(c, n, name) }
+    }
+}
+
+// ---- Interop helpers
+
+priv fn EmitContext.is_named_default_reference(c: EmitContext, specifier: Node) -> bool {
+    c.a.module_export_name_is_default(c.a.property_name_or_name(specifier))
+}
+
+/// Whether an import needs `__importStar`: it takes the namespace, or both the default export and others.
+pub fn EmitContext.get_import_needs_import_star_helper(c: EmitContext, n: Node) -> bool {
+    if c.a.get_namespace_declaration_node(n).some() { return true }
+    let clause = c.a.import_clause(n)
+    if clause.nil() || !c.a.is_named_imports(c.a.named_bindings(clause)) { return false }
+    let elements = c.a.nodes(c.a.elements(c.a.named_bindings(clause)))
+    let default_references: u64 = 0
+    for e in elements { if c.is_named_default_reference(e) { default_references += 1 } }
+    default_references > 0 && default_references != elements.len()
+        || default_references != elements.len() && c.a.is_default_import(n)
+}
+
+/// Whether an import needs `__importDefault`: it takes the default export and nothing else.
+pub fn EmitContext.get_import_needs_import_default_helper(c: EmitContext, n: Node) -> bool {
+    if c.get_import_needs_import_star_helper(n) { return false }
+    if c.a.is_default_import(n) { return true }
+    let clause = c.a.import_clause(n)
+    if clause.nil() || !c.a.is_named_imports(c.a.named_bindings(clause)) { return false }
+    for e in c.a.nodes(c.a.elements(c.a.named_bindings(clause))) { if c.is_named_default_reference(e) { return true } }
+    false
+}
+
+// ---- Helpers imported from tslib
+
+/// The import of `tslib` that a file with emit helpers gets under `--importHelpers`, or nil.
+pub fn EmitContext.create_external_helpers_import_declaration_if_needed(mut c: EmitContext, file: Node) -> Node {
+    let options = c.p.options
+    if !options.import_helpers.is_true() || !c.a.is_effective_external_module(c.source().node, options) { return NIL }
+    let helpers: Vec<EmitHelper> = []
+    for h in c.e.get_emit_helpers(file) { if !h.scoped() { helpers.push(h) } }
+    let format = c.p.get_emit_module_format_of_file(c.file)
+    if format == .CommonJS || format == .None && options.get_emit_module_kind() == .CommonJS {
+        // `import tslib = require("tslib")`, which the module transform turns into a `require` call.
+        let name = c.e.get_external_helpers_module_name(file)
+        if name.nil() {
+            if helpers.is_empty() { return NIL }
+            name = c.new_unique_name("tslib")
+            c.e.set_external_helpers_module_name(file, name)
+        }
+        let reference = c.a.new_external_module_reference(c.new_string_literal("tslib"))
+        let declaration = c.a.new_import_equals_declaration(NIL_LIST, false, name, reference)
+        c.add_emit_flags(declaration, EFCustomPrologue)
+        return declaration
+    }
+    // `import { __decorate } from "tslib"`, with other local names for the helpers whose names the file uses.
+    let names: Vec<str> = []
+    for h in helpers {
+        let name = h.import_name()
+        if !name.is_empty() && !names.contains(name) { names.push(name) }
+    }
+    if names.is_empty() { return NIL }
+    names.sort()
+    let specifiers: Vec<Node> = []
+    for name in names {
+        let is_unique = !c.source_has_identifier(name)
+        specifiers.push(if is_unique { c.a.new_import_specifier(false, NIL, c.new_identifier(name)) }
+            else { c.a.new_import_specifier(false, c.new_identifier(name), c.new_unscoped_helper_name(name)) })
+    }
+    c.add_emit_flags(c.source().node, EFExternalHelpers)
+    let clause = c.a.new_import_clause(.Unknown, NIL, c.a.new_named_imports(c.new_node_list(specifiers)))
+    let declaration = c.a.new_import_declaration(.ImportDeclaration, NIL_LIST, clause, c.new_string_literal("tslib"), NIL)
+    c.add_emit_flags(declaration, EFCustomPrologue)
+    declaration
+}
+
+/// Whether the text of the file has an identifier of this name.
+priv fn EmitContext.source_has_identifier(c: EmitContext, name: str) -> bool {
+    let atom = c.p.ast.atoms.find(name)
+    if atom == Atom.NONE { return false }
+    let f = c.source()
+    for i in f.node_lo..f.node_hi {
+        let n = Node { i }
+        if c.p.ast.kind(n) is .Identifier | .PrivateIdentifier && c.p.ast.text(n) == atom { return true }
+    }
+    false
+}
+
+// ---- Module specifiers
+
+/// The specifier as the output has it: with `--rewriteRelativeImportExtensions`, `./a.ts` becomes `./a.js`.
+pub fn EmitContext.rewrite_module_specifier(mut c: EmitContext, n: Node) -> Node {
+    if n.nil() || !c.a.is_string_literal_like(n) || !c.p.options.rewrite_relative_import_extensions.is_true() { return n }
+    let text = c.a.str(c.a.text(n)).to_owned()
+    // Content mappers add rewrites of their own in the reference; the options can't name any here yet.
+    if !should_rewrite_extension(text, [], c.p.case_sensitive) { return n }
+    let updated_text = change_extension(text, get_output_extension(text, c.p.options.jsx))
+    if updated_text == text { return n }
+    let atom = c.a.intern(updated_text)
+    let updated = if c.a.is_string_literal(n) { c.a.new_string_literal(atom, c.a.token_flags(n)) }
+        else { c.a.new_no_substitution_template_literal(atom, c.a.template_flags(n)) }
+    c.set_original(updated, n)
+    c.assign_comment_and_source_map_ranges(updated, n)
+    updated
+}
+
+/// The specifier of an import or export as a new string literal, or nil when it isn't a string literal.
+pub fn EmitContext.get_external_module_name_literal(mut c: EmitContext, n: Node) -> Node {
+    let name = c.a.get_external_module_name(n)
+    if name.some() && c.a.is_string_literal(name) { c.a.new_string_literal(c.a.text(name), TokenFlagsNone) } else { NIL }
+}
+
+/// `__rewriteRelativeImportExtension(argument)`, for a specifier that isn't known before the program runs.
+pub fn EmitContext.new_rewrite_relative_import_extensions_helper(mut c: EmitContext, argument: Node) -> Node {
+    let arguments: Vec<Node> = [argument]
+    if c.p.options.jsx == .Preserve { arguments.push(c.a.new_token(.TrueKeyword)) }
+    c.new_helper_call(.RewriteRelativeImportExtensions, arguments)
+}
+
+/// Whether `--rewriteRelativeImportExtensions` applies to a call: `import(x)` or, in JavaScript, `require(x)`.
+pub fn EmitContext.call_needs_extension_rewrite(c: EmitContext, n: Node) -> bool {
+    let options = c.p.options
+    if !options.rewrite_relative_import_extensions.is_true() { return false }
+    let arguments = c.a.arguments(n)
+    if options.disable_dynamic_import_extension_rewriting.is_true()
+        && !(c.a.len(arguments) > 0 && c.a.is_string_literal_like(c.a.at(arguments, 0))) { return false }
+    c.a.is_import_call(n) && c.a.len(arguments) > 0 || c.a.is_in_js_file(n) && c.a.is_require_call(n, false)
+}
+
+/// The first argument of such a call, rewritten now if it is a literal and else when the program runs.
+pub fn EmitContext.rewrite_module_specifier_argument(mut c: EmitContext, n: Node) -> Node {
+    if c.a.is_string_literal_like(n) { c.rewrite_module_specifier(n) } else { c.new_rewrite_relative_import_extensions_helper(n) }
+}
+
+/// Splits the statements in the ones transforms put first, prologue directives among them, and the others.
+pub fn EmitContext.prologue_len(c: EmitContext, statements: [Node]) -> u64 {
+    let standard = c.standard_prologue_len(statements)
+    standard + c.custom_prologue_len(statements, standard)
+}

@@ -1,0 +1,905 @@
+namespace ts
+
+/// Turns a module into CommonJS: imports become `require` calls, and exports become properties of `exports`
+/// (moduletransforms/commonjsmodule.go).
+pub struct CommonJSModuleTransformer {
+    parent: Node = NIL
+    current: Node = NIL
+    info: ExternalModuleInfo = ExternalModuleInfo {}
+}
+
+impl Visitor for CommonJSModuleTransformer {
+    fn visit_as(mut tx: Self, mut c: EmitContext, how: VisitorKind, n: Node) -> Node {
+        let grandparent = tx.push_node(n)
+        let out = match how {
+            .TopLevel => tx.visit_top_level(mut c, n),
+            .TopLevelNested => tx.visit_top_level_nested(mut c, n),
+            .DiscardedValue => tx.visit(mut c, n, true),
+            .Visit => tx.visit(mut c, n, false),
+        }
+        tx.pop_node(grandparent)
+        out
+    }
+
+    /// Assigns to a variable and to everything it is exported as.
+    fn create_assignment(mut tx: Self, mut c: EmitContext, name: Node, value: Node, location: TextRange) -> Node {
+        let exported_names = tx.get_exports(mut c, name)
+        let expression = NIL
+        if tx.is_direct_export(mut c, name) {
+            let export_name = c.clone_node(name)
+            c.add_emit_flags(export_name, EFNoComments | EFNoSourceMap)
+            let property = c.new_property_access(c.new_identifier("exports"), export_name)
+            c.add_emit_flags(property, EFNoComments)
+            expression = c.new_assignment_expression(property, value)
+            c.assign_comment_and_source_map_ranges(expression, name)
+        } else {
+            expression = c.new_assignment_expression(name, value)
+        }
+        for export_name in exported_names { expression = c.create_export_expression(export_name, expression, location, false) }
+        expression
+    }
+}
+
+priv fn CommonJSModuleTransformer.push_node(mut tx: CommonJSModuleTransformer, n: Node) -> Node {
+    let grandparent = tx.parent
+    tx.parent = tx.current
+    tx.current = n
+    grandparent
+}
+
+priv fn CommonJSModuleTransformer.pop_node(mut tx: CommonJSModuleTransformer, grandparent: Node) {
+    tx.current = tx.parent
+    tx.parent = grandparent
+}
+
+// ---- The visitors
+
+/// Statements of the module itself.
+priv fn CommonJSModuleTransformer.visit_top_level(mut tx: CommonJSModuleTransformer, mut c: EmitContext, n: Node) -> Node {
+    match c.a.kind(n) {
+        .ImportDeclaration => tx.visit_top_level_import_declaration(mut c, n),
+        .ImportEqualsDeclaration => tx.visit_top_level_import_equals_declaration(mut c, n),
+        .ExportDeclaration => tx.visit_top_level_export_declaration(mut c, n),
+        .ExportAssignment => {
+            if c.a.is_export_equals(n) { return NIL }
+            let value = visit_node(mut tx, mut c, .Visit, c.a.expression(n))
+            c.create_export_statement(c.new_identifier("default"), value, c.loc(n), true, false)
+        }
+        .FunctionDeclaration => tx.visit_top_level_function_declaration(mut c, n),
+        .ClassDeclaration => tx.visit_top_level_class_declaration(mut c, n),
+        _ => tx.visit_top_level_nested(mut c, n),
+    }
+}
+
+/// Statements inside others, but in no function. A `var` in them is hoisted, and `export { x }` may export it. Their
+/// expressions come here too and are visited like any other.
+priv fn CommonJSModuleTransformer.visit_top_level_nested(mut tx: CommonJSModuleTransformer, mut c: EmitContext, n: Node) -> Node {
+    match c.a.kind(n) {
+        .VariableStatement => tx.visit_top_level_variable_statement(mut c, n),
+        .ForStatement => tx.visit_top_level_nested_for_statement(mut c, n),
+        .ForInStatement | .ForOfStatement => tx.visit_top_level_nested_for_in_or_of_statement(mut c, n),
+        .DoStatement | .WhileStatement | .LabeledStatement | .WithStatement | .IfStatement | .SwitchStatement | .CaseBlock
+            | .CaseClause | .DefaultClause | .TryStatement | .CatchClause | .Block => visit_each_child(mut tx, mut c, .TopLevelNested, n),
+        _ => tx.visit(mut c, n, false),
+    }
+}
+
+priv fn CommonJSModuleTransformer.visit(mut tx: CommonJSModuleTransformer, mut c: EmitContext, n: Node, result_is_discarded: bool) -> Node {
+    if !c.a.is_source_file(n) && c.subtree_facts(n) & (SubtreeContainsDynamicImport | SubtreeContainsIdentifier) == 0 { return n }
+    let value: VisitorKind = if result_is_discarded { .DiscardedValue } else { .Visit }
+    match c.a.kind(n) {
+        .SourceFile => tx.visit_source_file(mut c, n),
+        .ForStatement => tx.visit_for_statement(mut c, n, .Visit),
+        .ForInStatement | .ForOfStatement => tx.visit_for_in_or_of_statement(mut c, n, .Visit),
+        .ExpressionStatement | .VoidExpression => visit_each_child(mut tx, mut c, .DiscardedValue, n),
+        .ParenthesizedExpression | .PartiallyEmittedExpression => visit_each_child(mut tx, mut c, value, n),
+        .CallExpression => tx.visit_call_expression(mut c, n),
+        .TaggedTemplateExpression => tx.visit_tagged_template_expression(mut c, n),
+        .BinaryExpression => {
+            if c.a.is_destructuring_assignment(n) { return tx.visit_destructuring_assignment(mut c, n, result_is_discarded) }
+            if c.a.is_assignment_expression(n, false) { return tx.visit_assignment_expression(mut c, n) }
+            if c.a.is_comma_expression(n) {
+                let left = visit_node(mut tx, mut c, .DiscardedValue, c.a.left(n))
+                let right = visit_node(mut tx, mut c, value, c.a.right(n))
+                return c.update(n, c.a.new_binary_expression(NIL_LIST, left, NIL, c.a.operator_token(n), right))
+            }
+            visit_each_child(mut tx, mut c, .Visit, n)
+        }
+        .PrefixUnaryExpression => tx.visit_prefix_unary_expression(mut c, n),
+        .PostfixUnaryExpression => tx.visit_postfix_unary_expression(mut c, n, result_is_discarded),
+        .ShorthandPropertyAssignment => tx.visit_shorthand_property_assignment(mut c, n),
+        .Identifier => if c.a.is_identifier_reference(n, tx.parent) { tx.visit_expression_identifier(mut c, n) } else { n },
+        _ => visit_each_child(mut tx, mut c, .Visit, n),
+    }
+}
+
+// ---- The file
+
+priv fn CommonJSModuleTransformer.visit_source_file(mut tx: CommonJSModuleTransformer, mut c: EmitContext, n: Node) -> Node {
+    let is_module = c.a.is_effective_external_module(c.source().node, c.p.options)
+    if c.source().is_declaration_file || !is_module && c.subtree_facts(n) & SubtreeContainsDynamicImport == 0 { return n }
+    tx.info = c.collect_external_module_info(n)
+    c.start_variable_environment()
+    let all = c.a.nodes(c.a.statements(n))
+    let standard = c.standard_prologue_len(all)
+    let prologue = c.prologue_len(all)
+    let statements = all[..standard].to_vec()
+    push_nodes(mut statements, visit_slice(mut tx, mut c, .TopLevel, all[standard..prologue]))
+    if tx.should_emit_underscore_underscore_es_module(c) { statements.push(c.create_underscore_underscore_es_module()) }
+
+    //  exports.a = exports.b = void 0;
+    let exported_names = tx.info.exported_names.clone()
+    let at: u64 = 0
+    while at < exported_names.len() {
+        let end = std.num.min(at + 50, exported_names.len())
+        let right = c.new_void_zero_expression()
+        for name in exported_names[at..end] {
+            let left = if c.a.is_string_literal(name) {
+                c.new_exports_element_access(name)
+            } else {
+                let property_name = c.clone_node(name)
+                c.set_emit_flags(property_name, EFNoSourceMap | EFNoComments)
+                c.new_property_access(c.new_identifier("exports"), property_name)
+            }
+            right = c.new_assignment_expression(left, right)
+        }
+        let statement = c.a.new_expression_statement(right)
+        c.add_emit_flags(statement, EFCustomPrologue)
+        statements.push(statement)
+        at = end
+    }
+
+    //  exports.f = f;
+    //  function f() {}
+    // As custom prologue, they come before the import of tslib.
+    let functions_start = statements.len()
+    for f in tx.info.exported_functions.clone() { tx.append_exports_of_class_or_function_declaration(mut c, mut statements, f) }
+    for s in statements[functions_start..] { c.add_emit_flags(s, EFCustomPrologue) }
+
+    push_nodes(mut statements, visit_slice(mut tx, mut c, .TopLevel, all[prologue..]))
+    if tx.info.export_equals.some() {
+        //  module.exports = x;
+        let declaration = tx.info.export_equals
+        let grandparent = tx.push_node(declaration)
+        let value = visit_node(mut tx, mut c, .Visit, c.a.expression(declaration))
+        tx.pop_node(grandparent)
+        if value.some() {
+            let target = c.new_property_access(c.new_identifier("module"), c.new_identifier("exports"))
+            let statement = c.a.new_expression_statement(c.new_assignment_expression(target, value))
+            c.assign_comment_and_source_map_ranges(statement, declaration)
+            c.add_emit_flags(statement, EFNoComments)
+            statements.push(statement)
+        }
+    }
+    let merged = c.end_and_merge_variable_environment(statements)
+    let list = c.new_node_list_like(merged, c.a.statements(n))
+    let result = c.update(n, c.a.new_source_file(list, c.a.end_of_file_token(n)))
+    let helpers = c.read_emit_helpers()
+    c.e.add_emit_helper(result, helpers)
+
+    let external_helpers = c.create_external_helpers_import_declaration_if_needed(result)
+    if external_helpers.some() {
+        let visited = visit_node(mut tx, mut c, .TopLevel, external_helpers)
+        result = c.insert_after_prologue(result, [visited])
+    }
+    result
+}
+
+/// Puts statements into a file after the prologue, keeping the file's helpers.
+pub fn EmitContext.insert_after_prologue(mut c: EmitContext, file: Node, inserted: [Node]) -> Node {
+    let all = c.a.nodes(c.a.statements(file))
+    let prologue = c.prologue_len(all)
+    let statements = all[..prologue].to_vec()
+    push_nodes(mut statements, inserted)
+    push_nodes(mut statements, all[prologue..])
+    let list = c.new_node_list_like(statements, c.a.statements(file))
+    c.update(file, c.a.new_source_file(list, c.a.end_of_file_token(file)))
+}
+
+priv fn CommonJSModuleTransformer.should_emit_underscore_underscore_es_module(tx: CommonJSModuleTransformer, c: EmitContext) -> bool {
+    let f = c.source()
+    if has_js_file_extension(f.file_name) && f.common_js_module_indicator.some()
+        && (f.external_module_indicator.nil() || c.a.is_source_file(f.external_module_indicator)) { return false }
+    tx.info.export_equals.nil() && f.external_module_indicator.some()
+}
+
+/// `Object.defineProperty(exports, "__esModule", { value: true });`
+priv fn EmitContext.create_underscore_underscore_es_module(mut c: EmitContext) -> Node {
+    let value = c.a.new_property_assignment(NIL_LIST, c.new_identifier("value"), NIL, NIL, c.new_true_expression())
+    let descriptor = c.a.new_object_literal_expression(c.new_node_list([value]), false)
+    let call = c.new_object_define_property_call(c.new_identifier("exports"), c.new_string_literal("__esModule"), descriptor)
+    let statement = c.a.new_expression_statement(call)
+    c.set_emit_flags(statement, EFCustomPrologue)
+    statement
+}
+
+// ---- Exports
+
+/// `exports["name"]`
+priv fn EmitContext.new_exports_element_access(mut c: EmitContext, name: Node) -> Node {
+    c.a.new_element_access_expression(c.new_identifier("exports"), NIL, c.new_string_literal_from_node(name), NodeFlagsNone)
+}
+
+/// `exports.name = value`, or for a live binding, whose value may change later, a getter. `location`, if any, is where the
+/// comments are taken from.
+priv fn EmitContext.create_export_expression(mut c: EmitContext, name: Node, value: Node, location: TextRange, live_binding: bool) -> Node {
+    let expression = NIL
+    if live_binding {
+        //  Object.defineProperty(exports, "<name>", { enumerable: true, get: function () { return <value>; } });
+        let enumerable = c.a.new_property_assignment(NIL_LIST, c.new_identifier("enumerable"), NIL, NIL, c.new_true_expression())
+        let body = c.a.new_block(c.new_node_list([c.a.new_return_statement(value)]), false)
+        let getter = c.a.new_function_expression(NIL_LIST, NIL, NIL, NIL_LIST, c.new_node_list([]), NIL, NIL, body)
+        let get = c.a.new_property_assignment(NIL_LIST, c.new_identifier("get"), NIL, NIL, getter)
+        let descriptor = c.a.new_object_literal_expression(c.new_node_list([enumerable, get]), false)
+        expression = c.new_object_define_property_call(c.new_identifier("exports"), c.new_string_literal_from_node(name), descriptor)
+    } else {
+        let left = if c.a.is_string_literal(name) { c.new_exports_element_access(name) }
+            else { c.new_property_access(c.new_identifier("exports"), c.clone_node(name)) }
+        expression = c.new_assignment_expression(left, value)
+    }
+    if location != NO_RANGE { c.set_comment_range(expression, location) }
+    expression
+}
+
+priv fn EmitContext.create_export_statement(
+    mut c: EmitContext, name: Node, value: Node, location: TextRange, allow_comments: bool, live_binding: bool,
+) -> Node {
+    let statement = c.a.new_expression_statement(c.create_export_expression(name, value, NO_RANGE, live_binding))
+    c.set_comment_range(statement, location)
+    c.add_emit_flags(statement, if allow_comments { EFStartOnNewLine } else { EFStartOnNewLine | EFNoComments })
+    statement
+}
+
+/// Adds the export unless `seen` has the name.
+priv fn EmitContext.append_export_statement(
+    mut c: EmitContext, mut statements: Vec<Node>, mut seen: Vec<Atom>, name: Node, value: Node, location: TextRange, live_binding: bool,
+) {
+    if !c.a.is_string_literal(name) {
+        let text = c.a.text(name)
+        if seen.contains(text) { return }
+        seen.push(text)
+    }
+    statements.push(c.create_export_statement(name, value, location, false, live_binding))
+}
+
+/// Adds the exports of what `n` declares that `export { x }` asks for.
+priv fn CommonJSModuleTransformer.append_exports_of_declaration(
+    mut tx: CommonJSModuleTransformer, mut c: EmitContext, mut statements: Vec<Node>, n: Node, mut seen: Vec<Atom>, live_binding: bool,
+) {
+    if tx.info.export_equals.some() || !c.a.is_identifier(c.a.name(n)) { return }
+    let specifiers = tx.info.specifiers_of(c.a.text(c.a.name(n)))
+    if specifiers.is_empty() { return }
+    let declared = c.get_declaration_name(n)
+    let value = tx.visit_expression_identifier(mut c, declared)
+    for s in specifiers {
+        let name = c.a.name(s)
+        c.append_export_statement(mut statements, mut seen, name, value, c.loc(name), live_binding)
+    }
+}
+
+priv fn CommonJSModuleTransformer.append_exports_of_import_declaration(
+    mut tx: CommonJSModuleTransformer, mut c: EmitContext, mut statements: Vec<Node>, n: Node,
+) {
+    let clause = c.a.import_clause(n)
+    if clause.nil() { return }
+    let seen: Vec<Atom> = []
+    if c.a.name(clause).some() { tx.append_exports_of_declaration(mut c, mut statements, clause, mut seen, false) }
+    let bindings = c.a.named_bindings(clause)
+    if c.a.is_namespace_import(bindings) {
+        tx.append_exports_of_declaration(mut c, mut statements, bindings, mut seen, false)
+    } else if c.a.is_named_imports(bindings) {
+        for s in c.a.nodes(c.a.elements(bindings)) { tx.append_exports_of_declaration(mut c, mut statements, s, mut seen, true) }
+    }
+}
+
+priv fn CommonJSModuleTransformer.append_exports_of_variable_declaration_list(
+    mut tx: CommonJSModuleTransformer, mut c: EmitContext, mut statements: Vec<Node>, n: Node, is_for_in_or_of_initializer: bool,
+) {
+    for d in c.a.nodes(c.a.declarations(n)) { tx.append_exports_of_binding_element(mut c, mut statements, d, is_for_in_or_of_initializer) }
+}
+
+priv fn CommonJSModuleTransformer.append_exports_of_binding_element(
+    mut tx: CommonJSModuleTransformer, mut c: EmitContext, mut statements: Vec<Node>, n: Node, is_for_in_or_of_initializer: bool,
+) {
+    let name = c.a.name(n)
+    if tx.info.export_equals.some() || name.nil() { return }
+    if c.a.is_binding_pattern(name) {
+        for e in c.a.nodes(c.a.elements(name)) {
+            if !c.a.is_omitted_expression(e) { tx.append_exports_of_binding_element(mut c, mut statements, e, is_for_in_or_of_initializer) }
+        }
+    } else if !c.is_generated_identifier(name)
+        && (!c.a.is_variable_declaration(n) || c.a.initializer(n).some() || is_for_in_or_of_initializer) {
+        let seen: Vec<Atom> = []
+        tx.append_exports_of_declaration(mut c, mut statements, n, mut seen, false)
+    }
+}
+
+priv fn CommonJSModuleTransformer.append_exports_of_class_or_function_declaration(
+    mut tx: CommonJSModuleTransformer, mut c: EmitContext, mut statements: Vec<Node>, n: Node,
+) {
+    if tx.info.export_equals.some() { return }
+    let seen: Vec<Atom> = []
+    if c.a.has_syntactic_modifier(n, ModifierFlagsExport) {
+        let name = if c.a.has_syntactic_modifier(n, ModifierFlagsDefault) { c.new_identifier("default") } else { c.get_declaration_name(n) }
+        let value = c.get_local_name(n)
+        c.append_export_statement(mut statements, mut seen, name, value, c.loc(n), false)
+    }
+    if c.a.name(n).some() { tx.append_exports_of_declaration(mut c, mut statements, n, mut seen, false) }
+}
+
+// ---- Imports, and exports from other modules
+
+/// `require("mod")`
+fn EmitContext.create_require_call(mut c: EmitContext, n: Node) -> Node {
+    let arguments: Vec<Node> = []
+    let name = c.get_external_module_name_literal(n)
+    if name.some() { arguments.push(c.rewrite_module_specifier(name)) }
+    c.new_call(c.new_identifier("require"), arguments)
+}
+
+/// `__importStar(require("mod"))` and `__importDefault(require("mod"))`, where the import needs them.
+priv fn EmitContext.create_require_call_for_import(mut c: EmitContext, n: Node) -> Node {
+    let call = c.create_require_call(n)
+    if c.get_import_needs_import_star_helper(n) { return c.new_helper_call(.ImportStar, [call]) }
+    if c.get_import_needs_import_default_helper(n) { return c.new_helper_call(.ImportDefault, [call]) }
+    call
+}
+
+/// Makes `out` stand for the statement `n`.
+fn EmitContext.replace_statement(mut c: EmitContext, out: Node, n: Node) -> Node {
+    c.set_original(out, n)
+    c.assign_comment_and_source_map_ranges(out, n)
+    out
+}
+
+/// `const a = x, b = y;`, or with `var`.
+fn EmitContext.new_variables(mut c: EmitContext, declarations: [Node], flags: u32) -> Node {
+    c.a.new_variable_statement(NIL_LIST, c.a.new_variable_declaration_list(c.new_node_list(declarations), flags))
+}
+
+priv fn CommonJSModuleTransformer.visit_top_level_import_declaration(mut tx: CommonJSModuleTransformer, mut c: EmitContext, n: Node) -> Node {
+    if c.a.import_clause(n).nil() {
+        // import "mod";
+        return c.replace_statement(c.a.new_expression_statement(c.create_require_call(n)), n)
+    }
+    let variables: Vec<Node> = []
+    let namespace_declaration = c.a.get_namespace_declaration_node(n)
+    if namespace_declaration.some() && !c.a.is_default_import(n) {
+        // import * as n from "mod";
+        let name = c.clone_node(c.a.name(namespace_declaration))
+        variables.push(c.a.new_variable_declaration(name, NIL, NIL, c.create_require_call_for_import(n)))
+    } else {
+        // import d from "mod";
+        // import { x, y } from "mod";
+        // import d, { x, y } from "mod";
+        // import d, * as n from "mod";
+        let name = c.new_generated_name_for_node(n)
+        variables.push(c.a.new_variable_declaration(name, NIL, NIL, c.create_require_call_for_import(n)))
+        if namespace_declaration.some() {
+            let namespace_name = c.clone_node(c.a.name(namespace_declaration))
+            variables.push(c.a.new_variable_declaration(namespace_name, NIL, NIL, c.new_generated_name_for_node(n)))
+        }
+    }
+    let statements: Vec<Node> = [c.replace_statement(c.new_variables(variables, NodeFlagsConst), n)]
+    tx.append_exports_of_import_declaration(mut c, mut statements, n)
+    c.single_or_many(statements)
+}
+
+priv fn CommonJSModuleTransformer.visit_top_level_import_equals_declaration(mut tx: CommonJSModuleTransformer, mut c: EmitContext, n: Node) -> Node {
+    // `import m = n` was turned into a variable before.
+    assert c.a.is_external_module_import_equals_declaration(n)
+    let call = c.create_require_call(n)
+    let statement = if c.a.has_syntactic_modifier(n, ModifierFlagsExport) {
+        // export import m = require("mod");
+        c.a.new_expression_statement(c.create_export_expression(c.a.name(n), call, c.loc(n), false))
+    } else {
+        // import m = require("mod");
+        c.new_variables([c.a.new_variable_declaration(c.clone_node(c.a.name(n)), NIL, NIL, call)], NodeFlagsConst)
+    }
+    let statements: Vec<Node> = [c.replace_statement(statement, n)]
+    let seen: Vec<Atom> = []
+    tx.append_exports_of_declaration(mut c, mut statements, n, mut seen, false)
+    c.single_or_many(statements)
+}
+
+priv fn CommonJSModuleTransformer.visit_top_level_export_declaration(mut tx: CommonJSModuleTransformer, mut c: EmitContext, n: Node) -> Node {
+    // `export { x }` is emitted where `x` gets its value.
+    if c.a.module_specifier(n).nil() { return NIL }
+    let clause = c.a.export_clause(n)
+    if clause.nil() {
+        // export * from "mod";
+        let call = c.new_helper_call(.ExportStar, [c.create_require_call(n), c.new_identifier("exports")])
+        return c.replace_statement(c.a.new_expression_statement(call), n)
+    }
+    if !c.a.is_named_exports(clause) {
+        // export * as ns from "mod";
+        let name = c.a.name(clause)
+        name = if c.a.is_string_literal(name) { c.new_string_literal_from_node(name) } else { c.clone_node(name) }
+        let value = c.new_helper_call(.ImportStar, [c.create_require_call(n)])
+        return c.replace_statement(c.a.new_expression_statement(c.create_export_expression(name, value, NO_RANGE, false)), n)
+    }
+    // export { x, y } from "mod";
+    let module = c.new_generated_name_for_node(n)
+    let variable = c.a.new_variable_declaration(module, NIL, NIL, c.create_require_call(n))
+    let statements: Vec<Node> = [c.replace_statement(c.new_variables([variable], NodeFlagsNone), n)]
+    for specifier in c.a.nodes(c.a.elements(clause)) {
+        let name = c.a.property_name_or_name(specifier)
+        let target = if c.a.module_export_name_is_default(name) { c.new_helper_call(.ImportDefault, [module]) } else { module }
+        let export_name = if c.a.is_string_literal(c.a.name(specifier)) { c.new_string_literal_from_node(c.a.name(specifier)) }
+            else { c.get_export_name(specifier) }
+        let value = if c.a.is_string_literal(name) { c.a.new_element_access_expression(target, NIL, name, NodeFlagsNone) }
+            else { c.new_property_access(target, name) }
+        let statement = c.a.new_expression_statement(c.create_export_expression(export_name, value, NO_RANGE, true))
+        statements.push(c.replace_statement(statement, specifier))
+    }
+    c.single_or_many(statements)
+}
+
+// ---- Exported functions, classes and variables
+
+priv fn CommonJSModuleTransformer.visit_top_level_function_declaration(mut tx: CommonJSModuleTransformer, mut c: EmitContext, n: Node) -> Node {
+    if !c.a.has_syntactic_modifier(n, ModifierFlagsExport) { return visit_each_child(mut tx, mut c, .Visit, n) }
+    let modifiers = c.extract_modifiers(c.a.modifiers(n), ~ModifierFlagsExportDefault)
+    let name = c.get_declaration_name(n)
+    let parameters = visit_nodes(mut tx, mut c, .Visit, c.a.parameters(n))
+    let body = visit_node(mut tx, mut c, .Visit, c.a.body(n))
+    c.update(n, c.a.new_function_declaration(modifiers, c.a.asterisk_token(n), name, NIL_LIST, parameters, NIL, NIL, body))
+}
+
+priv fn CommonJSModuleTransformer.visit_top_level_class_declaration(mut tx: CommonJSModuleTransformer, mut c: EmitContext, n: Node) -> Node {
+    let updated = NIL
+    if c.a.has_syntactic_modifier(n, ModifierFlagsExport) {
+        let kept = c.extract_modifiers(c.a.modifiers(n), ~ModifierFlagsExportDefault)
+        let modifiers = visit_modifiers(mut tx, mut c, .Visit, kept)
+        let name = c.get_declaration_name(n)
+        let heritage_clauses = visit_nodes(mut tx, mut c, .Visit, c.a.heritage_clauses(n))
+        let members = visit_nodes(mut tx, mut c, .Visit, c.a.members(n))
+        updated = c.update(n, c.a.new_class_declaration(modifiers, name, NIL_LIST, heritage_clauses, members))
+    } else {
+        updated = visit_each_child(mut tx, mut c, .Visit, n)
+    }
+    let statements: Vec<Node> = [updated]
+    tx.append_exports_of_class_or_function_declaration(mut c, mut statements, n)
+    c.single_or_many(statements)
+}
+
+/// The statements that an exported variable statement becomes. Its declarations are, in order, kept as variables or turned
+/// into assignments to `exports`, and neighbors of the same sort share a statement.
+priv struct ExportedVariables {
+    n: Node
+    modifiers: NodeList = NIL_LIST
+    variables: Vec<Node> = []
+    expressions: Vec<Node> = []
+    statements: Vec<Node> = []
+}
+
+priv fn ExportedVariables.push_variable(mut v: ExportedVariables, mut c: EmitContext, variable: Node) {
+    v.commit_expressions(mut c)
+    v.variables.push(variable)
+}
+
+priv fn ExportedVariables.push_expression(mut v: ExportedVariables, mut c: EmitContext, expression: Node) {
+    v.commit_variables(mut c)
+    v.expressions.push(expression)
+}
+
+priv fn ExportedVariables.commit_variables(mut v: ExportedVariables, mut c: EmitContext) {
+    if v.variables.is_empty() { return }
+    let list = c.a.declaration_list(v.n)
+    let declarations = c.update(list, c.a.new_variable_declaration_list(c.new_node_list(v.variables), c.a.node_flags(list)))
+    let statement = c.update(v.n, c.a.new_variable_statement(v.modifiers, declarations))
+    if !v.statements.is_empty() { c.add_emit_flags(statement, EFNoComments) }
+    v.statements.push(statement)
+    v.variables.clear()
+}
+
+priv fn ExportedVariables.commit_expressions(mut v: ExportedVariables, mut c: EmitContext) {
+    if v.expressions.is_empty() { return }
+    let statement = c.a.new_expression_statement(c.inline_expressions(v.expressions))
+    c.assign_comment_and_source_map_ranges(statement, v.n)
+    if !v.statements.is_empty() { c.add_emit_flags(statement, EFNoComments) }
+    v.statements.push(statement)
+    v.expressions.clear()
+}
+
+priv fn CommonJSModuleTransformer.visit_top_level_variable_statement(mut tx: CommonJSModuleTransformer, mut c: EmitContext, n: Node) -> Node {
+    if !c.a.has_syntactic_modifier(n, ModifierFlagsExport) {
+        let statements: Vec<Node> = [visit_each_child(mut tx, mut c, .Visit, n)]
+        tx.append_exports_of_variable_declaration_list(mut c, mut statements, c.a.declaration_list(n), false)
+        return c.single_or_many(statements)
+    }
+    let v = ExportedVariables { n }
+    for d in c.a.nodes(c.a.declarations(c.a.declaration_list(n))) {
+        let name = c.a.name(d)
+        let initializer = c.a.initializer(d)
+        if c.a.is_identifier(name) && c.is_local_name(name) {
+            // A transform made this variable from a class or function. Others still refer to it as `C`, not `exports.C`, so it
+            // stays, and an `export { C }` follows.
+            if v.modifiers == NIL_LIST { v.modifiers = c.extract_modifiers(c.a.modifiers(n), ~ModifierFlagsExportDefault) }
+            if initializer.nil() {
+                v.push_variable(mut c, d)
+                continue
+            }
+            let value = visit_node(mut tx, mut c, .Visit, initializer)
+            let exported = c.create_export_expression(name, value, NO_RANGE, false)
+            let updated = c.update(d, c.a.new_variable_declaration(name, NIL, NIL, exported))
+            v.push_variable(mut c, updated)
+        } else if initializer.some() && !c.a.is_binding_pattern(name)
+            && c.a.kind(initializer) is .ArrowFunction | .FunctionExpression | .ClassExpression {
+            // The variable stays, because it gives the function or class its name.
+            let value = visit_node(mut tx, mut c, .Visit, initializer)
+            let variable = c.a.new_variable_declaration(name, c.a.exclamation_token(d), c.a.ty(d), value)
+            v.push_variable(mut c, variable)
+            let property = c.new_property_access(c.new_identifier("exports"), name)
+            c.assign_comment_and_source_map_ranges(property, name)
+            let assignment = c.new_assignment_expression(property, c.clone_node(name))
+            v.push_expression(mut c, assignment)
+        } else if initializer.some() && c.a.is_binding_pattern(name) {
+            // As an assignment, the pattern can assign to `exports.x` directly, or is taken apart where it can't.
+            let assignment = c.convert_variable_declaration_to_assignment_expression(d)
+            let grandparent = tx.push_node(assignment)
+            let expression = tx.visit_destructuring_assignment(mut c, assignment, true)
+            tx.pop_node(grandparent)
+            v.push_expression(mut c, expression)
+        } else if initializer.some() {
+            //  exports.x = 1
+            let property = c.new_property_access(c.new_identifier("exports"), name)
+            c.assign_comment_and_source_map_ranges(property, name)
+            let assignment = c.new_assignment_expression(property, initializer)
+            assignment = visit_node(mut tx, mut c, .Visit, assignment)
+            v.push_expression(mut c, assignment)
+        }
+    }
+    v.commit_variables(mut c)
+    v.commit_expressions(mut c)
+    tx.append_exports_of_variable_declaration_list(mut c, mut v.statements, c.a.declaration_list(n), false)
+    c.single_or_many(v.statements)
+}
+
+// ---- Loops
+
+/// Whether a loop declares variables with `var`, which `export { x }` may export.
+priv fn Ast.is_var_declaration_list(a: Ast, n: Node) -> bool {
+    n.some() && a.is_variable_declaration_list(n) && a.node_flags(n) & NodeFlagsBlockScoped == 0
+}
+
+priv fn CommonJSModuleTransformer.visit_for_statement(mut tx: CommonJSModuleTransformer, mut c: EmitContext, n: Node, body_how: VisitorKind) -> Node {
+    let initializer = visit_node(mut tx, mut c, .DiscardedValue, c.a.initializer(n))
+    let condition = visit_node(mut tx, mut c, .Visit, c.a.condition(n))
+    let incrementor = visit_node(mut tx, mut c, .DiscardedValue, c.a.incrementor(n))
+    let body = visit_iteration_body(mut tx, mut c, body_how, c.a.statement(n))
+    c.update(n, c.a.new_for_statement(initializer, condition, incrementor, body))
+}
+
+priv fn CommonJSModuleTransformer.visit_top_level_nested_for_statement(mut tx: CommonJSModuleTransformer, mut c: EmitContext, n: Node) -> Node {
+    let export_statements: Vec<Node> = []
+    if c.a.is_var_declaration_list(c.a.initializer(n)) {
+        tx.append_exports_of_variable_declaration_list(mut c, mut export_statements, c.a.initializer(n), false)
+    }
+    if export_statements.is_empty() { return tx.visit_for_statement(mut c, n, .TopLevelNested) }
+    // given:
+    //   export { x }
+    //   for (var x = 0; ;) { }
+    // emits:
+    //   var x = 0;
+    //   exports.x = x;
+    //   for (; ;) { }
+    let declarations = visit_node(mut tx, mut c, .DiscardedValue, c.a.initializer(n))
+    let statements: Vec<Node> = [c.a.new_variable_statement(NIL_LIST, declarations)]
+    push_nodes(mut statements, export_statements)
+    let condition = visit_node(mut tx, mut c, .Visit, c.a.condition(n))
+    let incrementor = visit_node(mut tx, mut c, .DiscardedValue, c.a.incrementor(n))
+    let body = visit_iteration_body(mut tx, mut c, .TopLevelNested, c.a.statement(n))
+    statements.push(c.update(n, c.a.new_for_statement(NIL, condition, incrementor, body)))
+    c.single_or_many(statements)
+}
+
+priv fn CommonJSModuleTransformer.visit_for_in_or_of_statement(
+    mut tx: CommonJSModuleTransformer, mut c: EmitContext, n: Node, body_how: VisitorKind,
+) -> Node {
+    let initializer = visit_node(mut tx, mut c, .DiscardedValue, c.a.initializer(n))
+    let expression = visit_node(mut tx, mut c, .Visit, c.a.expression(n))
+    let body = visit_iteration_body(mut tx, mut c, body_how, c.a.statement(n))
+    c.update(n, c.a.new_for_in_or_of_statement(c.a.kind(n), c.a.await_modifier(n), initializer, expression, body))
+}
+
+priv fn CommonJSModuleTransformer.visit_top_level_nested_for_in_or_of_statement(
+    mut tx: CommonJSModuleTransformer, mut c: EmitContext, n: Node,
+) -> Node {
+    let statements: Vec<Node> = []
+    if c.a.is_var_declaration_list(c.a.initializer(n)) {
+        tx.append_exports_of_variable_declaration_list(mut c, mut statements, c.a.initializer(n), true)
+    }
+    if statements.is_empty() { return tx.visit_for_in_or_of_statement(mut c, n, .TopLevelNested) }
+    // given:
+    //   export { x }
+    //   for (var x in y) { }
+    // emits:
+    //   for (var x in y) {
+    //     exports.x = x;
+    //   }
+    let initializer = visit_node(mut tx, mut c, .DiscardedValue, c.a.initializer(n))
+    let expression = visit_node(mut tx, mut c, .Visit, c.a.expression(n))
+    let body = visit_iteration_body(mut tx, mut c, .TopLevelNested, c.a.statement(n))
+    if c.a.is_block(body) {
+        let l = c.a.statements(body)
+        push_nodes(mut statements, c.a.nodes(l))
+        body = c.update(body, c.a.new_block(c.new_node_list_like(statements, l), c.a.multi_line(body)))
+    } else {
+        statements.push(body)
+        body = c.a.new_block(c.new_node_list(statements), true)
+    }
+    c.update(n, c.a.new_for_in_or_of_statement(c.a.kind(n), c.a.await_modifier(n), initializer, expression, body))
+}
+
+// ---- Assignments to exported variables
+
+/// Whether an assignment to the identifier may have to update exports.
+priv fn EmitContext.is_exportable_target(c: EmitContext, n: Node) -> bool {
+    c.a.is_identifier(n) && !c.is_local_name(n) && (!c.is_generated_identifier(n) || c.is_file_level_reserved_generated_identifier(n))
+}
+
+priv fn EmitContext.is_file_level_reserved_generated_identifier(c: EmitContext, n: Node) -> bool {
+    if !c.is_generated_identifier(n) { return false }
+    let wanted = GeneratedIdentifierFlagsFileLevel | GeneratedIdentifierFlagsOptimistic | GeneratedIdentifierFlagsReservedInNestedScopes
+    c.e.get_auto_generate_info(n).flags & wanted == wanted
+}
+
+priv fn CommonJSModuleTransformer.visit_assignment_expression(mut tx: CommonJSModuleTransformer, mut c: EmitContext, n: Node) -> Node {
+    let exported_names: Vec<Node> = if c.is_exportable_target(c.a.left(n)) { tx.get_exports(mut c, c.a.left(n)) } else { [] }
+    let expression = visit_each_child(mut tx, mut c, .Visit, n)
+    for name in exported_names { expression = c.create_export_expression(name, expression, c.loc(n), false) }
+    expression
+}
+
+priv fn CommonJSModuleTransformer.visit_destructuring_assignment(
+    mut tx: CommonJSModuleTransformer, mut c: EmitContext, n: Node, value_is_discarded: bool,
+) -> Node {
+    if tx.destructuring_needs_flattening(mut c, c.a.left(n)) {
+        return flatten_destructuring_assignment(mut tx, mut c, n, !value_is_discarded, FlattenOptions { custom_assignments: true })
+    }
+    visit_each_child(mut tx, mut c, .Visit, n)
+}
+
+/// Whether the pattern assigns to a variable that is exported under another name or more than once, so that writing
+/// `exports.x` in the variable's place isn't enough.
+priv fn CommonJSModuleTransformer.destructuring_needs_flattening(mut tx: CommonJSModuleTransformer, mut c: EmitContext, n: Node) -> bool {
+    match c.a.kind(n) {
+        .ObjectLiteralExpression => {
+            for e in c.a.nodes(c.a.properties(n)) {
+                let target = match c.a.kind(e) {
+                    .PropertyAssignment => c.a.initializer(e),
+                    .ShorthandPropertyAssignment => c.a.name(e),
+                    .SpreadAssignment => c.a.expression(e),
+                    _ => { return false }
+                }
+                if tx.destructuring_needs_flattening(mut c, target) { return true }
+            }
+            false
+        }
+        .ArrayLiteralExpression => {
+            for e in c.a.nodes(c.a.elements(n)) {
+                let target = if c.a.is_spread_element(e) { c.a.expression(e) } else { e }
+                if tx.destructuring_needs_flattening(mut c, target) { return true }
+            }
+            false
+        }
+        .Identifier => {
+            let names = tx.get_exports(mut c, n)
+            if c.is_export_name(n) { return names.len() > 1 }
+            if names.is_empty() { return false }
+            !(names.len() == 1 && tx.is_direct_export(mut c, n) && c.a.text(names[0]) == c.a.text(n))
+        }
+        _ => false,
+    }
+}
+
+/// Whether the variable is exported where it is declared, and so exists only as `exports.x`.
+priv fn CommonJSModuleTransformer.is_direct_export(tx: CommonJSModuleTransformer, mut c: EmitContext, name: Node) -> bool {
+    c.a.is_source_file(c.get_referenced_export_container(name, false))
+}
+
+/// The names under which the operand of `++` or `--` is exported.
+priv fn CommonJSModuleTransformer.get_exports_of_operand(tx: CommonJSModuleTransformer, mut c: EmitContext, n: Node) -> Vec<Node> {
+    let operand = c.a.operand(n)
+    let changes = c.a.operator(n) is .PlusPlusToken | .MinusMinusToken
+    if changes && c.a.is_identifier(operand) && !c.is_local_name(operand) { tx.get_exports(mut c, operand) } else { [] }
+}
+
+priv fn CommonJSModuleTransformer.visit_prefix_unary_expression(mut tx: CommonJSModuleTransformer, mut c: EmitContext, n: Node) -> Node {
+    let expression = visit_each_child(mut tx, mut c, .Visit, n)
+    // `++x` becomes `exports.x = ++x`.
+    for name in tx.get_exports_of_operand(mut c, n) {
+        expression = c.create_export_expression(name, expression, NO_RANGE, false)
+        c.assign_comment_and_source_map_ranges(expression, n)
+    }
+    expression
+}
+
+priv fn CommonJSModuleTransformer.visit_postfix_unary_expression(
+    mut tx: CommonJSModuleTransformer, mut c: EmitContext, n: Node, result_is_discarded: bool,
+) -> Node {
+    let expression = visit_each_child(mut tx, mut c, .Visit, n)
+    let exported_names = tx.get_exports_of_operand(mut c, n)
+    if exported_names.is_empty() { return expression }
+    // `x++;` becomes `exports.x = (x++, x);`, and `y = x++` becomes `y = (exports.x = (_a = x++, x), _a)`.
+    let temp = NIL
+    if !result_is_discarded {
+        temp = c.new_temp_variable()
+        c.add_variable_declaration(temp)
+        expression = c.new_assignment_expression(temp, expression)
+        c.assign_comment_and_source_map_ranges(expression, n)
+    }
+    let clone = c.clone_node(c.a.operand(n))
+    let operand = visit_node(mut tx, mut c, .Visit, clone)
+    expression = c.new_comma_expression(expression, operand)
+    c.assign_comment_and_source_map_ranges(expression, n)
+    for name in exported_names {
+        expression = c.create_export_expression(name, expression, NO_RANGE, false)
+        c.assign_comment_and_source_map_ranges(expression, n)
+    }
+    if temp.some() {
+        expression = c.new_comma_expression(expression, temp)
+        c.assign_comment_and_source_map_ranges(expression, n)
+    }
+    expression
+}
+
+// ---- Calls
+
+priv fn CommonJSModuleTransformer.visit_call_expression(mut tx: CommonJSModuleTransformer, mut c: EmitContext, n: Node) -> Node {
+    let callee = c.a.expression(n)
+    let needs_rewrite = c.call_needs_extension_rewrite(n)
+    if c.a.kind(callee) is .ImportKeyword && c.should_transform_import_call() {
+        return tx.visit_import_call_expression(mut c, n, needs_rewrite)
+    }
+    if needs_rewrite {
+        let expression = visit_node(mut tx, mut c, .Visit, callee)
+        let arguments = visit_nodes(mut tx, mut c, .Visit, c.a.arguments(n))
+        let first = c.a.at(arguments, 0)
+        let rewritten = c.rewrite_module_specifier_argument(first)
+        if rewritten != first {
+            let all = c.a.nodes(arguments)
+            all[0] = rewritten
+            arguments = c.new_node_list_like(all, arguments)
+        }
+        return c.update(n, c.a.new_call_expression(expression, c.a.question_dot_token(n), NIL_LIST, arguments, c.a.node_flags(n)))
+    }
+    if !c.a.is_identifier(callee) { return visit_each_child(mut tx, mut c, .Visit, n) }
+    // `f()` for an imported `f` becomes `(0, mod_1.f)()`, so that `mod_1` isn't passed as `this`. The printer adds the `0, `.
+    let expression = tx.visit_expression_identifier(mut c, callee)
+    let arguments = visit_nodes(mut tx, mut c, .Visit, c.a.arguments(n))
+    let updated = c.update(n, c.a.new_call_expression(expression, c.a.question_dot_token(n), NIL_LIST, arguments, c.a.node_flags(n)))
+    if !c.a.is_identifier(expression) && !c.is_helper_name(callee) { c.add_emit_flags(updated, EFIndirectCall) }
+    updated
+}
+
+priv fn CommonJSModuleTransformer.visit_tagged_template_expression(mut tx: CommonJSModuleTransformer, mut c: EmitContext, n: Node) -> Node {
+    let tag = c.a.tag(n)
+    if !c.a.is_identifier(tag) { return visit_each_child(mut tx, mut c, .Visit, n) }
+    let expression = tx.visit_expression_identifier(mut c, tag)
+    let template = visit_node(mut tx, mut c, .Visit, c.a.template(n))
+    let updated = c.update(n, c.a.new_tagged_template_expression(expression, NIL, NIL_LIST, template, c.a.node_flags(n)))
+    if !c.a.is_identifier(expression) && !c.is_helper_name(tag) { c.add_emit_flags(updated, EFIndirectCall) }
+    updated
+}
+
+/// Whether `import()` can't stay as it is.
+priv fn EmitContext.should_transform_import_call(c: EmitContext) -> bool {
+    let kind = c.p.options.get_emit_module_kind()
+    if kind.value() >= ModuleKind.Node16.value() && kind.value() <= ModuleKind.NodeNext.value() || kind == .Preserve { return false }
+    c.p.get_emit_module_format_of_file(c.file).value() < ModuleKind.ES2015.value()
+}
+
+priv fn CommonJSModuleTransformer.visit_import_call_expression(
+    mut tx: CommonJSModuleTransformer, mut c: EmitContext, n: Node, needs_rewrite: bool,
+) -> Node {
+    let options = c.p.options
+    if options.get_emit_module_kind() == .None && options.get_emit_script_target().value() >= ScriptTarget.ES2020.value() {
+        return visit_each_child(mut tx, mut c, .Visit, n)
+    }
+    let literal = c.get_external_module_name_literal(n)
+    let argument = visit_node(mut tx, mut c, .Visit, c.a.first(c.a.arguments(n)))
+    // The argument itself is kept where it can be, because it has the quotes of the source.
+    if literal.some() && (argument.nil() || !c.a.is_string_literal(argument) || c.a.text(argument) != c.a.text(literal)) {
+        argument = literal
+    } else if argument.some() && needs_rewrite {
+        argument = c.rewrite_module_specifier_argument(argument)
+    }
+    c.create_import_call_expression_commonjs(argument)
+}
+
+/// `import(x)` as `Promise.resolve(`${x}`).then(s => __importStar(require(s)))`. The argument is evaluated and converted to
+/// a string right away, but the module is loaded later. A literal stays inside `require`, where tools can see it.
+priv fn EmitContext.create_import_call_expression_commonjs(mut c: EmitContext, argument: Node) -> Node {
+    let resolve_arguments: Vec<Node> = []
+    let require_arguments: Vec<Node> = []
+    let parameters: Vec<Node> = []
+    if argument.some() && !c.a.is_simple_inlineable_expression(argument) {
+        let head = c.a.new_template_head(Atom.EMPTY, Atom.EMPTY, TokenFlagsNone)
+        let span = c.a.new_template_span(argument, c.a.new_template_tail(Atom.EMPTY, Atom.EMPTY, TokenFlagsNone))
+        resolve_arguments.push(c.a.new_template_expression(head, c.new_node_list([span])))
+        require_arguments.push(c.new_identifier("s"))
+        parameters.push(c.a.new_parameter_declaration(NIL_LIST, NIL, c.new_identifier("s"), NIL, NIL, NIL))
+    } else if argument.some() {
+        require_arguments.push(argument)
+    }
+    let resolve = c.new_global_method_call("Promise", "resolve", resolve_arguments)
+    let require = c.new_helper_call(.ImportStar, [c.new_call(c.new_identifier("require"), require_arguments)])
+    let arrow = c.a.new_token(.EqualsGreaterThanToken)
+    let callback = c.a.new_arrow_function(NIL_LIST, NIL_LIST, c.new_node_list(parameters), NIL, NIL, arrow, require)
+    c.new_call(c.new_property_access(resolve, c.new_identifier("then")), [callback])
+}
+
+// ---- Identifiers
+
+priv fn CommonJSModuleTransformer.visit_shorthand_property_assignment(mut tx: CommonJSModuleTransformer, mut c: EmitContext, n: Node) -> Node {
+    let name = c.a.name(n)
+    let expression = tx.visit_expression_identifier(mut c, name)
+    let initializer = visit_node(mut tx, mut c, .Visit, c.a.object_assignment_initializer(n))
+    if expression == name {
+        return c.update(n, c.a.new_shorthand_property_assignment(NIL_LIST, name, NIL, NIL, c.a.equals_token(n), initializer))
+    }
+    // With an initializer, it is part of a destructuring assignment.
+    if initializer.some() { expression = c.new_assignment_expression(expression, initializer) }
+    let assignment = c.a.new_property_assignment(NIL_LIST, name, NIL, NIL, expression)
+    c.set_loc(assignment, c.loc(n))
+    c.assign_comment_and_source_map_ranges(assignment, n)
+    assignment
+}
+
+/// `exports.x` for an exported variable, `mod_1.x` for an import, and else the identifier.
+priv fn CommonJSModuleTransformer.visit_expression_identifier(tx: CommonJSModuleTransformer, mut c: EmitContext, n: Node) -> Node {
+    if c.is_generated_identifier(n) && c.e.get_auto_generate_info(n).flags & GeneratedIdentifierFlagsAllowNameSubstitution == 0
+        || c.is_helper_name(n) || c.is_local_name(n) || c.is_declaration_name_of_enum_or_namespace(n) { return n }
+    let reference = NIL
+    if c.a.is_source_file(c.get_referenced_export_container(n, c.is_export_name(n))) {
+        reference = c.new_property_access(c.new_identifier("exports"), c.clone_node(n))
+    } else {
+        let declaration = c.get_referenced_import_declaration(n)
+        if c.a.is_import_clause(declaration) {
+            reference = c.new_property_access(c.new_generated_name_for_node(c.a.parent(declaration)), c.new_identifier("default"))
+        } else if c.a.is_import_specifier(declaration) {
+            let import = c.a.find_ancestor_kind(declaration, .ImportDeclaration)
+            let module = c.new_generated_name_for_node(if import.some() { import } else { declaration })
+            let name = c.a.property_name_or_name(declaration)
+            if c.a.is_string_literal(name) {
+                reference = c.a.new_element_access_expression(module, NIL, c.new_string_literal_from_node(name), NodeFlagsNone)
+            } else {
+                let reference_name = c.clone_node(name)
+                c.add_emit_flags(reference_name, EFNoSourceMap | EFNoComments)
+                reference = c.new_property_access(module, reference_name)
+            }
+        }
+    }
+    if reference.nil() { return n }
+    c.assign_comment_and_source_map_ranges(reference, n)
+    c.set_loc(reference, c.loc(n))
+    reference
+}
+
+priv fn EmitContext.is_declaration_name_of_enum_or_namespace(c: EmitContext, n: Node) -> bool {
+    let original = c.parse_node(n)
+    if original.nil() { return false }
+    let parent = c.a.parent(original)
+    c.a.is_module_or_enum_declaration(parent) && c.a.name(parent) == original
+}
+
+/// The names under which a variable is exported by `export { x }`.
+priv fn CommonJSModuleTransformer.get_exports(tx: CommonJSModuleTransformer, mut c: EmitContext, name: Node) -> Vec<Node> {
+    if c.is_generated_identifier(name) {
+        let out: Vec<Node> = []
+        if c.is_file_level_reserved_generated_identifier(name) {
+            for s in tx.info.specifiers_of(c.a.text(name)) { out.push(c.a.name(s)) }
+        }
+        return out
+    }
+    let import = c.get_referenced_import_declaration(name)
+    if import.some() { return tx.info.bindings_of(import) }
+    // An exported namespace or enum may merge with an ambient declaration that leaves nothing behind, so look at all of them.
+    let out: Vec<Node> = []
+    for d in c.get_referenced_value_declarations(name) {
+        for b in tx.info.bindings_of(d) { if !out.contains(b) { out.push(b) } }
+    }
+    out
+}
