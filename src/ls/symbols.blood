@@ -1,0 +1,400 @@
+// The outline of a file: internal/ls/symbols.go.
+namespace ts.ls
+
+@derive(Copy, Eq)
+pub enum SymbolKind { File, Module, Namespace, Class, Method, Property, Constructor, Enum, Interface, Function, Variable, EnumMember, TypeParameter }
+
+pub struct DocumentSymbol {
+    pub name: str
+    pub kind: SymbolKind
+    pub pos: u32
+    pub end: u32
+    /// Where the name is, for selecting it.
+    pub name_pos: u32
+    pub name_end: u32
+    pub children: Vec<DocumentSymbol> = []
+}
+
+/// How many characters of a name are shown.
+const MAX_NAME_LENGTH: u64 = 150
+
+pub fn get_document_symbols(p: ts.Program, file: ts.FileId) -> Vec<DocumentSymbol> {
+    let f: view ts.SourceFile = p.files[file.i.to_u64()]
+    let o = Outline {}
+    o.visit_children(p.ast, f, f.node)
+    let seen: Set<str> = Set.new()
+    let out: Vec<DocumentSymbol> = []
+    let merged = merge_expandos(move o.symbols)
+    for s in move merged {
+        if seen.insert("${s.kind.number()} ${s.pos} ${s.end} ${s.name}") { out.push(move s) }
+    }
+    out
+}
+
+struct Outline {
+    /// The symbols found so far at the current level.
+    symbols: Vec<DocumentSymbol> = []
+    /// The functions and classes of the current level, which assignments such as `f.a = 1` can add members to.
+    expando_targets: Set<str> = Set.new()
+}
+
+fn Outline.visit_children(mut o: Outline, a: ts.Ast, file: ts.SourceFile, n: ts.Node) {
+    let it = a.child_cursor(n)
+    loop {
+        let child = a.next_child(mut it)
+        if child.nil() { return }
+        o.visit(a, file, child)
+    }
+}
+
+fn Outline.symbols_of_children(mut o: Outline, a: ts.Ast, file: ts.SourceFile, n: ts.Node) -> Vec<DocumentSymbol> {
+    if n.nil() { return [] }
+    let targets = std.mem.take(mut o.expando_targets)
+    let outer = std.mem.take(mut o.symbols)
+    o.visit_children(a, file, n)
+    o.expando_targets = move targets
+    std.mem.replace(mut o.symbols, move outer)
+}
+
+fn Outline.symbols_of_node(mut o: Outline, a: ts.Ast, file: ts.SourceFile, n: ts.Node) -> Vec<DocumentSymbol> {
+    if n.nil() { return [] }
+    let outer = std.mem.take(mut o.symbols)
+    o.visit(a, file, n)
+    std.mem.replace(mut o.symbols, move outer)
+}
+
+fn Outline.add(mut o: Outline, a: ts.Ast, file: ts.SourceFile, n: ts.Node, name: ts.Node, move children: Vec<DocumentSymbol>) {
+    if a.node_flags(n) & ts.NodeFlagsReparsed != 0 { return }
+    if o.new_document_symbol(a, file, n, name, move children) is .Some(s) { o.symbols.push(move s) }
+}
+
+fn Outline.visit(mut o: Outline, a: ts.Ast, file: ts.SourceFile, n: ts.Node) {
+    if a.node_flags(n) & ts.NodeFlagsReparsed == 0 {
+        let docs = a.jsdoc(n)
+        for i in 0..a.len(docs) {
+            let tags = a.tags(a.at(docs, i))
+            for j in 0..a.len(tags) {
+                let tag = a.at(tags, j)
+                if a.kind(tag) is .JSDocTypedefTag | .JSDocCallbackTag { o.add(a, file, tag, ts.NIL, []) }
+            }
+        }
+    }
+    if a.kind(a.parent(n)) is .SourceFile && a.is_import_or_import_equals_declaration(n) { return }
+    match a.kind(n) {
+        .ClassDeclaration | .ClassExpression | .InterfaceDeclaration | .EnumDeclaration => {
+            if a.is_class_like(n) { o.add_expando_target(a, file, n) }
+            let children = o.symbols_of_children(a, file, n)
+            o.add(a, file, n, ts.NIL, move children)
+        }
+        .ModuleDeclaration => {
+            let children = o.symbols_of_children(a, file, get_interior_module(a, n))
+            o.add(a, file, n, ts.NIL, move children)
+        }
+        .Constructor => {
+            let children = o.symbols_of_children(a, file, a.body(n))
+            o.add(a, file, n, ts.NIL, move children)
+            for parameter in a.nodes(a.parameters(n)) {
+                if a.is_parameter_property_declaration(parameter, n) { o.add(a, file, parameter, ts.NIL, []) }
+            }
+        }
+        .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration | .GetAccessor | .SetAccessor => {
+            o.add_expando_target(a, file, n)
+            let children = o.symbols_of_children(a, file, a.body(n))
+            o.add(a, file, n, ts.NIL, move children)
+        }
+        .VariableDeclaration | .BindingElement | .PropertyAssignment | .PropertyDeclaration => {
+            let name = a.name(n)
+            if name.nil() { return }
+            if a.is_binding_pattern(name) { return o.visit(a, file, name) }
+            let children = o.symbols_of_children(a, file, a.initializer(n))
+            o.add(a, file, n, ts.NIL, move children)
+        }
+        .SpreadAssignment => o.add(a, file, n, a.expression(n), []),
+        .MethodSignature | .PropertySignature | .CallSignature | .ConstructSignature | .IndexSignature | .EnumMember
+            | .ShorthandPropertyAssignment | .TypeAliasDeclaration | .ImportEqualsDeclaration | .ExportSpecifier => o.add(a, file, n, ts.NIL, []),
+        .ImportClause => {
+            // `import d from "mod"`
+            if a.name(n).some() { o.add(a, file, a.name(n), a.name(n), []) }
+            // `import * as NS from "mod"` and `import {a, b as B} from "mod"`
+            let bindings = a.named_bindings(n)
+            if bindings.nil() { return }
+            if a.kind(bindings) is .NamespaceImport { return o.add(a, file, bindings, ts.NIL, []) }
+            for element in a.nodes(a.elements(bindings)) { o.add(a, file, element, ts.NIL, []) }
+        }
+        .BinaryExpression | .CallExpression => o.visit_assignment(a, file, n),
+        .ExportAssignment => {
+            if !a.is_export_equals(n) { return o.visit_children(a, file, n) }
+            let children = o.symbols_of_node(a, file, a.expression(n))
+            o.add(a, file, n, ts.NIL, move children)
+        }
+        _ => o.visit_children(a, file, n),
+    }
+}
+
+fn Outline.add_expando_target(mut o: Outline, a: ts.Ast, file: ts.SourceFile, declaration: ts.Node) {
+    let name = a.str(a.get_declaration_name(declaration)).to_owned()
+    if name != "" { let _ = o.expando_targets.insert(name) }
+}
+
+/// `A.b = ...`, `A.prototype.b = ...` and `Object.defineProperty(A, "b", ...)` declare a member of `A`.
+fn Outline.visit_assignment(mut o: Outline, a: ts.Ast, file: ts.SourceFile, n: ts.Node) {
+    let kind = a.get_assignment_declaration_kind(n)
+    if kind != ts.JSDeclarationKindProperty && kind != ts.JSDeclarationKindObjectDefinePropertyValue { return o.visit_children(a, file, n) }
+    let target = ts.NIL
+    let function = ts.NIL
+    let definition = ts.NIL
+    let property_name = ts.NIL
+    if a.is_binary_expression(n) {
+        target = a.left(n)
+        function = a.expression(target)
+        definition = a.right(n)
+        property_name = if a.is_property_access_expression(target) { a.name(target) } else { a.argument_expression(target) }
+    } else {
+        let arguments = a.arguments(n)
+        function = a.at(arguments, 0)
+        target = a.at(arguments, 1)
+        property_name = target
+        definition = a.at(arguments, 2)
+    }
+    if is_prototype_expando(a, function) {
+        function = a.expression(function)
+        if a.is_identifier(function) { let _ = o.expando_targets.insert(a.str(a.text(function)).to_owned()) }
+    }
+    if !a.is_identifier(function) || !o.expando_targets.contains(a.str(a.text(function)).to_owned()) { return o.visit_children(a, file, n) }
+    let targets = std.mem.take(mut o.expando_targets)
+    let outer = std.mem.take(mut o.symbols)
+    let children = o.symbols_of_node(a, file, definition)
+    o.add(a, file, target, property_name, move children)
+    let member = std.mem.replace(mut o.symbols, move outer)
+    o.expando_targets = move targets
+    o.add(a, file, n, function, move member)
+}
+
+/// `f.prototype`
+fn is_prototype_expando(a: ts.Ast, target: ts.Node) -> bool {
+    if !a.is_access_expression(target) { return false }
+    let name = a.get_element_or_property_access_name(target)
+    name.some() && a.str(a.text(name)) == "prototype"
+}
+
+fn Outline.new_document_symbol(o: Outline, a: ts.Ast, file: ts.SourceFile, n: ts.Node, given_name: ts.Node, move children: Vec<DocumentSymbol>) -> Option<DocumentSymbol> {
+    let source: view str = file.text
+    let pos = ts.skip_trivia(source, a.pos(n))
+    let name = if given_name.some() { given_name } else { a.get_name_of_declaration(n) }
+    let text = ""
+    let name_pos = pos
+    let name_end = pos
+    if a.is_module_declaration(n) && !a.is_ambient_module(n) {
+        text = get_module_name(a, n)
+        name_pos = ts.skip_trivia(source, a.pos(name))
+        name_end = a.end(a.name(get_interior_module(a, n)))
+    } else if a.is_export_assignment(n) && a.is_export_equals(n) {
+        text = "export="
+        if a.node_is_missing(name) {
+            name_end = a.end(n)
+        } else {
+            name_pos = ts.skip_trivia(source, a.pos(name))
+            name_end = a.end(name)
+        }
+    } else if name.some() {
+        text = o.text_of_name(a, file, name)
+        name_pos = std.num.max(ts.skip_trivia(source, a.pos(name)), pos)
+        name_end = std.num.max(a.end(name), pos)
+    } else {
+        text = o.unnamed_node_label(a, file, n)
+    }
+    if text == "" { return .None }
+    .Some(DocumentSymbol { name: shorten(text), kind: get_symbol_kind_from_node(a, n), pos, end: a.end(n), name_pos, name_end, children })
+}
+
+fn shorten(text: str) -> str {
+    let kept = ts.truncate_by_runes(text, MAX_NAME_LENGTH)
+    if kept.len() < text.len() { "${std.text.from_utf8_lossy(kept)}..." } else { text.clone() }
+}
+
+/// Adds members that were assigned to a class, function or variable to it, and joins namespaces of the same name.
+fn merge_expandos(move symbols: Vec<DocumentSymbol>) -> Vec<DocumentSymbol> {
+    let targets: Map<str, Vec<u64>> = Map.new()
+    let namespaces: Map<str, u64> = Map.new()
+    for i in 0..symbols.len() {
+        if is_anonymous_name(symbols[i].name) { continue }
+        if symbols[i].kind is .Class | .Function | .Variable { targets.push_entry(symbols[i].name.clone(), i) }
+        if symbols[i].kind == .Namespace && !namespaces.contains(symbols[i].name) { namespaces.insert(symbols[i].name.clone(), i) }
+    }
+    let merged: Vec<bool> = Vec.filled(symbols.len(), false)
+    for i in 0..symbols.len() {
+        symbols[i].children = merge_expandos(std.mem.take(mut symbols[i].children))
+        if is_anonymous_name(symbols[i].name) { continue }
+        if symbols[i].kind == .Property {
+            let same = targets.get_cloned(symbols[i].name) ?? []
+            for k in 0..same.len() {
+                let more = symbols[i].children.clone()
+                merge_children(mut symbols, same[same.len() - 1 - k], move more)
+                merged[i] = true
+            }
+        }
+        if symbols[i].kind == .Namespace {
+            let first = namespaces.lookup(symbols[i].name) ?? i
+            if first == i { continue }
+            let more = std.mem.take(mut symbols[i].children)
+            merge_children(mut symbols, first, move more)
+            merged[i] = true
+        }
+    }
+    let out: Vec<DocumentSymbol> = []
+    let i: u64 = 0
+    for s in move symbols {
+        if !merged[i] { out.push(move s) }
+        i += 1
+    }
+    out
+}
+
+fn merge_children(mut symbols: Vec<DocumentSymbol>, target: u64, move more: Vec<DocumentSymbol>) {
+    let all = std.mem.take(mut symbols[target].children)
+    all.append_move(move more)
+    all = merge_expandos(move all)
+    all.sort_by { x, y => if x.pos != y.pos { x.pos.cmp(y.pos) } else { x.end.cmp(y.end) } }
+    symbols[target].children = move all
+}
+
+/// The names that `unnamed_node_label` gives.
+fn is_anonymous_name(name: str) -> bool {
+    name is "<function>" | "<class>" | "export=" | "default" | "constructor" | "()" | "new()" | "[]" || name.ends_with(") callback")
+}
+
+fn Outline.text_of_name(o: Outline, a: ts.Ast, file: ts.SourceFile, n: ts.Node) -> str {
+    match a.kind(n) {
+        .Identifier | .PrivateIdentifier | .NumericLiteral => return a.str(a.text(n)).to_owned(),
+        .StringLiteral => {
+            let escaped = ts.escape_string(a.atoms.bytes(a.text(n)), '"')
+            return "\"$escaped\""
+        }
+        .NoSubstitutionTemplateLiteral => {
+            let escaped = ts.escape_string(a.atoms.bytes(a.text(n)), '`')
+            return "`$escaped`"
+        }
+        .ComputedPropertyName => {
+            if a.is_string_or_numeric_literal_like(a.expression(n)) { return o.text_of_name(a, file, a.expression(n)) }
+        }
+        _ => {}
+    }
+    a.get_text_of_node(file, n)
+}
+
+fn Outline.unnamed_node_label(o: Outline, a: ts.Ast, file: ts.SourceFile, n: ts.Node) -> str {
+    let parent = a.walk_up_parenthesized_expressions(a.parent(n))
+    if parent.some() && a.is_export_assignment(parent) { return if a.is_export_equals(parent) { "export=" } else { "default" } }
+    let is_default = a.has_syntactic_modifier(n, ts.ModifierFlagsDefault)
+    match a.kind(n) {
+        .FunctionDeclaration | .FunctionExpression | .ArrowFunction => {
+            if is_default { return "default" }
+            if a.is_call_expression(a.parent(n)) {
+                let name = call_expression_name(a, a.expression(a.parent(n)))
+                if name != "" {
+                    name = clean_callback_text(name)
+                    if name.len() > MAX_NAME_LENGTH { return "$name callback" }
+                    let parts: Vec<str> = []
+                    for argument in a.nodes(a.arguments(a.parent(n))) {
+                        if a.is_string_literal_like(argument) || a.is_template_expression(argument) { parts.push(a.get_text_of_node(file, argument)) }
+                    }
+                    return "$name(${clean_callback_text(std.text.join(parts, ", "))}) callback"
+                }
+            }
+            "<function>"
+        }
+        .ClassDeclaration | .ClassExpression => if is_default { "default" } else { "<class>" },
+        .Constructor => "constructor",
+        .CallSignature => "()",
+        .ConstructSignature => "new()",
+        .IndexSignature => "[]",
+        _ => "",
+    }
+}
+
+fn call_expression_name(a: ts.Ast, n: ts.Node) -> str {
+    match a.kind(n) {
+        .Identifier | .PrivateIdentifier => a.str(a.text(n)).to_owned(),
+        .PropertyAccessExpression => {
+            let left = call_expression_name(a, a.expression(n))
+            let right = call_expression_name(a, a.name(n))
+            if left != "" { "$left.$right" } else { right }
+        }
+        _ => "",
+    }
+}
+
+fn clean_callback_text(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let t: [u8] = shorten(text)
+    let at: u64 = 0
+    while at < t.len() {
+        let r = ts.decode_rune(t, at)
+        if !ts.is_line_break(r.ch) { out.push_bytes(t[at..at + r.size.to_u64()]) }
+        at += r.size.to_u64()
+    }
+    out.into_str_lossy()
+}
+
+/// The `c` of `namespace a.b.c {}`.
+fn get_interior_module(a: ts.Ast, n: ts.Node) -> ts.Node {
+    let at = n
+    while a.body(at).some() && a.is_module_declaration(a.body(at)) { at = a.body(at) }
+    at
+}
+
+fn get_module_name(a: ts.Ast, n: ts.Node) -> str {
+    let at = n
+    let out = a.str(a.text(a.name(n))).to_owned()
+    while a.body(at).some() && a.is_module_declaration(a.body(at)) {
+        at = a.body(at)
+        out = "$out.${a.str(a.text(a.name(at)))}"
+    }
+    out
+}
+
+pub fn get_symbol_kind_from_node(a: ts.Ast, n: ts.Node) -> SymbolKind {
+    match a.kind(n) {
+        .SourceFile => if a.is_external_module(n) { .Module } else { .File },
+        .ModuleDeclaration => .Namespace,
+        .ClassDeclaration | .ClassExpression | .TypeAliasDeclaration | .JSDocTypedefTag | .JSDocCallbackTag => .Class,
+        .InterfaceDeclaration => .Interface,
+        .EnumDeclaration => .Enum,
+        .ArrowFunction | .FunctionDeclaration | .FunctionExpression => .Function,
+        .MethodDeclaration | .MethodSignature | .CallSignature => .Method,
+        .GetAccessor | .SetAccessor | .PropertyDeclaration | .PropertySignature | .PropertyAssignment
+            | .ShorthandPropertyAssignment | .SpreadAssignment | .IndexSignature => .Property,
+        .ConstructSignature | .Constructor | .ClassStaticBlockDeclaration => .Constructor,
+        .TypeParameter => .TypeParameter,
+        .EnumMember => .EnumMember,
+        .Parameter => if a.has_syntactic_modifier(n, ts.ModifierFlagsParameterPropertyModifier) { .Property } else { .Variable },
+        .BinaryExpression | .CallExpression => {
+            let kind = a.get_assignment_declaration_kind(n)
+            let is_property = kind == ts.JSDeclarationKindThisProperty || kind == ts.JSDeclarationKindProperty
+                || kind == ts.JSDeclarationKindObjectDefinePropertyValue
+            if is_property { .Property } else { .Variable }
+        }
+        // Names of properties, as in `Object.defineProperty`.
+        .StringLiteral | .NoSubstitutionTemplateLiteral | .NumericLiteral => .Property,
+        _ => .Variable,
+    }
+}
+
+/// The number that the protocol gives the kind.
+pub fn SymbolKind.number(k: SymbolKind) -> i64 {
+    match k {
+        .File => 1,
+        .Module => 2,
+        .Namespace => 3,
+        .Class => 5,
+        .Method => 6,
+        .Property => 7,
+        .Constructor => 9,
+        .Enum => 10,
+        .Interface => 11,
+        .Function => 12,
+        .Variable => 13,
+        .EnumMember => 22,
+        .TypeParameter => 26,
+    }
+}

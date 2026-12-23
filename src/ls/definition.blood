@@ -1,0 +1,342 @@
+// Where names are declared: internal/ls/definition.go.
+namespace ts.ls
+
+/// Where a name, or the type of what it names, is declared.
+pub struct Definitions {
+    /// The name that was asked about.
+    pub origin: (u32, u32)
+    /// The file that a path in the source leads to. It comes before `links`, and need not be in the program.
+    pub named_file: str = ""
+    pub links: Vec<DefinitionLink> = []
+    /// The answer is the place of a keyword, which never goes out with the name that was asked about.
+    pub is_keyword: bool = false
+}
+
+pub struct DefinitionLink {
+    /// The name of the declaration.
+    pub name: FileRange
+    /// The declaration with its name, in the same file.
+    pub context: (u32, u32)
+}
+
+/// The file that a path in the source leads to.
+pub struct ReferencedFile {
+    /// `.None` when the program doesn't have it.
+    pub file: Option<ts.FileId>
+    pub file_name: str
+}
+
+/// `.None` when there is nothing to ask about at `pos`.
+pub fn get_definitions(p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, pos: u32) -> Option<Definitions> {
+    let source: view ts.SourceFile = p.program.files[file.i.to_u64()]
+    let node = get_touching_property_name(mut c.a, source, pos)
+    let reference = get_reference_at_position(p, mut c.a, file, pos)
+    if c.a.kind(node) is .SourceFile { return .None }
+    let origin = create_range_from_node(c.a, source, node)
+    let named_file = ""
+    if reference is .Some(r) {
+        named_file = r.file_name.clone()
+        if r.file.is_some() { return .Some(Definitions { origin, named_file }) }
+    }
+    let kind = c.a.kind(node)
+    if kind is .OverrideKeyword {
+        let overridden = get_symbol_for_overridden_member(mut c, node)
+        if overridden.some() { return .Some(new_definitions(c, origin, c.a.nodes(c.a.sym_declarations(overridden)))) }
+    }
+    if c.a.is_jump_statement_target(node) {
+        let label = get_target_label(c.a, c.a.parent(node), c.a.text(node))
+        if label.some() { return .Some(new_definitions(c, origin, [label])) }
+    }
+    if kind is .CaseKeyword || kind is .DefaultKeyword && c.a.kind(c.a.parent(node)) is .DefaultClause {
+        let statement = c.a.find_ancestor_kind(c.a.parent(node), .SwitchStatement)
+        if statement.some() {
+            let (start, end) = ts.get_range_of_token_at_position(source, c.a.pos(statement))
+            let link = DefinitionLink { name: FileRange { file, pos: start, end }, context: (start, end) }
+            return .Some(Definitions { origin, links: [link], is_keyword: true })
+        }
+    }
+    if kind is .ReturnKeyword | .YieldKeyword | .AwaitKeyword {
+        let function = c.a.find_ancestor(node, { n => c.a.is_function_like_declaration(n) })
+        if function.some() { return .Some(new_definitions(c, origin, [function])) }
+    }
+    let declarations = get_declarations_from_location(mut c, node)
+    let called = try_get_signature_declaration(mut c, node)
+    if called.some() && !(c.a.is_jsx_opening_like_element(c.a.parent(node)) && is_jsx_constructor_like(c.a, called)) {
+        let kept: Vec<ts.Node> = []
+        let symbol = c.get_symbol_at_location(get_declaration_name_for_keyword(c.a, node), true)
+        if symbol.some() && any_root_matches_signature(mut c, symbol, called) {
+            if c.a.is_constructor_declaration(called) {
+                for d in declarations { if d != called && c.a.kind(d) is .ClassDeclaration | .ClassExpression { kept.push(d) } }
+            }
+        } else {
+            for d in declarations { if d != called { kept.push(d) } }
+        }
+        kept.push(called)
+        declarations = move kept
+    }
+    let found = new_definitions(c, origin, declarations)
+    found.named_file = move named_file
+    .Some(move found)
+}
+
+/// Where the type of the name at `pos` is declared. `.None` when there is nothing to ask about.
+pub fn get_type_definitions(p: ts.LoadedProgram, mut c: ts.Checker, file: ts.FileId, pos: u32) -> Option<Definitions> {
+    let source: view ts.SourceFile = p.program.files[file.i.to_u64()]
+    let touched = get_touching_property_name(mut c.a, source, pos)
+    if c.a.kind(touched) is .SourceFile { return .None }
+    let origin = create_range_from_node(c.a, source, touched)
+    let node = get_declaration_name_for_keyword(c.a, touched)
+    let symbol = c.get_symbol_at_location(node, true)
+    if symbol.nil() { return .None }
+    let t = get_type_to_go_to(mut c, symbol, node)
+    let argument = c.get_first_type_argument_from_known_type(t)
+    let declarations: Vec<ts.Node> = if argument.some() { get_declarations_from_type(mut c, argument) } else { [] }
+    declarations.append_move(get_declarations_from_type(mut c, t))
+    let flags = c.a.sym_flags(symbol)
+    if declarations.is_empty() && flags & ts.SymbolFlagsValue == 0 && flags & ts.SymbolFlagsType != 0 {
+        declarations = c.a.nodes(c.a.sym_declarations(symbol))
+    } else if declarations.is_empty() {
+        return .None
+    }
+    .Some(new_definitions(c, origin, declarations))
+}
+
+/// The name that a keyword such as `const` or `class` introduces, or the node itself.
+fn get_declaration_name_for_keyword(a: ts.Ast, node: ts.Node) -> ts.Node {
+    if !ts.is_keyword(a.kind(node)) { return node }
+    let parent = a.parent(node)
+    if a.is_variable_declaration_list(parent) {
+        let declarations = a.declarations(parent)
+        if a.len(declarations) != 0 && a.name(a.at(declarations, 0)).some() { return a.name(a.at(declarations, 0)) }
+    } else if a.is_declaration_node(parent) && a.name(parent).some() && a.pos(node) < a.pos(a.name(parent)) {
+        return a.name(parent)
+    }
+    node
+}
+
+fn new_definitions(c: ts.Checker, origin: (u32, u32), declarations: [ts.Node]) -> Definitions {
+    let links: Vec<DefinitionLink> = []
+    for declaration in declarations {
+        let file = c.p.file_of(declaration)
+        let source: view ts.SourceFile = c.p.files[file.i.to_u64()]
+        let name = c.a.get_name_of_declaration(declaration)
+        if name.nil() { name = declaration }
+        let (start, end) = create_range_from_node(c.a, source, name)
+        if c.a.kind(name) is .EmptyStatement {
+            start = c.a.pos(name)
+            end = start
+        }
+        let found = FileRange { file, pos: start, end }
+        if links.any({ l => l.name == found }) { continue }
+        let node = get_context_node(c.a, declaration)
+        let context = to_context_range(c.a, source, (start, end), if node.some() { node } else { declaration }) ?? (start, end)
+        links.push(DefinitionLink { name: found, context: (std.num.min(start, context.0), std.num.max(end, context.1)) })
+    }
+    Definitions { origin, links }
+}
+
+pub fn get_declarations_from_location(mut c: ts.Checker, node: ts.Node) -> Vec<ts.Node> {
+    let parent = c.a.parent(node)
+    if c.a.is_identifier(node) && c.a.is_shorthand_property_assignment(parent) {
+        // Because name in short-hand property assignment has two different meanings: property name and property value,
+        // using go-to-definition at such position should go to the variable declaration of the property value rather than
+        // go to the declaration of the property name (in this case stay at the same position). However, if go-to-definition
+        // is performed at the location of property access, we would like to go to definition of the property in the short-hand
+        // assignment. This case and others are handled by the following code.
+        let shorthand = c.get_resolved_symbol(node)
+        let declarations: Vec<ts.Node> = if shorthand.some() { c.a.nodes(c.a.sym_declarations(shorthand)) } else { [] }
+        declarations.append_move(get_declarations_from_object_literal_element(mut c, node))
+        return declarations
+    }
+    if c.a.is_property_name(node) && c.a.is_binding_element(parent) && c.a.is_object_binding_pattern(c.a.parent(parent)) {
+        // If the node is the name of a BindingElement within an ObjectBindingPattern instead of just returning the
+        // declaration of the symbol (which is itself), we should try to get to the original type of the
+        // ObjectBindingPattern and return the property declaration for the referenced property.
+        // For example:
+        //      import('./foo').then(({ bar }) => undefined); => should navigate to the declaration in file "./foo"
+        //
+        //      function bar<T>(onfulfilled: (value: T) => void) { }
+        //      interface Test { prop1: number }
+        //      bar<Test>(({ prop1 }) => {});  => should navigate to prop1 in Test
+        let is_property = c.a.dot_dot_dot_token(parent).nil() && node == c.a.property_name_or_name(parent)
+        if is_property && c.a.try_get_text_of_property_name(node) is .Some(name) {
+            let t = c.get_type_at_location(c.a.parent(parent))
+            let types: Vec<ts.Type> = if c.type_flags(t) & ts.TypeFlagsUnion != 0 { c.vec(c.type_types(t)) } else { [t] }
+            let result: Vec<ts.Node> = []
+            for each in types {
+                let property = c.get_property_of_type(each, name)
+                if property.some() { result.append_move(c.a.nodes(c.a.sym_declarations(property))) }
+            }
+            return result
+        }
+    }
+    let node = get_declaration_name_for_keyword(c.a, node)
+    let symbol = c.get_symbol_at_location(node, true)
+    if symbol.some() {
+        let flags = c.a.sym_flags(symbol)
+        let is_only_class = flags & ts.SymbolFlagsClass != 0 && flags & (ts.SymbolFlagsFunction | ts.SymbolFlagsVariable) == 0
+        if is_only_class && c.a.kind(node) is .ConstructorKeyword {
+            let constructor = c.a.get(c.a.sym_members(symbol), ts.Atom.INTERNAL_CONSTRUCTOR)
+            if constructor.some() { symbol = constructor }
+        }
+        if c.a.sym_flags(symbol) & ts.SymbolFlagsAlias != 0 {
+            let resolved = c.resolve_alias(symbol)
+            if resolved != c.unknown_symbol { symbol = resolved }
+        }
+        let of_element = get_declarations_from_object_literal_element(mut c, node)
+        if !of_element.is_empty() { return of_element }
+        let declarations = c.a.nodes(c.a.sym_declarations(symbol))
+        if !declarations.is_empty() { return declarations }
+    }
+    c.get_index_signatures_at_location(node)
+}
+
+/// The declarations of a property of an object literal in the type that is expected of the literal.
+fn get_declarations_from_object_literal_element(mut c: ts.Checker, node: ts.Node) -> Vec<ts.Node> {
+    let element = get_containing_object_literal_element(c.a, node)
+    if element.nil() { return [] }
+    let literal = c.a.parent(element)
+    let contextual = c.get_contextual_type_for_services(literal, ts.ContextFlagsNone)
+    if contextual.nil() { return [] }
+    let found = c.get_property_symbols_from_contextual_type(element, contextual, false)
+    let properties = c.vec(found)
+    let is_itself = false
+    for property in properties {
+        let declaration = c.a.sym_value_declaration(property)
+        if declaration.some() && c.a.is_object_literal_expression(c.a.parent(declaration)) && c.a.is_object_literal_element(declaration)
+            && c.a.name(declaration) == node { is_itself = true }
+    }
+    if is_itself {
+        // The type was inferred from this literal, so look again without it.
+        let without = c.get_contextual_type_for_services(literal, ts.ContextFlagsIgnoreNodeInferences)
+        if without.some() {
+            let found = c.get_property_symbols_from_contextual_type(element, without, false)
+            let others = c.vec(found)
+            if !others.is_empty() { properties = move others }
+        }
+    }
+    let result: Vec<ts.Node> = []
+    for property in properties { result.append_move(c.a.nodes(c.a.sym_declarations(property))) }
+    result
+}
+
+/// The call, `new`, decorator or tag whose target is `node`.
+fn get_ancestor_call_like_expression(a: ts.Ast, node: ts.Node) -> ts.Node {
+    let target = a.find_ancestor(node, { n => !a.is_right_side_of_property_access(n) })
+    let call = a.parent(target)
+    if call.some() && a.is_call_like_expression(call) && a.get_invoked_expression(call) == target { call } else { ts.NIL }
+}
+
+/// The function that a call at `node` calls. Not a function type: then the value that has the type is of interest.
+fn try_get_signature_declaration(mut c: ts.Checker, node: ts.Node) -> ts.Node {
+    let call = get_ancestor_call_like_expression(c.a, node)
+    if call.nil() { return ts.NIL }
+    let signature = c.get_resolved_signature(call, false, ts.CheckModeNormal)
+    if signature.nil() { return ts.NIL }
+    let declaration = c.signature_declaration(signature)
+    if declaration.some() && c.a.is_function_like(declaration) && !c.a.is_function_type_node(declaration) { declaration } else { ts.NIL }
+}
+
+fn is_jsx_constructor_like(a: ts.Ast, node: ts.Node) -> bool {
+    a.kind(node) is .Constructor | .ConstructorType | .CallSignature | .ConstructSignature
+}
+
+fn any_root_matches_signature(mut c: ts.Checker, symbol: ts.Symbol, called: ts.Node) -> bool {
+    let roots = c.get_root_symbols(symbol)
+    for i in 0..c.len(roots) { if symbol_matches_signature(c.a, c.at(roots, i), called) { return true } }
+    false
+}
+
+fn symbol_matches_signature(a: ts.Ast, symbol: ts.Symbol, called: ts.Node) -> bool {
+    if symbol.nil() { return false }
+    let own = a.symbol(called)
+    if symbol == own || own.some() && symbol == a.sym_parent(own) { return true }
+    let parent = a.parent(called)
+    parent.some() && (a.is_assignment_expression(parent, false)
+        || !a.is_call_like_expression(parent) && a.can_have_symbol(parent) && symbol == a.symbol(parent))
+}
+
+/// The member of the base class that the member with this `override` replaces.
+fn get_symbol_for_overridden_member(mut c: ts.Checker, node: ts.Node) -> ts.Symbol {
+    let member = c.a.find_ancestor(node, { n => c.a.is_class_element(n) })
+    if member.nil() || c.a.name(member).nil() { return ts.NIL_SYMBOL }
+    let class = c.a.find_ancestor(member, { n => c.a.is_class_like(n) })
+    if class.nil() { return ts.NIL_SYMBOL }
+    let heritage = c.a.get_class_extends_heritage_element(class)
+    if heritage.nil() { return ts.NIL_SYMBOL }
+    let expression = c.a.skip_parentheses(c.a.expression(heritage))
+    let base = if c.a.is_class_expression(expression) { c.a.symbol(expression) } else { c.get_symbol_at_location(expression, true) }
+    if base.nil() { return ts.NIL_SYMBOL }
+    let name = c.a.get_text_of_property_name(c.a.name(member))
+    let t = if c.a.has_static_modifier(member) { c.get_type_of_symbol(base) } else { c.get_declared_type_of_symbol(base) }
+    c.get_property_of_type(t, name)
+}
+
+fn get_type_to_go_to(mut c: ts.Checker, symbol: ts.Symbol, node: ts.Node) -> ts.Type {
+    let t = c.get_type_of_symbol_at_location(symbol, node)
+    // If the type is just a function's inferred type, go-to-type should go to the return type instead since
+    // go-to-definition takes you to the function anyway.
+    let own = c.type_symbol(t)
+    let variable = c.a.sym_value_declaration(symbol)
+    let is_function = own == symbol || own.some() && variable.some() && c.a.is_variable_declaration(variable)
+        && c.a.initializer(variable) == c.a.sym_value_declaration(own)
+    if is_function {
+        let signatures = c.get_signatures_of_type(t, ts.SignatureKindCall)
+        if c.len(signatures) == 1 { return c.get_return_type_of_signature(c.at(signatures, 0)) }
+    }
+    t
+}
+
+fn get_declarations_from_type(mut c: ts.Checker, t: ts.Type) -> Vec<ts.Node> {
+    let types: Vec<ts.Type> = if c.type_flags(t) & ts.TypeFlagsUnion != 0 { c.vec(c.type_types(t)) } else { [t] }
+    let result: Vec<ts.Node> = []
+    for each in types {
+        let symbol = c.type_symbol(each)
+        if symbol.nil() { continue }
+        for declaration in c.a.nodes(c.a.sym_declarations(symbol)) {
+            if !result.contains(declaration) { result.push(declaration) }
+        }
+    }
+    result
+}
+
+/// The file that the `/// <reference>` or the relative import at `pos` leads to.
+pub fn get_reference_at_position(p: ts.LoadedProgram, mut a: ts.Ast, file: ts.FileId, pos: u32) -> Option<ReferencedFile> {
+    let program: view ts.Program = p.program
+    let source: view ts.SourceFile = program.files[file.i.to_u64()]
+    if find_reference_in_position(source.referenced_files, pos) is .Some(row) {
+        return referenced_file(program, file_included_by(p, .ReferenceFile, source.path, row))
+    }
+    if find_reference_in_position(source.type_reference_directives, pos) is .Some(row) {
+        let resolved: view str = program.facts[file.i.to_u64()].type_references[row].resolved.resolved_file_name
+        return referenced_file(program, program.get_source_file(resolved))
+    }
+    if find_reference_in_position(source.lib_reference_directives, pos) is .Some(row) {
+        return referenced_file(program, file_included_by(p, .LibReferenceDirective, source.path, row))
+    }
+    if source.imports.is_empty() && source.module_augmentations.is_empty() { return .None }
+    let node = get_touching_token(mut a, source, pos)
+    if !is_module_specifier_like(a, node) || !ts.is_external_module_name_relative(a.str(a.text(node))) { return .None }
+    let .Some(row) = program.get_resolved_module_from_module_specifier(file, node) else { return .None }
+    let file_name = program.resolved_modules[row.to_u64()].resolved_file_name.clone()
+    if file_name == "" { file_name = ts.resolve_path(ts.get_directory_path(source.file_name), [a.str(a.text(node)).to_owned()]) }
+    .Some(ReferencedFile { file: program.get_source_file(file_name), file_name })
+}
+
+fn referenced_file(p: ts.Program, file: Option<ts.FileId>) -> Option<ReferencedFile> {
+    let .Some(found) = file else { return .None }
+    .Some(ReferencedFile { file, file_name: p.files[found.i.to_u64()].file_name.clone() })
+}
+
+/// The file that was loaded for the reference at `row` of its kind in the file at `path`.
+fn file_included_by(p: ts.LoadedProgram, kind: ts.FileIncludeKind, path: str, row: u64) -> Option<ts.FileId> {
+    for i in 0..p.program.files.len() {
+        if p.includes.file_include_reasons.get_view(p.program.files[i].path) is .Some(reasons) {
+            for k in 0..reasons.len() {
+                let reason: view ts.FileIncludeReason = p.includes.reasons[reasons[k].i.to_u64()]
+                if reason.kind == kind && reason.index.to_u64() == row && reason.file == path { return .Some(ts.FileId { i: i.to_u32() }) }
+            }
+        }
+    }
+    .None
+}
