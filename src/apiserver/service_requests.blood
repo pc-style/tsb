@@ -1,0 +1,264 @@
+// The requests that the language service answers: references, completions, imports, and code to insert. handleFormatNodeForInsertion,
+// handleGetImportAdderEdits and handleGetReferencesToSymbolInFile to handleGetReferencedSymbolsForNode in session.go of internal/api.
+namespace ts.apiserver
+
+fn is_service_method(method: str) -> bool {
+    method is "getReferencesToSymbolInFile" | "getSignatureUsages" | "getReferencedSymbolsForNode" | "getImportAdderEdits"
+}
+
+/// `registry` has what the project can import.
+fn Origins.answer_service(
+    o: Origins, mut h: Handles, mut c: ts.Checker, mut registry: ts.ls.AutoImportRegistry, method: str, params: [u8],
+) -> std.bytes.Bytes needs { ts.vfs.Fs, ts.contentmapper.Tools, std.tasks.Tasks } fails { RequestError } {
+    let p: view ts.Program = o.loaded.program
+    c.start()
+    match method {
+        "getReferencesToSymbolInFile" => {
+            let symbol = h.symbol(c, params)?
+            let file = requested_file(p, params, "file")?
+            let found = references_to_symbol_in_file(mut c, p.files[file.i.to_u64()], symbol)
+            h.nodes_answer(c, found)
+        }
+        "getSignatureUsages" => {
+            let declaration = h.node(c.a, p.files, ts.lsp.string_at(params, "signatureDecl") ?? "")?
+            h.signature_usages(o.loaded, mut c, declaration)
+        }
+        "getReferencedSymbolsForNode" => {
+            let node = h.node(c.a, p.files, ts.lsp.string_at(params, "node") ?? "")?
+            let position = std.num.max(ts.lsp.number_at(params, "position") ?? 0, 0).to_u32()
+            let found = find_references(o.loaded, mut c, node, position)
+            h.references_answer(c, found)
+        }
+        _ => {
+            let file = requested_file(p, params, "file")?
+            let symbols: Vec<(ts.Symbol, bool)> = []
+            for action in ts.lsp.elements(ts.lsp.field(params, "actions") ?? b"[]") {
+                let kind = ts.lsp.string_at(action, "kind") ?? ""
+                if kind != "importSymbol" { fail client_error("unknown import adder action kind ${quoted(kind)}") }
+                let reference = ts.lsp.field(action, "symbol") ?? b"null"
+                if reference == b"null" { fail client_error("import adder action ${symbols.len()} missing symbol") }
+                symbols.push((h.symbol_of_reference(c, reference)?, ts.lsp.field(action, "isValidTypeOnlyUseSite") != .Some(b"false")))
+            }
+            let edits = provide { ts.module.Cache.Live } {
+                ts.ls.get_edits_to_import(
+                    o.loaded, mut c, file, symbols, ts.ls.FormatCodeSettings {}, ts.ls.ImportPreferences {}, mut registry, .Some(o.parsed),
+                )
+            }
+            edits_answer(p.files[file.i.to_u64()], edits)
+        }
+    }
+}
+
+/// Completions. With symbols, `c` must be the checker that the client knows symbols from. Otherwise it must be another one, so that what
+/// this looks at changes no other answer.
+fn Origins.answer_completions(
+    o: Origins, mut h: Handles, mut c: ts.Checker, mut registry: ts.ls.AutoImportRegistry, with_symbols: bool, params: [u8],
+) -> std.bytes.Bytes needs { ts.vfs.Fs, ts.contentmapper.Tools, std.tasks.Tasks } fails { RequestError } {
+    let p: view ts.Program = o.loaded.program
+    let .Some(id) = p.get_source_file(document_name(ts.lsp.field(params, "file") ?? b"", p.base_directory)?) else { return bytes_of("null") }
+    let f: view ts.SourceFile = p.files[id.i.to_u64()]
+    let position = position_in(f, params)?
+    let typed = ts.lsp.string_at(params, "triggerCharacter") ?? ""
+    let trigger: Option<u8> = if typed == "" { .None } else { .Some(typed.byte(0)) }
+    let imports = ts.ls.ImportPreferences {}
+    let options = ts.ls.CompletionOptions { imports }
+    let found = provide { ts.module.Cache.Live } {
+        ts.ls.get_completions_at_position(o.loaded, mut c, id, position, options, trigger, mut registry, .Some(o.parsed))
+    }
+    // An answer with symbols must be about the client's own snapshot, and only `prepareAutoImports` makes one that has the names to
+    // import.
+    if with_symbols && registry.is_ready() {
+        let name = ts.lsp.string_at(params, "file.uri") ?? ts.lsp.string_at(params, "file") ?? ""
+        fail client_error("snapshot is not prepared for auto-imports for $name")
+    }
+    let .Some(list) = found else { return bytes_of("null") }
+    h.completions_answer(c, list, with_symbols)
+}
+
+/// Where in the file the request asks. The reference panics for one after its end.
+fn position_in(f: ts.SourceFile, params: [u8]) -> u32 fails { RequestError } {
+    let asked = ts.lsp.number_at(params, "position") ?? 0
+    let map = PositionMap.of(f.text)
+    if asked < 0 || asked > map.to_utf16(f.text.len().to_u32()).to_i64() { fail client_error("position $asked is not in the file") }
+    map.to_utf8(asked.to_u32())
+}
+
+/// The identifiers of a file that stand for `symbol`: `GetReferencesToSymbolInFile` in internal/checker/services.go.
+fn references_to_symbol_in_file(mut c: ts.Checker, f: ts.SourceFile, symbol: ts.Symbol) -> Vec<ts.Node> {
+    let name = c.a.sym_name(symbol)
+    let found: Vec<ts.Node> = []
+    for token in ts.ls.get_possible_symbol_reference_nodes(mut c.a, f, c.a.str(name).to_owned(), f.node) {
+        if !c.a.is_identifier(token) || c.a.text(token) != name { continue }
+        let referenced = c.get_api_symbol_at_location(token)
+        let parent = c.a.parent(token)
+        let is_it = referenced == symbol
+            || c.a.is_shorthand_property_assignment(parent) && c.get_shorthand_assignment_value_symbol(parent) == symbol
+            || c.a.is_export_specifier(parent) && c.get_local_symbol_for_export_specifier(token, referenced, parent) == symbol
+        if is_it { found.push(token) }
+    }
+    found
+}
+
+fn find_references(loaded: ts.LoadedProgram, mut c: ts.Checker, node: ts.Node, position: u32) -> Vec<ts.ls.SymbolAndEntries> {
+    let files: Vec<ts.FileId> = []
+    for i in 0..loaded.program.files.len() { files.push(ts.FileId { i: i.to_u32() }) }
+    ts.ls.get_referenced_symbols_for_node(loaded, mut c, files, loaded.program.file_of(node), position, node, ts.ls.ReferenceOptions {})
+}
+
+/// A list of node handles.
+fn Handles.nodes_answer(mut h: Handles, c: ts.Checker, nodes: [ts.Node]) -> std.bytes.Bytes {
+    let w = ts.lsp.JsonWriter.new()
+    w.open('[')
+    for n in nodes { w.string(h.node_text(c.a, c.p.files, n)) }
+    w.close(']')
+    move w.out
+}
+
+/// The places that name a function other than its declarations, each with the call that it's in: `GetSignatureUsages`.
+fn Handles.signature_usages(mut h: Handles, loaded: ts.LoadedProgram, mut c: ts.Checker, declaration: ts.Node) -> std.bytes.Bytes {
+    let name = c.a.name(declaration)
+    if name.nil() || !c.a.is_identifier(name) { return bytes_of("[]") }
+    let found = find_references(loaded, mut c, name, c.a.pos(name))
+    let declared: Vec<ts.Node> = []
+    for each in found {
+        if each.symbol.nil() { continue }
+        for d in c.a.nodes(c.a.sym_declarations(each.symbol)) { if c.a.name(d).some() { declared.push(c.a.name(d)) } }
+    }
+    let w = ts.lsp.JsonWriter.new()
+    w.open('[')
+    for each in found {
+        for r in each.references {
+            if r.node.nil() || declared.contains(r.node) { continue }
+            let called = c.a.climb_past_property_access(r.node)
+            let call = c.a.parent(called)
+            w.open('{')
+            w.string_field("name", h.node_text(c.a, c.p.files, r.node))
+            if c.a.is_call_expression(call) && c.a.expression(call) == called { w.string_field("call", h.node_text(c.a, c.p.files, call)) }
+            w.close('}')
+        }
+    }
+    w.close(']')
+    move w.out
+}
+
+/// `ReferencedSymbolEntry` for each symbol that has a declaration or another node to show.
+fn Handles.references_answer(mut h: Handles, c: ts.Checker, found: [ts.ls.SymbolAndEntries]) -> std.bytes.Bytes {
+    let w = ts.lsp.JsonWriter.new()
+    w.open('[')
+    for each in found {
+        let definition = if each.node.some() || each.symbol.nil() { each.node } else { c.a.first(c.a.sym_declarations(each.symbol)) }
+        if definition.nil() { continue }
+        w.open('{')
+        w.string_field("definition", h.node_text(c.a, c.p.files, definition))
+        if each.symbol.some() {
+            w.key("symbol")
+            h.push_symbol(mut w, c.a, c.p.files, each.symbol)
+        }
+        w.key("references")
+        w.open('[')
+        for r in each.references { if r.node.some() { w.string(h.node_text(c.a, c.p.files, r.node)) } }
+        w.close(']')
+        w.close('}')
+    }
+    w.close(']')
+    move w.out
+}
+
+/// A `CompletionInfoResponse`.
+fn Handles.completions_answer(mut h: Handles, c: ts.Checker, list: ts.ls.CompletionList, with_symbols: bool) -> std.bytes.Bytes {
+    let w = ts.lsp.JsonWriter.new()
+    w.open('{')
+    w.key("isIncomplete")
+    w.bool(list.is_incomplete)
+    w.key("entries")
+    w.open('[')
+    for item in list.items {
+        w.open('{')
+        w.string_field("name", item.label)
+        w.number_field("kind", if item.source == ts.ls.COMPLETION_SOURCE_SWITCH_CASES { 15 } else { ts.ls.get_completions_symbol_kind(item.kind).to_i64() })
+        w.string_field("sortText", item.sort_text)
+        // The template of a JSDoc comment is an edit, which the answer has no field for.
+        if item.insert_text != "" && !list.is_jsdoc_template { w.string_field("insertText", item.insert_text) }
+        if item.filter_text != "" { w.string_field("filterText", item.filter_text) }
+        if item.detail != "" { w.string_field("detail", item.detail) }
+        if item.auto_import is .Some(fix) {
+            w.key("labelDetails")
+            w.open('{')
+            w.string_field("description", fix.module_specifier)
+            w.close('}')
+        }
+        if with_symbols && item.symbol.some() {
+            w.key("symbol")
+            h.push_symbol(mut w, c.a, c.p.files, item.symbol)
+        }
+        w.close('}')
+    }
+    w.close(']')
+    w.close('}')
+    move w.out
+}
+
+/// A list of `TextEdit`.
+fn edits_answer(f: ts.SourceFile, edits: [ts.ls.RenameEdit]) -> std.bytes.Bytes {
+    let map = PositionMap.of(f.text)
+    let w = ts.lsp.JsonWriter.new()
+    w.open('[')
+    for e in edits {
+        w.open('{')
+        w.number_field("pos", map.to_utf16(e.place.pos).to_i64())
+        w.number_field("end", map.to_utf16(e.place.end).to_i64())
+        w.string_field("newText", e.text)
+        w.close('}')
+    }
+    w.close(']')
+    move w.out
+}
+
+/// Has the helper print and indent a tree that the client made, because the printer may stop the process at such a tree.
+fn Session.format_node(mut s: Session, params: [u8]) -> std.bytes.Bytes
+    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
+    let file = s.ask_project("fileToFormat", params)?.into_str_lossy()
+    s.start_helper()
+    let w = ts.lsp.JsonWriter.new()
+    w.open('{')
+    w.raw_field("file", file)
+    w.raw_field("params", params)
+    w.close('}')
+    s.ask_helper("formatNodeForInsertion", w.out)?
+}
+
+/// What the helper needs of a file to indent code for it.
+fn file_to_format(f: ts.SourceFile) -> std.bytes.Bytes {
+    let w = ts.lsp.JsonWriter.new()
+    w.open('{')
+    w.string_field("fileName", f.file_name)
+    w.string_field("path", f.path)
+    w.number_field("scriptKind", f.script_kind.to_i64())
+    w.string_field("text", f.text)
+    w.close('}')
+    move w.out
+}
+
+/// The text of a tree that the client made, indented as code at a place in a file.
+fn format_node_for_insertion(request: [u8]) -> str fails { RequestError } {
+    let params = ts.lsp.field(request, "params") ?? b""
+    let name = ts.lsp.string_at(request, "file.fileName") ?? ""
+    let path = ts.lsp.string_at(request, "file.path") ?? ""
+    let text = ts.lsp.string_at(request, "file.text") ?? ""
+    let kind = (ts.lsp.number_at(request, "file.scriptKind") ?? 0).to_u32()
+    let ts.ParsedFile { ast, file } = ts.parse_source_file(move name, move path, move text, kind, ts.ExternalModuleIndicatorOptions {}, true)
+    let program = ts.Program { ast: move ast, files: [move file], options: ts.CompilerOptions {} }
+    let c = ts.Checker.blank(program)
+    let f: view ts.SourceFile = program.files[0]
+    let bytes = tree_in(params)?
+    let d = Decoder.of(bytes)?
+    let node = d.decode(mut c.a, false)?
+    let position = position_in(f, params)?
+    let settings = ts.ls.FormatCodeSettings {}
+    let is_at_line_start = ts.ls.get_line_start_position_for_position(f, position) == position
+    let indentation = ts.ls.get_indentation(mut c.a, f, position, settings, is_at_line_start)
+    let delta = if ts.ls.should_indent_child_node(c.a, f, settings, node, ts.NIL) { settings.indent_size } else { 0 }
+    let options = ts.PrinterOptions { never_ascii_escape: true, preserve_source_newlines: true, terminate_unterminated_literals: true }
+    ts.ls.print_and_format_node(mut c, node, f, ts.NO_FILE_ID, options, settings, indentation, delta, false)
+}

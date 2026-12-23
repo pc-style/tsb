@@ -5,95 +5,47 @@ namespace ts.apiserver
 struct Snapshot {
     /// How often the client has to release it.
     holds: u32 = 1
-    /// Sorted by id.
+    /// Those with config files come first, in the order of their ids, then the ones that the client described.
     projects: Vec<SnapshotProject> = []
+    /// The ids of the projects that the client opened.
+    open_projects: Set<str> = Set.new()
+    /// The files that the client supplied.
+    files: Option<ts.vfs.RequestFiles> = .None
 }
 
 struct SnapshotProject {
-    /// The path key of the config file.
+    /// The path key of the config file, or a name that this made.
     id: str
     /// The project's number. A project that a snapshot takes over from an earlier one keeps it.
     handle: u64
     /// Its row in `Session.workers`.
     worker: u64
-    /// The `ProjectResponse` that the client gets.
-    json: str
+    /// Whether files have changed since the process loaded the program.
+    is_dirty: bool = false
 }
 
-/// A process that answers for a project, or that transpiles.
+/// A process that answers for a project, or the helper.
 struct Worker {
     pid: i32
     connection: Connection
     alive: bool = true
-    /// How many snapshots have the project. None have the transpiler.
+    /// How many snapshots have the project. None have the helper.
     snapshots: u32
+    /// What the project was made from. The helper has nothing.
+    project: Option<ProjectOrigin>
+}
+
+/// What the client's process has to know of a project to say what it is, and to make it again.
+struct ProjectOrigin {
+    /// Empty for one that the client described.
+    config_name: str
+    config: ts.ParsedCommandLine
+    /// The config file and those that it extends.
+    config_files: ts.DiagFileList
 }
 
 /// What a new process does.
-enum WorkerTask { Project(ProjectSetup), Transpile }
-
-/// The changes that a snapshot can be made with and that aren't supported.
-const UNSUPPORTED_CHANGES: [str; 12] = [
-    "closeProjects", "openFiles", "closeFiles", "createPrograms", "reconfigurePrograms", "removePrograms", "ensurePrograms",
-    "userPreferences", "prepareAutoImports", "fileNotifications", "fileSystem", "changes",
-]
-
-fn Session.create_snapshot(mut s: Session, params: [u8]) -> std.bytes.Bytes
-    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
-{
-    for name in UNSUPPORTED_CHANGES {
-        if ts.lsp.field(params, name) is .Some(_) { fail RequestError { message: "tsb doesn't support $name in createSnapshot yet" } }
-    }
-    let configs: Map<str, str> = Map.new()
-    for p in ts.lsp.elements(ts.lsp.field(params, "openProjects") ?? b"[]") {
-        let name = document_name(p, s.current_directory)?
-        configs.insert(ts.path_key(name, s.case_sensitive), move name)
-    }
-    let ids = configs.keys_view().to_vec()
-    ids.sort()
-    let snapshot = Snapshot {}
-    for id in ids { if s.open_project(id, configs.lookup(id) ?? "") is .Some(p) { snapshot.projects.push(move p) } }
-    // They load at the same time. The client may change files as soon as it has the answer.
-    for p in snapshot.projects { let _ = s.hear(p.worker)? }
-    s.last_snapshot += 1
-    let w = ts.lsp.JsonWriter.new()
-    w.open('{')
-    w.number_field("snapshot", s.last_snapshot.to_i64())
-    w.key("projects")
-    w.open('[')
-    for p in snapshot.projects { w.raw(p.json) }
-    w.close(']')
-    w.raw_field("operation", "{}")
-    w.close('}')
-    s.snapshots.insert(s.last_snapshot, move snapshot)
-    move w.out
-}
-
-/// Reads a config file and starts the process of its project. Nothing when the file can't be read.
-fn Session.open_project(mut s: Session, id: str, config_name: str) -> Option<SnapshotProject>
-    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
-{
-    s.last_project += 1
-    let config_files = ts.DiagFileList {}
-    let config = ts.get_parsed_command_line_of_config_file(config_name, ts.CompilerOptions {}, ts.ConfigObject.new(), mut config_files) catch {
-        _ => return .None
-    }
-    if s.libs is .None { s.libs = .Some(ts.parse_libs(true)) }
-    let handle = s.last_project
-    let w = ts.lsp.JsonWriter.new()
-    w.open('{')
-    w.string_field("id", id)
-    w.number_field("handle", handle.to_i64())
-    w.string_field("configFileName", config_name)
-    w.string_field("currentDirectory", ts.get_directory_path(config_name))
-    w.raw_field("dirty", "false")
-    w.key("parsedCommandLine")
-    push_command_line(mut w, config, config_files)
-    w.close('}')
-    let setup = ProjectSetup { handle, config: move config, config_files: move config_files, current_directory: s.current_directory.clone(), case_sensitive: s.case_sensitive }
-    let worker = s.start_worker(.Project(move setup))
-    .Some(SnapshotProject { id: id.clone(), handle, worker, json: w.out.into_str_lossy() })
-}
+enum WorkerTask { Project(ProjectSetup, Option<ts.vfs.RequestFiles>), Help }
 
 /// Forks a process, and returns its row.
 fn Session.start_worker(mut s: Session, move task: WorkerTask) -> u64
@@ -103,7 +55,11 @@ fn Session.start_worker(mut s: Session, move task: WorkerTask) -> u64
     let up = std.sys.PipePair { read: -1, write: -1 }
     std.test.TrapChild.pipe(mut down) ?? 0
     std.test.TrapChild.pipe(mut up) ?? 0
-    let snapshots: u32 = if task is .Project(_) { 1 } else { 0 }
+    let project: Option<ProjectOrigin> = if task is .Project(setup, _) {
+        .Some(ProjectOrigin { config_name: setup.config.config_name(), config: setup.config.clone(), config_files: setup.config_files.clone() })
+    } else {
+        .None
+    }
     let pid = std.test.TrapChild.fork() ?? -1
     if pid == 0 {
         // Other projects end when nobody can write to them any more.
@@ -112,14 +68,21 @@ fn Session.start_worker(mut s: Session, move task: WorkerTask) -> u64
         ts.lsp.close_fd(up.read)
         let connection = Connection.new(false, down.read, up.write)
         match move task {
-            .Project(setup) => if s.libs is .Some(libs) { run_project(move setup, libs, mut connection) }
-            .Transpile => run_transpiler(s.current_directory, mut connection)
+            .Project(setup, files) => {
+                if s.libs is .Some(libs) {
+                    match files {
+                        .Some(files) => provide { ts.vfs.Fs.Requested(files) } { run_project(move setup, libs, mut connection) }
+                        .None => run_project(move setup, libs, mut connection)
+                    }
+                }
+            }
+            .Help => run_helper(s.current_directory, mut connection)
         }
         std.sys.Process.exit(0)
     }
     ts.lsp.close_fd(down.read)
     ts.lsp.close_fd(up.write)
-    s.workers.push(Worker { pid, connection: Connection.new(false, up.read, down.write), snapshots })
+    s.workers.push(Worker { pid, connection: Connection.new(false, up.read, down.write), snapshots: 0, project })
     s.workers.len() - 1
 }
 
@@ -154,6 +117,31 @@ fn Session.ask_owner(mut s: Session, question: str, params: [u8]) -> std.bytes.B
     fail client_error("source file is not available")
 }
 
+/// The project of a file: `ProjectCollection.GetDefaultProject`, for files that aren't open.
+fn Session.default_project(mut s: Session, params: [u8]) -> std.bytes.Bytes needs { std.os.Libc } fails { RequestError } {
+    let number = (ts.lsp.number_at(params, "snapshot") ?? 0).to_u64()
+    let .Some(snapshot) = s.snapshots.get_view(number) else { fail client_error("snapshot $number not found") }
+    let projects = snapshot.projects.clone()
+    let path = ts.path_key(document_name(ts.lsp.field(params, "file") ?? b"", s.current_directory)?, s.case_sensitive)
+    let question = ts.lsp.JsonWriter.new()
+    question.open('{')
+    question.string_field("path", path)
+    question.close('}')
+    let first: Option<SnapshotProject> = .None
+    let direct: Vec<SnapshotProject> = []
+    for p in projects {
+        if is_synthetic_id(p.id) || !s.workers[p.worker].alive { continue }
+        let _ = s.workers[p.worker].connection.write_request("inclusion", question.out)
+        let answer = s.hear(p.worker)?
+        if answer == b"0" { continue }
+        if first.is_none() { first = .Some(p.clone()) }
+        if answer == b"2" { direct.push(p.clone()) }
+    }
+    let w = ts.lsp.JsonWriter.new()
+    if direct.len() == 1 { s.push_project(mut w, direct[0]) } else if first is .Some(p) { s.push_project(mut w, p) } else { w.raw("null") }
+    move w.out
+}
+
 fn Session.worker_of(s: Session, params: [u8]) -> u64 fails { RequestError } {
     // A symbol that a checker made says itself where it belongs.
     let number = (ts.lsp.number_at(params, "snapshot") ?? ts.lsp.number_at(params, "symbol.snapshot") ?? 0).to_u64()
@@ -172,11 +160,16 @@ fn Session.release_snapshot(mut s: Session, params: [u8]) -> std.bytes.Bytes nee
         s.snapshots.insert(number, move snapshot)
         return bytes_of("true")
     }
-    for p in snapshot.projects {
-        s.workers[p.worker].snapshots -= 1
-        if s.workers[p.worker].snapshots == 0 { s.stop_worker(p.worker) }
-    }
+    for p in snapshot.projects { s.let_go(p.worker) }
     bytes_of("true")
+}
+
+/// Ends a project's process unless another snapshot has it.
+fn Session.let_go(mut s: Session, i: u64) needs { std.os.Libc, std.test.TrapChild } {
+    s.workers[i].snapshots -= 1
+    if s.workers[i].snapshots > 0 { return }
+    s.stop_worker(i)
+    s.forget_originals()
 }
 
 /// Ends a project's process. Its row stays, because others are found by their rows.
@@ -186,6 +179,7 @@ fn Session.stop_worker(mut s: Session, i: u64) needs { std.os.Libc, std.test.Tra
     ts.lsp.close_fd(s.workers[i].connection.output)
     ts.lsp.close_fd(s.workers[i].connection.input)
     let _ = std.test.wait_status(s.workers[i].pid) ?? 0
+    s.workers[i].project = .None
 }
 
 // ---- JSON

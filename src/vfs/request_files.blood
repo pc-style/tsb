@@ -1,0 +1,607 @@
+// Files, directories and links that an API client supplies, alone or on top of those below: internal/api/requestfilesystem.
+namespace ts.vfs
+
+/// What the client says about the paths below one that it doesn't describe further.
+@derive(Copy, Eq)
+priv enum Fallback { Inherit, Allowed, Missing }
+
+priv enum RequestEntry {
+    /// Something below was described, but not this.
+    Nothing
+    File { name: str, content: str }
+    /// `on_host` when the target is a path of the file system below, which is how files that replace all others can lead there.
+    Link { name: str, target: str, on_host: bool }
+    /// With the names in it if the client listed them.
+    Directory { name: str, listing: Option<Entries> }
+}
+
+priv struct RequestNode {
+    /// The path key.
+    key: str = ""
+    entry: RequestEntry = RequestEntry.Nothing
+    fallback: Fallback = Fallback.Inherit
+    /// The path that `fallback` was given for.
+    fallback_path: str = ""
+    children: Vec<u32> = []
+}
+
+/// A tree of paths: a node for each path that the client describes and for each directory that leads to one. Node 0 is above all roots.
+priv struct RequestPaths {
+    nodes: Vec<RequestNode>
+    by_key: Map<str, u32> = Map.new()
+    /// The nodes that are links.
+    links: Vec<u32> = []
+}
+
+pub struct RequestFiles {
+    /// Whether what isn't here is looked for below.
+    pub is_layer: bool
+    case_sensitive: bool
+    current_directory: str
+    paths: RequestPaths
+}
+
+/// What a client sends: `RequestFileSystem`.
+pub struct FilesRequest {
+    pub is_layer: bool = false
+    /// Name and text.
+    pub files: Vec<(str, str)> = []
+    pub directories: Vec<(str, Entries)> = []
+    /// Name, target, and whether the target is on the host.
+    pub links: Vec<(str, str, bool)> = []
+    pub removed: Vec<str> = []
+}
+
+const NOWHERE: u32 = 0xffff_ffff
+
+// ---- The tree of paths
+
+priv fn RequestPaths.new() -> RequestPaths { RequestPaths { nodes: [RequestNode {}] } }
+
+priv fn RequestPaths.find(p: RequestPaths, key: str) -> u32 { p.by_key.lookup(key) ?? NOWHERE }
+
+/// The node of a path, which this makes with those above it if need be.
+priv fn RequestPaths.ensure(mut p: RequestPaths, key: str) -> u32 {
+    if p.by_key.lookup(key) is .Some(i) { return i }
+    let parent = ts.get_directory_path(key)
+    let above = if parent == key { 0 } else { p.ensure(parent) }
+    let i = p.nodes.len().to_u32()
+    p.nodes.push(RequestNode { key: key.clone() })
+    p.nodes[above].children.push(i)
+    p.by_key.insert(key.clone(), i)
+    i
+}
+
+/// What holds for a path that has no entry: the word of the nearest path above it.
+priv fn RequestPaths.fallback(p: RequestPaths, key: str) -> Fallback {
+    let at = key.clone()
+    loop {
+        let i = p.find(at)
+        if i != NOWHERE && p.nodes[i].fallback != .Inherit { return p.nodes[i].fallback }
+        let parent = ts.get_directory_path(at)
+        if parent == at { return p.nodes[0].fallback }
+        at = parent
+    }
+}
+
+/// The first link on the way to a path.
+priv fn RequestPaths.first_link(p: RequestPaths, key: str) -> u32 {
+    if p.links.is_empty() { return NOWHERE }
+    let found = NOWHERE
+    let at = key.clone()
+    loop {
+        let i = p.find(at)
+        if i != NOWHERE && p.nodes[i].entry is .Link { .. } { found = i }
+        let parent = ts.get_directory_path(at)
+        if parent == at { return found }
+        at = parent
+    }
+}
+
+/// Whether the path would be in a file.
+priv fn RequestPaths.is_below_a_file(p: RequestPaths, key: str) -> bool {
+    let at = key.clone()
+    loop {
+        let parent = ts.get_directory_path(at)
+        if parent == at { return false }
+        at = parent
+        let i = p.find(at)
+        if i != NOWHERE && p.nodes[i].entry is .File { .. } { return true }
+    }
+}
+
+/// Whether nothing below the path can come from elsewhere.
+priv fn RequestNode.replaces_subtree(n: RequestNode) -> bool { n.entry is .File { .. } || n.entry is .Link { .. } }
+
+/// Adds a node to those of `parent`.
+priv fn RequestPaths.push(mut p: RequestPaths, parent: u32, move n: RequestNode) -> u32 {
+    let i = p.nodes.len().to_u32()
+    if n.entry is .Link { .. } { p.links.push(i) }
+    p.by_key.insert(n.key.clone(), i)
+    p.nodes.push(move n)
+    p.nodes[parent].children.push(i)
+    i
+}
+
+priv fn RequestPaths.push_subtree(mut out: RequestPaths, parent: u32, from: RequestPaths, at: u32) {
+    let n: view RequestNode = from.nodes[at]
+    let i = out.push(parent, RequestNode {
+        key: n.key.clone(), entry: n.entry.clone(), fallback: n.fallback, fallback_path: n.fallback_path.clone(),
+    })
+    for child in n.children { out.push_subtree(i, from, child) }
+}
+
+/// The paths of `base` with those of `overlay` on top: `composeRequestPaths`.
+priv fn compose_paths(base: RequestPaths, overlay: RequestPaths, case_sensitive: bool) -> RequestPaths {
+    let out = RequestPaths.new()
+    compose_children(mut out, 0, base, 0, overlay, 0, .Allowed, case_sensitive)
+    out
+}
+
+/// Adds the children of `at` in `base` and of `over` in `overlay` to `parent`.
+priv fn compose_children(
+    mut out: RequestPaths, parent: u32, base: RequestPaths, at: u32, overlay: RequestPaths, over: u32, fallback: Fallback, case_sensitive: bool,
+) {
+    let covered: Vec<u32> = []
+    for child in overlay.nodes[over].children {
+        let below = if at == NOWHERE { NOWHERE } else { base.find(overlay.nodes[child].key) }
+        if below != NOWHERE { covered.push(below) }
+        compose_node(mut out, parent, base, below, overlay, child, fallback, case_sensitive)
+    }
+    if at == NOWHERE { return }
+    for child in base.nodes[at].children { if !covered.contains(child) { out.push_subtree(parent, base, child) } }
+}
+
+priv fn compose_node(
+    mut out: RequestPaths, parent: u32, base: RequestPaths, at: u32, overlay: RequestPaths, over: u32, fallback: Fallback, case_sensitive: bool,
+) {
+    let o: view RequestNode = overlay.nodes[over]
+    let has_word = o.fallback != .Inherit
+    let fallback = if has_word { o.fallback } else { fallback }
+    let at = if has_word || o.replaces_subtree() { NOWHERE } else { at }
+    let n = RequestNode { key: o.key.clone() }
+    if at != NOWHERE {
+        n.entry = base.nodes[at].entry.clone()
+        n.fallback = base.nodes[at].fallback
+        n.fallback_path = base.nodes[at].fallback_path.clone()
+    }
+    if has_word || o.replaces_subtree() {
+        n.fallback = fallback
+        n.fallback_path = o.fallback_path.clone()
+    }
+    let earlier: Option<Entries> = if n.entry is .Directory { listing: .Some(l), .. } { .Some(l.clone()) } else { .None }
+    let gives_listing = o.entry is .Directory { listing: .Some(_), .. }
+    if !(o.entry is .Nothing) {
+        n.entry = o.entry.clone()
+        if o.entry is .Directory { name, listing: .None } { n.entry = .Directory { name: name.clone(), listing: earlier.clone() } }
+    }
+    if !gives_listing && n.entry is .Directory { name, listing: .Some(l) } {
+        let entries = l.clone()
+        for child in o.children {
+            let c: view RequestNode = overlay.nodes[child]
+            if c.fallback == .Missing || c.replaces_subtree() { entries.remove_name(ts.get_base_file_name(c.key), case_sensitive) }
+            match c.entry {
+                .File { name, .. } => entries.add_file(ts.get_base_file_name(name), case_sensitive)
+                .Directory { name, .. } => entries.add_directory(ts.get_base_file_name(name), case_sensitive)
+                _ => {}
+            }
+        }
+        entries.files.sort()
+        entries.directories.sort()
+        n.entry = .Directory { name: name.clone(), listing: .Some(move entries) }
+    }
+    let i = out.push(parent, move n)
+    compose_children(mut out, i, base, at, overlay, over, fallback, case_sensitive)
+}
+
+// ---- Listings
+
+priv fn same_name(x: str, y: str, case_sensitive: bool) -> bool {
+    x == y || !case_sensitive && ts.path_key(x, false) == ts.path_key(y, false)
+}
+
+priv fn Entries.remove_name(mut e: Entries, name: str, case_sensitive: bool) {
+    e.files.retain({ n => !same_name(n, name, case_sensitive) })
+    e.directories.retain({ n => !same_name(n, name, case_sensitive) })
+    e.symlinks.retain({ n => !same_name(n, name, case_sensitive) })
+}
+
+priv fn Entries.add_file(mut e: Entries, name: str, case_sensitive: bool) {
+    e.directories.retain({ n => !same_name(n, name, case_sensitive) })
+    e.symlinks.retain({ n => !same_name(n, name, case_sensitive) })
+    if !e.files.any({ n => same_name(n, name, case_sensitive) }) { e.files.push(name.clone()) }
+}
+
+priv fn Entries.add_directory(mut e: Entries, name: str, case_sensitive: bool) {
+    e.files.retain({ n => !same_name(n, name, case_sensitive) })
+    e.symlinks.retain({ n => !same_name(n, name, case_sensitive) })
+    if !e.directories.any({ n => same_name(n, name, case_sensitive) }) { e.directories.push(name.clone()) }
+}
+
+/// Takes out what the client says is missing, below `directory`.
+priv fn RequestFiles.drop_missing(r: RequestFiles, directory: str, mut e: Entries) {
+    e.files.retain({ n => !r.is_missing(ts.combine_paths(directory, n)) })
+    e.directories.retain({ n => !r.is_missing(ts.combine_paths(directory, n)) })
+    e.symlinks.retain({ n => !r.is_missing(ts.combine_paths(directory, n)) })
+}
+
+/// The names that the client gives for a directory, and whether it listed them itself.
+priv fn RequestFiles.local_entries(r: RequestFiles, path: str) -> (Entries, bool) {
+    let i = r.paths.find(r.key(path))
+    let out = Entries {}
+    if i == NOWHERE { return (out, false) }
+    let .Directory { listing, .. } = r.paths.nodes[i].entry else { return (out, false) }
+    if listing is .Some(l) { return (l.clone(), true) }
+    for child in r.paths.nodes[i].children {
+        match r.paths.nodes[child].entry {
+            .File { name, .. } => out.files.push(ts.get_base_file_name(name))
+            .Directory { name, .. } => out.directories.push(ts.get_base_file_name(name))
+            _ => {}
+        }
+    }
+    out.files.sort()
+    out.directories.sort()
+    (out, false)
+}
+
+// ---- Files
+
+priv fn RequestFiles.key(r: RequestFiles, path: str) -> str { ts.path_key(path, r.case_sensitive) }
+
+priv fn RequestFiles.is_missing(r: RequestFiles, path: str) -> bool { r.paths.fallback(r.key(path)) == .Missing }
+
+/// Makes directories of those that lead to `path`, up to one that is there already.
+priv fn RequestFiles.register_directory(mut r: RequestFiles, path: str) {
+    let at = path.clone()
+    loop {
+        let i = r.paths.ensure(ts.path_key(at, r.case_sensitive))
+        if !(r.paths.nodes[i].entry is .Nothing) { return }
+        r.paths.nodes[i].entry = .Directory { name: at.clone(), listing: .None }
+        let parent = ts.get_directory_path(at)
+        if parent == at { return }
+        at = parent
+    }
+}
+
+/// The file system that a client describes: `newRequestFileSystemWorker`.
+pub fn RequestFiles.new(move request: FilesRequest, current_directory: str, case_sensitive: bool) -> RequestFiles fails { Error } {
+    let r = RequestFiles { is_layer: request.is_layer, case_sensitive, current_directory: current_directory.clone(), paths: RequestPaths.new() }
+    r.register_directory(current_directory)
+    request.files.sort_by_key({ f => f.0.clone() })
+    for (given, content) in move request.files {
+        let name = ts.to_rooted_path(given, current_directory)
+        let i = r.paths.ensure(ts.path_key(name, case_sensitive))
+        if r.paths.nodes[i].entry is .File { name: other, .. } { fail Error { message: "duplicate request filesystem file path \"$other\" and \"$name\"" } }
+        let directory = ts.get_directory_path(name)
+        r.paths.nodes[i].entry = .File { name: move name, content: move content }
+        r.register_directory(directory)
+    }
+    let seen: Set<u32> = Set.new()
+    let listed: Vec<str> = []
+    for (given, entries) in move request.directories {
+        let name = ts.to_rooted_path(given, current_directory)
+        let i = r.paths.ensure(ts.path_key(name, case_sensitive))
+        if !seen.insert(i) { fail Error { message: "duplicate request filesystem directory path \"$name\"" } }
+        for child in entries.directories { listed.push(ts.combine_paths(name, child)) }
+        let directory = ts.get_directory_path(name)
+        if !(r.paths.nodes[i].entry is .File { .. }) { r.paths.nodes[i].entry = .Directory { name: move name, listing: .Some(move entries) } }
+        r.register_directory(directory)
+    }
+    for (given, _, _) in request.links { r.register_directory(ts.get_directory_path(ts.to_rooted_path(given, current_directory))) }
+    let linked: Map<u32, str> = Map.new()
+    for (given, target, on_host) in request.links {
+        let name = ts.to_rooted_path(given, current_directory)
+        let i = r.paths.ensure(ts.path_key(name, case_sensitive))
+        if linked.get_cloned(i) is .Some(other) { fail Error { message: "duplicate request filesystem symlink path \"$other\" and \"$name\"" } }
+        linked.insert(i, name.clone())
+        let target = ts.to_rooted_path(target, ts.get_directory_path(name))
+        if r.paths.nodes[i].entry is .Nothing { r.paths.nodes[i].entry = .Link { name: move name, target: move target, on_host } }
+    }
+    for name in listed { r.register_directory(name) }
+    for given in request.removed {
+        let name = ts.to_rooted_path(given, current_directory)
+        let i = r.paths.ensure(ts.path_key(name, case_sensitive))
+        r.paths.nodes[i].fallback = .Missing
+        r.paths.nodes[i].fallback_path = move name
+    }
+    r.paths = compose_paths(RequestPaths.new(), r.paths, case_sensitive)
+    r
+}
+
+/// This one on top of `base`, which it replaces.
+pub fn RequestFiles.on_top_of(r: RequestFiles, base: RequestFiles) -> RequestFiles {
+    RequestFiles {
+        is_layer: base.is_layer, case_sensitive: r.case_sensitive, current_directory: r.current_directory.clone(),
+        paths: compose_paths(base.paths, r.paths, r.case_sensitive),
+    }
+}
+
+/// The text after the slashes that it starts with.
+priv fn without_slashes(text: str) -> str {
+    let from: u64 = 0
+    while from < text.len() && text.byte(from) == '/' { from += 1 }
+    text[from..].clone()
+}
+
+/// Where a path leads, after links.
+priv struct Resolved { path: str, followed_link: bool = false, on_host: bool = false, is_valid: bool = true }
+
+priv fn RequestFiles.resolve(r: RequestFiles, path: str) -> Resolved {
+    let at = Resolved { path: path.clone() }
+    let seen: Vec<u32> = []
+    loop {
+        let key = r.key(at.path)
+        let i = r.paths.first_link(key)
+        if r.paths.is_below_a_file(key) || seen.contains(i) {
+            at.is_valid = false
+            return at
+        }
+        if i == NOWHERE {
+            at.on_host = r.is_host_path(key)
+            return at
+        }
+        seen.push(i)
+        let .Link { name, target, on_host } = r.paths.nodes[i].entry else { return at }
+        at.followed_link = true
+        let rest = without_slashes(at.path[name.len()..])
+        at.path = if rest.is_empty() { target.clone() } else { ts.combine_paths(target, rest) }
+        if on_host {
+            at.on_host = true
+            return at
+        }
+    }
+}
+
+/// Whether a link to the host leads to the path or a directory above it.
+priv fn RequestFiles.is_host_path(r: RequestFiles, key: str) -> bool {
+    for i in r.paths.links {
+        if r.paths.nodes[i].entry is .Link { target, on_host: true, .. } && ts.contains_path(r.key(target), key, true) { return true }
+    }
+    false
+}
+
+/// The other names that links give to a path.
+pub fn RequestFiles.aliases(r: RequestFiles, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    seen.insert(r.key(path))
+    let queue: Vec<str> = [path.clone()]
+    let next: u64 = 0
+    while next < queue.len() {
+        let candidate = queue[next].clone()
+        next += 1
+        let key = r.key(candidate)
+        for i in r.paths.links {
+            let .Link { name, target, .. } = r.paths.nodes[i].entry else { continue }
+            let target_key = r.key(target)
+            if !key.starts_with(target_key) { continue }
+            let suffix = candidate[target.len()..].clone()
+            if !suffix.is_empty() && !target.ends_with("/") && !suffix.starts_with("/") { continue }
+            let rest = without_slashes(suffix)
+            let alias = if rest.is_empty() { name.clone() } else { ts.combine_paths(name, rest) }
+            if seen.contains(r.key(alias)) || !r.resolve(alias).is_valid { continue }
+            seen.insert(r.key(alias))
+            queue.push(alias.clone())
+            out.push(move alias)
+        }
+    }
+    out
+}
+
+/// What the client says is at a path.
+priv struct Lookup {
+    /// The path after links.
+    path: str = ""
+    /// A file's or directory's node, or `NOWHERE`.
+    node: u32 = 0xffff_ffff
+    /// Whether to look below.
+    is_below: bool = false
+    followed_link: bool = false
+    /// Whether there may be something at all.
+    is_valid: bool = false
+}
+
+/// The node of a file or directory.
+priv fn RequestFiles.local(r: RequestFiles, key: str) -> u32 {
+    let i = r.paths.find(key)
+    if i != NOWHERE && (r.paths.nodes[i].entry is .File { .. } || r.paths.nodes[i].entry is .Directory { .. }) { i } else { NOWHERE }
+}
+
+priv fn RequestFiles.lookup(r: RequestFiles, path: str) -> Lookup {
+    let key = r.key(path)
+    let here = r.local(key)
+    if here != NOWHERE { return Lookup { path: path.clone(), node: here, is_valid: true } }
+    if r.paths.fallback(key) == .Missing { return Lookup {} }
+    let resolved = r.resolve(path)
+    if !resolved.is_valid { return Lookup {} }
+    let key = r.key(resolved.path)
+    let found = Lookup { path: move resolved.path, followed_link: resolved.followed_link, is_valid: true }
+    let there = if resolved.on_host { NOWHERE } else { r.local(key) }
+    if there != NOWHERE {
+        found.node = there
+    } else if resolved.on_host || r.is_layer {
+        if r.paths.fallback(key) == .Missing { return Lookup {} }
+        found.is_below = true
+    }
+    found
+}
+
+priv fn RequestFiles.is_directory(r: RequestFiles, node: u32) -> bool { node != NOWHERE && r.paths.nodes[node].entry is .Directory { .. } }
+
+/// What a client may not write to, in the reference's words.
+priv fn not_writable() -> Error { Error { message: "invalid argument" } }
+
+/// The path to write to, below.
+priv fn RequestFiles.path_to_change(r: RequestFiles, path: str) -> str fails { Error } {
+    if !r.is_layer { fail not_writable() }
+    let resolved = r.resolve(path)
+    if !resolved.is_valid { fail not_writable() }
+    resolved.path
+}
+
+/// The files of `requested`, with those below if it says so. The libraries are there in any case.
+pub layer Fs.Requested(move requested: RequestFiles): Fs needs { Fs } {
+    fn file_exists(path: str) -> bool {
+        if is_bundled(path) { return Fs.file_exists(path) }
+        let l = requested.lookup(path)
+        if l.is_below { Fs.file_exists(l.path) } else { l.node != NOWHERE && !requested.is_directory(l.node) }
+    }
+    fn directory_exists(path: str) -> bool {
+        if is_bundled(path) { return Fs.directory_exists(path) }
+        let l = requested.lookup(path)
+        if l.is_below { Fs.directory_exists(l.path) } else { requested.is_directory(l.node) }
+    }
+    fn read_file(path: str) -> Option<str> {
+        if is_bundled(path) { return Fs.read_file(path) }
+        let l = requested.lookup(path)
+        if l.is_below { return Fs.read_file(l.path) }
+        if l.node == NOWHERE { return .None }
+        let .File { content, .. } = requested.paths.nodes[l.node].entry else { return .None }
+        .Some(content.clone())
+    }
+    fn get_accessible_entries(path: str) -> Entries {
+        if is_bundled(path) { return Fs.get_accessible_entries(path) }
+        requested_entries(requested, path)
+    }
+    fn stat(path: str) -> Option<FileInfo> {
+        if is_bundled(path) { return Fs.stat(path) }
+        let l = requested.lookup(path)
+        if l.is_below { return Fs.stat(l.path) }
+        if l.node == NOWHERE { return .None }
+        let modified = std.time.Timestamp { ns: 0 }
+        match requested.paths.nodes[l.node].entry {
+            .File { content, .. } => .Some(FileInfo { is_dir: false, size: content.len(), modified })
+            _ => .Some(FileInfo { is_dir: true, size: 0, modified })
+        }
+    }
+    fn realpath(path: str) -> str {
+        if is_bundled(path) { return Fs.realpath(path) }
+        let l = requested.lookup(path)
+        if !l.is_valid { return path.clone() }
+        if l.is_below { return Fs.realpath(l.path) }
+        if l.node != NOWHERE || !l.followed_link { l.path } else { path.clone() }
+    }
+    fn write_file(path: str, data: [u8]) fails { Error } { Fs.write_file(requested.path_to_change(path)?, data)? }
+    fn append_file(path: str, data: [u8]) fails { Error } { Fs.append_file(requested.path_to_change(path)?, data)? }
+    fn remove(path: str) fails { Error } { Fs.remove(requested.path_to_change(path)?)? }
+    fn chtimes(path: str, modified: std.time.Timestamp) fails { Error } { Fs.chtimes(requested.path_to_change(path)?, modified)? }
+    ..
+}
+
+/// `GetAccessibleEntries`
+priv fn requested_entries(r: RequestFiles, path: str) -> Entries needs { Fs } {
+    let l = r.lookup(path)
+    if !l.is_valid || l.node != NOWHERE && !r.is_directory(l.node) { return Entries {} }
+    let found = Entries {}
+    if l.is_below {
+        found = Fs.get_accessible_entries(l.path)
+        r.drop_missing(l.path, mut found)
+    } else {
+        let (entries, is_listed) = r.local_entries(l.path)
+        if r.is_layer && !is_listed && !r.is_missing(path) && !r.is_missing(l.path) {
+            found = Fs.get_accessible_entries(l.path)
+            r.drop_missing(l.path, mut found)
+            for name in entries.files { found.add_file(name, r.case_sensitive) }
+            for name in entries.directories { found.add_directory(name, r.case_sensitive) }
+        } else {
+            found = move entries
+        }
+        add_links(r, l.path, mut found)
+        found.files.sort()
+        found.directories.sort()
+    }
+    // What the client describes is there even below a path that it calls missing.
+    found.files.retain({ n => r.stays(path, n) })
+    found.directories.retain({ n => r.stays(path, n) })
+    found.symlinks.retain({ n => r.stays(path, n) })
+    found
+}
+
+priv fn RequestFiles.stays(r: RequestFiles, directory: str, name: str) -> bool {
+    let path = ts.combine_paths(directory, name)
+    r.local(r.key(path)) != NOWHERE || !r.is_missing(path)
+}
+
+/// Adds the links in a directory to what it has, as files or directories, depending on where they lead.
+priv fn add_links(r: RequestFiles, directory: str, mut found: Entries) needs { Fs } {
+    let i = r.paths.find(r.key(directory))
+    if i == NOWHERE { return }
+    for child in r.paths.nodes[i].children {
+        let .Link { name: link, .. } = r.paths.nodes[child].entry else { continue }
+        let name = ts.get_base_file_name(link)
+        found.remove_name(name, r.case_sensitive)
+        let l = r.lookup(link)
+        let is_directory = if l.is_below { Fs.directory_exists(l.path) } else { r.is_directory(l.node) }
+        let is_file = !is_directory && if l.is_below { Fs.file_exists(l.path) } else { l.node != NOWHERE }
+        if is_directory { found.directories.push(name.clone()) } else if is_file { found.files.push(name.clone()) } else { continue }
+        found.symlinks.push(name)
+    }
+}
+
+// ---- What a program looked at
+
+/// The paths that a program asked about, by path key.
+@derive(Default)
+pub struct SeenPaths {
+    /// The mark of each file's text, or 0 for one that wasn't read.
+    pub files: Map<str, u64> = Map.new()
+    pub missing_directories: Set<str> = Set.new()
+    pub case_sensitive: bool = true
+}
+
+/// Stands for a text, to tell whether it's still the same. Never 0.
+pub fn text_mark(text: [u8]) -> u64 { ts.xxh3_128(text).lo | 1 }
+
+/// Notes the files that are looked for, and the directories that aren't there: `sourceFS` of internal/project/snapshotfs.go.
+pub layer Fs.Noted(move noted: Shared<Mutex<SeenPaths>>): Fs needs { Fs } {
+    let seen: Shared<Mutex<SeenPaths>> = keep_noted(move noted);
+    defer release_noted(move seen);
+
+    fn file_exists(path: str) -> bool {
+        note_file(seen, path, 0)
+        Fs.file_exists(path)
+    }
+    fn read_file(path: str) -> Option<str> {
+        let text = Fs.read_file(path)
+        note_file(seen, path, if text is .Some(t) { text_mark(t) } else { 0 })
+        text
+    }
+    fn directory_exists(path: str) -> bool {
+        let is_there = Fs.directory_exists(path)
+        if !is_there { Shared.with_mutex(seen) { mut s => { let _ = s.missing_directories.insert(ts.path_key(path, s.case_sensitive)) } } }
+        is_there
+    }
+    ..
+}
+
+priv fn note_file(seen: view Shared<Mutex<SeenPaths>>, path: str, mark: u64) {
+    if is_bundled(path) { return }
+    Shared.with_mutex(seen) { mut s =>
+        let key = ts.path_key(path, s.case_sensitive)
+        if mark != 0 || !s.files.contains(key) { let _ = s.files.insert(key, mark) }
+    }
+}
+
+/// Whether it matters that the file at `key` has changed, and now has a text with the mark `now`, or 0 for none.
+/// `SeenFileOrMissingParentDirectory` for one that has come.
+pub fn SeenPaths.concerns(s: SeenPaths, key: str, now: u64, has_come: bool) -> bool {
+    if s.files.lookup(key) is .Some(mark) { return mark == 0 || mark != now }
+    if !has_come {
+        // Everything in a directory goes with it.
+        if now != 0 { return false }
+        let found = false
+        s.files.for_each { path, mark => if mark != 0 && ts.contains_path(key, path, true) { found = true } }
+        return found
+    }
+    let at = key.clone()
+    loop {
+        if s.missing_directories.contains(at) { return true }
+        let parent = ts.get_directory_path(at)
+        if parent == at { return false }
+        at = parent
+    }
+}
+
+priv fn keep_noted(move seen: Shared<Mutex<SeenPaths>>) -> Shared<Mutex<SeenPaths>> { seen }
+
+priv fn release_noted(move seen: Shared<Mutex<SeenPaths>>) { Shared.release_mutex(move seen) }

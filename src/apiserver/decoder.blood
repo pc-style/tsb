@@ -1,0 +1,241 @@
+// Reads a tree in the form that encoder.blood describes, which a client may have made itself: internal/api/encoder/decoder.go.
+namespace ts.apiserver
+
+const DATA_KIND_MASK: u32 = 0xc000_0000
+const DATA_INDEX_MASK: u32 = 0x00ff_ffff
+
+struct Decoder {
+    bytes: [u8]
+    /// Where the string offsets, the strings, the extended data and the rows start.
+    offsets_at: u64
+    strings_at: u64
+    extended_at: u64
+    rows_at: u64
+    row_count: u64
+    /// Of the text that the tree's root has, if that's a file.
+    positions: PositionMap = PositionMap {}
+    /// What each row became: a node, a list, or neither.
+    nodes: Vec<ts.Node> = []
+    lists: Vec<ts.NodeList> = []
+}
+
+fn bad_tree(what: str) -> RequestError { client_error("failed to decode AST: $what") }
+
+fn Decoder.of(bytes: [u8]) -> Decoder from { bytes } fails { RequestError } {
+    if bytes.len() < HEADER_SIZE.to_u64() { fail bad_tree("data too short for header: ${bytes.len()} bytes") }
+    if bytes[3].to_u32() != PROTOCOL_VERSION { fail bad_tree("unsupported protocol version ${bytes[3]} (expected $PROTOCOL_VERSION)") }
+    let offsets_at = std.bytes.load_u32_le(bytes, HEADER_STRING_OFFSETS).to_u64()
+    let strings_at = std.bytes.load_u32_le(bytes, HEADER_STRING_DATA).to_u64()
+    let extended_at = std.bytes.load_u32_le(bytes, HEADER_EXTENDED_DATA).to_u64()
+    let rows_at = std.bytes.load_u32_le(bytes, HEADER_ROWS).to_u64()
+    if std.num.max(std.num.max(offsets_at, strings_at), std.num.max(extended_at, rows_at)) > bytes.len() {
+        fail bad_tree("invalid AST header offsets: offsets exceed data length (${bytes.len()})")
+    }
+    if offsets_at > strings_at || strings_at > extended_at || extended_at > rows_at {
+        fail bad_tree("invalid AST header offsets: expected strTable <= strData <= extData <= nodeOff (got $offsets_at, $strings_at, $extended_at, $rows_at)")
+    }
+    Decoder { bytes, offsets_at, strings_at, extended_at, rows_at, row_count: (bytes.len() - rows_at) / ROW_SIZE }
+}
+
+/// A word anywhere, or 0 behind the end.
+fn Decoder.word(d: Decoder, at: u64) -> u32 {
+    let bytes: [u8] = d.bytes
+    if at + 4 > bytes.len() { return 0 }
+    std.bytes.load_u32_le(bytes, at)
+}
+
+fn Decoder.row_word(d: Decoder, row: u64, field: u64) -> u32 { d.word(d.rows_at + row * ROW_SIZE + field) }
+
+fn Decoder.string(d: Decoder, index: u32) -> [u8] fails { RequestError } {
+    let at = d.offsets_at + index.to_u64() * 4
+    if at + 8 > d.strings_at { fail bad_tree("invalid string index $index: offset pair exceeds string offsets section") }
+    let (start, end) = (d.word(at).to_u64(), d.word(at + 4).to_u64())
+    let len = d.extended_at - d.strings_at
+    if start > end || end > len { fail bad_tree("invalid string offsets for index $index: [$start:$end] exceeds string data length $len") }
+    d.bytes[(d.strings_at + start)..(d.strings_at + end)]
+}
+
+/// Adds the tree's nodes to `a` and returns its root. Nodes have parents only on request, as the reference's have none.
+fn Decoder.decode(mut d: Decoder, mut a: ts.Ast, sets_parents: bool) -> ts.Node from {} fails { RequestError } {
+    if d.row_count < 2 { fail bad_tree("no nodes to decode") }
+    d.nodes = Vec.filled(d.row_count, ts.NIL)
+    d.lists = Vec.filled(d.row_count, ts.NodeList { i: 0 })
+    if d.row_word(1, 0) == ts.Kind.SourceFile.ix() {
+        d.positions = PositionMap.of(d.string(d.word(d.extended_at + (d.row_word(1, ROW_DATA) & DATA_INDEX_MASK).to_u64()))?)
+    }
+    let children: Vec<u64> = []
+    // Children come after their parents, so they are there first this way.
+    for k in 1..d.row_count {
+        let row = d.row_count - k
+        d.collect_children(row, mut children)?
+        let (pos, end) = (d.place(row, ROW_START), d.place(row, ROW_END))
+        let kind = d.row_word(row, 0)
+        if kind == LIST_KIND {
+            let items: Vec<ts.Node> = []
+            for i in children { if d.nodes[i].some() { items.push(d.nodes[i]) } }
+            d.lists[row] = a.new_list(items, pos, end)
+            continue
+        }
+        if kind >= ts.KIND_COUNT { fail bad_tree("at node $row: unknown node kind $kind") }
+        let n = d.new_node(mut a, row, ts.Kind.at(kind), children)?
+        a.set_range(n, pos, end)
+        a.set_flags(n, d.row_word(row, ROW_FLAGS))
+        d.nodes[row] = n
+    }
+    if sets_parents {
+        for row in 2..d.row_count {
+            if d.nodes[row].nil() { continue }
+            let parent = d.row_word(row, ROW_PARENT).to_u64()
+            if parent < row && d.nodes[parent].nil() { parent = d.row_word(parent, ROW_PARENT).to_u64() }
+            if parent < row { a.set_parent(d.nodes[row], d.nodes[parent]) }
+        }
+    }
+    d.nodes[1]
+}
+
+fn Decoder.collect_children(d: Decoder, row: u64, mut out: Vec<u64>) fails { RequestError } {
+    out.clear()
+    let child = row + 1
+    if child >= d.row_count || d.row_word(child, ROW_PARENT).to_u64() != row { return }
+    loop {
+        out.push(child)
+        let next = d.row_word(child, ROW_NEXT).to_u64()
+        if next == 0 { return }
+        if next <= child || next >= d.row_count { fail bad_tree("at node $child: invalid next sibling $next") }
+        child = next
+    }
+}
+
+fn Decoder.place(d: Decoder, row: u64, field: u64) -> u32 {
+    let at = d.row_word(row, field)
+    if at == NOWHERE { at } else { d.positions.to_utf8(at) }
+}
+
+/// Makes the node of a row, with neither its range nor its flags.
+fn Decoder.new_node(d: Decoder, mut a: ts.Ast, row: u64, k: ts.Kind, children: [u64]) -> ts.Node fails { RequestError } {
+    let data = d.row_word(row, ROW_DATA)
+    let common = data >> 24 & 0x3f
+    let at = d.extended_at + (data & DATA_INDEX_MASK).to_u64()
+    let n = a.new_node(k)
+    match data & DATA_KIND_MASK {
+        DATA_STRING => {
+            if !(k is .Identifier | .PrivateIdentifier | .JsxText | .JSDocText | .JSDocLink | .JSDocLinkPlain | .JSDocLinkCode) {
+                fail bad_tree("at node $row: unknown string node kind ${k.ix()}")
+            }
+            a.set_text(n, a.atoms.intern(d.string(data & DATA_INDEX_MASK)?))
+            if k is .JsxText { a.set_contains_only_trivia_white_spaces(n, common & 1 != 0) }
+        }
+        DATA_EXTENDED => match k {
+            .StringLiteral | .NumericLiteral | .BigIntLiteral | .RegularExpressionLiteral => {
+                a.set_text(n, a.atoms.intern(d.string(d.word(at))?))
+                a.set_token_flags(n, d.word(at + 4))
+            }
+            .NoSubstitutionTemplateLiteral => {
+                a.set_text(n, a.atoms.intern(d.string(d.word(at))?))
+                a.set_template_flags(n, d.word(at + 4))
+            }
+            .TemplateHead | .TemplateMiddle | .TemplateTail => {
+                a.set_text(n, a.atoms.intern(d.string(d.word(at))?))
+                a.set_raw_text(n, a.atoms.intern(d.string(d.word(at + 4))?))
+                a.set_template_flags(n, d.word(at + 8))
+            }
+            .SourceFile => {
+                let end_of_file = ts.NIL
+                for i in children {
+                    if d.row_word(i, 0) == LIST_KIND { a.set_statements(n, d.lists[i]) }
+                    if d.nodes[i].some() && a.kind(d.nodes[i]) is .EndOfFile { end_of_file = d.nodes[i] }
+                }
+                if end_of_file.nil() { end_of_file = a.new_token(.EndOfFile) }
+                a.set_end_of_file_token(n, end_of_file)
+            }
+            _ => fail bad_tree("at node $row: unknown extended data node kind ${k.ix()}")
+        }
+        _ => {
+            d.set_children(mut a, n, k, data & 0xff, children)
+            set_common_data(mut a, n, k, common)
+        }
+    }
+    n
+}
+
+/// The inverse of `child_mask`. A kind with one child has it whatever the mask says.
+fn Decoder.set_children(d: Decoder, mut a: ts.Ast, n: ts.Node, k: ts.Kind, mask: u32, children: [u64]) {
+    if k is .JSDocTypeLiteral | .SyntaxList {
+        let items: Vec<ts.Node> = [d.nodes[i] for i in children]
+        a.set_slot(n, 0, a.new_list(items, ts.NO_POS, ts.NO_POS).i)
+        return
+    }
+    let slots = ts.child_slot_count(k)
+    let hidden = ts.full_signature_slot(k).to_u32()
+    let is_only = slots == 1
+    let bit: u32 = 0
+    let next: u64 = 0
+    for s in 0..slots {
+        if s == hidden { continue }
+        let is_there = is_only || mask >> bit & 1 != 0
+        bit += 1
+        if !is_there || next >= children.len() { continue }
+        let row = children[next]
+        next += 1
+        a.set_slot(n, s.to_u8(), if ts.list_slots(k) >> s & 1 != 0 { d.lists[row].i } else { d.nodes[row].i })
+    }
+    if k is .ArrowFunction && a.equals_greater_than_token(n).nil() { a.set_equals_greater_than_token(n, a.new_token(.EqualsGreaterThanToken)) }
+}
+
+/// The inverse of `common_data`.
+fn set_common_data(mut a: ts.Ast, n: ts.Node, k: ts.Kind, v: u32) {
+    let first = v & 1 != 0
+    match k {
+        .Block | .ArrayLiteralExpression | .ObjectLiteralExpression => a.set_multi_line(n, first)
+        .HeritageClause => a.set_token(n, if first { .ImplementsKeyword } else { .ExtendsKeyword })
+        .ExportAssignment => a.set_is_export_equals(n, first)
+        .ExportSpecifier | .ImportEqualsDeclaration | .ExportDeclaration | .ImportSpecifier => a.set_is_type_only(n, first)
+        .PrefixUnaryExpression => a.set_operator(n, match v & 7 {
+            0 => .PlusToken
+            1 => .MinusToken
+            2 => .TildeToken
+            3 => .ExclamationToken
+            4 => .PlusPlusToken
+            5 => .MinusMinusToken
+            _ => .Unknown
+        })
+        .PostfixUnaryExpression => a.set_operator(n, if first { .MinusMinusToken } else { .PlusPlusToken })
+        .MetaProperty => a.set_keyword_token(n, if first { .NewKeyword } else { .ImportKeyword })
+        .TypeOperator => a.set_operator(n, match v & 3 {
+            0 => .KeyOfKeyword
+            1 => .ReadonlyKeyword
+            2 => .UniqueKeyword
+            _ => .Unknown
+        })
+        .ImportAttributes => {
+            a.set_multi_line(n, first)
+            a.set_token(n, if v & 2 != 0 { .AssertKeyword } else { .WithKeyword })
+        }
+        .ModuleDeclaration => a.set_keyword(n, if first { .NamespaceKeyword } else { .ModuleKeyword })
+        .ImportType => a.set_is_type_of(n, first)
+        .ImportClause => a.set_phase_modifier(n, match v & 3 {
+            1 => .TypeKeyword
+            2 => .DeferKeyword
+            3 => .SourceKeyword
+            _ => .Unknown
+        })
+        .JSDocTypeLiteral => a.set_is_array_type(n, first)
+        .JSDocParameterTag | .JSDocPropertyTag => {
+            a.set_is_bracketed(n, first)
+            a.set_is_name_first(n, v & 2 != 0)
+        }
+        _ => {}
+    }
+}
+
+/// What a program has to know of a decoded file to print it. `from` is the first node of its tree.
+fn Decoder.source_file(d: Decoder, a: ts.Ast, node: ts.Node, from: u64) -> ts.SourceFile from {} fails { RequestError } {
+    let at = d.extended_at + (d.row_word(1, ROW_DATA) & DATA_INDEX_MASK).to_u64()
+    let text = std.text.from_utf8_lossy(d.string(d.word(at))?)
+    ts.SourceFile {
+        file_name: std.text.from_utf8_lossy(d.string(d.word(at + 4))?), path: std.text.from_utf8_lossy(d.string(d.word(at + 8))?),
+        line_starts: ts.compute_ecma_line_starts(text), text, node, node_lo: from.to_u32(), node_hi: a.size().node_count().to_u32(),
+        language_variant: d.word(at + 12), script_kind: d.word(at + 16),
+        is_declaration_file: a.node_flags(node) & ts.NodeFlagsAmbient != 0,
+    }
+}

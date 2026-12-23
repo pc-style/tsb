@@ -18,22 +18,46 @@ fn run_project(move setup: ProjectSetup, libs: view ts.ParsedLibs, mut connectio
     let ProjectSetup { handle, config, config_files, current_directory, case_sensitive } = move setup
     // With earlier files to look in, even if there are none, the trees have all comments.
     let earlier = ts.ParsedFiles {}
-    let loaded = provide { ts.module.Cache.Live } {
-        ts.new_program(move config, mut config_files, ts.vfs.LIB_PATH, .Some(libs), .Some(earlier), .None, ts.KeptProgram {}, true)
+    let noted = Shared.new_mutex(ts.vfs.SeenPaths { case_sensitive })
+    let loaded = provide { ts.vfs.Fs.Noted(noted.share()) } {
+        provide { ts.module.Cache.Live } {
+            ts.new_program(move config, mut config_files, ts.vfs.LIB_PATH, .Some(libs), .Some(earlier), .None, ts.KeptProgram {}, true)
+        }
     }
+    let seen = Shared.with_mutex(noted) { mut s => std.mem.take(mut s) }
+    Shared.release_mutex(move noted)
     if !connection.answer("", "true") { return }
     let p = OpenProject { program: loaded.program, current_directory, case_sensitive }
     let h = Handles { project: handle }
     for i in 0..loaded.program.files.len() { h.add(loaded.program.files[i], p.module_options(ts.FileId { i: i.to_u32() })) }
     h.sort()
-    let origins = Origins { loaded, config_files }
+    earlier.add(std.mem.take(mut loaded.parsed))
+    let origins = Origins { loaded, parsed: earlier, config_files }
     let c = ts.Checker.blank(loaded.program)
     let for_diagnostics = ts.Checker.blank(loaded.program)
+    let for_completions = ts.Checker.blank(loaded.program)
     let for_emit = ts.EmitContext.new(loaded.program)
+    let registry = ts.ls.AutoImportRegistry {}
     loop {
         let m = (connection.read() ?? return) ?? return
-        let result: Result<std.bytes.Bytes, RequestError> = if is_emit_method(m.method) {
+        h.snapshot = (ts.lsp.number_at(m.payload, "snapshot") ?? ts.lsp.number_at(m.payload, "symbol.snapshot") ?? 0).to_u64()
+        let result: Result<std.bytes.Bytes, RequestError> = if m.method == "concerns" {
+            .Ok(bytes_of(if changes_concern(seen, m.payload) { "true" } else { "false" }))
+        } else if m.method == "inclusion" {
+            .Ok(bytes_of(inclusion_of(loaded.program, ts.lsp.string_at(m.payload, "path") ?? "")))
+        } else if m.method == "fileIds" {
+            .Ok(p.file_ids(h))
+        } else if is_emit_method(m.method) {
             try origins.answer_emit(mut for_emit, m.method, m.payload)
+        } else if m.method == "getCompletionsAtPosition" {
+            if ts.lsp.true_at(m.payload, "includeSymbol") {
+                let unprepared = ts.ls.AutoImportRegistry {}
+                try origins.answer_completions(mut h, mut c, mut unprepared, true, m.payload)
+            } else {
+                try origins.answer_completions(mut h, mut for_completions, mut registry, false, m.payload)
+            }
+        } else if is_service_method(m.method) {
+            try origins.answer_service(mut h, mut c, mut registry, m.method, m.payload)
         } else {
             let about_program = try p.answer_program(origins, mut h, mut for_diagnostics, m.method, m.payload)
             match about_program {
@@ -56,9 +80,32 @@ struct OpenProject {
     case_sensitive: bool
 }
 
+/// Whether the program would be another one after `changes`, which give the mark of each path's text by path key: `markFilesChanged`.
+fn changes_concern(seen: ts.vfs.SeenPaths, changes: [u8]) -> bool {
+    for kind in ["changed", "created", "deleted"] {
+        for (path, mark) in ts.lsp.members(ts.lsp.field(changes, kind) ?? b"{}") {
+            if seen.concerns(path, std.num.parse_u64(text_of_json(mark) ?? "") ?? 0, kind == "created") { return true }
+        }
+    }
+    false
+}
+
+/// How the program has the file: "0" if it doesn't, "1" for a source of a project that it refers to, "2" otherwise.
+fn inclusion_of(p: ts.Program, path: str) -> str {
+    if p.get_source_file_by_path(path).is_none() { "0" } else if p.references.has_source(path) { "1" } else { "2" }
+}
+
+/// The number of each file, by path key.
+fn OpenProject.file_ids(p: OpenProject, h: Handles) -> std.bytes.Bytes {
+    let w = ts.lsp.JsonWriter.new()
+    w.open('{')
+    for i in 0..p.program.files.len() { w.raw_field(escaped(p.program.files[i].path), "${h.ids[i]}") }
+    w.close('}')
+    move w.out
+}
+
 /// Trees are bytes here, whatever the client's protocol is.
 fn OpenProject.answer(p: OpenProject, mut h: Handles, mut c: ts.Checker, method: str, params: [u8]) -> std.bytes.Bytes fails { RequestError } {
-    h.snapshot = (ts.lsp.number_at(params, "snapshot") ?? ts.lsp.number_at(params, "symbol.snapshot") ?? 0).to_u64()
     if is_symbol_method(method) && (ts.lsp.number_at(params, "symbol.kind") ?? 0) == 0 {
         let row = h.described_file(ts.lsp.field(params, if method == "getSymbolOfDeclaration" { "file" } else { "symbol.file" }) ?? b"")?
         return h.answer_symbol_method(p.program.ast, p.program.files, row, method, params)?
@@ -69,6 +116,7 @@ fn OpenProject.answer(p: OpenProject, mut h: Handles, mut c: ts.Checker, method:
             p.tree(h, id.i.to_u64())
         }
         "treeOfFile" => p.tree(h, h.numbered_file(params)?)
+        "fileToFormat" => file_to_format(p.program.files[requested_file(p.program, params, "file")?.i.to_u64()])
         "textOfFile" => bytes_of(p.program.files[h.numbered_file(params)?].text)
         "getSourceFileNames" => {
             let w = ts.lsp.JsonWriter.new()
@@ -122,6 +170,16 @@ fn document_name(json: [u8], directory: str) -> str fails { RequestError } {
         let uri = ts.lsp.string_at(json, "uri") ?? ""
         if uri.is_empty() { fail invalid_request("DocumentIdentifier: object must contain uri") }
         return ts.lsp.file_name_of_uri(uri)
+    }
+    if json.len() != 0 && json[0] != '"' {
+        let kind = match json[0] {
+            '[' => "["
+            't' => "true"
+            'f' => "false"
+            'n' => "null"
+            _ => "number"
+        }
+        fail invalid_request("DocumentIdentifier: expected string or object, got $kind")
     }
     let name = text_of_json(json) ?? ""
     if name.is_empty() { fail invalid_request("DocumentIdentifier: file name must not be empty") }

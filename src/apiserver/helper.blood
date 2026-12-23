@@ -1,29 +1,38 @@
-// `transpileModule`, `transpileDeclaration` and their forms for a file on disk: `transpileOutput` in internal/api/session.go.
+// A process for requests that need no project: it transpiles single files and prints trees.
 //
-// These need no project, but loading a program starts tasks, and a process that has done that can't be forked any more. So they
-// have a process of their own, which starts with the first of them.
+// Loading a program starts tasks, and a process that has done that can't be forked any more. And a tree from a client may lack
+// what the printer needs, which ends the process. The next request then starts a new one.
 namespace ts.apiserver
 
 fn is_transpile_method(method: str) -> bool {
     method is "transpileModule" | "transpileDeclaration" | "transpileModuleFromFile" | "transpileDeclarationFromFile"
 }
 
-/// Has the transpiler's process answer a request, and starts that process for the first one.
-fn Session.ask_transpiler(mut s: Session, method: str, params: [u8]) -> std.bytes.Bytes
-    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+fn Session.start_helper(mut s: Session)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
-    let running = if s.transpiler is .Some(i) { s.workers[i].alive } else { false }
-    if !running { s.transpiler = .Some(s.start_worker(.Transpile)) }
-    let i = s.transpiler ?? 0
+    if s.helper is .Some(i) && s.workers[i].alive { return }
+    s.helper = .Some(s.start_worker(.Help))
+    s.kept_originals = Set.new()
+}
+
+fn Session.ask_helper(mut s: Session, method: str, params: [u8]) -> std.bytes.Bytes needs { std.os.Libc } fails { RequestError } {
+    let i = s.helper ?? 0
     let _ = s.workers[i].connection.write_request(method, params)
     s.hear(i)?
 }
 
+/// Ends the helper when it has files for trees to print, because the client may have released one of them.
+fn Session.forget_originals(mut s: Session) needs { std.os.Libc, std.test.TrapChild } {
+    if s.helper is .Some(i) && !s.kept_originals.is_empty() { s.stop_worker(i) }
+}
+
 /// Answers requests from `connection` until it ends.
-fn run_transpiler(current_directory: str, mut connection: Connection) needs { std.os.Libc, std.tasks.Tasks, ts.vfs.Fs } {
+fn run_helper(current_directory: str, mut connection: Connection) needs { std.os.Libc, std.tasks.Tasks, ts.vfs.Fs } {
+    let store = PrintStore.new()
     loop {
         let m = (connection.read() ?? return) ?? return
-        let result = try transpile_answer(m.method, m.payload, current_directory)
+        let result = try helper_answer(m.method, m.payload, current_directory, mut store)
         let gone = match result {
             .Ok(result) => !connection.answer(m.id, result)
             .Err(e) => !connection.answer_error(m.id, e.message)
@@ -32,7 +41,21 @@ fn run_transpiler(current_directory: str, mut connection: Connection) needs { st
     }
 }
 
-/// A `TranspileOutputResponse`.
+fn helper_answer(method: str, params: [u8], current_directory: str, mut store: PrintStore) -> std.bytes.Bytes
+    needs { std.tasks.Tasks, ts.vfs.Fs } fails { RequestError }
+{
+    match method {
+        "printNode" => string_answer(store.print(params)?)
+        "formatNodeForInsertion" => string_answer(format_node_for_insertion(params)?)
+        "keepOriginal" => {
+            store.keep_original(params)?
+            bytes_of("true")
+        }
+        _ => transpile_answer(method, params, current_directory)?
+    }
+}
+
+/// A `TranspileOutputResponse`: `transpileOutput` in internal/api/session.go.
 fn transpile_answer(method: str, params: [u8], current_directory: str) -> std.bytes.Bytes needs { std.tasks.Tasks, ts.vfs.Fs } fails { RequestError } {
     let options = ts.CompilerOptions {}
     if config_value_of(ts.lsp.field(params, "options.compilerOptions") ?? b"null") is .Object(given) {

@@ -1,0 +1,124 @@
+// `printNode`: handlePrintNode to resolvePrintOriginals in session.go of internal/api. The client sends a tree that it made, and says
+// which nodes of files it made the tree's nodes from. Trees of such files come first, each once, in `keepOriginal`.
+namespace ts.apiserver
+
+/// The files that printed trees were made from, in a program of their own.
+struct PrintStore {
+    program: ts.Program
+    /// The nodes of a file by their places in its tree, by the file's number.
+    originals: Map<u64, Vec<ts.Node>> = Map.new()
+}
+
+fn PrintStore.new() -> PrintStore {
+    PrintStore { program: ts.Program { ast: ts.Ast.new(), files: [], options: ts.CompilerOptions {} } }
+}
+
+/// Has the helper print a node. It gets the trees of the files that it hasn't seen before.
+fn Session.print_node(mut s: Session, params: [u8]) -> std.bytes.Bytes
+    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } fails { RequestError }
+{
+    s.start_helper()
+    let files = ts.lsp.elements(ts.lsp.field(params, "originalFiles") ?? b"[]")
+    if ts.lsp.field(params, "originalNodes").is_none() { files.clear() }
+    for descriptor in files {
+        let id = file_id_of_descriptor(descriptor)?
+        if s.kept_originals.contains(id) { continue }
+        // The reference leaves out the files that it doesn't have any more.
+        let found = try s.cached_source_file("{\"file\":$descriptor}")
+        let .Ok(tree) = found else { continue }
+        let _ = s.ask_helper("keepOriginal", tree)?
+        s.kept_originals.insert(id)
+    }
+    s.ask_helper("printNode", params)?
+}
+
+/// Keeps the nodes of a file whose tree is `bytes`.
+fn PrintStore.keep_original(mut p: PrintStore, bytes: [u8]) fails { RequestError } {
+    let d = Decoder.of(bytes)?
+    let from = p.program.ast.size().node_count()
+    let node = d.decode(mut p.program.ast, true)?
+    let file = d.source_file(p.program.ast, node, from)?
+    let id = d.word(HEADER_FILE_ID).to_u64() | d.word(HEADER_FILE_ID + 4).to_u64() << 32
+    let nodes = std.mem.take(mut d.nodes)
+    p.program.files.push(move file)
+    p.originals.insert(id, move nodes)
+}
+
+/// Prints the tree in `params` and forgets it again.
+fn PrintStore.print(mut p: PrintStore, params: [u8]) -> str fails { RequestError } {
+    let bytes = tree_in(params)?
+    let notes: Vec<(u64, str)> = []
+    for (row, note) in ts.lsp.members(ts.lsp.field(params, "emitNodes") ?? b"{}") {
+        for name in ["leadingComments", "trailingComments"] {
+            for comment in ts.lsp.elements(ts.lsp.field(note, name) ?? b"[]") {
+                let kind = ts.lsp.number_at(comment, "kind") ?? 0
+                let is_comment = kind == ts.Kind.SingleLineCommentTrivia.ix().to_i64() || kind == ts.Kind.MultiLineCommentTrivia.ix().to_i64()
+                if !is_comment { fail client_error("invalid synthetic comment kind $kind for node $row") }
+            }
+        }
+        notes.push((std.num.parse_u64(row) ?? 0, note.clone()))
+    }
+    let size = p.program.ast.size()
+    let file_count = p.program.files.len()
+    let text = try p.print_tree(params, bytes, notes)
+    p.program.files.truncate(file_count)
+    p.program.ast.cut_back(size)
+    text?
+}
+
+/// The tree that the parameters have as `data`.
+fn tree_in(params: [u8]) -> Vec<u8> fails { RequestError } {
+    try { std.enc.base64_decode_vec(ts.lsp.string_at(params, "data") ?? "", .Standard)? } catch { _ => fail client_error("invalid base64 data") }
+}
+
+fn PrintStore.print_tree(mut p: PrintStore, params: [u8], bytes: [u8], notes: [(u64, str)]) -> str fails { RequestError } {
+    let d = Decoder.of(bytes)?
+    let from = p.program.ast.size().node_count()
+    let node = d.decode(mut p.program.ast, false)?
+    let is_file = p.program.ast.kind(node) is .SourceFile
+    if is_file {
+        let file = d.source_file(p.program.ast, node, from)?
+        p.program.files.push(move file)
+    }
+    let a: view ts.Ast = p.program.ast
+    let e = ts.EmitData.since(from.to_u32())
+    for n in d.nodes { if n.some() && a.node_flags(n) & ts.NodeFlagsSynthesized == 0 { e.set_parsed(n) } }
+    let files: Vec<u64> = []
+    for descriptor in ts.lsp.elements(ts.lsp.field(params, "originalFiles") ?? b"[]") { files.push(file_id_of_descriptor(descriptor)?) }
+    for (text, original) in ts.lsp.members(ts.lsp.field(params, "originalNodes") ?? b"{}") {
+        let file = (ts.lsp.number_at(original, "file") ?? 0).to_u64()
+        if file >= files.len() { fail client_error("original node $text references file $file outside of originalFiles") }
+        let .Some(nodes) = p.originals.get_view(files[file]) else { continue }
+        let row = std.num.parse_u64(text) ?? 0
+        let place = (ts.lsp.number_at(original, "index") ?? 0).to_u64()
+        if row >= d.nodes.len() || d.nodes[row].nil() || place >= nodes.len() || nodes[place].nil() { continue }
+        // A file stays its own original, so that the emit flags on it count.
+        if a.kind(d.nodes[row]) != a.kind(nodes[place]) || a.kind(d.nodes[row]) is .SourceFile { continue }
+        e.set_original(d.nodes[row], nodes[place])
+    }
+    for (row, note) in notes {
+        if row >= d.nodes.len() || d.nodes[row].nil() || note == "null" { fail client_error("emitNodes had indices outside of the actual parsed nodes") }
+        let n = d.nodes[row]
+        e.set_emit_flags(n, ((ts.lsp.number_at(note, "emitFlags") ?? 0) & 0xffff_ffff).to_u32())
+        let leading = comments_in(note, "leadingComments")
+        if !leading.is_empty() { e.set_synthetic_leading_comments(n, move leading) }
+        let trailing = comments_in(note, "trailingComments")
+        if !trailing.is_empty() { e.set_synthetic_trailing_comments(n, move trailing) }
+    }
+    let printer = ts.Printer.new(ts.PrinterOptions {
+        preserve_source_newlines: ts.lsp.true_at(params, "preserveSourceNewlines"), never_ascii_escape: ts.lsp.true_at(params, "neverAsciiEscape"),
+        terminate_unterminated_literals: ts.lsp.true_at(params, "terminateUnterminatedLiterals"),
+    })
+    printer.emit(ts.PrintContext { a, e, p: p.program }, node, if is_file { node } else { ts.NIL })
+}
+
+fn comments_in(note: [u8], name: str) -> Vec<ts.SynthesizedComment> {
+    let out: Vec<ts.SynthesizedComment> = []
+    for c in ts.lsp.elements(ts.lsp.field(note, name) ?? b"[]") {
+        out.push(ts.SynthesizedComment {
+            kind: ts.Kind.at((ts.lsp.number_at(c, "kind") ?? 0).to_u32()), text: ts.lsp.string_at(c, "text") ?? "",
+            has_leading_new_line: ts.lsp.true_at(c, "hasLeadingNewLine"), has_trailing_new_line: ts.lsp.true_at(c, "hasTrailingNewLine"),
+        })
+    }
+    out
+}
