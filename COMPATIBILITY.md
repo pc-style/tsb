@@ -118,3 +118,10 @@ No case has been attempted yet.
 | Cases | Reason | Example |
 |--:|---|---|
 | 14181 | tsb can't compile a program yet | `compiler/2dArrays.ts` |
+
+## Known differences in parse trees
+
+| Where | Reference | tsb | Reason |
+|---|---|---|---|
+| A source file with bytes that aren't UTF-8, such as `compiler/regexInvalidUtf8WithUnicodeFlag.ts` | Keeps the bytes | Reads each invalid byte as U+FFFD, which moves later byte offsets by 2 | `SourceFile.text` is a `str`, which holds only UTF-8 |
+| Decorators copied to the signature that a JSDoc `@overload` tag makes | Leaves every node under the copied decorator without a parent | Sets their parents | The reference's `DeepCloneReparse` sets parents in what it copies, `DeepCloneReparseModifiers` doesn't. No file of the test suite shows the difference |
