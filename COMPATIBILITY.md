@@ -433,3 +433,9 @@ No case has been attempted yet.
 |---|---|---|---|
 | A source file with bytes that aren't UTF-8, such as `compiler/regexInvalidUtf8WithUnicodeFlag.ts` | Keeps the bytes | Reads each invalid byte as U+FFFD, which moves later byte offsets by 2 | `SourceFile.text` is a `str`, which holds only UTF-8 |
 | Decorators copied to the signature that a JSDoc `@overload` tag makes | Leaves every node under the copied decorator without a parent | Sets their parents | The reference's `DeepCloneReparse` sets parents in what it copies, `DeepCloneReparseModifiers` doesn't. No file of the test suite shows the difference |
+
+## Known differences in errors
+
+| Where | Reference | tsb | Reason |
+|---|---|---|---|
+| A function in a TypeScript file with a JSDoc `@param` tag and a local variable named `arguments` | Reports TS2448 at the declaration, beside the strict mode error TS1100 or TS1210 | Reports only the strict mode error | The reference parses the comment when the checker asks for it. tsb parses comments of TypeScript files only for `@see` and `@link` |
