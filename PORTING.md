@@ -70,6 +70,10 @@ drafts in exactly these shapes, so start from them.
 | `name string` that is an identifier or property name | `Atom`; `c.a.str(x)` for the text |
 | `value any` of a literal type | `Value` |
 | `*ast.Diagnostic`, `diagnosticOutput *[]*ast.Diagnostic` | `Diag`, `DiagOut` (`NO_OUT` is nil; `c.new_out()`, `c.push_out`, `c.take_out`) |
+| `c.error(node, diagnostics.X, name, c.TypeToString(t))` | `c.error(node, .X, [c.str(name), c.type_to_string(t), "${n}"])`; `c.str` gives an atom's text, owned, because `[str]` takes no views |
+| `ast.NewDiagnostic(file, range, ..)` | `c.new_diagnostic(any_node_of_the_file, pos, end, .X, args)`; the other constructors are in src/check/errors.blood |
+| `c.addDeferredDiagnostic(func() {..})` | a `DeferredDiagnostic` variant (src/check/errors.blood) |
+| a context passed beside `c` | a concrete struct that holds no view: `f(mut c: Checker, mut x: MyContext)`; a generic `x: X` is refused |
 | `*Relater`, `*InferenceState`, `*FlowState` | a struct passed as `mut r: Relater, mut c: Checker`, not kept in the checker |
 
 - `c.f(c.g(x), c.h(y))` is fine. `r.go(mut c, c.g(x))` is refused: put `c.g(x)` in a local first.

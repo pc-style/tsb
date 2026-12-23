@@ -45,6 +45,7 @@ fast, honest about what fails. `ARCHITECTURE.md` holds the contracts and `PORTIN
 ```sh
 tools/swarm/setup.sh            # toolchain, reference source and oracle (once per machine)
 blood check                     # type-check everything (incremental)
+tools/swarm/lower.sh FILE...     # lower every function of these files: finds ownership errors that check misses and build skips
 blood test src/scan             # tests under a path
 blood build -o build/tsb        # release binary; add --dev for a fast unoptimized one
 tools/swarm/land.sh             # rebase, check, push to main
