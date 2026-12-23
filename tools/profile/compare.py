@@ -2,6 +2,7 @@
 """Compares where tsb and tsrs, the Rust port of the same checker, spend the instructions of one check.
 
   compare.py parts TSB TSRS [TSRS_WITHOUT_SHORTCUTS]     a table of the parts of a check, in millions, that adds up
+  compare.py functions TSB TSRS PART                     the functions of one part, such as "relations", in millions
   compare.py calls TSB TSRS [N]                          the N functions that tsb calls more often, by the reference's names
   compare.py callers TSB TSRS NAME...                    who calls a function in each compiler
 
@@ -217,6 +218,16 @@ def parts(paths):
         print(f"| {k} | {x:.0f} | {y:.0f} | {x - y:.0f} | {z - y:.0f} | {x - z:.0f} | {x / max(z, 1):.2f} |")
 
 
+def functions(paths, part):
+    """The functions of one part, by the reference's names, with their share of the helpers they call."""
+    tables = [{to[1]: cost / 1e6 for to, cost in costs(p).items() if to[0] == "checker" and part_of(to[1]) == part} for p in paths]
+    ours, theirs = tables
+    print("| function | tsb | tsrs | gap |\n|---|---:|---:|---:|")
+    for k in sorted(set(ours) | set(theirs), key=lambda k: theirs.get(k, 0) - ours.get(k, 0)):
+        if max(x := ours.get(k, 0), y := theirs.get(k, 0)) >= 1:
+            print(f"| `{k}` | {x:.0f} | {y:.0f} | {x - y:.0f} |")
+
+
 def called(path):
     """[(caller, callee, calls)] with the plain names of functions."""
     rust, _, calls, _ = read(path)
@@ -258,6 +269,8 @@ def main():
     command, *rest = sys.argv[1:] or [""]
     if command == "parts" and len(rest) in (2, 3):
         parts(rest)
+    elif command == "functions" and len(rest) == 3:
+        functions(rest[:2], rest[2])
     elif command == "calls" and len(rest) in (2, 3):
         compare_calls(rest[:2], int(rest[2]) if len(rest) > 2 else 60)
     elif command == "callers" and len(rest) > 2:
