@@ -2,24 +2,27 @@
 //   node tests/lsp/compare.mjs [--tsb PATH] [--ref PATH] [--only diagnostic,hover] [--diff [--width 600]] [--serial] FILE...
 // --settings '{"js/ts": {...}}' has the user's settings by section, for servers that ask with workspace/configuration.
 // Every file is opened in a directory of its own with a tsconfig.json, unless --root names a project that has it.
+// --vs asks as Visual Studio does, which gets colored text besides the plain one.
 // The reference answers questions side by side, and an answer can depend on what a checker was asked before. --serial waits for
 // each answer before it asks again.
 import { cpSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
-import { canonical, capabilities, Client } from "./client.mjs";
+import { canonical, capabilities as clientCapabilities, Client, uriOf } from "./client.mjs";
 
 const options = { tsb: "build/tsb", ref: `${process.env.HOME}/ref/tsc/node_modules/.bin/tsc`, only: "", root: "", options: "{}", settings: "", width: "600" };
 const files = [];
-let showDiff = false, serial = false;
+let showDiff = false, serial = false, vs = false;
 for (let i = 2; i < process.argv.length; i++) {
     const a = process.argv[i];
     if (a === "--diff") showDiff = true;
     else if (a === "--serial") serial = true;
+    else if (a === "--vs") vs = true;
     else if (a.startsWith("--")) options[a.slice(2)] = process.argv[++i];
     else files.push(a);
 }
+
+const capabilities = vs ? { ...clientCapabilities, _vs_supportsVisualStudioExtensions: true } : clientCapabilities;
 
 const position = p => ({ position: p });
 /** What to ask at each identifier. */
@@ -88,7 +91,7 @@ async function ask(server, root, file, text) {
     await client.initialize(root, options.settings
         ? { capabilities: { ...capabilities, workspace: { ...capabilities.workspace, configuration: true } } } : { capabilities, initializationOptions });
     client.open(file, text);
-    const uri = pathToFileURL(file).href;
+    const uri = uriOf(file);
     const answers = new Map();
     const pending = [];
     const add = (key, method, params) => {

@@ -4,8 +4,7 @@
 // for prepareRename and rename, as an editor that asks before it renames files and as one that doesn't.
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
-import { canonical, capabilities, Client } from "./client.mjs";
+import { canonical, capabilities, Client, uriOf } from "./client.mjs";
 
 const options = { tsb: "build/tsb", ref: `${process.env.HOME}/ref/tsc/node_modules/.bin/tsc`, root: "." };
 const paths = [];
@@ -13,7 +12,7 @@ for (let i = 2; i < process.argv.length; i++) {
     if (process.argv[i].startsWith("--")) options[process.argv[i].slice(2)] = process.argv[++i];
     else paths.push(resolve(process.argv[i]));
 }
-const root = resolve(options.root), uri = path => pathToFileURL(path).href;
+const root = resolve(options.root), uri = path => uriOf(path);
 const isSource = path => /\.[cm]?[jt]sx?$/.test(path);
 const opened = paths.find(p => statSync(p).isFile()) ?? join(root, readdirSync(root).find(isSource));
 

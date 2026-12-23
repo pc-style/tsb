@@ -4,12 +4,11 @@
 // The text goes at the end of the file. Each round types it, deletes it at once, closes the file and opens it again.
 import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
-import { canonical, capabilities, Client } from "./client.mjs";
+import { canonical, capabilities, Client, uriOf } from "./client.mjs";
 
 const options = { tsb: "build/tsb", ref: `${process.env.HOME}/ref/tsc/node_modules/.bin/tsc`, root: ".", rounds: "1", every: "1", text: "", file: "", rename: "" };
 for (let i = 2; i < process.argv.length; i += 2) options[process.argv[i].slice(2)] = process.argv[i + 1];
-const root = resolve(options.root), file = resolve(root, options.file), uri = pathToFileURL(file).href;
+const root = resolve(options.root), file = resolve(root, options.file), uri = uriOf(file);
 const original = readFileSync(file, "utf8").replace(/\n?$/, "\n");
 const typed = options.text.replaceAll("\\n", "\n");
 

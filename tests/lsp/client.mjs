@@ -2,6 +2,9 @@
 import { spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
+/** The URI of a path as Visual Studio Code writes it: `@` and other punctuation is escaped too. */
+export const uriOf = path => pathToFileURL(path).href.replace(/[@!$&'()*+,;=]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+
 export class Client {
     constructor(command, args, cwd) {
         this.process = spawn(command, args, { cwd, stdio: ["pipe", "pipe", "pipe"] });
@@ -70,7 +73,7 @@ export class Client {
     }
 
     async initialize(root, { capabilities = {}, initializationOptions } = {}) {
-        const uri = root && pathToFileURL(root).href;
+        const uri = root && uriOf(root);
         const answer = await this.request("initialize", {
             processId: null, rootUri: uri ?? null, capabilities, initializationOptions,
             workspaceFolders: uri ? [{ uri, name: "root" }] : null,
@@ -80,7 +83,7 @@ export class Client {
     }
 
     open(file, text, languageId = (/\.[cm]?jsx?$/.test(file) ? "javascript" : "typescript") + (file.endsWith("x") ? "react" : "")) {
-        this.notify("textDocument/didOpen", { textDocument: { uri: pathToFileURL(file).href, languageId, version: 1, text } });
+        this.notify("textDocument/didOpen", { textDocument: { uri: uriOf(file), languageId, version: 1, text } });
     }
 
     async close() {

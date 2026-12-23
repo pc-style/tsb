@@ -4,8 +4,7 @@
 // AGAINST=fresh compares the server with one that is started again after each edit. TSB can then be the reference itself.
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
-import { canonical, capabilities, Client } from "./client.mjs";
+import { canonical, capabilities, Client, uriOf } from "./client.mjs";
 const [tsb, rootArg, seedArg, countArg, ...names] = process.argv.slice(2);
 const root = resolve(rootArg), files = names.map(n => resolve(root, n));
 function rng(seed) { let s = +seed + 1; return n => { s = (Math.imul(s, 1103515245) + 12345) >>> 0; return (s >>> 8) % n; }; }
@@ -17,7 +16,7 @@ async function session(command, fresh = false) {
     let client = await start();
     const texts = files.map(f => readFileSync(f, "utf8")), originals = [...texts], versions = files.map(() => 1), answers = [];
     files.forEach((f, i) => client.open(f, texts[i]));
-    const uris = files.map(f => pathToFileURL(f).href);
+    const uris = files.map(f => uriOf(f));
     const ask = async (kind, label, f, method, params) => {
         const start = performance.now();
         const answer = await client.request(method, { textDocument: { uri: uris[f] }, ...params });
