@@ -37,11 +37,253 @@ pub fn get_or_create_token(
     token
 }
 
-pub fn get_touching_property_name(mut a: ts.Ast, file: ts.SourceFile, position: u32) -> ts.Node { ts.todo("get_touching_property_name") }
+/// A token as the scanner read it.
+@derive(Copy)
+struct Scanned { kind: ts.Kind, full_start: u32, start: u32, end: u32, flags: u32 }
 
-pub fn get_touching_token(mut a: ts.Ast, file: ts.SourceFile, position: u32) -> ts.Node { ts.todo("get_touching_token") }
+/// The token that starts, trivia first, at `pos`. In the child of a JSX element, where `<<` is no operator, `in_jsx_child` reads
+/// text or `<` instead of it. A scanner copies its text, so it gets only as much as the token needs.
+fn scan_token(file: ts.SourceFile, pos: u32, in_jsx_child: bool) -> Scanned {
+    let text: [u8] = file.text
+    // One byte before says whether a line starts here, as merge conflict markers must.
+    let from = if pos == 0 { 0u32 } else { pos - 1 }
+    let size: u64 = 256
+    loop {
+        let to = std.num.min(from.to_u64() + size, text.len())
+        let s = ts.Scanner.new(text[from.to_u64()..to])
+        s.language_variant = file.language_variant
+        s.reset_pos(pos - from)
+        s.scan()
+        if in_jsx_child && s.token() == ts.Kind.LessThanLessThanToken { s.re_scan_jsx_token(true) }
+        // Nothing the scanner looks at to end a token is longer than a conflict marker.
+        if to == text.len() || from.to_u64() + s.token_end().to_u64() + 16 < to {
+            return Scanned {
+                kind: s.token(), full_start: from + s.token_full_start(), start: from + s.token_start(), end: from + s.token_end(),
+                flags: s.token_flags(),
+            }
+        }
+        size *= 8
+    }
+}
 
-pub fn get_token_at_position(mut a: ts.Ast, file: ts.SourceFile, position: u32) -> ts.Node { ts.todo("get_token_at_position") }
+fn token_of(mut a: ts.Ast, file: ts.SourceFile, t: Scanned, parent: ts.Node) -> ts.Node {
+    get_or_create_token(mut a, file, t.kind, t.full_start, t.end, parent, t.flags)
+}
+
+/// What a `Visit` comes to next: a child on its own, or a whole list of them. Both are nil at the end.
+@derive(Copy)
+pub struct Visited { pub node: ts.Node = ts.NIL, pub list: ts.NodeList = ts.NIL_LIST }
+
+pub fn Visited.done(v: Visited) -> bool { v.node.nil() && v.list.nil() }
+
+/// A cursor over the JSDoc comments of a node and then its children, with lists in one piece: `VisitEachChildAndJSDoc`.
+/// `let it = visit_children(a, n)`, then `it.next(a)` until it is `done()`.
+@derive(Copy)
+pub struct Visit { node: ts.Node, jsdoc: ts.NodeList, jsdoc_at: u32, slot: u32, count: u32 }
+
+pub fn visit_children(a: ts.Ast, node: ts.Node) -> Visit {
+    Visit { node, jsdoc: a.jsdoc(node), jsdoc_at: 0, slot: 0, count: ts.child_slot_count(a.kind(node)) }
+}
+
+pub fn Visit.next(mut it: Visit, a: ts.Ast) -> Visited {
+    if it.jsdoc_at < a.len(it.jsdoc) {
+        it.jsdoc_at += 1
+        return Visited { node: a.at(it.jsdoc, it.jsdoc_at - 1) }
+    }
+    let kind = a.kind(it.node)
+    while it.slot < it.count {
+        let slot = a.visit_slot(it.node, kind, it.slot)
+        it.slot += 1
+        let i = a.slot(it.node, slot.to_u8())
+        if i == 0 { continue }
+        if ts.slot_class(kind, slot) == 'N' {
+            if !a.is_jsdoc_single_comment_node_comment(ts.Node { i }) { return Visited { node: ts.Node { i } } }
+        } else if !a.is_jsdoc_single_comment_node_list(ts.NodeList { i }) {
+            return Visited { list: ts.NodeList { i } }
+        }
+    }
+    Visited {}
+}
+
+/// Whether the parser made the node from a JSDoc comment, so that it isn't where its position says.
+fn is_reparsed(a: ts.Ast, n: ts.Node) -> bool { a.node_flags(n) & ts.NodeFlagsReparsed != 0 }
+
+/// A search for the token at a position, going down the tree one node at a time.
+struct TokenSearch {
+    position: u32
+    /// Whether a token has the position when it is in the trivia before it.
+    in_trivia: bool
+    /// Whether a name or a keyword that ends at the position comes before the token that starts there.
+    property_name: bool
+    /// Where the returned token can start: the end of the last node before the position.
+    left: u32 = 0
+    /// The first node after `left`. A token between nodes ends before it.
+    node_after_left: ts.Node = ts.NIL
+    /// The child to go down to.
+    next: ts.Node = ts.NIL
+    /// A node that ends at the position, whose last token may be the one.
+    prev_subtree: ts.Node = ts.NIL
+}
+
+/// The token at `position`, or the name or keyword that ends there. In trivia, the innermost node around it.
+pub fn get_touching_property_name(mut a: ts.Ast, file: ts.SourceFile, position: u32) -> ts.Node {
+    find_token(mut a, file, TokenSearch { position, in_trivia: false, property_name: true })
+}
+
+/// The token at `position`, or in trivia the innermost node around it.
+pub fn get_touching_token(mut a: ts.Ast, file: ts.SourceFile, position: u32) -> ts.Node {
+    find_token(mut a, file, TokenSearch { position, in_trivia: false, property_name: false })
+}
+
+/// The token at `position`, which may be in the trivia before the token.
+pub fn get_token_at_position(mut a: ts.Ast, file: ts.SourceFile, position: u32) -> ts.Node {
+    find_token(mut a, file, TokenSearch { position, in_trivia: true, property_name: false })
+}
+
+fn find_token(mut a: ts.Ast, file: ts.SourceFile, move search: TokenSearch) -> ts.Node {
+    let s = move search
+    let current = file.node
+    loop {
+        let it = visit_children(a, current)
+        while s.next.nil() {
+            let v = it.next(a)
+            if v.done() { break }
+            if v.node.some() { s.visit_node(mut a, file, v.node) } else { s.visit_list(mut a, file, v.list) }
+        }
+        if s.prev_subtree.some() {
+            let child = s.included_preceding_token(mut a, file)
+            if child.some() { return child }
+            s.prev_subtree = ts.NIL
+        }
+        // No child has the position, so the answer is `current` or a token of it that the tree doesn't hold.
+        if s.next.nil() { return s.scan_for_token(mut a, file, current) }
+        current = s.next
+        s.left = a.pos(current)
+        s.node_after_left = ts.NIL
+        s.next = ts.NIL
+    }
+}
+
+fn TokenSearch.visit_node(mut s: TokenSearch, mut a: ts.Ast, file: ts.SourceFile, node: ts.Node) {
+    if is_reparsed(a, node) { return }
+    if s.node_after_left.nil() { s.node_after_left = node }
+    let order = s.test_node(mut a, file, node)
+    if order == 0 { s.next = node }
+    if order < 0 {
+        // The left boundary can't move into or beyond JSDoc: the answer may be the token after it, which starts with the
+        // trivia that the comment is part of.
+        if !ts.is_jsdoc_kind(a.kind(node)) { s.left = a.end(node) }
+        s.node_after_left = ts.NIL
+    }
+}
+
+fn TokenSearch.visit_list(mut s: TokenSearch, mut a: ts.Ast, file: ts.SourceFile, list: ts.NodeList) {
+    if a.len(list) == 0 { return }
+    if s.node_after_left.nil() { s.node_after_left = first_parsed(a, list, 0) }
+    if a.list_end(list) == s.position && s.property_name {
+        s.left = a.list_end(list)
+        s.node_after_left = ts.NIL
+        let last = a.find_last_visible_node(list)
+        if last.some() { s.prev_subtree = last }
+    } else if a.list_end(list) <= s.position {
+        s.left = a.list_end(list)
+        s.node_after_left = ts.NIL
+    } else if a.list_pos(list) <= s.position {
+        let nodes: Vec<ts.Node> = [a.at(list, i) for i in 0..a.len(list)]
+        let found = s.search(mut a, file, nodes)
+        if found.some() && is_reparsed(a, found) {
+            let parsed: Vec<ts.Node> = []
+            for n in nodes { if !is_reparsed(a, n) { parsed.push(n) } }
+            found = s.search(mut a, file, parsed)
+        }
+        s.next = found
+    }
+}
+
+/// A binary search for the node with the position. It stops at a node made from JSDoc, which tells nothing.
+fn TokenSearch.search(mut s: TokenSearch, mut a: ts.Ast, file: ts.SourceFile, nodes: [ts.Node]) -> ts.Node {
+    let low: u64 = 0
+    let high = nodes.len()
+    while low < high {
+        let middle = low + (high - 1 - low) / 2
+        let node = nodes[middle]
+        if is_reparsed(a, node) { return node }
+        let order = s.test_node(mut a, file, node)
+        if order == 0 { return node }
+        if order < 0 {
+            s.left = a.end(node)
+            s.node_after_left = ts.NIL
+            for i in middle + 1..nodes.len() {
+                if !is_reparsed(a, nodes[i]) {
+                    s.node_after_left = nodes[i]
+                    break
+                }
+            }
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    ts.NIL
+}
+
+fn first_parsed(a: ts.Ast, list: ts.NodeList, from: u32) -> ts.Node {
+    for i in from..a.len(list) { if !is_reparsed(a, a.at(list, i)) { return a.at(list, i) } }
+    ts.NIL
+}
+
+/// 0 when the node has the position, -1 when it is before it and 1 when it is after.
+fn TokenSearch.test_node(mut s: TokenSearch, mut a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> i32 {
+    let kind = a.kind(node)
+    let end = a.end(node)
+    if kind != ts.Kind.EndOfFile && end == s.position && s.property_name && !is_reparsed(a, node) {
+        if s.prev_subtree.some() && s.included_preceding_token(mut a, file).some() { return 0 }
+        s.prev_subtree = node
+    }
+    // A node has the positions before its end, except at the end of the file, where nothing comes after: the end of file
+    // token has its end too, and so does an unterminated JSDoc comment.
+    if end < s.position { return -1 }
+    if end == s.position && kind != ts.Kind.EndOfFile
+        && (!ts.is_jsdoc_kind(kind) || end != a.end(a.end_of_file_token(file.node))) { return -1 }
+    let start = if s.in_trivia { a.pos(node) } else { a.get_token_pos_of_node(file, node, true) }
+    if start > s.position { 1 } else { 0 }
+}
+
+/// The last token of `prev_subtree` when it is a name or a keyword that ends at the position.
+fn TokenSearch.included_preceding_token(s: TokenSearch, mut a: ts.Ast, file: ts.SourceFile) -> ts.Node {
+    let child = find_preceding_token_ex(mut a, file, s.position, s.prev_subtree, false)
+    if child.some() && a.end(child) == s.position && is_name_or_keyword(a, child) { child } else { ts.NIL }
+}
+
+fn is_name_or_keyword(a: ts.Ast, n: ts.Node) -> bool {
+    a.is_property_name_literal(n) || ts.is_keyword_kind(a.kind(n)) || a.is_private_identifier(n)
+}
+
+fn TokenSearch.scan_for_token(s: TokenSearch, mut a: ts.Ast, file: ts.SourceFile, current: ts.Node) -> ts.Node {
+    if ts.is_token_kind(a.kind(current)) || should_skip_child(a, current) { return current }
+    // The next node of the tree bounds the scan. The position can be before it and in no token: in trivia that doesn't count,
+    // or after the asterisk of a line in JSDoc.
+    let end = if s.node_after_left.some() { a.pos(s.node_after_left) } else { a.end(current) }
+    let in_jsx_child = a.is_jsx_child(current)
+    let left = s.left
+    while left < end {
+        let t = scan_token(file, left, in_jsx_child)
+        if t.end > end { break }
+        if (if s.in_trivia { t.full_start } else { t.start }) <= s.position && s.position < t.end {
+            if t.kind == ts.Kind.Identifier || !ts.is_token_kind(t.kind) {
+                if ts.is_jsdoc_kind(a.kind(current)) { return current }
+                return ts.unreachable<ts.Node>("did not expect ${a.kind(current).name()} to have ${t.kind.name()} in its trivia")
+            }
+            return token_of(mut a, file, t, current)
+        }
+        if s.property_name && t.end == s.position {
+            let token = token_of(mut a, file, t, current)
+            if is_name_or_keyword(a, token) { return token }
+        }
+        left = t.end
+    }
+    current
+}
 
 /// The leftmost token that ends after `position`, or, when `position` isn't inside a token, the last one that ends before it.
 pub fn find_preceding_token(mut a: ts.Ast, file: ts.SourceFile, position: u32) -> ts.Node {
@@ -50,22 +292,250 @@ pub fn find_preceding_token(mut a: ts.Ast, file: ts.SourceFile, position: u32) -
 
 /// `find_preceding_token` among the tokens of `start_node`, or of the whole file when it is nil.
 pub fn find_preceding_token_ex(mut a: ts.Ast, file: ts.SourceFile, position: u32, start_node: ts.Node, exclude_jsdoc: bool) -> ts.Node {
-    ts.todo("find_preceding_token_ex")
+    let n = if start_node.some() { start_node } else { file.node }
+    loop {
+        if a.is_non_whitespace_token(n) && a.kind(n) != ts.Kind.EndOfFile { return n }
+        let child = leftmost_child_ending_after(a, n, position)
+        // The position is at the end of `n` or in the tokens after its last child.
+        if child.nil() { return find_rightmost_valid_token(mut a, file, n, a.end(n), std.num.min(position, a.end(n)), exclude_jsdoc) }
+        if get_start_of_node(a, file, child, !exclude_jsdoc) < position && is_valid_preceding_node(a, file, child) {
+            n = child
+            continue
+        }
+        // The position is before the tokens of `child`, or it has none: the answer is in what comes before it.
+        if position < a.pos(child) { return find_rightmost_valid_token(mut a, file, n, a.pos(child), position, exclude_jsdoc) }
+        let docs = a.jsdoc(n)
+        let doc = ts.NIL
+        for i in 0..a.len(docs) { if a.pos(a.at(docs, i)) >= a.pos(child) { doc = a.at(docs, i) } }
+        if doc.nil() { return find_rightmost_valid_token(mut a, file, n, a.pos(child), a.end(n), exclude_jsdoc) }
+        if exclude_jsdoc || position >= a.end(doc) { return find_rightmost_valid_token(mut a, file, n, a.end(doc), position, exclude_jsdoc) }
+        n = doc
+    }
 }
 
-/// The token after `previous_token` in `parent`, or nil.
-pub fn find_next_token(mut a: ts.Ast, file: ts.SourceFile, previous_token: ts.Node, parent: ts.Node) -> ts.Node { ts.todo("find_next_token") }
+fn leftmost_child_ending_after(a: ts.Ast, n: ts.Node, position: u32) -> ts.Node {
+    let previous = ts.NIL
+    let it = visit_children(a, n)
+    loop {
+        let v = it.next(a)
+        if v.done() { return ts.NIL }
+        if v.node.some() {
+            if is_reparsed(a, v.node) { continue }
+            if position < a.end(v.node) && (previous.nil() || a.end(previous) <= position) { return v.node }
+            previous = v.node
+            continue
+        }
+        let low: u32 = 0
+        let high = a.len(v.list)
+        while low < high {
+            let middle = low + (high - 1 - low) / 2
+            let node = a.at(v.list, middle)
+            // Nodes made from JSDoc come before the rest.
+            if is_reparsed(a, node) || position >= a.end(node) {
+                low = middle + 1
+            } else if middle == 0 || position >= a.end(a.at(v.list, middle - 1)) {
+                return node
+            } else {
+                high = middle
+            }
+        }
+        if previous.nil() { previous = a.find_last_visible_node(v.list) }
+    }
+}
 
-/// The first child of `containing_node` of that kind, whether the tree holds it or not, or nil.
-pub fn find_child_of_kind(mut a: ts.Ast, file: ts.SourceFile, containing_node: ts.Node, kind: ts.Kind) -> ts.Node { ts.todo("find_child_of_kind") }
+/// Whether the node has a token to be the one before a position.
+fn is_valid_preceding_node(a: ts.Ast, file: ts.SourceFile, node: ts.Node) -> bool {
+    if a.kind(node) == ts.Kind.EndOfFile { return a.len(a.jsdoc(node)) > 0 }
+    !a.is_whitespace_only_jsx_text(node) && a.end(node) != get_start_of_node(a, file, node, false)
+}
 
+/// Where the node starts, past its leading trivia; with `include_jsdoc`, where its first JSDoc comment does.
 pub fn get_start_of_node(a: ts.Ast, file: ts.SourceFile, node: ts.Node, include_jsdoc: bool) -> u32 {
     a.get_token_pos_of_node(file, node, include_jsdoc)
 }
 
+/// The last token of `containing_node` that ends by `end_pos` and starts before `position`, or nil.
+fn find_rightmost_valid_token(
+    mut a: ts.Ast, file: ts.SourceFile, containing_node: ts.Node, end_pos: u32, position: u32, exclude_jsdoc: bool,
+) -> ts.Node {
+    let n = containing_node
+    let end_pos = end_pos
+    while n.some() {
+        if a.is_non_whitespace_token(n) { return n }
+        let (valid, after, has_children) = rightmost_children(a, file, n, end_pos, position, exclude_jsdoc)
+        // The answer can be a token between the nodes that come after the last valid one, none of which has a token.
+        if !should_skip_child(a, n) {
+            let in_jsx_child = a.is_jsx_child(n)
+            let at = if valid.some() { a.end(valid) } else { a.pos(n) }
+            let last: Option<Scanned> = .None
+            for i in 0..after.len() + 1 {
+                let limit = std.num.min(if i < after.len() { a.pos(after[i]) } else { end_pos }, position)
+                while at < limit {
+                    let t = scan_token(file, at, in_jsx_child)
+                    if t.start >= limit { break }
+                    if t.kind != ts.Kind.JsxTextAllWhiteSpaces { last = .Some(t) }
+                    at = t.end
+                }
+                if i < after.len() { at = a.end(after[i]) }
+            }
+            if last is .Some(t) { return token_of(mut a, file, t, n) }
+        }
+        if !has_children { return if n == containing_node { ts.NIL } else { n } }
+        if valid.some() { end_pos = a.end(valid) }
+        n = valid
+    }
+    ts.NIL
+}
+
+/// The last child of `n` in range that has a token, the children in range after it, and whether `n` has children at all.
+fn rightmost_children(a: ts.Ast, file: ts.SourceFile, n: ts.Node, end_pos: u32, position: u32, exclude_jsdoc: bool) -> (ts.Node, Vec<ts.Node>, bool) {
+    let valid = ts.NIL
+    let after: Vec<ts.Node> = []
+    let has_children = false
+    let it = visit_children(a, n)
+    loop {
+        let v = it.next(a)
+        if v.done() { return (valid, move after, has_children) }
+        if v.node.some() {
+            if is_reparsed(a, v.node) { continue }
+            has_children = true
+            if !is_in_range(a, file, v.node, end_pos, position, exclude_jsdoc) { continue }
+            if is_valid_preceding_node(a, file, v.node) {
+                valid = v.node
+                after.clear()
+            } else {
+                after.push(v.node)
+            }
+            continue
+        }
+        if a.len(v.list) == 0 { continue }
+        has_children = true
+        let low: u32 = 0
+        let high = a.len(v.list)
+        while low < high {
+            let middle = low + (high - 1 - low) / 2
+            if a.end(a.at(v.list, middle)) > end_pos { high = middle } else { low = middle + 1 }
+        }
+        let first_after: u32 = 0
+        let i = low
+        while i > 0 {
+            i -= 1
+            let node = a.at(v.list, i)
+            if is_in_range(a, file, node, end_pos, position, exclude_jsdoc) && is_valid_preceding_node(a, file, node) {
+                valid = node
+                first_after = i + 1
+                break
+            }
+        }
+        for j in first_after..low {
+            if is_in_range(a, file, a.at(v.list, j), end_pos, position, exclude_jsdoc) { after.push(a.at(v.list, j)) }
+        }
+    }
+}
+
+fn is_in_range(a: ts.Ast, file: ts.SourceFile, node: ts.Node, end_pos: u32, position: u32, exclude_jsdoc: bool) -> bool {
+    !is_reparsed(a, node) && a.end(node) <= end_pos && get_start_of_node(a, file, node, !exclude_jsdoc) < position
+}
+
+/// The token after `previous_token` in `parent`, or nil.
+pub fn find_next_token(mut a: ts.Ast, file: ts.SourceFile, previous_token: ts.Node, parent: ts.Node) -> ts.Node {
+    let from = a.end(previous_token)
+    let n = parent
+    loop {
+        if ts.is_token_kind(a.kind(n)) && a.pos(n) == from { return n }
+        let child = child_around_or_after(a, n, previous_token)
+        if child.some() {
+            n = child
+            continue
+        }
+        if from < a.pos(n) || from >= a.end(n) { return ts.NIL }
+        return token_of(mut a, file, scan_token(file, from, false), n)
+    }
+}
+
+/// The child of `n` that contains `previous_token` or comes right after it, or nil.
+fn child_around_or_after(a: ts.Ast, n: ts.Node, previous_token: ts.Node) -> ts.Node {
+    let from = a.end(previous_token)
+    let found = ts.NIL
+    let it = visit_children(a, n)
+    loop {
+        let v = it.next(a)
+        if v.done() { return found }
+        if v.node.some() {
+            if !is_reparsed(a, v.node) && a.pos(v.node) <= from && a.end(v.node) > from { found = v.node }
+            continue
+        }
+        let low: u32 = 0
+        let high = if found.nil() { a.len(v.list) } else { 0 }
+        while low < high {
+            let middle = low + (high - 1 - low) / 2
+            let node = a.at(v.list, middle)
+            if is_reparsed(a, node) {
+                low = middle + 1
+            } else if a.pos(node) > from {
+                high = middle
+            } else if a.end(node) <= a.pos(previous_token) {
+                low = middle + 1
+            } else {
+                found = node
+                break
+            }
+        }
+    }
+}
+
+/// Whether the node is JSDoc whose text isn't made of tokens.
+fn should_skip_child(a: ts.Ast, node: ts.Node) -> bool {
+    a.kind(node) is .JSDoc | .JSDocText | .JSDocTypeLiteral | .JSDocSignature || a.is_jsdoc_link_like(node) || a.is_jsdoc_tag(node)
+}
+
+/// The first child of `containing_node` of that kind, whether the tree holds it or not, or nil.
+pub fn find_child_of_kind(mut a: ts.Ast, file: ts.SourceFile, containing_node: ts.Node, kind: ts.Kind) -> ts.Node {
+    let t = scan_token(file, a.pos(containing_node), false)
+    let docs = a.jsdoc(containing_node)
+    let it = a.child_cursor(containing_node)
+    let i: u32 = 0
+    let at = a.pos(containing_node)
+    loop {
+        let child = if i < a.len(docs) { a.at(docs, i) } else { a.next_child(mut it) }
+        i += 1
+        if child.some() && is_reparsed(a, child) { continue }
+        // The tokens before the child, or after the last one.
+        let limit = if child.some() { a.pos(child) } else { a.end(containing_node) }
+        while at < limit {
+            if t.kind == kind { return token_of(mut a, file, t, containing_node) }
+            at = t.end
+            t = scan_token(file, at, false)
+        }
+        if child.nil() || a.kind(child) == kind { return child }
+        at = a.end(child)
+        // As in the reference, the scanner moves past the child with the last token it read still in hand, so that a second
+        // token of that kind is found there, with no width.
+        t.full_start = at
+        t.start = at
+        t.end = at
+    }
+}
+
 /// Where the file says `symbol_name` as a whole word, inside `container` or, when that is nil, anywhere.
 pub fn get_possible_symbol_reference_positions(a: ts.Ast, file: ts.SourceFile, symbol_name: str, container: ts.Node) -> Vec<u32> {
-    ts.todo("get_possible_symbol_reference_positions")
+    let positions: Vec<u32> = []
+    let name: [u8] = symbol_name
+    if name.is_empty() { return positions }
+    let text: [u8] = file.text
+    let node = if container.some() { container } else { file.node }
+    let from = a.pos(node).to_u64()
+    let end = a.end(node).to_u64()
+    loop {
+        let position = std.bytes.find(text, from, text.len(), name)
+        if position >= end { return positions }
+        let after = position + name.len()
+        // The characters around a match must not be part of an identifier.
+        if (position == 0 || !ts.is_identifier_part(ts.decode_last_rune(text, position).ch))
+            && (after == text.len() || !ts.is_identifier_part(ts.decode_rune(text, after).ch)) { positions.push(position.to_u32()) }
+        from = after + 1
+        if from > text.len() { return positions }
+    }
 }
 
 /// The tokens at `get_possible_symbol_reference_positions`.
