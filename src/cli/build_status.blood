@@ -69,11 +69,17 @@ fn StatusKind.is_pseudo_build(k: StatusKind) -> bool { k is .UpToDateWithUpstrea
 @derive(Default)
 struct FileTimes { known: Map<str, std.time.Timestamp> = Map.new() }
 
-fn FileTimes.get(mut t: FileTimes, file: str, case_sensitive: bool) -> std.time.Timestamp needs { ts.vfs.Fs } {
-    let path = ts.path_key(file, case_sensitive)
-    if t.known.lookup(path) is .Some(time) { return time }
+fn Builder.time_of(b: Builder, shared: view std.sync.Mutex<SharedState>, file: str) -> std.time.Timestamp needs { ts.vfs.Fs } {
+    let path = ts.path_key(file, b.case_sensitive)
+    if shared.with({ mut s => s.times.known.lookup(path) }) is .Some(time) { return time }
     let time = if ts.vfs.Fs.stat(file) is .Some(info) { info.modified } else { NO_TIME }
-    t.known.insert(path, time)
+    shared.with { mut s => s.times.add(path, time) }
+}
+
+/// Notes the time of a file, and answers the one that another task may have noted before.
+fn FileTimes.add(mut t: FileTimes, path: str, time: std.time.Timestamp) -> std.time.Timestamp {
+    if t.known.lookup(path) is .Some(first) { return first }
+    t.known.insert(path.clone(), time)
     time
 }
 
@@ -83,25 +89,24 @@ fn FileTimes.replace(mut t: FileTimes, file: str, case_sensitive: bool, time: st
     if t.known.contains(path) { t.known.insert(path, time) }
 }
 
-/// `getUpToDateStatus`, for a project whose `build_info` has been read. The projects it refers to have their status already.
-/// `mappers` is filled in if it was necessary to ask the content mappers.
-fn Builder.check_up_to_date(b: Builder, t: u32, mut times: FileTimes, mut mappers: ts.ContentMapperInputs) -> UpToDateStatus
-    needs { ts.vfs.Fs, ts.contentmapper.Tools }
-{
-    let task: view BuildTask = b.tasks[t.to_u64()]
-    let project: view ts.ProjectConfig = b.projects.configs[t.to_u64()]
+/// `getUpToDateStatus`, for a project whose `build_info` has been read. `mappers` is filled in if it was necessary to ask the
+/// content mappers.
+fn Builder.check_up_to_date(
+    b: Builder, j: BuildJob, shared: view std.sync.Mutex<SharedState>, mut mappers: ts.ContentMapperInputs,
+) -> UpToDateStatus needs { ts.vfs.Fs, ts.contentmapper.Tools } {
+    let task: view BuildTask = j.task
+    let project: view ts.ProjectConfig = b.projects.configs[j.project.to_u64()]
     if project.is_missing { return UpToDateStatus.new(.ConfigFileNotFound) }
     let config: view ts.ParsedCommandLine = project.config
     let options: view ts.CompilerOptions = config.options
     let case_sensitive = b.case_sensitive
     if config.file_names.is_empty() && config.project_references.is_some() { return UpToDateStatus.new(.Solution) }
     if b.command.build_options.stop_build_on_errors.is_true() {
-        for upstream in task.up_stream {
-            let kind = b.status_kind(upstream.task)
-            if !kind.is_error() { continue }
+        for upstream in j.up_stream {
+            if !upstream.kind.is_error() { continue }
             return UpToDateStatus {
-                kind: .UpstreamErrors, subject: b.reference_path(t, upstream.reference),
-                reference_has_upstream_errors: kind == .UpstreamErrors,
+                kind: .UpstreamErrors, subject: b.reference_path(j.project, upstream.reference),
+                reference_has_upstream_errors: upstream.kind == .UpstreamErrors,
             }
         }
     }
@@ -142,7 +147,7 @@ fn Builder.check_up_to_date(b: Builder, t: u32, mut times: FileTimes, mut mapper
     let roots = info.get_build_info_root_info_reader(directory, case_sensitive)
     for file_name in config.file_names {
         let input = file_name.clone()
-        let time = times.get(input, case_sensitive)
+        let time = b.time_of(shared, input)
         if time == NO_TIME { return UpToDateStatus.new(.InputFileMissing, input.clone()) }
         let path = ts.path_key(input, case_sensitive)
         if time.ns > oldest_output.time.ns {
@@ -175,7 +180,7 @@ fn Builder.check_up_to_date(b: Builder, t: u32, mut times: FileTimes, mut mapper
             let input = ts.incremental.resolve_build_info_file_name(info.file_names[i], directory, b.sys.default_library_path)
             if seen_roots.contains(ts.path_key(input, case_sensitive)) { continue }
             if is_content_mapper_virtual_file_path(ts.path_key(input, case_sensitive), roots) && !ts.vfs.Fs.file_exists(input) { continue }
-            let time = times.get(input, case_sensitive)
+            let time = b.time_of(shared, input)
             if time == NO_TIME { return UpToDateStatus.new(.InputFileMissing, input) }
             if time.ns <= oldest_output.time.ns { continue }
             if !has_version(input, infos[i].version, b.sys.testing) { return UpToDateStatus.newer(input, name) }
@@ -184,7 +189,7 @@ fn Builder.check_up_to_date(b: Builder, t: u32, mut times: FileTimes, mut mapper
     }
     if !options.is_incremental() {
         for output in config.get_output_file_names() {
-            let time = times.get(output, case_sensitive)
+            let time = b.time_of(shared, output)
             if time == NO_TIME { return UpToDateStatus.new(.OutputMissing, output.clone()) }
             if time.ns < newest_input.time.ns { return UpToDateStatus.newer(newest_input.file.clone(), output.clone()) }
             if time.ns < oldest_output.time.ns { oldest_output = FileAndTime { file: output.clone(), time } }
@@ -192,40 +197,37 @@ fn Builder.check_up_to_date(b: Builder, t: u32, mut times: FileTimes, mut mapper
     }
 
     let types_unchanged = false
-    for upstream in task.up_stream {
-        let other: view BuildTask = b.tasks[upstream.task.to_u64()]
-        if b.status_kind(upstream.task) == .Solution { continue }
+    for upstream in j.up_stream {
+        if upstream.kind == .Solution { continue }
         // If the upstream project's newest file is older than our oldest output, we can't be out of date because of it. A
         // project that was just built has no such file.
-        if other.status is .Some(s) && s.newest_input is .Some(input) && input.time != NO_TIME && input.time.ns < oldest_output.time.ns {
-            continue
-        }
+        if upstream.newest_input != NO_TIME && upstream.newest_input.ns < oldest_output.time.ns { continue }
         // If the upstream project has only changed .d.ts files, and we've built *after* those files, then we're "pseudo up to
         // date" and eligible for a fast rebuild. Projects that share a tsbuildinfo always need one.
-        if !shares_build_info(task, other) {
-            let changed = other.latest_changed_dts_time(b, mut times)
+        if upstream.build_info_path != entry.path {
+            let changed = b.latest_changed_dts_time(upstream, shared)
             if changed != NO_TIME && changed.ns < oldest_output.time.ns {
                 types_unchanged = true
                 continue
             }
         }
-        return UpToDateStatus.newer(b.reference_path(t, upstream.reference), oldest_output.file.clone())
+        return UpToDateStatus.newer(b.reference_path(j.project, upstream.reference), oldest_output.file.clone())
     }
 
     let others: Vec<str> = [task.config.clone()]
     others.append_move(config.extended_source_files())
     for file in others {
-        if times.get(file, case_sensitive).ns > oldest_output.time.ns {
+        if b.time_of(shared, file).ns > oldest_output.time.ns {
             return UpToDateStatus.newer(file.clone(), oldest_output.file.clone())
         }
     }
     for file in info.get_package_jsons(directory) {
-        let time = times.get(file, case_sensitive)
+        let time = b.time_of(shared, file)
         if time == NO_TIME { return UpToDateStatus.new(.InputFileMissing, file.clone()) }
         if time.ns > oldest_output.time.ns { return UpToDateStatus.newer(file.clone(), oldest_output.file.clone()) }
     }
     for file in info.get_missing_package_jsons(directory) {
-        if times.get(file, case_sensitive) != NO_TIME { return UpToDateStatus.newer(file.clone(), oldest_output.file.clone()) }
+        if b.time_of(shared, file) != NO_TIME { return UpToDateStatus.newer(file.clone(), oldest_output.file.clone()) }
     }
 
     let kind: StatusKind = if types_unchanged { .UpToDateWithUpstreamTypes }
@@ -249,26 +251,20 @@ fn has_version(file: str, version: str, testing: bool) -> bool needs { ts.vfs.Fs
     ts.incremental.compute_hash(text, testing) == version
 }
 
-/// `hasConflictingBuildInfo`
-fn shares_build_info(a: BuildTask, b: BuildTask) -> bool {
-    if a.build_info is .Some(x) && b.build_info is .Some(y) { return x.path == y.path }
-    false
-}
-
 /// When the project's declarations last changed: `getLatestChangedDtsMTime`.
-fn BuildTask.latest_changed_dts_time(t: BuildTask, b: Builder, mut times: FileTimes) -> std.time.Timestamp needs { ts.vfs.Fs } {
-    let .Some(entry) = t.build_info else { return NO_TIME }
-    if entry.dts_time is .Some(time) { return time }
-    let latest = if entry.build_info is .Some(info) { info.latest_changed_dts_file.clone() } else { "" }
-    let file = ts.incremental.resolve_build_info_file_name(latest, ts.get_directory_path(entry.file_name), b.sys.default_library_path)
-    times.get(file, b.case_sensitive)
+fn Builder.latest_changed_dts_time(b: Builder, u: Upstream, shared: view std.sync.Mutex<SharedState>) -> std.time.Timestamp
+    needs { ts.vfs.Fs }
+{
+    if u.dts_time is .Some(time) { return time }
+    if u.build_info_path.is_empty() { return NO_TIME }
+    b.time_of(shared, u.latest_changed_dts_file)
 }
 
 /// What `--verbose` says about the status.
-fn Builder.report_up_to_date_status(b: Builder, t: u32, mut out: std.bytes.Bytes) needs { std.sys.Clock } {
+fn Builder.report_up_to_date_status(b: Builder, mut j: BuildJob) needs { std.sys.Clock } {
     if !b.command.build_options.verbose.is_true() { return }
-    let .Some(s) = b.tasks[t.to_u64()].status else { return }
-    let project = b.relative(b.tasks[t.to_u64()].config)
+    let .Some(s) = j.task.status else { return }
+    let project = b.relative(j.task.config)
     let subject = b.relative(s.subject)
     let (msg, args): (ts.Msg, Vec<str>) = match s.kind {
         .ConfigFileNotFound => (.Project_0_is_out_of_date_because_config_file_does_not_exist, [project]),
@@ -307,5 +303,5 @@ fn Builder.report_up_to_date_status(b: Builder, t: u32, mut out: std.bytes.Bytes
         .ForceBuild => (.Project_0_is_being_forcibly_rebuilt, [project]),
         .Solution => return,
     }
-    b.reporter.report_status(msg, move args, mut out)
+    b.reporter.report_status(msg, move args, mut j.out)
 }

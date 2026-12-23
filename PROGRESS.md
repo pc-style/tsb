@@ -143,7 +143,6 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 - TypeScript's `lsp`, `api`, `astnav` and `project` baselines, 14 files, aren't run. The editor tests (`fourslash`) are: see
   `tests/conformance/editor/README.md`.
 - `--watch` works on Linux only. Nothing has run on macOS or Windows.
-- `-b` builds projects one after another, each with several checkers. `tsc` builds four projects at once.
 - `TS_WATCH_DEBUG` and `TS_CONTENT_MAPPER_DEBUG`.
 - `ts.api` never starts a content mapper.
 - Limits that stop `tsb` with a message: a program with 2^28 syntax nodes, about 100 times effect. Files over 4 GiB are untested.

@@ -419,3 +419,15 @@ one's `build/`. Tests then pass or fail for the wrong tree. Give each checkout a
 `blood build --symbols` is killed at an orb's limit of 6 GB for one command, and Blood has no flag for fewer parallel jobs. The log
 stays empty, because the whole command is killed. `--dev --opt 2` stays near 2.5 GB and is enough for comparing output with tsc's,
 but not for timings.
+
+## A `move` parameter that can hold a view can't be returned inside another struct
+
+```blood
+struct Tree { up: Option<view Tree>, names: Vec<str> = [] }
+struct Result { tree: Tree, count: u64 }
+fn finish(move t: Tree) -> Result { let count = t.names.len(); Result { tree: move t, count } }
+```
+
+`BIR ownership rule BorrowedReturn: function returns a borrowed register as owned`, only from `blood build`, and a local in between
+doesn't help. Lend the value to the function instead and put the two together where the value was made, as `compile` does with
+the program and the `Compiled` of `emit_and_report`.

@@ -1,9 +1,8 @@
 // Compiling one program and reporting on it: `performCompilation` in internal/execute/tsc.go and internal/execute/tsc/emit.go.
 namespace ts.cli
 
-/// A program, with what came of compiling it.
+/// What came of compiling a program.
 struct Compiled {
-    loaded: ts.LoadedProgram
     /// What the next build starts from. None when only this program was asked for.
     snapshot: Option<ts.incremental.Snapshot>
     /// Everything that was reported.
@@ -39,29 +38,45 @@ fn perform_compilation(
 ) -> ExitStatus needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools } {
     let earlier = Earlier {}
     if config.options.is_incremental() { earlier.snapshot = read_last_build(config, sys, mut times) }
-    let c = compile(move config, mut config_files, .None, earlier, sys, reporter, times, mut out)
-    c.describe_for_tests(sys, mut out)
-    ts.contentmapper.close_project(c.loaded.config.config_name())
+    let (loaded, c) = compile(move config, mut config_files, earlier, sys, reporter, times, mut out)
+    c.describe_for_tests(loaded.program, sys, mut out)
+    ts.contentmapper.close_project(loaded.config.config_name())
     c.status
 }
 
-/// Checks a program, writes its output and reports on both: `EmitAndReportStatistics`. `--build` gives `configs`, and reports
-/// the number of errors itself.
+/// Loads a program and compiles it.
 fn compile(
-    move config: ts.ParsedCommandLine, mut config_files: ts.DiagFileList, configs: Option<view ts.ProjectConfigs>,
-    earlier: Earlier, sys: System, reporter: Reporter, move times: CompileTimes, mut out: std.bytes.Bytes,
-) -> Compiled needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools } {
-    // `--build` and `--watch` keep what they find in every project, even in those that aren't incremental.
-    let has_snapshot = configs.is_some() || config.options.is_incremental() || config.options.watch.is_true()
-    // `--build` and `--watch` don't trace.
-    let tracing = if configs.is_none() && !config.options.watch.is_true() { start_tracing(config.options, sys, mut out) } else { ts.Tracing {} }
+    move config: ts.ParsedCommandLine, mut config_files: ts.DiagFileList, earlier: Earlier, sys: System, reporter: Reporter,
+    move times: CompileTimes, mut out: std.bytes.Bytes,
+) -> (ts.LoadedProgram, Compiled) needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools } {
+    // The errors themselves go by the command line's `pretty` alone, in the reference too.
+    let summary = Reporter.new(config.options, sys, reporter.json)
+    // `--watch` doesn't trace.
+    let tracing = if !config.options.watch.is_true() { start_tracing(config.options, sys, mut out) } else { ts.Tracing {} }
     let traced_from = std.perf.now_ns()
     let start = std.sys.Clock.now()
     // Only a watcher of one program builds again with the trees of these files, and keeping them takes a copy of each.
-    let parsed: Option<view ts.ParsedFiles> = if config.options.watch.is_true() && configs.is_none() { .Some(earlier.parsed) } else { .None }
-    let loaded = ts.new_program(move config, mut config_files, sys.default_library_path, .None, parsed, configs)
+    let parsed: Option<view ts.ParsedFiles> = if config.options.watch.is_true() { .Some(earlier.parsed) } else { .None }
+    let loaded = ts.new_program(move config, mut config_files, sys.default_library_path, .None, parsed)
     times.parse = std.sys.Clock.now() - start
     tracing.add_loading(loaded, traced_from)
+    let c = emit_and_report(loaded, config_files, earlier.snapshot, sys, reporter, .Some(summary), times, mut tracing, mut out)
+    // They are different in every run.
+    if std.mem.take(mut c.statistics) is .Some(own) && !sys.testing {
+        own.note_memory()
+        if !loaded.program.options.watch.is_true() { own.content_mappers = ts.contentmapper.Tools.times() }
+        own.report(mut out)
+    }
+    if move tracing.finish() is .Some(message) { out.push_str("Warning: Failed to stop tracing: $message\n") }
+    (loaded, c)
+}
+
+/// Checks a program, writes its output and reports on both: `EmitAndReportStatistics`, but the caller prints the statistics.
+/// Without a `summary`, `--build` reports the number of errors itself, for all projects.
+fn emit_and_report(
+    loaded: ts.LoadedProgram, config_files: ts.DiagFileList, old: Option<ts.incremental.Snapshot>, sys: System,
+    reporter: Reporter, summary: Option<Reporter>, move times: CompileTimes, mut tracing: ts.Tracing, mut out: std.bytes.Bytes,
+) -> Compiled needs { std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.module.Cache } {
     if !loaded.traces.is_empty() {
         mark(sys.testing, "Trace", "start", mut out)
         for t in loaded.traces {
@@ -73,11 +88,13 @@ fn compile(
     let program: view ts.Program = loaded.program
     let options: view ts.CompilerOptions = program.options
     let files = ts.ReportedFiles { program, others: config_files }
+    // `--build` and `--watch` keep what they find in every project, even in those that aren't incremental.
+    let has_snapshot = summary.is_none() || options.is_incremental() || options.watch.is_true()
 
     let check_start = std.sys.Clock.now()
     let snapshot: Option<ts.incremental.Snapshot> = .None
     let done = if has_snapshot {
-        let (compilation, state) = compile_changes(loaded, files, earlier.snapshot, sys.testing, mut times, mut tracing)
+        let (compilation, state) = compile_changes(loaded, files, old, sys.testing, mut times, mut tracing)
         snapshot = .Some(move state)
         compilation
     } else { loaded.check_and_emit(files, mut tracing) }
@@ -102,25 +119,16 @@ fn compile(
     }
     list_files(loaded, sys.current_directory, reporter.format.translation, mut out)
     mark(sys.testing, "File list", "end", mut out)
-    if configs.is_none() {
-        // The errors themselves go by the command line's `pretty` alone, in the reference too.
-        let summary = Reporter.new(loaded.config.options, sys, reporter.json)
-        summary.report_error_summary(files, shown, mut out)
-    }
+    if summary is .Some(r) { r.report_error_summary(files, shown, mut out) }
 
     let statistics: Option<Statistics> = .None
     if options.diagnostics.is_true() || options.extended_diagnostics.is_true() {
-        let own = Statistics.new(program, counts, times)
-        if configs.is_none() && !options.watch.is_true() { own.content_mappers = ts.contentmapper.Tools.times() }
-        // They are different in every run.
-        if !sys.testing { own.report(mut out) }
-        statistics = .Some(own)
+        statistics = .Some(Statistics.new(program, counts, times))
     }
-    if move tracing.finish() is .Some(message) { out.push_str("Warning: Failed to stop tracing: $message\n") }
     let status: ExitStatus = if all.is_empty() { .Success }
         else if emitted.emit_skipped { .DiagnosticsPresent_OutputsSkipped }
         else { .DiagnosticsPresent_OutputsGenerated }
-    Compiled { loaded, snapshot, errors: shown, emitted, status, statistics }
+    Compiled { snapshot, errors: shown, emitted, status, statistics }
 }
 
 /// Without a trace when its files can't be written.
@@ -135,11 +143,11 @@ fn start_tracing(options: ts.CompilerOptions, sys: System, mut out: std.bytes.By
 }
 
 /// Adds what was checked, for the reference's baselines.
-fn Compiled.describe_for_tests(c: Compiled, sys: System, mut out: std.bytes.Bytes) {
+fn Compiled.describe_for_tests(c: Compiled, program: ts.Program, sys: System, mut out: std.bytes.Bytes) {
     if !sys.testing { return }
     let .Some(s) = c.snapshot else { return }
     mark(true, "Program", "start", mut out)
-    s.describe_for_tests(c.loaded.program, sys.current_directory, mut out)
+    s.describe_for_tests(program, sys.current_directory, mut out)
     mark(true, "Program", "end", mut out)
 }
 

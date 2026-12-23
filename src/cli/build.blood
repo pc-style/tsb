@@ -1,8 +1,5 @@
 // `tsc -b`: internal/execute/build. The projects that the command names and everything they refer to are built in dependency
-// order, and only those that build_status.blood finds out of date.
-//
-// The reference builds several projects at once and prints what they say in the order of the graph. Here they are built one
-// after the other in that order, which prints the same.
+// order, and only those that build_status.blood finds out of date. Several are built at once (build_schedule.blood).
 namespace ts.cli
 
 @derive(Copy)
@@ -47,6 +44,8 @@ struct BuildTask {
     /// The files that the tools of its content mappers read.
     content_mapper_files: Vec<str> = []
 }
+
+fn BuildTask.status_kind(t: BuildTask) -> StatusKind { if t.status is .Some(s) { s.kind } else { .UpToDate } }
 
 /// The state of the command: `Orchestrator`.
 struct Builder {
@@ -169,10 +168,6 @@ fn Builder.set_up_task(
 
 fn Builder.config(b: Builder, t: u32) -> view ts.ParsedCommandLine { b.projects.configs[t.to_u64()].config }
 
-fn Builder.status_kind(b: Builder, t: u32) -> StatusKind {
-    if b.tasks[t.to_u64()].status is .Some(s) { s.kind } else { .UpToDate }
-}
-
 /// The path of one of the project's references, as an absolute one.
 fn Builder.reference_path(b: Builder, t: u32, reference: u64) -> str from {} {
     let references = b.config(t).project_references.clone() ?? []
@@ -198,18 +193,23 @@ fn Builder.build_or_clean(mut b: Builder, mut out: std.bytes.Bytes) -> ExitStatu
     }
     let status: ExitStatus = .Success
     let errors: Vec<ts.Diagnostic> = []
-    if b.errors.is_empty() {
+    if !b.errors.is_empty() {
+        // Circularity errors prevent any project from being built
+        status = .ProjectReferenceCycle_OutputsSkipped
+        errors = b.errors.clone()
+        b.reporter.report(b.files, errors, mut out)
+    } else if cleans {
         for t in b.order.clone() {
-            let own = if cleans { b.clean_project(t, mut out) } else { b.build_project(t, mut out) }
+            let own = b.clean_project(t, mut out)
             if own.code() > status.code() { status = own }
             errors.append_cloned(b.tasks[t.to_u64()].errors)
             b.sys.flush(mut out)
         }
     } else {
-        // Circularity errors prevent any project from being built
-        status = .ProjectReferenceCycle_OutputsSkipped
-        errors = b.errors.clone()
-        b.reporter.report(b.files, errors, mut out)
+        let done = b.build_projects_in_order(mut out)
+        status = done.status
+        errors = move done.errors
+        b.statistics = move done.statistics
     }
     if b.is_watching() {
         if errors.len() == 1 { b.report_watch_status(.Found_1_error_Watching_for_file_changes, [], mut out) }
@@ -224,6 +224,7 @@ fn Builder.build_or_clean(mut b: Builder, mut out: std.bytes.Bytes) -> ExitStatu
     if (options.diagnostics.is_true() || options.extended_diagnostics.is_true()) && !b.sys.testing {
         b.statistics.projects = if b.errors.is_empty() { b.order.len() } else { 0 }
         b.statistics.times.start = b.start
+        b.statistics.finished = std.sys.Clock.now()
         b.statistics.report(mut out)
     }
     status
@@ -231,119 +232,145 @@ fn Builder.build_or_clean(mut b: Builder, mut out: std.bytes.Bytes) -> ExitStatu
 
 // ---- One project
 
-fn Builder.report_diagnostic(mut b: Builder, t: u32, move d: ts.Diagnostic, mut out: std.bytes.Bytes) {
-    b.reporter.report(b.files, [d.clone()], mut out)
-    b.tasks[t.to_u64()].errors.push(move d)
+/// The work on one project, which a builder has for itself: `BuildTask` with its `taskResult`.
+struct BuildJob {
+    project: u32
+    task: BuildTask
+    up_stream: Vec<Upstream>
+    mappers: ts.ContentMapperInputs = ts.ContentMapperInputs {}
+    /// What the project prints.
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    status: ExitStatus = .Success
+    /// With `--diagnostics`, when a program was compiled. They are printed at `statistics_at` in `out`.
+    statistics: Option<Statistics> = .None
+    statistics_at: u64 = 0
+    is_compiled: bool = false
+    is_touched: bool = false
+    has_changed_dts_file: bool = false
+    /// The program can't be compiled on a worker thread. All that is left to do is `compile_program`.
+    is_too_deep: bool = false
 }
 
-fn Builder.build_project(mut b: Builder, t: u32, mut out: std.bytes.Bytes) -> ExitStatus
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+/// What a project that refers to another has to know about that one.
+struct Upstream {
+    /// Which of the project's references it is.
+    reference: u64
+    kind: StatusKind
+    /// The time of its newest input, or `NO_TIME` when it was just built.
+    newest_input: std.time.Timestamp
+    /// The path of its `.tsbuildinfo` file, or "".
+    build_info_path: str
+    dts_time: Option<std.time.Timestamp>
+    latest_changed_dts_file: str
+}
+
+/// What all builders add to.
+@derive(Default)
+struct SharedState {
+    times: FileTimes = FileTimes {}
+    /// The texts that errors point into, those of the configs first.
+    files: ts.DiagFileList = ts.DiagFileList {}
+}
+
+fn Builder.report_diagnostic(b: Builder, mut j: BuildJob, move d: ts.Diagnostic) {
+    b.reporter.report(b.files, [d.clone()], mut j.out)
+    j.task.errors.push(move d)
+}
+
+fn Builder.build_project(b: Builder, mut j: BuildJob, shared: view std.sync.Mutex<SharedState>, on_worker: bool)
+    needs { std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
-    if !b.tasks[t.to_u64()].is_pending {
+    if !j.task.is_pending {
         // Nothing changed since the last build of `--watch`, but its errors are still there.
-        if !b.tasks[t.to_u64()].errors.is_empty() {
-            b.report_up_to_date_status(t, mut out)
-            b.reporter.report(b.files, b.tasks[t.to_u64()].errors, mut out)
+        if !j.task.errors.is_empty() {
+            b.report_up_to_date_status(mut j)
+            b.reporter.report(b.files, j.task.errors, mut j.out)
         }
-        return .Success
+        return
     }
-    let status = b.build_pending_project(t, mut out)
-    b.tasks[t.to_u64()].is_pending = false
-    b.tasks[t.to_u64()].is_first = false
-    status
-}
-
-fn Builder.build_pending_project(mut b: Builder, t: u32, mut out: std.bytes.Bytes) -> ExitStatus
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
-{
-    let mappers = ts.ContentMapperInputs {}
     // With `--watch`, a project that this one refers to may have set it already.
-    if b.tasks[t.to_u64()].status.is_none() {
-        b.load_build_info(t)
-        let times = std.mem.take(mut b.times)
-        let status = b.check_up_to_date(t, mut times, mut mappers)
-        b.times = move times
-        b.tasks[t.to_u64()].status = .Some(status)
-        b.tasks[t.to_u64()].content_mapper_files = mappers.watched_files.clone()
+    if j.task.status.is_none() {
+        b.load_build_info(mut j, shared)
+        let mappers = ts.ContentMapperInputs {}
+        let status = b.check_up_to_date(j, shared, mut mappers)
+        j.task.status = .Some(status)
+        j.task.content_mapper_files = mappers.watched_files.clone()
+        j.mappers = move mappers
     }
-    b.report_up_to_date_status(t, mut out)
-    if !b.handle_status_that_doesnt_require_build(t, mut out) { return b.compile_and_emit(t, mappers, mut out) }
-    if !b.projects.configs[t.to_u64()].is_missing {
-        for d in b.config(t).get_config_file_parsing_diagnostics() { b.report_diagnostic(t, d.clone(), mut out) }
+    b.report_up_to_date_status(mut j)
+    if !b.handle_status_that_doesnt_require_build(mut j) { return b.compile_and_emit(mut j, shared, on_worker) }
+    if !b.projects.configs[j.project.to_u64()].is_missing {
+        for d in b.config(j.project).get_config_file_parsing_diagnostics() { b.report_diagnostic(mut j, d.clone()) }
     }
-    if b.tasks[t.to_u64()].errors.is_empty() { .Success } else { .DiagnosticsPresent_OutputsSkipped }
+    if !j.task.errors.is_empty() { j.status = .DiagnosticsPresent_OutputsSkipped }
 }
 
 /// Reads the project's `.tsbuildinfo`, unless the build doesn't look at it.
-fn Builder.load_build_info(mut b: Builder, t: u32) needs { ts.vfs.Fs } {
-    if b.command.build_options.force.is_true() || b.projects.configs[t.to_u64()].is_missing { return }
-    let file_name = ts.get_build_info_file_name(b.config(t).options, b.case_sensitive)
-    if b.tasks[t.to_u64()].build_info is .Some(known) && known.path == ts.path_key(file_name, b.case_sensitive) { return }
-    let build_info = ts.incremental.read_build_info(file_name)
-    let time = if build_info.is_some() { b.times.get(file_name, b.case_sensitive) } else { NO_TIME }
+fn Builder.load_build_info(b: Builder, mut j: BuildJob, shared: view std.sync.Mutex<SharedState>) needs { ts.vfs.Fs } {
+    if b.command.build_options.force.is_true() || b.projects.configs[j.project.to_u64()].is_missing { return }
+    let file_name = ts.get_build_info_file_name(b.config(j.project).options, b.case_sensitive)
     let path = ts.path_key(file_name, b.case_sensitive)
-    b.tasks[t.to_u64()].build_info = .Some(BuildInfoEntry { build_info, file_name, path, time })
+    if j.task.build_info is .Some(known) && known.path == path { return }
+    let build_info = ts.incremental.read_build_info(file_name)
+    let time = if build_info.is_some() { b.time_of(shared, file_name) } else { NO_TIME }
+    j.task.build_info = .Some(BuildInfoEntry { build_info, file_name, path, time })
 }
 
 /// Returns whether the status leaves nothing to build: `handleStatusThatDoesntRequireBuild`.
-fn Builder.handle_status_that_doesnt_require_build(mut b: Builder, t: u32, mut out: std.bytes.Bytes) -> bool
-    needs { std.sys.Clock, ts.vfs.Fs }
-{
-    let kind = b.status_kind(t)
-    let config = b.tasks[t.to_u64()].config.clone()
+fn Builder.handle_status_that_doesnt_require_build(b: Builder, mut j: BuildJob) -> bool needs { std.sys.Clock, ts.vfs.Fs } {
+    let kind = j.task.status_kind()
+    let config = j.task.config.clone()
     let is_dry = b.command.build_options.dry.is_true()
     match kind {
         .UpToDate => {
-            if is_dry { b.reporter.report_status(.Project_0_is_up_to_date, [config], mut out) }
+            if is_dry { b.reporter.report_status(.Project_0_is_up_to_date, [config], mut j.out) }
             return true
         }
         .UpstreamErrors => {
-            if b.command.build_options.verbose.is_true() && b.tasks[t.to_u64()].status is .Some(s) {
+            if b.command.build_options.verbose.is_true() && j.task.status is .Some(s) {
                 let msg: ts.Msg = if s.reference_has_upstream_errors {
                     .Skipping_build_of_project_0_because_its_dependency_1_was_not_built
                 } else { .Skipping_build_of_project_0_because_its_dependency_1_has_errors }
-                b.reporter.report_status(msg, [b.relative(config), b.relative(s.subject)], mut out)
+                b.reporter.report_status(msg, [b.relative(config), b.relative(s.subject)], mut j.out)
             }
             return true
         }
         .Solution => return true,
         .ConfigFileNotFound => {
-            b.report_diagnostic(t, ts.new_compiler_diagnostic(.File_0_not_found, [config]), mut out)
+            b.report_diagnostic(mut j, ts.new_compiler_diagnostic(.File_0_not_found, [config]))
             return true
         }
         _ => {}
     }
     if kind.is_pseudo_build() {
         if is_dry {
-            b.reporter.report_status(.A_non_dry_build_would_update_timestamps_for_output_of_project_0, [config], mut out)
+            b.reporter.report_status(.A_non_dry_build_would_update_timestamps_for_output_of_project_0, [config], mut j.out)
         } else {
-            b.update_time_stamps(t, [], .Updating_output_timestamps_of_project_0, mut out)
-            b.statistics.timestamp_updates += 1
+            b.update_time_stamps(mut j, [], .Updating_output_timestamps_of_project_0)
+            j.is_touched = true
         }
-        if b.tasks[t.to_u64()].status is .Some(s) {
+        if j.task.status is .Some(s) {
             // What was compared stays, for the projects that refer to this one.
             let next = UpToDateStatus.new(.UpToDate)
             if !is_dry {
                 next.newest_input = s.newest_input.clone()
                 next.oldest_output = s.oldest_output.clone()
             }
-            b.tasks[t.to_u64()].status = .Some(next)
+            j.task.status = .Some(next)
         }
         return true
     }
     if is_dry {
-        b.reporter.report_status(.A_non_dry_build_would_build_project_0, [config], mut out)
-        b.tasks[t.to_u64()].status = .Some(UpToDateStatus.new(.UpToDate))
+        b.reporter.report_status(.A_non_dry_build_would_build_project_0, [config], mut j.out)
+        j.task.status = .Some(UpToDateStatus.new(.UpToDate))
         return true
     }
     false
 }
 
 /// Makes the project's outputs look as new as this build, but for `emitted`, which are.
-fn Builder.update_time_stamps(mut b: Builder, t: u32, emitted: Vec<str>, msg: ts.Msg, mut out: std.bytes.Bytes)
-    needs { std.sys.Clock, ts.vfs.Fs }
-{
-    let config = b.config(t)
+fn Builder.update_time_stamps(b: Builder, mut j: BuildJob, emitted: Vec<str>, msg: ts.Msg) needs { std.sys.Clock, ts.vfs.Fs } {
+    let config = b.config(j.project)
     let build_info_name = ts.get_build_info_file_name(config.options, b.case_sensitive)
     let names: Vec<str> = []
     if !config.options.no_emit.is_true() && !config.options.is_incremental() { names = config.get_output_file_names() }
@@ -353,118 +380,153 @@ fn Builder.update_time_stamps(mut b: Builder, t: u32, emitted: Vec<str>, msg: ts
     for name in names {
         if emitted.contains(name) { continue }
         if !is_reported {
-            b.reporter.report_status(msg, [b.relative(b.tasks[t.to_u64()].config)], mut out)
+            b.reporter.report_status(msg, [b.relative(j.task.config)], mut j.out)
             is_reported = true
         }
         let is_done = try {
             ts.vfs.Fs.chtimes(name, now)?
             true
         } catch { _ => false }
-        if is_done && name == build_info_name && b.tasks[t.to_u64()].build_info is .Some(_) { b.set_build_info_time(t, now) }
+        if is_done && name == build_info_name { j.task.set_build_info_time(now) }
     }
 }
 
-fn Builder.set_build_info_time(mut b: Builder, t: u32, time: std.time.Timestamp) {
-    let entry = std.mem.take(mut b.tasks[t.to_u64()].build_info)
+fn BuildTask.set_build_info_time(mut t: BuildTask, time: std.time.Timestamp) {
+    let entry = std.mem.take(mut t.build_info)
     if move entry is .Some(e) {
         e.time = time
-        b.tasks[t.to_u64()].build_info = .Some(move e)
+        t.build_info = .Some(move e)
     }
 }
 
 /// Builds nothing if the content mappers were asked in vain.
-fn Builder.compile_and_emit(mut b: Builder, t: u32, mappers: ts.ContentMapperInputs, mut out: std.bytes.Bytes) -> ExitStatus
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+fn Builder.compile_and_emit(b: Builder, mut j: BuildJob, shared: view std.sync.Mutex<SharedState>, on_worker: bool)
+    needs { std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
-    b.tasks[t.to_u64()].errors = []
+    j.task.errors = []
     if b.command.build_options.verbose.is_true() {
-        b.reporter.report_status(.Building_project_0, [b.relative(b.tasks[t.to_u64()].config)], mut out)
+        b.reporter.report_status(.Building_project_0, [b.relative(j.task.config)], mut j.out)
     }
-    if mappers.identities is .Err(problem) {
-        b.report_diagnostic(t, problem.clone(), mut out)
-        b.tasks[t.to_u64()].status = .Some(UpToDateStatus.new(.BuildErrors))
-        return .DiagnosticsPresent_OutputsSkipped
+    if j.mappers.identities is .Err(problem) {
+        let d = problem.clone()
+        b.report_diagnostic(mut j, move d)
+        j.task.status = .Some(UpToDateStatus.new(.BuildErrors))
+        j.status = .DiagnosticsPresent_OutputsSkipped
+        return
     }
-    let times = CompileTimes { start: b.start, config: b.tasks[t.to_u64()].config_time }
-    let earlier = Earlier {}
-    if !b.command.build_options.force.is_true() {
-        let start = std.sys.Clock.now()
-        b.load_build_info(t)
-        // What this command read or wrote last, whatever became of the file since.
-        if b.tasks[t.to_u64()].build_info is .Some(e) && e.build_info is .Some(info) {
-            earlier.snapshot = info.to_program(b.config(t), b.sys.default_library_path)
-        }
-        times.build_info_read = std.sys.Clock.now() - start
-    }
-    let files = std.mem.take(mut b.files)
+    b.compile_program(mut j, shared, on_worker)
+}
+
+/// Does nothing but set `is_too_deep` when a worker can't compile the program.
+fn Builder.compile_program(b: Builder, mut j: BuildJob, shared: view std.sync.Mutex<SharedState>, on_worker: bool)
+    needs { std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    let config: view ts.ParsedCommandLine = b.config(j.project)
     let old_times: Map<str, std.time.Timestamp> = Map.new()
     if b.sys.testing {
-        for name in b.config(t).get_output_file_names() {
+        for name in config.get_output_file_names() {
             if ts.vfs.Fs.stat(name) is .Some(info) { old_times.insert(name.clone(), info.modified) }
         }
     }
     let package_jsons: Vec<str> = []
-    let c = provide { ts.module.Cache.Live } {
-        let compiled = compile(b.config(t).to_owned(), mut files, .Some(b.projects), earlier, b.sys, b.reporter, times, mut out)
+    let compiled = provide { ts.module.Cache.Live } {
+        let compiled = b.compile_config(mut j, shared, on_worker)
         if b.is_watching() { package_jsons = package_json_lookup_paths() }
         compiled
     }
-    b.tasks[t.to_u64()].package_jsons = package_jsons
+    j.statistics_at = j.out.len()
+    j.is_too_deep = compiled.is_none()
+    let .Some((loaded, c)) = move compiled else { return }
+    j.task.package_jsons = package_jsons
     // The program goes, and the count of errors at the end still names their files.
-    b.tasks[t.to_u64()].errors = files.adopt(c.loaded.program, c.errors)
-    b.files = move files
-    b.tasks[t.to_u64()].content_mapper_files = c.loaded.content_mapper_inputs.watched_files.clone()
+    j.task.errors = shared.with { mut s => s.files.adopt(loaded.program, c.errors) }
+    j.task.content_mapper_files = loaded.content_mapper_inputs.watched_files.clone()
 
     let emitted: view ts.EmitResult = c.emitted
-    if c.snapshot is .Some(s) && s.written_build_info is .Some(build_info) {
-        b.note_build_info(t, build_info.clone(), s.has_changed_dts_file)
+    if c.snapshot is .Some(s) {
+        j.has_changed_dts_file = s.has_changed_dts_file
+        if s.written_build_info is .Some(build_info) { b.note_build_info(mut j, build_info.clone()) }
     }
     // After the time of the `.tsbuildinfo` file was noted, as in the reference's tests.
-    if b.sys.testing { b.set_emit_times(emitted.emitted_files, old_times) }
-    if (!b.config(t).options.no_emit_on_error.is_true() || c.errors.is_empty())
-        && (!emitted.emitted_files.is_empty() || b.status_kind(t) != .OutOfDateBuildInfoWithErrors) {
-        b.update_time_stamps(t, emitted.emitted_files, .Updating_unchanged_output_timestamps_of_project_0, mut out)
+    if b.sys.testing { b.set_emit_times(emitted.emitted_files, old_times, shared) }
+    if (!config.options.no_emit_on_error.is_true() || c.errors.is_empty())
+        && (!emitted.emitted_files.is_empty() || j.task.status_kind() != .OutOfDateBuildInfoWithErrors) {
+        b.update_time_stamps(mut j, emitted.emitted_files, .Updating_unchanged_output_timestamps_of_project_0)
     }
-    if c.statistics is .Some(own) { b.statistics.add(own) }
-    b.statistics.projects_built += 1
-    c.describe_for_tests(b.sys, mut out)
+    c.describe_for_tests(loaded.program, b.sys, mut j.out)
     let status = UpToDateStatus.new(.BuildErrors)
     if c.status == .Success {
-        let outputs = if emitted.emitted_files.is_empty() { b.config(t).get_output_file_names() } else { emitted.emitted_files.clone() }
+        let outputs = if emitted.emitted_files.is_empty() { config.get_output_file_names() } else { emitted.emitted_files.clone() }
         status = UpToDateStatus { kind: .UpToDate, oldest_output: .Some(FileAndTime { file: if outputs.is_empty() { "" } else { outputs[0].clone() } }) }
     }
-    b.tasks[t.to_u64()].status = .Some(status)
-    b.update_down_stream(t, if c.snapshot is .Some(s) { s.has_changed_dts_file } else { false })
-    c.status
+    j.task.status = .Some(status)
+    j.statistics = move c.statistics
+    j.status = c.status
+    j.is_compiled = true
+}
+
+/// Loads the project's program and compiles it, starting from what the last build left.
+fn Builder.compile_config(b: Builder, mut j: BuildJob, shared: view std.sync.Mutex<SharedState>, on_worker: bool)
+    -> Option<(ts.LoadedProgram, Compiled)>
+    needs { std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools }
+{
+    let times = CompileTimes { start: b.start, config: j.task.config_time }
+    let config = b.config(j.project).to_owned()
+    let old: Option<ts.incremental.Snapshot> = .None
+    if !b.command.build_options.force.is_true() {
+        let start = std.sys.Clock.now()
+        b.load_build_info(mut j, shared)
+        // What this command read or wrote last, whatever became of the file since.
+        if j.task.build_info is .Some(e) && e.build_info is .Some(info) { old = info.to_program(config, b.sys.default_library_path) }
+        times.build_info_read = std.sys.Clock.now() - start
+    }
+    let start = std.sys.Clock.now()
+    // Every config that this one refers to is among `b.projects`, so there is none to add to a list of files.
+    let others = ts.DiagFileList {}
+    let loaded = if on_worker {
+        ts.new_program_on_worker(move config, mut others, b.sys.default_library_path, .Some(b.projects))?
+    } else {
+        ts.new_program(move config, mut others, b.sys.default_library_path, .None, .None, .Some(b.projects))
+    }
+    times.parse = std.sys.Clock.now() - start
+    let c = emit_and_report(loaded, b.files, old, b.sys, b.reporter, .None, times, mut ts.Tracing {}, mut j.out)
+    .Some((loaded, c))
 }
 
 /// Remembers the `.tsbuildinfo` file that was just written: `onBuildInfoEmit`.
-fn Builder.note_build_info(mut b: Builder, t: u32, move build_info: ts.incremental.BuildInfo, has_changed_dts_file: bool)
-    needs { std.sys.Clock }
-{
+fn Builder.note_build_info(b: Builder, mut j: BuildJob, move build_info: ts.incremental.BuildInfo) needs { std.sys.Clock } {
     let time = std.sys.Clock.wall()
-    let dts_time: Option<std.time.Timestamp> = if has_changed_dts_file { .Some(time) } else if b.tasks[t.to_u64()].build_info is .Some(e) { e.dts_time } else { .None }
-    let file_name = ts.get_build_info_file_name(b.config(t).options, b.case_sensitive)
+    let dts_time: Option<std.time.Timestamp> = if j.has_changed_dts_file { .Some(time) }
+        else if j.task.build_info is .Some(e) { e.dts_time } else { .None }
+    let file_name = ts.get_build_info_file_name(b.config(j.project).options, b.case_sensitive)
     let path = ts.path_key(file_name, b.case_sensitive)
-    b.tasks[t.to_u64()].build_info = .Some(BuildInfoEntry { build_info: .Some(build_info), file_name, path, time, dts_time })
+    j.task.build_info = .Some(BuildInfoEntry { build_info: .Some(build_info), file_name, path, time, dts_time })
 }
 
 /// Gives the files that a project wrote times in the order of their list, as the reference's tests do: `OnEmittedFiles`. One that
 /// got the time in `old_times` back when it was written keeps it.
-fn Builder.set_emit_times(mut b: Builder, names: Vec<str>, old_times: Map<str, std.time.Timestamp>) needs { std.sys.Clock, ts.vfs.Fs } {
+fn Builder.set_emit_times(
+    b: Builder, names: Vec<str>, old_times: Map<str, std.time.Timestamp>, shared: view std.sync.Mutex<SharedState>,
+) needs { std.sys.Clock, ts.vfs.Fs } {
     for name in names {
         if ts.vfs.Fs.stat(name) is .Some(info) && old_times.lookup(name) == .Some(info.modified) { continue }
         let now = std.sys.Clock.wall()
         ts.vfs.Fs.chtimes(name, now) ?? ()
-        b.times.replace(name, b.case_sensitive, now)
+        shared.with { mut s => s.times.replace(name, b.case_sensitive, now) }
     }
 }
 
 // ---- --clean
 
+fn Builder.report_clean_error(mut b: Builder, t: u32, msg: ts.Msg, move file: str, mut out: std.bytes.Bytes) {
+    let error = ts.new_compiler_diagnostic(msg, [file])
+    b.reporter.report(b.files, [error.clone()], mut out)
+    b.tasks[t.to_u64()].errors.push(move error)
+}
+
 fn Builder.clean_project(mut b: Builder, t: u32, mut out: std.bytes.Bytes) -> ExitStatus needs { ts.vfs.Fs } {
     if b.projects.configs[t.to_u64()].is_missing {
-        b.report_diagnostic(t, ts.new_compiler_diagnostic(.File_0_not_found, [b.tasks[t.to_u64()].config.clone()]), mut out)
+        b.report_clean_error(t, .File_0_not_found, b.tasks[t.to_u64()].config.clone(), mut out)
         return .DiagnosticsPresent_OutputsSkipped
     }
     let inputs: Set<str> = Set.new()
@@ -487,7 +549,7 @@ fn Builder.clean_project(mut b: Builder, t: u32, mut out: std.bytes.Bytes) -> Ex
             ts.vfs.Fs.remove(name)?
             true
         } catch { _ => false }
-        if !is_deleted { b.report_diagnostic(t, ts.new_compiler_diagnostic(.Failed_to_delete_file_0, [name]), mut out) }
+        if !is_deleted { b.report_clean_error(t, .Failed_to_delete_file_0, name, mut out) }
     }
     .Success
 }

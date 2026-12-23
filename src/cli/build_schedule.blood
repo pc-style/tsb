@@ -1,0 +1,169 @@
+// Building the projects of `tsc -b` in the order of the graph, several at once: `buildOrCleanOrder` and `rangeTasks` in
+// internal/execute/build/orchestrator.go.
+//
+// The main thread hands out the projects whose references are done and takes back what became of them. Builders on other threads
+// do the work, and several checkers help each of them. What the projects print comes out in the order of the graph, whichever is
+// done first.
+namespace ts.cli
+
+/// Of all projects.
+struct BuildOutcome { status: ExitStatus = .Success, errors: Vec<ts.Diagnostic> = [], statistics: Statistics = Statistics {} }
+
+struct Schedule {
+    tasks: Vec<BuildTask>
+    /// For each project, how many of its references aren't done, or `STARTED`.
+    waits_for: Vec<u64>
+    /// Each project's place in `Builder.order`.
+    places: Vec<u64>
+    /// Everything before this place has been started.
+    first_waiting: u64 = 0
+    /// What waits to be printed, by place.
+    finished: Vec<Option<BuildJob>>
+    printed: u64 = 0
+    outcome: BuildOutcome = BuildOutcome {}
+}
+
+priv const STARTED: u64 = 0xffff_ffff_ffff_ffff
+
+fn Schedule.new(order: Vec<u32>, move tasks: Vec<BuildTask>) -> Schedule {
+    let places: Vec<u64> = Vec.filled(tasks.len(), 0u64)
+    for i in 0..order.len() { places[order[i].to_u64()] = i }
+    let finished: Vec<Option<BuildJob>> = []
+    for _ in 0..order.len() { finished.push(.None) }
+    Schedule { waits_for: [t.up_stream.len() for t in tasks], tasks, places, finished }
+}
+
+/// The first project that can be built now, with everything a builder needs.
+fn Schedule.start_next(mut s: Schedule, b: Builder) -> Option<BuildJob> {
+    while s.first_waiting < b.order.len() && s.waits_for[b.order[s.first_waiting].to_u64()] == STARTED { s.first_waiting += 1 }
+    for i in s.first_waiting..b.order.len() {
+        let project = b.order[i]
+        if s.waits_for[project.to_u64()] != 0 { continue }
+        s.waits_for[project.to_u64()] = STARTED
+        let up_stream = [s.describe(b, u) for u in s.tasks[project.to_u64()].up_stream]
+        let task = std.mem.replace(mut s.tasks[project.to_u64()], BuildTask { config: "" })
+        return .Some(BuildJob { project, task, up_stream })
+    }
+    .None
+}
+
+fn Schedule.describe(s: Schedule, b: Builder, u: UpstreamTask) -> Upstream {
+    let task: view BuildTask = s.tasks[u.task.to_u64()]
+    let out = Upstream {
+        reference: u.reference, kind: task.status_kind(), newest_input: NO_TIME, build_info_path: "", dts_time: .None,
+        latest_changed_dts_file: "",
+    }
+    if task.status is .Some(status) && status.newest_input is .Some(input) { out.newest_input = input.time }
+    if task.build_info is .Some(entry) {
+        out.build_info_path = entry.path.clone()
+        out.dts_time = entry.dts_time
+        let latest = if entry.build_info is .Some(info) { info.latest_changed_dts_file.clone() } else { "" }
+        out.latest_changed_dts_file =
+            ts.incremental.resolve_build_info_file_name(latest, ts.get_directory_path(entry.file_name), b.sys.default_library_path)
+    }
+    out
+}
+
+/// Takes back a project, and prints all that nothing before it holds up any more.
+fn Schedule.finish(mut s: Schedule, b: Builder, move j: BuildJob, mut out: std.bytes.Bytes) needs { std.sys.Stdio } {
+    let project = j.project.to_u64()
+    s.tasks[project] = std.mem.replace(mut j.task, BuildTask { config: "" })
+    if j.is_compiled { b.update_down_stream(mut s.tasks, j.project, j.has_changed_dts_file) }
+    if s.tasks[project].is_pending {
+        s.tasks[project].is_pending = false
+        s.tasks[project].is_first = false
+    }
+    for other in s.tasks[project].down_stream { s.waits_for[other.to_u64()] -= 1 }
+    s.finished[s.places[project]] = .Some(move j)
+    while s.printed < s.finished.len() && s.finished[s.printed].is_some() {
+        let next = std.mem.take(mut s.finished[s.printed])
+        s.printed += 1
+        if move next is .Some(done) { s.print(b, move done, mut out) }
+    }
+}
+
+fn Schedule.print(mut s: Schedule, b: Builder, move j: BuildJob, mut out: std.bytes.Bytes) needs { std.sys.Stdio } {
+    out.push_bytes(j.out.view_range(0, j.statistics_at))
+    if std.mem.take(mut j.statistics) is .Some(own) {
+        own.note_memory()
+        // They are different in every run.
+        if !b.sys.testing { own.report(mut out) }
+        s.outcome.statistics.add(own)
+    }
+    out.push_bytes(j.out.view_range(j.statistics_at, j.out.len()))
+    b.sys.flush(mut out)
+    if j.status.code() > s.outcome.status.code() { s.outcome.status = j.status }
+    s.outcome.errors.append_cloned(s.tasks[j.project.to_u64()].errors)
+    if j.is_compiled { s.outcome.statistics.projects_built += 1 }
+    if j.is_touched { s.outcome.statistics.timestamp_updates += 1 }
+}
+
+fn Builder.build_projects_in_order(mut b: Builder, mut out: std.bytes.Bytes) -> BuildOutcome
+    needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    let schedule = Schedule.new(b.order, std.mem.take(mut b.tasks))
+    let shared = std.sync.Mutex.new(SharedState { times: std.mem.take(mut b.times), files: b.files.clone() })
+    let builders = b.builder_count()
+    if builders > 1 { b.build_in_parallel(mut schedule, shared, builders, mut out) }
+    else {
+        loop {
+            let next = schedule.start_next(b)
+            let .Some(job) = move next else { break }
+            b.build_project(mut job, shared, false)
+            schedule.finish(b, move job, mut out)
+        }
+    }
+    let SharedState { times, files } = std.sync.Mutex.into_inner(move shared)
+    b.times = move times
+    b.files = move files
+    let Schedule { tasks, outcome, .. } = move schedule
+    b.tasks = move tasks
+    outcome
+}
+
+/// How many projects are built at the same time.
+fn Builder.builder_count(b: Builder) -> u64 {
+    // The clock of the reference's tests goes on whenever someone looks at it.
+    if b.command.compiler_options.single_threaded.is_true() || b.sys.testing { return 1 }
+    std.num.min((b.command.build_options.builders ?? 4).to_u64(), b.order.len())
+}
+
+fn Builder.build_in_parallel(
+    b: Builder, mut schedule: Schedule, shared: view std.sync.Mutex<SharedState>, builders: u64, mut out: std.bytes.Bytes,
+) needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } {
+    let ready: std.sync.Channel<BuildJob> = std.sync.Channel.unbounded()
+    let done: std.sync.Channel<BuildJob> = std.sync.Channel.unbounded()
+    scope {
+        let threads = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..builders { threads.push_linear(fork { b.build_from_channel(ready, done, shared) }) }
+        let running: u64 = 0
+        loop {
+            while running < builders {
+                let next = schedule.start_next(b)
+                let .Some(job) = move next else { break }
+                let _ = ready.send(move job)
+                running += 1
+            }
+            if running == 0 { break }
+            let job = try { done.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+            running -= 1
+            if job.is_too_deep { b.compile_program(mut job, shared, false) }
+            schedule.finish(b, move job, mut out)
+        }
+        ready.close()
+        threads.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.release(move ready)
+    std.sync.Channel.release(move done)
+}
+
+/// What a builder does until there are no more projects.
+fn Builder.build_from_channel(
+    b: Builder, ready: view std.sync.Channel<BuildJob>, done: view std.sync.Channel<BuildJob>, shared: view std.sync.Mutex<SharedState>,
+) needs { std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools } {
+    loop {
+        let job = try { ready.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        b.build_project(mut job, shared, true)
+        let _ = done.send(move job)
+    }
+}

@@ -61,6 +61,8 @@ struct FilesParser {
     lib_store: Option<LibStore> = .None
     max_depth: u32 = 0
     mapping: ContentMapping = ContentMapping {}
+    /// A file nests too deeply for this thread's stack, so the program has to be loaded on the main thread.
+    is_too_deep: bool = false
 }
 
 /// A copy of a package that is in the program already. Its importers get the first copy's file.
@@ -125,22 +127,41 @@ pub fn new_program(
 ) -> LoadedProgram
     needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks }
 {
-    let p = process_all_program_files(move config, configs, mut config_files, default_library_path, libs, earlier, move lib_store, use_sources_of_references)
+    let p = process_all_program_files(
+        move config, configs, mut config_files, default_library_path, libs, earlier, move lib_store, use_sources_of_references, false,
+    ) ?? unreachable("a program that the main thread can't load")
+    p.finish_loading()
+    p
+}
+
+/// `new_program` for a worker thread. Answers nothing when a file nests too deeply for its stack: then the main thread has to load
+/// the program and to do all other work on it.
+pub fn new_program_on_worker(
+    move config: ParsedCommandLine, mut config_files: DiagFileList, default_library_path: str, configs: Option<view ProjectConfigs>,
+) -> Option<LoadedProgram>
+    needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks }
+{
+    let p = process_all_program_files(move config, configs, mut config_files, default_library_path, .None, .None, .None, false, true)?
+    p.finish_loading()
+    .Some(move p)
+}
+
+fn LoadedProgram.finish_loading(mut p: LoadedProgram) needs { ts.vfs.Fs, ts.module.Cache } {
     p.program.common_source_directory = p.program.compute_common_source_directory()
     p.program.content_mapper_format_diagnostics = p.program.compute_content_mapper_format_diagnostics()
     p.verify_compiler_options()
     p.include_diagnostics = p.compute_include_diagnostics()
-    p
 }
 
 fn process_all_program_files(
     move config: ParsedCommandLine, configs: Option<view ProjectConfigs>, mut config_files: DiagFileList,
     default_library_path: str, libs: Option<view ParsedLibs>, earlier: Option<view ParsedFiles>, move lib_store: Option<LibStore>,
-    use_sources_of_references: bool,
-) -> LoadedProgram needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks } {
+    use_sources_of_references: bool, on_worker: bool,
+) -> Option<LoadedProgram> needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks } {
     let l = FileLoader.new(config.options.clone(), config.base_directory.clone(), default_library_path.clone())
     l.libs = libs
     l.earlier = earlier
+    l.on_worker = on_worker
     let uses_sources = use_sources_of_references && !config.options.disable_source_of_project_reference_redirect.is_true()
     l.references = parse_project_references(config, configs, mut config_files, uses_sources)
     if uses_sources { l.resolver.outputs = l.references.output_files(l.case_sensitive) }
@@ -150,6 +171,11 @@ fn process_all_program_files(
     w.root_tasks = w.tasks.len().to_u32()
     w.mapping = ContentMapping.new(config)
     w.parse(l, config)
+    if w.is_too_deep {
+        // The main thread goes on with the same project of the tools.
+        let _ = w.mapping.finish()
+        return .None
+    }
     let load_times = w.get_load_times()
     let option_diagnostics = w.mapping.option_diagnostics(config)
     let content_mapper_inputs = w.mapping.finish()
@@ -175,7 +201,7 @@ fn process_all_program_files(
         r.program.package_jsons.insert(directory.clone(), json)
     }
     for (directory, json) in move ts.module.read_package_jsons_of_names(r.program, l.resolver) { r.program.package_jsons.insert(directory, json) }
-    move r
+    .Some(move r)
 }
 
 // ---- Root files
@@ -247,6 +273,10 @@ fn FilesParser.parse(mut w: FilesParser, l: FileLoader, config: ParsedCommandLin
         files.add(rest, std.tasks.par_map_dynamic(rest, 1) { job => l.load(job, true) })
         for job in jobs {
             let loaded = files.take(job)
+            if loaded.too_deep && l.on_worker {
+                w.is_too_deep = true
+                return
+            }
             w.finish(job.task, if loaded.too_deep { l.load(job, false) } else { move loaded }, l.case_sensitive)
         }
         let next: Vec<(u32, u32)> = []
