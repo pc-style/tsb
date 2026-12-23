@@ -4,6 +4,10 @@ namespace ts
 
 /// `compare_types` is `.Assignable` where the reference passes nil.
 pub fn Checker.new_inference_context(mut c: Checker, type_parameters: List<Type>, signature: Signature, flags: u32, compare_types: TypeComparer) -> InferenceContext {
+    if c.len(type_parameters) == 1 {
+        let only = c.new_inference_info(c.at(type_parameters, 0))
+        return c.new_inference_context_worker(c.list([only]), signature, flags, compare_types)
+    }
     let inferences: Vec<InferenceInfo> = []
     for i in 0..c.len(type_parameters) { inferences.push(c.new_inference_info(c.at(type_parameters, i))) }
     c.new_inference_context_worker(c.list(inferences), signature, flags, compare_types)
@@ -29,13 +33,12 @@ pub fn Checker.clone_inferred_part_of_context(mut c: Checker, n: InferenceContex
 
 pub fn Checker.new_inference_context_worker(mut c: Checker, inferences: List<InferenceInfo>, signature: Signature, flags: u32, compare_types: TypeComparer) -> InferenceContext {
     let n = InferenceContext { i: c.inference_contexts.len().to_u32() }
-    c.inference_contexts.push(InferenceContextData.default())
-    c.set_context_inferences(n, inferences)
-    c.set_context_signature(n, signature)
-    c.set_context_flags(n, flags)
-    c.set_context_compare_types(n, compare_types)
-    c.set_context_mapper(n, c.new_mapper(.FixingInference { context: n }))
-    c.set_context_non_fixing_mapper(n, c.new_mapper(.Inference { context: n }))
+    let mapper = c.new_mapper(.FixingInference { context: n })
+    let non_fixing_mapper = c.new_mapper(.Inference { context: n })
+    c.inference_contexts.push(InferenceContextData {
+        inferences, signature, flags, compare_types, mapper, non_fixing_mapper, return_mapper: NIL_MAPPER, outer_return_mapper: NIL_MAPPER,
+        inferred_type_parameters: List { i: 0 }, intra_expression_inference_sites: [],
+    })
     n
 }
 
@@ -71,7 +74,14 @@ pub fn Checker.infer_from_intra_expression_sites(mut c: Checker, n: InferenceCon
     c.inference_contexts[n.i].intra_expression_inference_sites.clear()
 }
 
+@inline
 pub fn Checker.get_inferred_type(mut c: Checker, n: InferenceContext, index: i32) -> Type {
+    let known = c.inference_inferred_type(c.at(c.context_inferences(n), index.to_u32()))
+    if known.some() { known } else { c.get_inferred_type_worker(n, index) }
+}
+
+@inline(never)
+priv fn Checker.get_inferred_type_worker(mut c: Checker, n: InferenceContext, index: i32) -> Type {
     let inference = c.at(c.context_inferences(n), index.to_u32())
     if c.inference_inferred_type(inference).nil() {
         if c.inference_type_parameter(inference) == c.error_type {
@@ -180,11 +190,13 @@ priv fn Checker.covariant_inference_fits(mut c: Checker, n: InferenceContext, in
 }
 
 pub fn Checker.get_inferred_types(mut c: Checker, n: InferenceContext) -> List<Type> {
-    let result: Vec<Type> = []
-    let list20 = c.context_inferences(n)
-    for i in 0..c.len(list20) {
-        result.push(c.get_inferred_type(n, i.to_i32()))
+    let inferences = c.context_inferences(n)
+    if c.len(inferences) == 1 {
+        let only = c.get_inferred_type(n, 0)
+        return c.list([only])
     }
+    let result: Vec<Type> = Vec.with_capacity(c.len(inferences).to_u64())
+    for i in 0..c.len(inferences) { result.push(c.get_inferred_type(n, i.to_i32())) }
     c.list(result)
 }
 
@@ -218,6 +230,11 @@ pub fn Checker.get_covariant_inference(mut c: Checker, inference: InferenceInfo,
     // the type parameter was fixed during inference or does not occur at top-level in the return type.
     let primitive_constraint = c.has_primitive_constraint(c.inference_type_parameter(inference)) || c.is_const_type_variable(c.inference_type_parameter(inference), 0)
     let widen_literal_types = !primitive_constraint && c.inference_top_level(inference) && (c.inference_is_fixed(inference) || !c.is_type_parameter_at_top_level_in_return_type(signature, c.inference_type_parameter(inference)))
+    if c.len(candidates) == 1 {
+        let only = c.at(candidates, 0)
+        let base = if primitive_constraint { c.get_regular_type_of_literal_type(only) } else if widen_literal_types { c.get_widened_literal_type(only) } else { only }
+        return c.get_widened_type(base)
+    }
     let base_candidates = candidates
     if primitive_constraint || widen_literal_types {
         let mapped: Vec<Type> = []
@@ -387,7 +404,7 @@ pub fn Checker.literal_types_with_same_base_type(mut c: Checker, types: List<Typ
 }
 
 pub fn Checker.is_from_inference_blocked_source(c: Checker, t: Type) -> bool {
-    if c.type_symbol(t).nil() { return false }
+    if c.skip_direct_inference_nodes.is_empty() || c.type_symbol(t).nil() { return false }
     let declarations = c.a.sym_declarations(c.type_symbol(t))
     for i in 0..c.a.len(declarations) { if c.is_skip_direct_inference_node(c.a.at(declarations, i)) { return true } }
     false
@@ -433,11 +450,26 @@ pub fn Checker.some_has_inference_candidates(c: Checker, infos: List<InferenceIn
     false
 }
 
-pub fn Checker.has_inference_candidates_or_default(c: Checker, info: InferenceInfo) -> bool {
+pub fn Checker.has_inference_candidates_or_default(mut c: Checker, info: InferenceInfo) -> bool {
     c.has_inference_candidates(info) || c.has_type_parameter_default(c.inference_type_parameter(info))
 }
 
-pub fn Checker.has_type_parameter_default(c: Checker, tp: Type) -> bool {
+@inline
+pub fn Checker.has_type_parameter_default(mut c: Checker, tp: Type) -> bool {
+    // The instantiations of a type parameter ask this again and again.
+    if c.type_flags(tp) & TypeFlagsTypeParameter == 0 { return c.declares_type_parameter_default(tp) }
+    let known = c.type_parameter_has_default(tp)
+    if known != .Unknown { known == .True } else { c.find_type_parameter_default(tp) }
+}
+
+@inline(never)
+priv fn Checker.find_type_parameter_default(mut c: Checker, tp: Type) -> bool {
+    let has_default = c.declares_type_parameter_default(tp)
+    c.set_type_parameter_has_default(tp, Tristate.from_bool(has_default))
+    has_default
+}
+
+priv fn Checker.declares_type_parameter_default(c: Checker, tp: Type) -> bool {
     if c.type_symbol(tp).some() {
         let list26 = c.a.sym_declarations(c.type_symbol(tp))
         for i26 in 0..c.a.len(list26) {

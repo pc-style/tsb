@@ -20,27 +20,55 @@ pub struct InferenceState {
     pub cleared: bool = false
 }
 
-/// The reference's `visited` map, keyed by the types, the priority and the variances. Pairs of types are looked up in `heads`;
-/// entries that differ in the rest are chained.
+/// The reference's `visited` map, keyed by the types, the priority and the variances.
 pub struct VisitedInferences {
-    priv heads: SmallMap = SmallMap {} // pair(source, target); an entry, counted from 1
     priv entries: Vec<VisitedInference> = []
+    /// `round << 32 | entry`, a power of two long and at most half full. A slot with another round is free, so clearing costs nothing.
+    priv slots: Vec<u64> = []
+    priv round: u64 = 1
 }
 @derive(Copy)
-struct VisitedInference { variant: u32, status: i32, next: u32 }
+struct VisitedInference { types: u64, variant: u32, status: i32 }
 
-/// The entry for a key, counted from 1, or 0.
-priv fn VisitedInferences.find(v: VisitedInferences, types: u64, variant: u32) -> u32 {
-    let at = v.heads.get(types)
-    while at != 0 && v.entries[at - 1].variant != variant { at = v.entries[at - 1].next }
-    at
+priv fn VisitedInferences.new() -> VisitedInferences { VisitedInferences { slots: Vec.filled(64, 0) } }
+
+/// The entry for a key, counted from 1, and whether this made it.
+@inline
+priv fn VisitedInferences.enter(mut v: VisitedInferences, types: u64, variant: u32) -> (u64, bool) {
+    let mask = v.slots.len() - 1
+    let at = visited_hash(types, variant) & mask
+    while v.slots[at] >> 32 == v.round {
+        let entry = v.slots[at] & 0xffff_ffff
+        let known = v.entries[entry - 1]
+        if known.types == types && known.variant == variant { return (entry, false) }
+        at = (at + 1) & mask
+    }
+    v.entries.push(VisitedInference { types, variant, status: InferencePriorityCircularity })
+    let made = v.entries.len()
+    v.slots[at] = v.round << 32 | made
+    if made * 2 > mask { v.grow() }
+    (made, true)
 }
-priv fn VisitedInferences.add(mut v: VisitedInferences, types: u64, variant: u32, status: i32) -> u32 {
-    v.entries.push(VisitedInference { variant, status, next: v.heads.get(types) })
-    let made = v.entries.len().to_u32()
-    v.heads.set(types, made)
-    made
+
+@inline(never)
+priv fn VisitedInferences.grow(mut v: VisitedInferences) {
+    v.slots = Vec.filled(v.slots.len() * 2, 0)
+    let mask = v.slots.len() - 1
+    for i in 0..v.entries.len() {
+        let at = visited_hash(v.entries[i].types, v.entries[i].variant) & mask
+        while v.slots[at] != 0 { at = (at + 1) & mask }
+        v.slots[at] = v.round << 32 | i + 1
+    }
 }
+
+@inline
+priv fn VisitedInferences.clear(mut v: VisitedInferences) {
+    v.round += 1
+    v.entries.clear()
+}
+
+@inline
+priv fn visited_hash(types: u64, variant: u32) -> u64 { std.hash.wymix(types ^ variant.to_u64() << 8, 0xa076_1d64_78bd_642f) }
 
 /// The functions that the reference passes to `invokeOnce`.
 @derive(Copy, Eq)
@@ -51,26 +79,41 @@ pub enum InferenceAction { AliasTypeArguments, ReferenceTypeArguments, Condition
 pub enum InferenceMatch { TypeOrBaseIdentical, CloselyMatched, Identical }
 
 pub fn Checker.infer_types(mut c: Checker, inferences: List<InferenceInfo>, original_source: Type, original_target: Type, priority: i32, contravariant: bool) {
-    let n = c.free_inference_states.pop() ?? [InferenceState {}]
-    n[0].inferences = inferences
-    n[0].original_source = original_source
-    n[0].original_target = original_target
-    n[0].priority = priority
-    n[0].inference_priority = InferencePriorityMaxValue
-    n[0].contravariant = contravariant
-    n[0].bivariant = false
-    n[0].expanding_flags = ExpandingFlagsNone
-    n[0].propagation_type = NIL_TYPE
-    c.infer_from_types_or_repeat(mut n[0], original_source, original_target)
-    n[0].visited.heads.clear()
-    n[0].visited.entries.clear()
-    n[0].source_stack.clear()
-    n[0].target_stack.clear()
+    // `inferFromTypes` begins with this question, and for many parameters it ends there.
+    if !c.could_contain_type_variables(original_target) { return }
+    let n = c.free_inference_states.pop() ?? [InferenceState { visited: VisitedInferences.new() }]
+    c.infer_types_with(mut n[0], inferences, original_source, original_target, priority, contravariant)
     c.free_inference_states.push(move n)
 }
 
+@inline
+priv fn Checker.infer_types_with(
+    mut c: Checker, mut n: InferenceState, inferences: List<InferenceInfo>, original_source: Type, original_target: Type, priority: i32, contravariant: bool,
+) {
+    n.inferences = inferences
+    n.original_source = original_source
+    n.original_target = original_target
+    n.priority = priority
+    n.inference_priority = InferencePriorityMaxValue
+    n.contravariant = contravariant
+    n.bivariant = false
+    n.expanding_flags = ExpandingFlagsNone
+    n.propagation_type = NIL_TYPE
+    c.infer_from_types_or_repeat(mut n, original_source, original_target)
+    n.visited.clear()
+    n.source_stack.clear()
+    n.target_stack.clear()
+}
+
+@inline
 pub fn Checker.infer_from_types(mut c: Checker, mut n: InferenceState, source: Type, target: Type) {
     c.inference_memo.steps += 1
+    // Nothing can be inferred to most of the other types, such as literals.
+    if c.type_flags(target) & TypeFlagsStructuredOrInstantiable != 0 { c.infer_from_types_worker(mut n, source, target) }
+}
+
+@inline(never)
+priv fn Checker.infer_from_types_worker(mut c: Checker, mut n: InferenceState, source: Type, target: Type) {
     let target = target
     let source = source
     if !c.could_contain_type_variables(target) || c.is_no_infer_type(target) {
@@ -93,7 +136,9 @@ pub fn Checker.infer_from_types(mut c: Checker, mut n: InferenceState, source: T
         // And if there weren't any type arguments, there's no reason to run inference as the types must be the same.
         return
     }
-    if source == target && c.type_flags(source) & TypeFlagsUnionOrIntersection != 0 {
+    let source_flags = c.type_flags(source)
+    let target_flags = c.type_flags(target)
+    if source == target && source_flags & TypeFlagsUnionOrIntersection != 0 {
         // When source and target are the same union or intersection type, just relate each constituent
         // type to itself.
         let items = c.type_types(source)
@@ -103,8 +148,8 @@ pub fn Checker.infer_from_types(mut c: Checker, mut n: InferenceState, source: T
         }
         return
     }
-    if c.type_flags(target) & TypeFlagsUnion != 0 {
-        let source_types = if c.type_flags(source) & TypeFlagsUnion != 0 { c.union_types(source) } else { c.list([source]) }
+    if target_flags & TypeFlagsUnion != 0 {
+        let source_types = if source_flags & TypeFlagsUnion != 0 { c.union_types(source) } else { c.list([source]) }
         // First, infer between identically matching source and target constituents and remove the
         // matching types.
         let (temp_sources, temp_targets) = c.infer_from_matching_types(mut n, source_types, c.type_types(target), .TypeOrBaseIdentical, false)
@@ -126,13 +171,15 @@ pub fn Checker.infer_from_types(mut c: Checker, mut n: InferenceState, source: T
             return
         }
         source = c.get_union_type(sources)
-    } else if c.type_flags(target) & TypeFlagsIntersection != 0 && !c.every_non_generic_object_type(c.union_types(target)) {
+        source_flags = c.type_flags(source)
+        target_flags = c.type_flags(target)
+    } else if target_flags & TypeFlagsIntersection != 0 && !c.every_non_generic_object_type(c.union_types(target)) {
         // We reduce intersection types unless they're simple combinations of object types. For example,
         // when inferring from 'string[] & { extra: any }' to 'string[] & T' we want to remove string[] and
         // infer { extra: any } for T. But when inferring to 'string[] & Iterable<T>' we want to keep the
         // string[] on the source side and infer string for T.
-        if c.type_flags(source) & TypeFlagsUnion == 0 {
-            let source_types = if c.type_flags(source) & TypeFlagsIntersection != 0 { c.union_types(source) } else { c.list([source]) }
+        if source_flags & TypeFlagsUnion == 0 {
+            let source_types = if source_flags & TypeFlagsIntersection != 0 { c.union_types(source) } else { c.list([source]) }
             // Infer between identically matching source and target constituents and remove the matching types.
             let (sources, targets) = c.infer_from_matching_types(mut n, source_types, c.type_types(target), .Identical, false)
             if c.len(sources) == 0 || c.len(targets) == 0 {
@@ -140,15 +187,18 @@ pub fn Checker.infer_from_types(mut c: Checker, mut n: InferenceState, source: T
             }
             source = c.get_intersection_type(sources)
             target = c.get_intersection_type(targets)
+            source_flags = c.type_flags(source)
+            target_flags = c.type_flags(target)
         }
     }
-    if c.type_flags(target) & (TypeFlagsIndexedAccess | TypeFlagsSubstitution) != 0 {
+    if target_flags & (TypeFlagsIndexedAccess | TypeFlagsSubstitution) != 0 {
         if c.is_no_infer_type(target) {
             return
         }
         target = c.get_actual_type_variable(target)
+        target_flags = c.type_flags(target)
     }
-    if c.type_flags(target) & TypeFlagsTypeVariable != 0 {
+    if target_flags & TypeFlagsTypeVariable != 0 {
         // Skip inference if the source is "blocked", which is used by the language service to
         // prevent inference on nodes currently being edited.
         if c.is_from_inference_blocked_source(source) {
@@ -199,7 +249,7 @@ pub fn Checker.infer_from_types(mut c: Checker, mut n: InferenceState, source: T
                         c.clear_inferred_types(mut n)
                     }
                 }
-                if n.priority & InferencePriorityReturnType == 0 && c.type_flags(target) & TypeFlagsTypeParameter != 0 && c.inference_top_level(inference) && !c.is_type_parameter_at_top_level(n.original_target, target, 0) {
+                if n.priority & InferencePriorityReturnType == 0 && target_flags & TypeFlagsTypeParameter != 0 && c.inference_top_level(inference) && !c.is_type_parameter_at_top_level(n.original_target, target, 0) {
                     c.set_inference_top_level(inference, false)
                     c.clear_inferred_types(mut n)
                 }
@@ -211,7 +261,7 @@ pub fn Checker.infer_from_types(mut c: Checker, mut n: InferenceState, source: T
         let simplified = c.get_simplified_type(target, false)
         if simplified != target {
             c.infer_from_types(mut n, source, simplified)
-        } else if c.type_flags(target) & TypeFlagsIndexedAccess != 0 {
+        } else if target_flags & TypeFlagsIndexedAccess != 0 {
             let index_type = c.get_simplified_type(c.indexed_access_index_type(target), false)
             // Generally simplifications of instantiable indexes are avoided to keep relationship checking correct, however if our target is an access, we can consider
             // that key of that access to be "instantiated", since we're looking to find the infernce goal in any way we can.
@@ -223,38 +273,42 @@ pub fn Checker.infer_from_types(mut c: Checker, mut n: InferenceState, source: T
             }
         }
     }
-    if c.type_object_flags(source) & ObjectFlagsReference != 0 && c.type_object_flags(target) & ObjectFlagsReference != 0 && (c.object_target(source) == c.object_target(target) || c.is_array_type(source) && c.is_array_type(target)) && !(c.object_node(source).some() && c.object_node(target).some()) {
+    let source_object_flags = c.type_object_flags(source)
+    if source_object_flags & c.type_object_flags(target) & ObjectFlagsReference != 0 && (c.object_target(source) == c.object_target(target) || c.is_array_type(source) && c.is_array_type(target)) && !(c.object_node(source).some() && c.object_node(target).some()) {
         // If source and target are references to the same generic type, infer from type arguments
         c.invoke_once(mut n, source, target, .ReferenceTypeArguments)
-    } else if c.type_flags(source) & TypeFlagsIndex != 0 && c.type_flags(target) & TypeFlagsIndex != 0 {
+    } else if source_flags & target_flags & TypeFlagsIndex != 0 {
         c.infer_from_contravariant_types(mut n, c.index_target(source), c.index_target(target))
-    } else if (c.is_literal_type(source) || c.type_flags(source) & TypeFlagsString != 0) && c.type_flags(target) & TypeFlagsIndex != 0 {
+    } else if target_flags & TypeFlagsIndex != 0 && (source_flags & TypeFlagsString != 0 || c.is_literal_type(source)) {
         let empty = c.create_empty_object_type_from_string_literal(source)
         c.infer_from_contravariant_types_with_priority(mut n, empty, c.index_target(target), InferencePriorityLiteralKeyof)
-    } else if c.type_flags(source) & TypeFlagsIndexedAccess != 0 && c.type_flags(target) & TypeFlagsIndexedAccess != 0 {
+    } else if source_flags & target_flags & TypeFlagsIndexedAccess != 0 {
         c.infer_from_types(mut n, c.indexed_access_object_type(source), c.indexed_access_object_type(target))
         c.infer_from_types(mut n, c.indexed_access_index_type(source), c.indexed_access_index_type(target))
-    } else if c.type_flags(source) & TypeFlagsStringMapping != 0 && c.type_flags(target) & TypeFlagsStringMapping != 0 {
+    } else if source_flags & target_flags & TypeFlagsStringMapping != 0 {
         if c.type_symbol(source) == c.type_symbol(target) {
             c.infer_from_types(mut n, c.string_mapping_target(source), c.string_mapping_target(target))
         }
-    } else if c.type_flags(source) & TypeFlagsSubstitution != 0 {
+    } else if source_flags & TypeFlagsSubstitution != 0 {
         c.infer_from_types(mut n, c.substitution_base_type(source), target)
         // Make substitute inference at a lower priority
         c.infer_with_priority(mut n, c.get_substitution_intersection(source), target, InferencePrioritySubstituteSource)
-    } else if c.type_flags(target) & TypeFlagsConditional != 0 {
+    } else if target_flags & TypeFlagsConditional != 0 {
         c.invoke_once(mut n, source, target, .ConditionalType)
-    } else if c.type_flags(target) & TypeFlagsUnionOrIntersection != 0 {
-        c.infer_to_multiple_types(mut n, source, c.type_types(target), c.type_flags(target))
-    } else if c.type_flags(source) & TypeFlagsUnion != 0 {
+    } else if target_flags & TypeFlagsUnionOrIntersection != 0 {
+        c.infer_to_multiple_types(mut n, source, c.type_types(target), target_flags)
+    } else if source_flags & TypeFlagsUnion != 0 {
         // Source is a union or intersection type, infer from each constituent type
         let items = c.type_types(source)
         for i in 0..c.len(items) {
             let source_type = c.at(items, i)
             c.infer_from_types(mut n, source_type, target)
         }
-    } else if c.type_flags(target) & TypeFlagsTemplateLiteral != 0 {
+    } else if target_flags & TypeFlagsTemplateLiteral != 0 {
         c.infer_to_template_literal_type(mut n, source, target)
+    } else if source_flags & TypeFlagsObject != 0 && source_object_flags & ObjectFlagsMapped == 0 {
+        // The common case of the next branch: such a type is its own reduced and apparent type.
+        c.invoke_once(mut n, source, target, .ObjectTypes)
     } else {
         source = c.get_reduced_type(source)
         if c.is_generic_mapped_type(source) && c.is_generic_mapped_type(target) {
@@ -357,12 +411,11 @@ pub fn Checker.infer_from_contravariant_types_if_strict_function_types(mut c: Ch
 pub fn Checker.invoke_once(mut c: Checker, mut n: InferenceState, source: Type, target: Type, action: InferenceAction) {
     let types = pair(source.i, target.i)
     let variant = n.priority.to_u32() << 2 | (if n.contravariant { 2 } else { 0 }) | (if n.bivariant { 1 } else { 0 })
-    let entry = n.visited.find(types, variant)
-    if entry != 0 {
+    let (entry, is_new) = n.visited.enter(types, variant)
+    if !is_new {
         n.inference_priority = std.num.min(n.inference_priority, n.visited.entries[entry - 1].status)
         return
     }
-    entry = n.visited.add(types, variant, InferencePriorityCircularity)
     let save_inference_priority = n.inference_priority
     n.inference_priority = InferencePriorityMaxValue
     // We stop inferring and report a circularity if we encounter duplicate recursion identities on both
@@ -393,7 +446,30 @@ pub fn Checker.invoke_once(mut c: Checker, mut n: InferenceState, source: Type, 
     n.inference_priority = std.num.min(n.inference_priority, save_inference_priority)
 }
 
+/// Types with one of these flags can be identical to a type with other flags, because they may simplify.
+const FLAGS_MAY_CHANGE: u32 = TypeFlagsUnionOrIntersection | TypeFlagsIndexedAccess | TypeFlagsConditional | TypeFlagsSubstitution
+
+/// Settles most pairs, which differ in their flags or symbols.
+@inline
 priv fn Checker.inference_matches(mut c: Checker, matches: InferenceMatch, s: Type, t: Type) -> bool {
+    let source_flags = c.type_flags(s)
+    let target_flags = c.type_flags(t)
+    if matches == .CloselyMatched {
+        if source_flags & target_flags & TypeFlagsObject == 0 || c.type_symbol(s) != c.type_symbol(t) {
+            if c.type_alias(s).nil() || c.type_alias(t).nil() { return false }
+        }
+    } else {
+        if s == t { return true }
+        if source_flags != target_flags && (source_flags | target_flags) & FLAGS_MAY_CHANGE == 0 {
+            return matches == .TypeOrBaseIdentical
+                && (target_flags & TypeFlagsString != 0 && source_flags & TypeFlagsStringLiteral != 0 || target_flags & TypeFlagsNumber != 0 && source_flags & TypeFlagsNumberLiteral != 0)
+        }
+    }
+    c.inference_matches_worker(matches, s, t)
+}
+
+@inline(never)
+priv fn Checker.inference_matches_worker(mut c: Checker, matches: InferenceMatch, s: Type, t: Type) -> bool {
     match matches {
         .TypeOrBaseIdentical => c.is_type_or_base_identical_to(s, t),
         .CloselyMatched => c.is_type_closely_matched_by(s, t),
@@ -443,6 +519,9 @@ pub fn Checker.infer_from_matching_types(mut c: Checker, mut n: InferenceState, 
 
 /// The types that aren't in `removed`.
 priv fn Checker.without(mut c: Checker, types: List<Type>, removed: [Type]) -> List<Type> {
+    // Most lists have one or two types, and need no memory here.
+    if c.len(types) == removed.len().to_u32() { return c.list([]) }
+    if c.len(types) == 2 { return c.list([c.at(types, if c.at(types, 0) == removed[0] { 1 } else { 0 })]) }
     let kept: Vec<Type> = []
     for i in 0..c.len(types) {
         let found = false
@@ -497,8 +576,9 @@ pub fn Checker.infer_to_multiple_types(mut c: Checker, mut n: InferenceState, so
     let type_variable_count: i32 = 0
     if target_flags & TypeFlagsUnion != 0 {
         let naked_type_variable: Type = NIL_TYPE
-        let sources = if c.type_flags(source) & TypeFlagsUnion != 0 { c.vec(c.union_types(source)) } else { Vec.filled(1, source) }
-        let matched = Vec.filled(sources.len(), false)
+        let sources = if c.type_flags(source) & TypeFlagsUnion != 0 { c.union_types(source) } else { c.list([source]) }
+        // Empty until there is a match.
+        let matched: Vec<bool> = []
         let inference_circularity = false
         // First infer to types that are not naked type variables. For each source type we
         // track whether inferences were made from that particular type to some target with
@@ -510,11 +590,12 @@ pub fn Checker.infer_to_multiple_types(mut c: Checker, mut n: InferenceState, so
                 naked_type_variable = t
                 type_variable_count += 1
             } else {
-                for i in 0..sources.len() {
+                for i in 0..c.len(sources) {
                     let save_inference_priority = n.inference_priority
                     n.inference_priority = InferencePriorityMaxValue
-                    c.infer_from_types(mut n, sources[i], t)
+                    c.infer_from_types(mut n, c.at(sources, i), t)
                     if n.inference_priority == n.priority {
+                        if matched.is_empty() { matched = Vec.filled(c.len(sources).to_u64(), false) }
                         matched[i] = true
                     }
                     inference_circularity = inference_circularity || n.inference_priority == InferencePriorityCircularity
@@ -537,15 +618,14 @@ pub fn Checker.infer_to_multiple_types(mut c: Checker, mut n: InferenceState, so
         // types from which no inferences have been made so far and infer from that union to the
         // naked type variable.
         if type_variable_count == 1 && !inference_circularity {
-            let unmatched: Vec<Type> = []
-            for i in 0..sources.len() {
-                let s = sources[i]
-                if !matched[i] {
-                    unmatched.push(s)
-                }
+            let unmatched = sources
+            if !matched.is_empty() {
+                let left: Vec<Type> = []
+                for i in 0..c.len(sources) { if !matched[i] { left.push(c.at(sources, i)) } }
+                unmatched = c.list(left)
             }
-            if !unmatched.is_empty() {
-                c.infer_from_types(mut n, c.get_union_type(c.list(unmatched)), naked_type_variable)
+            if c.len(unmatched) != 0 {
+                c.infer_from_types(mut n, c.get_union_type(unmatched), naked_type_variable)
                 return
             }
         }
@@ -896,8 +976,11 @@ pub fn Checker.infer_from_object_types(mut c: Checker, mut n: InferenceState, so
         }
     }
     c.infer_from_properties(mut n, source, target)
-    c.infer_from_signatures(mut n, source, target, SignatureKindCall)
-    c.infer_from_signatures(mut n, source, target, SignatureKindConstruct)
+    let apparent = c.get_reduced_apparent_type(source)
+    let call_signatures = c.get_signatures_of_structured_type(apparent, SignatureKindCall)
+    if c.len(call_signatures) != 0 { c.infer_from_signatures(mut n, call_signatures, target, SignatureKindCall) }
+    let construct_signatures = c.get_signatures_of_structured_type(apparent, SignatureKindConstruct)
+    if c.len(construct_signatures) != 0 { c.infer_from_signatures(mut n, construct_signatures, target, SignatureKindConstruct) }
     c.infer_from_index_types(mut n, source, target)
 }
 
@@ -913,23 +996,22 @@ pub fn Checker.infer_from_properties(mut c: Checker, mut n: InferenceState, sour
 }
 
 priv fn Checker.has_skip_direct_inference_declaration(c: Checker, symbol: Symbol) -> bool {
+    if c.skip_direct_inference_nodes.is_empty() { return false }
     let declarations = c.a.sym_declarations(symbol)
     for i in 0..c.a.len(declarations) { if c.is_skip_direct_inference_node(c.a.at(declarations, i)) { return true } }
     false
 }
 
-pub fn Checker.infer_from_signatures(mut c: Checker, mut n: InferenceState, source: Type, target: Type, kind: u32) {
-    let source_signatures = c.get_signatures_of_type(source, kind)
+/// `source_signatures` is `getSignaturesOfType(source, kind)`, which the caller has read because it is mostly empty.
+pub fn Checker.infer_from_signatures(mut c: Checker, mut n: InferenceState, source_signatures: List<Signature>, target: Type, kind: u32) {
     let source_len = c.len(source_signatures).to_i32()
-    if source_len > 0 {
-        // We match source and target signatures from the bottom up, and if the source has fewer signatures
-        // than the target, we infer from the first source signature to the excess target signatures.
-        let target_signatures = c.get_signatures_of_type(target, kind)
-        let target_len = c.len(target_signatures).to_i32()
-        for i in 0..target_len {
-            let source_index = std.num.max(source_len - target_len + i, 0)
-            c.infer_from_signature(mut n, c.get_base_signature(c.at(source_signatures, source_index.to_u32())), c.get_erased_signature(c.at(target_signatures, i.to_u32())))
-        }
+    // We match source and target signatures from the bottom up, and if the source has fewer signatures
+    // than the target, we infer from the first source signature to the excess target signatures.
+    let target_signatures = c.get_signatures_of_type(target, kind)
+    let target_len = c.len(target_signatures).to_i32()
+    for i in 0..target_len {
+        let source_index = std.num.max(source_len - target_len + i, 0)
+        c.infer_from_signature(mut n, c.get_base_signature(c.at(source_signatures, source_index.to_u32())), c.get_erased_signature(c.at(target_signatures, i.to_u32())))
     }
 }
 
@@ -940,9 +1022,18 @@ pub fn Checker.infer_from_signature(mut c: Checker, mut n: InferenceState, sourc
         // Once we descend into a bivariant signature we remain bivariant for all nested inferences
         n.bivariant = n.bivariant || kind is .MethodDeclaration | .MethodSignature | .Constructor
         let w = c.parameter_walk(source, target)
-        for i in 0..PARAMETER_WALK_EXTRA + w.param_count {
-            let (s, t) = c.parameter_pair(w, i)
+        if c.signature_this_parameter(source).some() {
+            let (s, t) = c.this_type_pair(source, target)
             if t.some() { c.infer_from_contravariant_types_if_strict_function_types(mut n, s, t) }
+        }
+        for i in 0..w.param_count {
+            let s = c.get_type_at_position(source, i)
+            let t = c.get_type_at_position(target, i)
+            c.infer_from_contravariant_types_if_strict_function_types(mut n, s, t)
+        }
+        if w.target_rest_type.some() {
+            let s = c.source_rest_type(w, source)
+            c.infer_from_contravariant_types_if_strict_function_types(mut n, s, w.target_rest_type)
         }
         n.bivariant = save_bivariant
     }
@@ -950,11 +1041,10 @@ pub fn Checker.infer_from_signature(mut c: Checker, mut n: InferenceState, sourc
     if t.some() { c.infer_from_types(mut n, s, t) }
 }
 
-/// `applyToParameterTypes` as steps, so that the caller can act on each pair with state of its own before the next is made:
-/// step 0 is the `this` types, then come the parameters, and the last step is the rest types.
+/// What `applyToParameterTypes` works out before the first pair. Its callers go through the pairs themselves, as each has state of
+/// its own to change before the next pair is made: the `this` types, the parameters, and the rest types.
 @derive(Copy)
-struct ParameterWalk { source: Signature, target: Signature, target_rest_type: Type, param_count: i32 }
-const PARAMETER_WALK_EXTRA: i32 = 2
+struct ParameterWalk { target_rest_type: Type, param_count: i32 }
 
 priv fn Checker.parameter_walk(mut c: Checker, source: Signature, target: Signature) -> ParameterWalk {
     let source_count = c.get_parameter_count(source)
@@ -963,32 +1053,36 @@ priv fn Checker.parameter_walk(mut c: Checker, source: Signature, target: Signat
     let target_rest_type = c.get_effective_rest_type(target)
     let target_non_rest_count = if target_rest_type.some() { target_count - 1 } else { target_count }
     let param_count = if source_rest_type.some() { target_non_rest_count } else { std.num.min(source_count, target_non_rest_count) }
-    ParameterWalk { source, target, target_rest_type, param_count: std.num.max(param_count, 0) }
+    ParameterWalk { target_rest_type, param_count }
 }
 
-/// The source and target types of a step; both are nil when the step has none.
-priv fn Checker.parameter_pair(mut c: Checker, w: ParameterWalk, step: i32) -> (Type, Type) {
-    if step == 0 {
-        let source_this_type = c.get_this_type_of_signature(w.source)
-        if source_this_type.nil() { return (NIL_TYPE, NIL_TYPE) }
-        let target_this_type = c.get_this_type_of_signature(w.target)
-        return if target_this_type.nil() { (NIL_TYPE, NIL_TYPE) } else { (source_this_type, target_this_type) }
-    }
-    if step <= w.param_count {
-        let s = c.get_type_at_position(w.source, step - 1)
-        return (s, c.get_type_at_position(w.target, step - 1))
-    }
-    if w.target_rest_type.nil() { return (NIL_TYPE, NIL_TYPE) }
+/// The `this` types of the signatures; both are nil unless both signatures have one.
+priv fn Checker.this_type_pair(mut c: Checker, source: Signature, target: Signature) -> (Type, Type) {
+    let source_this_type = c.get_this_type_of_signature(source)
+    if source_this_type.nil() { return (NIL_TYPE, NIL_TYPE) }
+    let target_this_type = c.get_this_type_of_signature(target)
+    if target_this_type.nil() { (NIL_TYPE, NIL_TYPE) } else { (source_this_type, target_this_type) }
+}
+
+/// The source type for the target's rest type.
+priv fn Checker.source_rest_type(mut c: Checker, w: ParameterWalk, source: Signature) -> Type {
     let readonly = c.is_const_type_variable(w.target_rest_type, 0) && !c.some_type(w.target_rest_type, { mut c, t => c.is_mutable_array_like_type(t) })
-    (c.get_rest_type_at_position(w.source, w.param_count, readonly), w.target_rest_type)
+    c.get_rest_type_at_position(source, w.param_count, readonly)
 }
 
 /// `applyToParameterTypes(source, target, (s, t) => c.inferTypes(inferences, s, t, priority, contravariant))`
 pub fn Checker.infer_from_parameter_types(mut c: Checker, source: Signature, target: Signature, inferences: List<InferenceInfo>, priority: i32, contravariant: bool) {
     let w = c.parameter_walk(source, target)
-    for i in 0..PARAMETER_WALK_EXTRA + w.param_count {
-        let (s, t) = c.parameter_pair(w, i)
-        if t.some() { c.infer_types(inferences, s, t, priority, contravariant) }
+    let (s, t) = c.this_type_pair(source, target)
+    if t.some() { c.infer_types(inferences, s, t, priority, contravariant) }
+    for i in 0..w.param_count {
+        let s = c.get_type_at_position(source, i)
+        let t = c.get_type_at_position(target, i)
+        c.infer_types(inferences, s, t, priority, contravariant)
+    }
+    if w.target_rest_type.some() {
+        let s = c.source_rest_type(w, source)
+        c.infer_types(inferences, s, w.target_rest_type, priority, contravariant)
     }
 }
 
@@ -1013,13 +1107,25 @@ pub fn Checker.infer_from_return_types(mut c: Checker, source: Signature, target
     if t.some() { c.infer_types(inferences, s, t, priority, contravariant) }
 }
 
+@inline
 pub fn Checker.infer_from_index_types(mut c: Checker, mut n: InferenceState, source: Type, target: Type) {
+    let index_infos = c.get_index_infos_of_type(target)
+    if c.len(index_infos) != 0 {
+        c.infer_to_index_infos(mut n, source, target, index_infos)
+    } else if c.type_flags(source) & TypeFlagsIntersection != 0 || c.type_object_flags(source) & (ObjectFlagsMapped | ObjectFlagsReverseMapped) != 0 {
+        // The reference asks even when nothing depends on the answer. That resolves the members of mapped types, which other sources
+        // have resolved by now.
+        let _ = c.is_object_type_with_inferable_index(source)
+    }
+}
+
+@inline(never)
+priv fn Checker.infer_to_index_infos(mut c: Checker, mut n: InferenceState, source: Type, target: Type, index_infos: List<IndexInfo>) {
     // Inferences across mapped type index signatures are pretty much the same a inferences to homomorphic variables
     let priority: i32 = InferencePriorityNone
     if c.type_object_flags(source) & c.type_object_flags(target) & ObjectFlagsMapped != 0 {
         priority = InferencePriorityHomomorphicMappedType
     }
-    let index_infos = c.get_index_infos_of_type(target)
     if c.is_object_type_with_inferable_index(source) {
         for i in 0..c.len(index_infos) {
             let target_info = c.at(index_infos, i)
@@ -1256,8 +1362,10 @@ pub fn Checker.resolve_reverse_mapped_type_members(mut c: Checker, t: Type) {
         let inferred_prop = c.new_symbol_ex(SymbolFlagsProperty | c.a.sym_flags(prop) & optional_mask, c.a.sym_name(prop), check_flags)
         c.a.set_sym_declarations(inferred_prop, c.a.sym_declarations(prop))
         let name_type = c.value_symbol_links.rows[c.value_symbol_links.peek(prop.i)].name_type
-        let value_links = c.value_symbol_links.at(inferred_prop.i)
-        c.value_symbol_links.rows[value_links].name_type = name_type
+        if name_type.some() {
+            let value_links = c.value_symbol_links.at(inferred_prop.i)
+            c.value_symbol_links.rows[value_links].name_type = name_type
+        }
         let links = c.reverse_mapped_symbol_links.at(inferred_prop.i)
         let property_type = c.get_type_of_symbol(prop)
         c.reverse_mapped_symbol_links.rows[links].property_type = property_type
@@ -1391,16 +1499,18 @@ pub fn Checker.create_empty_object_type_from_string_literal(mut c: Checker, t: T
     c.new_anonymous_type(NIL_SYMBOL, members, List { i: 0 }, List { i: 0 }, c.list(index_infos))
 }
 
+@inline
 pub fn Checker.get_inference_info_for_type(c: Checker, n: InferenceState, t: Type) -> InferenceInfo {
-    let t = t
-    if c.type_flags(t) & TypeFlagsTypeVariable != 0 {
-        t = c.get_non_distributed_type_parameter(t)
-        for i in 0..c.len(n.inferences) {
-            let inference = c.at(n.inferences, i)
-            if t == c.inference_type_parameter(inference) {
-                return inference
-            }
-        }
+    if c.type_flags(t) & TypeFlagsTypeVariable == 0 { return InferenceInfo { i: 0 } }
+    c.get_inference_info_for_type_variable(n, t)
+}
+
+@inline(never)
+priv fn Checker.get_inference_info_for_type_variable(c: Checker, n: InferenceState, t: Type) -> InferenceInfo {
+    let t = c.get_non_distributed_type_parameter(t)
+    for i in 0..c.len(n.inferences) {
+        let inference = c.at(n.inferences, i)
+        if t == c.inference_type_parameter(inference) { return inference }
     }
     InferenceInfo { i: 0 }
 }
