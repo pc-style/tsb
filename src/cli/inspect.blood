@@ -1,0 +1,228 @@
+// Subcommands `tsc` doesn't have, each of which shows one part of the compiler at work. They take tsc's options too.
+namespace ts.cli
+
+/// What follows a subcommand's name.
+struct Inspection {
+    command: ts.ParsedCommandLine
+    reporter: Reporter
+}
+
+/// Reads the options and files of a subcommand. `.None` when there's something wrong with them, which it has then reported.
+fn read_inspection(args: [str], sys: System, mut out: std.bytes.Bytes) -> Option<Inspection>
+    needs { std.sys.Stdio, std.sys.Env, ts.vfs.Fs }
+{
+    let command = ts.parse_command_line(args, sys.current_directory)
+    let reporter = Reporter.new(command.options, sys.current_directory, false)
+    if !command.errors.is_empty() {
+        let _ = reporter.fail_with(command.errors, mut out)
+        return .None
+    }
+    .Some(Inspection { command: move command, reporter: move reporter })
+}
+
+fn usage(text: str) -> ExitStatus needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: $text")
+    .DiagnosticsPresent_OutputsSkipped
+}
+
+// ---- Files
+
+@derive(Copy, Eq)
+enum FileView { Errors, Tree, Tokens }
+
+/// `tsb parse FILE...`, `tsb ast FILE...` and `tsb tokens FILE...`: the syntax errors, the syntax tree, or the tokens as the
+/// parser took them. Only the files themselves are read.
+fn inspect_files(args: [str], view_as: FileView, sys: System, mut out: std.bytes.Bytes) -> ExitStatus
+    needs { std.sys.Stdio, std.sys.Env, ts.vfs.Fs }
+{
+    let .Some(inspection) = read_inspection(args, sys, mut out) else { return .DiagnosticsPresent_OutputsSkipped }
+    let names = inspection.command.file_names.view_of()
+    if names.is_empty() { return usage("tsb parse|ast|tokens FILE...") }
+    let status: ExitStatus = .Success
+    for name in names {
+        let .Some(text) = ts.vfs.Fs.read_file(name) else {
+            let _ = inspection.reporter.fail(.File_0_not_found, [name.clone()], mut out)
+            status = .DiagnosticsPresent_OutputsSkipped
+            continue
+        }
+        let parsed = ts.parse_source_file(
+            name.clone(), name.clone(), move text, ts.ensure_script_kind_from_file_name(name), ts.ExternalModuleIndicatorOptions {})
+        let ts.ParsedFile { ast, file } = move parsed
+        if names.len() > 1 && view_as != .Errors { out.push_str("// $name\n") }
+        match view_as {
+            .Errors => {}
+            .Tree => push_tree(ast, file, file.node, 0, mut out),
+            .Tokens => {
+                let printer = TokenPrinter { scanner: ts.Scanner.new(std.bytes.of_str(file.text)) }
+                printer.scanner.language_variant = file.language_variant
+                printer.push_node(ast, file, file.node, mut out)
+            }
+        }
+        if view_as == .Errors && !report_syntax_errors(move file, inspection.reporter, mut out) {
+            status = .DiagnosticsPresent_OutputsSkipped
+        }
+    }
+    status
+}
+
+/// Returns whether there were none.
+fn report_syntax_errors(move file: ts.SourceFile, reporter: Reporter, mut out: std.bytes.Bytes) -> bool {
+    let errors: Vec<ts.Diagnostic> = []
+    errors.append_move(std.mem.take(mut file.diagnostics))
+    errors.append_move(std.mem.take(mut file.js_diagnostics))
+    let files = ts.DiagFileList {}
+    let id = files.add(std.mem.take(mut file.file_name), std.mem.take(mut file.text))
+    for e in mut errors { e.file = id }
+    let sorted = ts.sort_and_deduplicate_diagnostics(files, move errors)
+    reporter.report(files, sorted, mut out)
+    reporter.report_error_summary(files, sorted, mut out)
+    sorted.is_empty()
+}
+
+/// `line:column`, both from 1, as errors have them.
+fn push_position(file: ts.SourceFile, pos: u32, mut out: std.bytes.Bytes) {
+    let (line, character) = ts.get_ecma_line_and_utf16_character_of_position(std.bytes.of_str(file.text), file.line_starts, pos)
+    out.push_u64(line.to_u64() + 1)
+    out.push_byte(':')
+    out.push_u64(character.to_u64() + 1)
+}
+
+/// The text of a token on one line, and only its start when it's long.
+fn push_token_text(file: ts.SourceFile, pos: u32, end: u32, mut out: std.bytes.Bytes) {
+    let text = std.text.from_utf8_lossy(std.bytes.of_str(file.text)[pos.to_u64()..end.to_u64()])
+    out.push_byte(' ')
+    out.push_str(ts.stringify_json(.Text(text), ""))
+}
+
+/// One line for each node: its kind, where it starts and ends without the space before it, and the text of names and literals.
+fn push_tree(a: ts.Ast, file: ts.SourceFile, n: ts.Node, depth: u64, mut out: std.bytes.Bytes) {
+    let start = start_of(a, file, n)
+    push_spaces(mut out, depth * 2)
+    out.push_str(a.kind(n).name())
+    out.push_byte(' ')
+    push_position(file, start, mut out)
+    out.push_byte('-')
+    push_position(file, a.end(n), mut out)
+    if a.node_flags(n) & ts.NodeFlagsReparsed != 0 { out.push_str(" (from JSDoc)") }
+    if a.node_flags(n) & ts.NodeFlagsThisNodeHasError != 0 { out.push_str(" (error)") }
+    if ts.is_token_kind(a.kind(n)) && a.end(n) > start && !ts.is_keyword_kind(a.kind(n)) { push_token_text(file, start, a.end(n), mut out) }
+    out.push_byte('\n')
+    let children = a.child_cursor(n)
+    loop {
+        let child = a.next_child(mut children)
+        if child.nil() { break }
+        push_tree(a, file, child, depth + 1, mut out)
+    }
+}
+
+fn start_of(a: ts.Ast, file: ts.SourceFile, n: ts.Node) -> u32 {
+    if a.kind(n) == ts.Kind.JsxText || a.pos(n) == a.end(n) { return a.pos(n) }
+    ts.skip_trivia(std.bytes.of_str(file.text), a.pos(n))
+}
+
+/// Tokens come from the tree, because the scanner alone can't tell a regular expression, a template or JSX text from other
+/// tokens. Punctuation and most keywords aren't nodes: the scanner reads those between a node's children.
+struct TokenPrinter { scanner: ts.Scanner }
+
+fn TokenPrinter.push_node(mut p: TokenPrinter, a: ts.Ast, file: ts.SourceFile, n: ts.Node, mut out: std.bytes.Bytes) {
+    if ts.is_token_kind(a.kind(n)) {
+        if a.kind(n) != ts.Kind.EndOfFile { push_token(file, a.kind(n), start_of(a, file, n), a.end(n), mut out) }
+        return
+    }
+    let at = a.pos(n)
+    let children = a.child_cursor(n)
+    loop {
+        let child = a.next_child(mut children)
+        if child.nil() { break }
+        if a.node_flags(child) & ts.NodeFlagsReparsed != 0 || a.pos(child) < at { continue }
+        p.push_between(file, at, a.pos(child), mut out)
+        p.push_node(a, file, child, mut out)
+        at = a.end(child)
+    }
+    p.push_between(file, at, a.end(n), mut out)
+}
+
+fn TokenPrinter.push_between(mut p: TokenPrinter, file: ts.SourceFile, pos: u32, end: u32, mut out: std.bytes.Bytes) {
+    if pos >= end { return }
+    let _ = p.scanner.set_end(end)
+    p.scanner.reset_token_state(pos)
+    while p.scanner.scan() != ts.Kind.EndOfFile {
+        push_token(file, p.scanner.token(), p.scanner.token_start(), p.scanner.token_end(), mut out)
+    }
+}
+
+fn push_token(file: ts.SourceFile, kind: ts.Kind, pos: u32, end: u32, mut out: std.bytes.Bytes) {
+    // The parser makes up a token without text where one is missing.
+    if pos >= end { return }
+    push_position(file, pos, mut out)
+    out.push_byte(' ')
+    out.push_str(kind.name())
+    push_token_text(file, pos, end, mut out)
+    out.push_byte('\n')
+}
+
+// ---- Modules
+
+/// `tsb resolve SPEC --from FILE`: the file that `import "SPEC"` in FILE leads to, by the options of FILE's project.
+/// `--traceResolution` shows how.
+fn resolve(args: [str], sys: System, mut out: std.bytes.Bytes) -> ExitStatus
+    needs { std.sys.Stdio, std.sys.Env, ts.vfs.Fs, ts.module.Cache }
+{
+    let usage_text = "tsb resolve SPEC --from FILE [-p PROJECT] [--traceResolution]"
+    let rest: Vec<str> = []
+    let from = ""
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--from" && i + 1 < args.len() {
+            from = ts.resolve_in_directory(sys.current_directory, args[i + 1])
+            i += 2
+            continue
+        }
+        rest.push(args[i].clone())
+        i += 1
+    }
+    if args.is_empty() || from == "" { return usage(usage_text) }
+    let .Some(inspection) = read_inspection(rest, sys, mut out) else { return .DiagnosticsPresent_OutputsSkipped }
+    if !inspection.command.file_names.is_empty() { return usage(usage_text) }
+    let given: view ts.CompilerOptions = inspection.command.options
+
+    let config_name = if given.project.is_empty() {
+        find_config_file(ts.get_directory_path(from), "tsconfig.json")
+    } else if ts.vfs.Fs.directory_exists(given.project) {
+        ts.resolve_in_directory(given.project, "tsconfig.json")
+    } else {
+        given.project.clone()
+    }
+    let options: ts.CompilerOptions = given.to_owned()
+    let base_directory = sys.current_directory.clone()
+    if config_name != "" && !given.ignore_config.is_true() {
+        let files = ts.DiagFileList {}
+        let raw = ts.ConfigObject.new()
+        raw.set("compilerOptions", .Object(inspection.command.raw.clone()))
+        let config = ts.get_parsed_command_line_of_config_file(config_name, given, raw, mut files) catch {
+            unreadable => return inspection.reporter.fail_with([unreadable], mut out)
+        }
+        options = config.options.clone()
+        base_directory = config.base_directory.clone()
+    }
+
+    let loader = ts.FileLoader.new(move options, move base_directory, sys.default_library_path.clone())
+    let meta = loader.load_source_file_meta_data(from)
+    let mode = ts.get_mode_for_import_declaration(from, meta, loader.options)
+    let (found, traces) = loader.resolver.resolve_module_name(args[0], from, mode, .None)
+    for t in traces {
+        t.push_text(mut out)
+        out.push_byte('\n')
+    }
+    if !found.is_resolved() {
+        out.push_str(message(.Module_name_0_was_not_resolved, [args[0].clone()]))
+        out.push_byte('\n')
+        if found.alternate_result != "" { out.push_str("types that package.json's exports keep out of reach: ${found.alternate_result}\n") }
+        return .DiagnosticsPresent_OutputsSkipped
+    }
+    out.push_str(found.resolved_file_name)
+    out.push_byte('\n')
+    if found.original_path != "" { out.push_str("linked from ${found.original_path}\n") }
+    if found.package_id.name != "" { out.push_str("package ${found.package_id.to_text()}\n") }
+    .Success
+}
