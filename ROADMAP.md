@@ -12,6 +12,8 @@ BENCHMARKS.md have the measured results.
 - [x] Several checkers at once, with the same errors in the same order as with one.
 - [x] `-b`, `--incremental` and `--watch`. Check: the `tsc`, `tsbuild`, `tscWatch` and `tsbuildWatch` baselines, and the TypeScript 5.9
       solution built again after edits.
+- [x] What an edit makes stale. Check: `tests/model/run.sh`, which tries every order of edits, builds, killed builds and edits during
+      builds of eleven small projects with the real compiler.
 - [x] Content mappers, and `--generateTrace`.
 - [x] The language server, except for what PROGRESS.md lists under "Missing". Check: `tests/lsp/compare.mjs` and `tests/lsp/edits.mjs`.
 - [x] `ts.api`, a library for linters, codemods and editor tools, with two examples.
@@ -73,8 +75,9 @@ On zod, tsb runs 12.2 billion instructions where tsrs runs 6.0. No function take
 ## 5. Upkeep
 
 - [ ] Remove code that nothing calls. `blood lint` lists it.
-- [ ] Check the rules for what an edit makes stale with a model, using Blood's `verify` package. So far only runs beside `tsc` and
-      random edits check them.
+- [ ] Decide whether `-b` should notice more than `tsc -b` in a project without `incremental`. Both say that it's up to date after an
+      edit to a file that it imports but that isn't in its `files` or `include`, or to a `.d.ts` file of a project that it refers to.
+      `.tsbuildinfo` names only the root files there.
 
 ## Not planned
 

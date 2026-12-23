@@ -405,6 +405,9 @@ of the whole workspace answers `official dependency verify path cannot be verifi
 pkg fetch` on each machine that hasn't run that. `tests/parse/properties_tests.blood` draws from `std.tape.fresh(seed)` instead and
 reports the shortest failure.
 
+`tests/model` needs the package's `Model`, so it isn't a member. A workspace inside this one can't take `../..` or a symlink to it as a
+member either, so `tests/model/run.sh` copies `src/` beside the model into `build/model` and fetches the package there.
+
 ## A test with a `std.Tape` parameter can't have effects, not even `dbg`
 
 ```blood
