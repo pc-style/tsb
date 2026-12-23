@@ -156,6 +156,9 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   another lookup of a `package.json`. `tsc`'s threads decide both, so they vary between runs. With `--singleThreaded` both are equal.
 - `changeFileSet` in a `.tsbuildinfo` had another order after one edit sequence with `--incremental --noEmit`. We don't know why, or
   whether `tsc`'s own order is stable there.
+- With several checkers, `.tsbuildinfo` can store an error without a file, such as TS2318 for a missing global type, at other files than
+  `tsc` does. For the signature of a file, `tsc` prints its declarations on the file's own checker, which then knows the error before it
+  checks the file. `tsb` does that on one checker, before the others start. What is printed and the exit code are the same.
 - `--outDir` with bytes that aren't UTF-8 writes to a folder with another name.
 - In the editor, each project starts its own tools for content mappers, where `tsc` shares one tool between projects. When the server
   ends, a tool has a second to answer `closeProject`; `tsc` waits without a limit. And `tsb` notices when a missing mapper package is
