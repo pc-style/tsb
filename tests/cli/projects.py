@@ -340,6 +340,9 @@ FIXED = [
     # A .tsbuildinfo that can't be written doesn't mean that nothing was, unless there is nothing else to write.
     *(({"tsconfig.json": '{"compilerOptions": {"incremental": true, "noEmit": %s}}' % no_emit, "a.ts": "let a = 1;", "tsconfig.tsbuildinfo/x": ""}, [],
        [("both", ["-p", "."]), ("both", ["-b"])]) for no_emit in ("true", "false")),
+    # A backslash separates directories in the names of files too, so nothing is written to dist/../../b.js.
+    ({"tsconfig.json": '{"compilerOptions": {"outDir": "dist"}}', "a.ts": "let a = 1;", "x\\..\\..\\b.ts": "let b = 1;"}, [],
+     [("both", ["-p", "."]), ("both", ["-b", "--clean"])]),
 ]
 
 
