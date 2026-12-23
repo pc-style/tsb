@@ -303,6 +303,11 @@ switches. Any threaded Blood program on Linux can do the same with `ffi` and an 
 `GLIBC_TUNABLES=glibc.malloc.top_pad=62000000` tries it without a build. Adding `glibc.malloc.hugetlb=1` saves another 5 to 10% of
 the time for 3 to 30% more memory, but a program can't set that for itself.
 
+Such an arena keeps what was freed. A `Vec` that doubles inside it leaves each earlier size behind, however low `M_MMAP_THRESHOLD`
+is, because glibc looks at the threshold only when the arena's free end is too small. With four checkers, 89 of the 289 MB in the
+arenas for `zod` were such holes. `Vec` has no way to ask for a mapping of its own. So tsb lowers `M_TOP_PAD`, `M_TRIM_THRESHOLD` and
+`M_MMAP_THRESHOLD` once loading is over: 367 to 314 MB for `zod`, 752 to 673 for `effect`.
+
 ## The runtime overwrites a program's `mallopt` settings
 
 ```blood
