@@ -62,7 +62,7 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 20: the speed of properties of unions and intersections. Edits that change imports are done; five findings of random edits are open.
 - 21: the `--api` server: symbols, types and signatures next. Then code that nothing calls in `src/ls`, once the editor threads are done.
 - 25: the speed of inference and conditional types. Content mappers in the language server are done (db62362).
-- 32: why many requests at the same time can get different answers, then a model of what an edit makes stale.
+- 32: a model of what an edit makes stale.
 - The groups of failing editor tests:
   - 08: formatting in content-mapped files (5 tests), after its speed work. Formatting and organizing imports are done;
     `src/ls/format*.blood` and `src/ls/organize_imports.blood` stay with 08.
@@ -157,6 +157,11 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 - `tsc --lsp` keeps the module names that it found for an open file, even when the imports of that file change. `tsb --lsp` looks them up
   again, so the imports it offers can have another name or order, those of a freshly started `tsc`.
 - The error TS4118 can name a property such as `__@hasInstance@281474976713156`. `tsc` prints another number in each run.
+- References, implementations, renames, callers and workspace symbols come from the projects that are loaded. An earlier request can load
+  more, so the same question can get another answer later, in both compilers. When many requests arrive at once, `tsb` answers them all
+  from the projects at that time, while in `tsc` it depends on which is done first.
+- When a file is edited before such a request is answered, `tsb` finishes the answer for the text at the time of the request and takes in
+  the edit then. `tsc` asks some projects about the new text, so its answer can mix the lines of both. Check: `tests/lsp/timing.mjs`.
 
 ## Missing
 
@@ -171,7 +176,6 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 - New import paths in the editor ignore `importModuleSpecifierEnding` and `autoImportSpecifierExcludeRegexes`. After a change of settings,
   inlay hints and code lenses stay old until the editor asks again. `tsb` doesn't notice a package that is installed outside the
   workspace, where it looked for a name before and didn't find it. `tests/lsp/findings/` has the steps for other differences from `tsc --lsp`.
-- Many requests at the same time gave 3 or 4 different answers for one file of a test solution (tsb 26). 32 looks for the cause.
 - `--watch` works on Linux only. Nothing has run on macOS or Windows.
 - `ts.api` never starts a content mapper.
 - Limits that stop `tsb` with a message: a program with 2^28 syntax nodes, about 100 times effect. Files over 4 GiB are untested.

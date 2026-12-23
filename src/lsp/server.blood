@@ -52,8 +52,9 @@ pub struct Server {
     shut_down: bool = false
     exit: Option<u8> = .None
     next_id: u64 = 1
-    /// The client has been asked for its settings, and what it sends before it answers.
+    /// The client has been asked for its settings.
     awaits_settings: bool = false
+    /// What the client sent while that, or a search, had to be done first.
     held: Vec<std.bytes.Bytes> = []
     workers: Vec<Worker> = []
     configs: Map<str, ConfigFacts> = Map.new()
@@ -112,6 +113,10 @@ pub fn serve(current_directory: str, inferred: ts.CompilerOptions = inferred_opt
             }
         }
         s.continue_searches(libs)
+        while !s.held.is_empty() && !s.awaits_settings && s.searches.is_empty() {
+            for body in std.mem.take(mut s.held) { s.receive(body.clone(), libs) }
+            s.continue_searches(libs)
+        }
         s.show_errors()
         s.update_watching()
         let fds: Vec<i32> = [0]
@@ -145,10 +150,10 @@ fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.Parse
     }
     if m.method.is_empty() {
         // The answers to the server's other requests say nothing it needs.
-        if m.id == SETTINGS_QUESTION { s.settle(field(m.body, "result") ?? b"[]", libs) }
+        if m.id == SETTINGS_QUESTION { s.settle(field(m.body, "result") ?? b"[]") }
         return
     }
-    if s.awaits_settings && !(m.method is "exit" | "shutdown" | "$/cancelRequest") {
+    if !(m.method is "exit" | "shutdown" | "$/cancelRequest") && s.has_to_wait(m) {
         s.held.push(m.body.clone())
         return
     }
@@ -278,33 +283,36 @@ fn Server.ask_for_settings(mut s: Server) needs { std.os.Libc } {
     s.send(call_message(id, "client/registerCapability", "{\"registrations\":[$registration]}"))
 }
 
-/// Takes in the settings, a list with one object for each section, and then what the client sent meanwhile.
-fn Server.settle(mut s: Server, answer: [u8], libs: view ts.ParsedLibs)
-    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
-{
+/// Whether a message is for later. A search asks projects in turn, and all of them have to see the files as they were when the client
+/// asked. So an edit waits for the searches, and what comes after it waits as well.
+fn Server.has_to_wait(mut s: Server, m: Message) -> bool needs { std.os.Libc } {
+    if s.awaits_settings || !s.held.is_empty() { return true }
+    if !m.id.is_empty() { return false }
+    if m.method == "textDocument/didChange" { s.give_up_outdated_lenses(string_at(m.params(), "textDocument.uri") ?? "") }
+    !s.searches.is_empty()
+}
+
+/// Takes in the settings, a list with one object for each section.
+fn Server.settle(mut s: Server, answer: [u8]) {
     let sections = elements(answer)
     let settings = Settings {}
     for i in 0..std.num.min(sections.len(), SETTINGS_SECTIONS.len()) { settings.read_section(SETTINGS_SECTIONS[i], sections[i]) }
     s.client.take_settings(move settings)
     s.awaits_settings = false
-    for body in std.mem.take(mut s.held) { s.receive(body.clone(), libs) }
 }
 
 fn Server.cancel(mut s: Server, id: str) needs { std.os.Libc } {
+    if id.is_empty() { return }
     for k in 0..s.searches.len() {
         if s.searches[k].id != id { continue }
-        let question = search_id(s.searches[k].number)
-        let _ = s.searches.remove(k) ?? return
-        for i in 0..s.workers.len() {
-            let queue = std.mem.take(mut s.workers[i].queue)
-            queue.retain { q => q.id != question }
-            s.workers[i].queue = move queue
-            if s.workers[i].running == question { s.stop_running(i) }
-        }
+        s.give_up_search(k)
         return s.send(error_message(id, .RequestCancelled, "RequestCancelled"))
     }
+    let held = s.held.len()
+    s.held.retain { body => std.text.from_utf8_lossy(field(body, "id") ?? b"") != id }
+    if s.held.len() < held { return s.send(error_message(id, .RequestCancelled, "RequestCancelled")) }
     for i in 0..s.workers.len() {
-        if s.workers[i].running == id && !id.is_empty() && !s.workers[i].dropped {
+        if s.workers[i].running == id && !s.workers[i].dropped {
             s.stop_running(i)
         } else {
             let at = s.workers[i].queue.len()
@@ -313,6 +321,31 @@ fn Server.cancel(mut s: Server, id: str) needs { std.os.Libc } {
             let _ = s.workers[i].queue.remove(at) ?? continue
         }
         return s.send(error_message(id, .RequestCancelled, "RequestCancelled"))
+    }
+}
+
+fn Server.give_up_search(mut s: Server, k: u64) needs { std.os.Libc } {
+    let q = s.searches.remove(k) ?? return
+    let question = search_id(q.number)
+    for i in 0..s.workers.len() {
+        let queue = std.mem.take(mut s.workers[i].queue)
+        queue.retain { q => q.id != question }
+        s.workers[i].queue = move queue
+        if s.workers[i].running == question { s.stop_running(i) }
+    }
+}
+
+/// Editors ask for the references of all functions in view on their own. That mustn't delay what the user types.
+fn Server.give_up_outdated_lenses(mut s: Server, uri: str) needs { std.os.Libc } {
+    let k: u64 = 0
+    while k < s.searches.len() {
+        if s.searches[k].method != "codeLens/resolve" || string_at(std.bytes.of_str(s.searches[k].params), "data.uri") != .Some(uri.clone()) {
+            k += 1
+            continue
+        }
+        let id = s.searches[k].id.clone()
+        s.give_up_search(k)
+        s.send(error_message(id, .ContentModified, "ContentModified"))
     }
 }
 
