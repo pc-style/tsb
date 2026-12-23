@@ -536,3 +536,12 @@ fn finish(move t: Tree) -> Result { let count = t.names.len(); Result { tree: mo
 `BIR ownership rule BorrowedReturn: function returns a borrowed register as owned`, only from `blood build`, and a local in between
 doesn't help. Lend the value to the function instead and put the two together where the value was made, as `compile` does with
 the program and the `Compiled` of `emit_and_report`.
+
+## A generic function can't pass a block to `Mutex.with`
+
+```blood
+fn add<T: Copy>(column: view Mutex<Vec<T>>, x: T) { column.with { mut all => all.push(x.clone()) } }
+```
+
+`rejected block_expand: a block that changes the caller's locals is blocked from expanding by the callee's callback escape ceiling`. With
+`u32` in the place of `T` it works. Take the lock in the callers, as `SharedStore.add` does for each column.

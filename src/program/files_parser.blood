@@ -77,6 +77,9 @@ struct FilesParser {
     fresh: Vec<Option<Box<LoadedFile>>> = []
     /// What the workers of `load_ahead` parsed, but for files that they copied.
     stores: Vec<AstParts> = []
+    /// What the workers made together, if there were several, and how each part of it was moved.
+    together: Option<AstParts> = .None
+    moves: Vec<Shift> = []
     /// What `load_ahead` was asked for, and the row of each by `ParseTask.key`.
     ahead: Vec<LoadJob> = []
     rows: Map<str, u32> = Map.new()
@@ -528,7 +531,14 @@ fn FilesParser.load_ahead(mut w: FilesParser, l: FileLoader, store: Ast, shared:
     for i in 0..std.tasks.Tasks.width() { workers.push(i.to_u32()) }
     // A language server moves and replaces trees one by one.
     let in_place = !w.kept.is_wanted
-    let done = std.tasks.par_map_dynamic(workers, 1) { row => l.load_from_queue(queue, waiting, workers.len(), store, w.loaded, shared, row, in_place) }
+    let shares = in_place && workers.len() > 1
+    let together = SharedStore.new(shares)
+    let done = std.tasks.par_map_dynamic(workers, 1) { row =>
+        l.load_from_queue(queue, waiting, workers.len(), store, w.loaded, shared, row, in_place, together, shares)
+    }
+    let (parts, moves) = together.finish()
+    if shares { w.together = .Some(move parts) }
+    w.moves = move moves
     let LoadQueue { rows, jobs, .. } = std.sync.Mutex.into_inner(move queue)
     w.ahead = move jobs
     w.first_tasks = Vec.filled(rows.len(), NO_TASK)
@@ -549,10 +559,15 @@ fn FilesParser.load_ahead(mut w: FilesParser, l: FileLoader, store: Ast, shared:
 /// What one worker does until all files are loaded. There is a permit for each file that waits, and in the end one for each worker.
 fn FileLoader.load_from_queue(
     l: FileLoader, queue: view std.sync.Mutex<LoadQueue>, waiting: view std.sync.Semaphore, workers: u64, store: Ast,
-    known: LoadedFiles, shared: Option<[Mutex<SharedFiles>]>, worker: u32, in_place: bool,
+    known: LoadedFiles, shared: Option<[Mutex<SharedFiles>]>, worker: u32, in_place: bool, together: SharedStore, shares: bool,
 ) -> (Vec<(u32, Box<LoadedFile>)>, Option<WorkerStore>) needs { ts.vfs.Fs, ts.module.Cache } {
     let files: Vec<(u32, Box<LoadedFile>)> = []
-    let own: Option<WorkerStore> = if in_place { .Some(WorkerStore { row: worker, parts: Ast.into_parts(Ast.new()) }) } else { .None }
+    let own: Option<WorkerStore> = if in_place {
+        .Some(WorkerStore { row: if shares { NOT_SHARED_YET } else { worker }, parts: Ast.into_parts(Ast.new()) })
+    } else { .None }
+    // How many of `files` are in the shared store, and the numbers of the worker's atoms there.
+    let added: u64 = 0
+    let names: Vec<u32> = []
     loop {
         waiting.acquire(1)
         let next = queue.with { mut q => q.pop() }
@@ -573,9 +588,35 @@ fn FileLoader.load_from_queue(
             loaded.refs[i].file_name = ""
             loaded.refs[i].path = ""
         }
+        if shares && std.mem.take(mut loaded.parts) is .Some(parts) { loaded.store = together.add(mut parts, mut []) }
         files.push((job.row, Box.new(move loaded)))
+        if shares && own is .Some(s) && s.parts.size().node_count() >= SHARED_AT_ONCE {
+            add_to_shared_store(together, mut own, mut names, mut files[added..])
+            added = files.len()
+        }
+    }
+    if shares {
+        add_to_shared_store(together, mut own, mut names, mut files[added..])
+        own = .None
     }
     (files, own)
+}
+
+/// How many nodes a worker gathers before it copies them to the shared store. They take about 50 bytes each with all that belongs to
+/// them, so they fit in a processor's second cache.
+const SHARED_AT_ONCE: u64 = 0x4000
+
+/// The row of a worker's store that `SharedStore.add` will give a row.
+const NOT_SHARED_YET: u32 = 0xffff_fffe
+
+/// Copies the worker's store to the shared one. `files` are those that have come since the last time.
+fn add_to_shared_store(together: SharedStore, mut own: Option<WorkerStore>, mut names: Vec<u32>, mut files: [(u32, Box<LoadedFile>)]) {
+    let .Some(WorkerStore { row, parts }) = std.mem.take(mut own) else { return }
+    let to = together.add(mut parts, mut names)
+    for i in 0..files.len() {
+        if files[i].1.view().store == NOT_SHARED_YET { files[i].1.slot[0].store = to }
+    }
+    own = .Some(WorkerStore { row, parts })
 }
 
 /// Lets the workers have the files that `loaded` asks for, or lets them end after the last one. Answers the row of each request, or

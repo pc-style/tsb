@@ -1,0 +1,137 @@
+// The store that the threads which load a program fill together.
+namespace ts
+
+/// A program's store while several threads load files. Each thread parses and binds into a small store of its own, whose memory stays
+/// in the processor's cache, and `add` copies that to where it stays. A thread that kept all its trees would copy each column
+/// whenever it grows and all of them once more in the end, and what it had used would be left over.
+pub struct SharedStore {
+    priv places: Mutex<Places>
+    priv heads: Mutex<Vec<NodeHead>>
+    priv links: Mutex<Vec<NodeLink>>
+    priv spans: Mutex<Vec<NodeSpan>>
+    priv extra: Mutex<Vec<u32>>
+    priv lists: Mutex<Vec<u32>>
+    priv jsdoc_hosts: Mutex<Vec<Node>>
+    priv jsdoc_lists: Mutex<Vec<NodeList>>
+    priv syms: Mutex<Vec<SymbolRec>>
+    priv sym_data: Mutex<Vec<SymbolData>>
+    priv tables: Mutex<Vec<TableRec>>
+    priv entries: Mutex<Vec<TableEntry>>
+    priv table_index: Mutex<Vec<u32>>
+    priv flows: Mutex<Vec<FlowRec>>
+    priv flow_cells: Mutex<Vec<FlowCell>>
+}
+
+/// Which records are given away, except for `table_index`, and how far the handles of each store that came were moved.
+priv struct Places { size: StoreSize, atoms: AtomsParts, by: Vec<Shift> }
+
+/// How many bytes a large column has room for at first. A block of this size comes from the system, which gives memory only to the pages
+/// that are written to and moves the block without a copy when it grows. A smaller one would come from malloc's arena. That is better
+/// for the columns that stay small, because of the last page of 2 MiB in each block most would be left over.
+priv const COLUMN_BYTES: u64 = 0x400_0000
+
+priv fn large_column<T>(has_room: bool) -> Mutex<Vec<T>> {
+    Mutex.new(if has_room { Vec.with_capacity<T>(COLUMN_BYTES / std.mem.size_of<T>()) } else { Vec.new<T>() })
+}
+
+/// Without `has_room` it is one that nothing will be added to.
+pub fn SharedStore.new(has_room: bool) -> SharedStore {
+    let places = Places { size: StoreSize {}, atoms: Atoms.into_parts(Atoms.new()), by: [] }
+    SharedStore {
+        places: Mutex.new(move places),
+        heads: large_column(has_room), links: large_column(has_room), spans: large_column(has_room), extra: large_column(has_room),
+        lists: large_column(has_room), jsdoc_hosts: Mutex.new([]), jsdoc_lists: Mutex.new([]), syms: large_column(has_room),
+        sym_data: large_column(has_room), tables: Mutex.new([]), entries: large_column(has_room), table_index: Mutex.new([]),
+        flows: Mutex.new([]), flow_cells: Mutex.new([]),
+    }
+}
+
+/// Copies the store `own` to the end and answers its row in what `finish` tells. Then `own` has nothing in it but its atoms. `names` has
+/// the number here of each of those that came along before, as for `absorbed`.
+pub fn SharedStore.add(s: SharedStore, mut own: AstParts, mut names: Vec<u32>) -> u32 {
+    let (at, by, row) = s.places.with { mut p =>
+        let atoms = Atoms.from_parts(std.mem.take(mut p.atoms))
+        atoms.absorb_rest(own.atoms, mut names)
+        p.atoms = Atoms.into_parts(move atoms)
+        let at = p.size
+        p.size.add(own)
+        p.size.assert_fits()
+        // Whole columns are kept, nil records included, so handle h becomes h + (the length before).
+        let by = Shift {
+            node: at.nodes.to_u32(), list: at.lists.to_u32(), sym: at.syms.to_u32(), table: at.tables.to_u32(), flow: at.flows.to_u32(),
+        }
+        p.by.push(by)
+        (at, by, (p.by.len() - 1).to_u32())
+    }
+    // Everything is moved before the copy, so that nobody waits for that.
+    shift_slots(own.heads, 0, mut own.extra, by, names)
+    shift_heads(mut own.heads, at.extra.to_u32())
+    shift_links(mut own.links, by.node)
+    shift_nodes(mut own.jsdoc_hosts, by.node)
+    for i in 0..own.jsdoc_lists.len() { own.jsdoc_lists[i].i = moved(own.jsdoc_lists[i].i, by.list) }
+    for i in 0..own.syms.len() { own.syms[i].data += at.sym_data.to_u32() }
+    for i in 0..own.sym_data.len() { own.sym_data[i] = own.sym_data[i].shifted(by, names) }
+    own.move_lists_and_tables(by, names)
+    let index = s.table_index.with { mut all =>
+        let index = all.len()
+        all.append_copy(own.table_index)
+        index.to_u32()
+    }
+    for i in 0..own.tables.len() { own.tables[i] = own.tables[i].shifted(at.entries.to_u32(), index) }
+    let cell = at.cells.to_u32()
+    for i in 0..own.flows.len() { own.flows[i] = own.flows[i].shifted(by, cell, names) }
+    for i in 0..own.flow_cells.len() { own.flow_cells[i] = own.flow_cells[i].shifted(by, cell) }
+
+    s.extra.with { mut all => write_at(mut all, at.extra, own.extra, 0) }
+    s.heads.with { mut all => write_at(mut all, at.nodes, own.heads, NodeHead { data: 0, kind: .Unknown, children: 0 }) }
+    s.links.with { mut all => write_at(mut all, at.nodes, own.links, NodeLink { flags: 0, parent: NIL }) }
+    s.spans.with { mut all => write_at(mut all, at.nodes, own.spans, NodeSpan { pos: 0, end: 0 }) }
+    s.lists.with { mut all => write_at(mut all, at.lists, own.lists, 0) }
+    s.jsdoc_hosts.with { mut all => write_at(mut all, at.jsdoc, own.jsdoc_hosts, NIL) }
+    s.jsdoc_lists.with { mut all => write_at(mut all, at.jsdoc, own.jsdoc_lists, NIL_LIST) }
+    s.syms.with { mut all => write_at(mut all, at.syms, own.syms, SymbolRec { flags: 0, check_flags: 0, data: 0 }) }
+    s.sym_data.with { mut all => write_at(mut all, at.sym_data, own.sym_data, SymbolData.empty()) }
+    s.tables.with { mut all => write_at(mut all, at.tables, own.tables, TableRec { off: 0, len: 0, cap: 0, index: 0, index_len: 0 }) }
+    s.entries.with { mut all => write_at(mut all, at.entries, own.entries, NO_ENTRY) }
+    s.flows.with { mut all => write_at(mut all, at.flows, own.flows, FlowRec { flags: 0, node: NIL, antecedent: NIL_FLOW, x: 0, y: 0 }) }
+    s.flow_cells.with { mut all => write_at(mut all, at.cells, own.flow_cells, FlowCell { flow: NIL_FLOW, next: FlowList { i: 0 } }) }
+
+    let a = Ast.from_parts(std.mem.take(mut own))
+    a.cut_back(StoreSize {})
+    a.add_nil_records()
+    own = Ast.into_parts(move a)
+    row
+}
+
+/// Writes `own` to the records of a column from `at` on. Another thread may still have to write what comes before them. The lock is
+/// the caller's, because Blood lets no generic function pass a block to `Mutex.with`.
+priv fn write_at<T: Copy>(mut all: Vec<T>, at: u64, own: Vec<T>, nil: T) {
+    while all.len() < at { all.push(nil.clone()) }
+    if all.len() == at { all.append_copy(own) } else { copy_part(mut all[at..at + own.len()], own, 0) }
+}
+
+/// The finished store, and by how much the handles of each store that came were moved.
+pub fn SharedStore.finish(move s: SharedStore) -> (AstParts, Vec<Shift>) {
+    let SharedStore {
+        places, heads, links, spans, extra, lists, jsdoc_hosts, jsdoc_lists, syms, sym_data, tables, entries, table_index, flows,
+        flow_cells,
+    } = move s
+    let Places { atoms, by, .. } = Mutex.into_inner(move places)
+    let parts = AstParts {
+        heads: Mutex.into_inner(move heads), links: Mutex.into_inner(move links), spans: Mutex.into_inner(move spans),
+        extra: Mutex.into_inner(move extra), lists: Mutex.into_inner(move lists), jsdoc_hosts: Mutex.into_inner(move jsdoc_hosts),
+        jsdoc_lists: Mutex.into_inner(move jsdoc_lists), syms: Mutex.into_inner(move syms),
+        sym_data: Mutex.into_inner(move sym_data), tables: Mutex.into_inner(move tables), entries: Mutex.into_inner(move entries),
+        table_index: Mutex.into_inner(move table_index), flows: Mutex.into_inner(move flows),
+        flow_cells: Mutex.into_inner(move flow_cells), atoms,
+    }
+    (parts, by)
+}
+
+test "a column takes its parts in any order" {
+    let all: Vec<u32> = []
+    write_at(mut all, 3, [4, 5], 9)
+    write_at(mut all, 5, [6], 9)
+    write_at(mut all, 0, [1, 2, 3], 9)
+    assert all == [1, 2, 3, 4, 5, 6]
+}
