@@ -45,7 +45,7 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 **The goal since 15:00Z is to be faster than tsrs.** The table under "Speed" in ROADMAP.md says which thread has which part of the work.
 
 - Lead: `counts.py` in the merge queue, and timings of release builds.
-- 22: effect by parts, against tsrs. Instantiation is done (57d3222).
+- 22: instantiation, which is still 40 million instructions behind tsrs on zod and 15 on trpc (8a2c8d8). Then effect by parts.
 - 28: the speed of member resolution. Reusing mapped members is done (5b2b602); next is what each call costs. research/tsrs-gap.md has the comparison.
 - 27: the speed of unions, then of relations.
 - 01: the pages of `PagedMap`, then the CPU time of `-b`. Parsed declaration files are shared (d310d8e), which saves 7% CPU time.

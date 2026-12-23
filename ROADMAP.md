@@ -31,7 +31,7 @@ thread and without a profile:
 |---|---|---|---|
 | Member resolution | 28; properties of unions and intersections 20 | 1180, 1058 | 658, 536 |
 | Instantiation | 22 | 1021, 981 | 545, 530 |
-| Symbols, names, sorting | lead | 777, 398 | 512, 250 |
+| Symbols, names, sorting | 15b | 777, 398 | 512, 250 |
 | Relations; unions and intersections | 27 | 1362, 1076 | 687, 483 |
 | Expressions, statements, contextual types, calls | 23 | 619, 678 | 362, 341 |
 | Control flow; binding | 15b; 10 | 395, 434 | 507, 592 |
