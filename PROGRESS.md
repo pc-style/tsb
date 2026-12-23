@@ -166,8 +166,7 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 ## Missing
 
 - The editor: of the code actions, `tsb --lsp` leaves out implementing an interface whose members need an import,
-  with a line on standard error. Content-mapped files can't be formatted, and a new import loads the whole program again. Titles of code
-  actions are always in English.
+  with a line on standard error. Content-mapped files can't be formatted, and a new import loads the whole program again.
 - The language server doesn't download type packages for JavaScript files (`js/ts.tsserver.automaticTypeAcquisition.enabled`, on by
   default). `tsc` runs `npm` for them, so names of an untyped package get types there and stay `any` in `tsb`.
 - Most requests of `--api`, the server that the npm package `typescript` talks to. It opens projects and sends their command lines,
