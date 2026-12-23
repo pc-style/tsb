@@ -88,3 +88,5 @@ cases differ because of the API:
   baselines, one gave 1 and one gave none. These counts can be off by 2 for that reason.
 
 tsb is compared with the baselines themselves, so none of these is an excuse for tsb.
+
+tsc 7.1.2 itself panics on `@dec class P { static accessor x = 4; }` with `--target esnext --useDefineForClassFields false`, and tsb stops at the same check.
