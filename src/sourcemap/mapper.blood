@@ -1,0 +1,260 @@
+// Follows a source map in both directions: internal/sourcemap/source_mapper.go, decoder.go and util.go.
+namespace ts
+
+/// A place in a file that needn't belong to a program.
+pub struct DocumentPosition { pub file_name: str, pub pos: u32 }
+
+/// Two offsets that belong together.
+@derive(Copy, Eq)
+priv struct MappedPosition {
+    generated: u32
+    /// Without a source, or when its file can't be read, the rest is 0.
+    has_source: bool = false
+    source_index: u32 = 0
+    source: u32 = 0
+}
+
+pub struct DocumentPositionMapper {
+    generated_file_name: str
+    /// Absolute paths. "" for a source without a usable name.
+    sources: Vec<str> = []
+    /// By generated offset.
+    mappings: Vec<MappedPosition> = []
+}
+
+/// The mapper of a generated file, if it has a source map without the texts of its sources: `GetDocumentPositionMapper`.
+pub fn get_document_position_mapper(generated_file_name: str) -> Option<DocumentPositionMapper> needs { ts.vfs.Fs } {
+    let directory = get_directory_path(generated_file_name)
+    let url = try_get_source_mapping_url(ts.vfs.Fs.read_file(generated_file_name) ?? "")
+    if url.starts_with("data:") {
+        if inline_source_map(url) is .Some(contents) { return read_source_map(contents, generated_file_name) }
+        url = ""
+    }
+    for location in [url, "$generated_file_name.map"] {
+        let map_file_name = resolve_source_map_path(location, directory) ?? continue
+        if ts.vfs.Fs.read_file(map_file_name) is .Some(contents) { return read_source_map(contents, map_file_name) }
+    }
+    .None
+}
+
+/// What the last comment of a file names as its map, or "".
+pub fn try_get_source_mapping_url(text: str) -> str {
+    let end = text.len()
+    while end > 0 {
+        let start = end
+        while start > 0 && !(text.byte(start - 1) is '\n' | '\r') { start -= 1 }
+        let line = text[start..end].trim()
+        if !line.is_empty() {
+            if !line.starts_with("//# sourceMappingURL=") && !line.starts_with("//@ sourceMappingURL=") {
+                // Another comment of this form may stand below the one with the map.
+                if line.starts_with("//# ") || line.starts_with("//@ ") {
+                    end = std.num.max(start, 1) - 1
+                    continue
+                }
+                return ""
+            }
+            let url: view str = line[21..]
+            return url.to_owned()
+        }
+        end = std.num.max(start, 1) - 1
+    }
+    ""
+}
+
+/// The text of a map that is written into a `data:` URL.
+priv fn inline_source_map(url: str) -> Option<str> {
+    let rest = url[5..]
+    if !rest.starts_with("application/json;") { return .None }
+    rest = rest[17..]
+    if rest.starts_with("charset=") {
+        if rest.len() < 14 || !rest[8..14].eq_ignore_ascii_case("utf-8;") { return .None }
+        rest = rest[14..]
+    }
+    if !rest.starts_with("base64,") || rest.len() == 7 { return .None }
+    let bytes = try { std.enc.base64_decode_vec(rest[7..], .Standard)? } catch { std.Malformed { .. } => return .None }
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+priv fn resolve_source_map_path(path: str, directory: str) -> Option<str> from {} {
+    if path.is_empty() { .None } else { .Some(resolve_in_directory(directory, path)) }
+}
+
+/// `convertDocumentToSourceMapper`
+priv fn read_source_map(contents: str, map_file_name: str) -> Option<DocumentPositionMapper> needs { ts.vfs.Fs } {
+    let map = parse_raw_source_map(contents)?
+    if map.sources.is_empty() || map.file.is_empty() || map.mappings.is_empty() { return .None }
+    let directory = get_directory_path(map_file_name)
+    let prefix = map.source_root.clone()
+    if !prefix.is_empty() && !prefix.ends_with("/") { prefix.push("/") }
+    let m = DocumentPositionMapper { generated_file_name: resolve_source_map_path(map.file, directory)? }
+    let texts: Vec<Option<str>> = []
+    let starts: Vec<Vec<u32>> = []
+    for source in map.sources {
+        let name = ""
+        if source is .Some(s) {
+            let path = "$prefix$s"
+            name = if path.is_empty() { map_file_name.clone() } else { resolve_source_map_path(path, directory) ?? "" }
+        }
+        let text: Option<str> = if name.is_empty() { .None } else { ts.vfs.Fs.read_file(name) }
+        starts.push(if text is .Some(t) { compute_ecma_line_starts(t) } else { [] })
+        texts.push(move text)
+        m.sources.push(name)
+    }
+    let generated = ts.vfs.Fs.read_file(m.generated_file_name)?
+    let generated_starts = compute_ecma_line_starts(generated)
+    for d in decode_mappings(map.mappings) {
+        let p = MappedPosition {
+            generated: compute_position_of_line_and_utf16_character(generated_starts, d.generated_line, d.generated_character, generated, true),
+        }
+        if d.has_source && d.source_index.to_u64() < texts.len() && texts[d.source_index] is .Some(text) {
+            p.has_source = true
+            p.source_index = d.source_index
+            p.source = compute_position_of_line_and_utf16_character(starts[d.source_index], d.source_line, d.source_character, text, true)
+        }
+        if m.mappings.is_empty() || m.mappings[m.mappings.len() - 1] != p { m.mappings.push(p) }
+    }
+    m.mappings.sort_by { a, b => a.generated.cmp(b.generated) }
+    .Some(move m)
+}
+
+priv struct RawSourceMap {
+    file: str = ""
+    source_root: str = ""
+    sources: Vec<Option<str>> = []
+    mappings: str = ""
+}
+
+/// `.None` for a text that isn't a map of version 3, and for a map that has the text of a source in it.
+priv fn parse_raw_source_map(contents: str) -> Option<RawSourceMap> {
+    try {
+        let c = std.json.Cursor.new(contents)
+        if c.i64_or("version", 0)? != 3 { return .None }
+        let map = RawSourceMap {
+            file: c.opt_str("file")? ?? "", source_root: c.opt_str("sourceRoot")? ?? "", mappings: c.opt_str("mappings")? ?? "",
+        }
+        if c.opt_field("sources")? is .Some(sources) {
+            loop {
+                let .Some(e) = sources.next_elem()? else { break }
+                map.sources.push(if e.kind()? == .Null { .None } else { .Some(e.as_str()?) })
+            }
+        }
+        if c.opt_field("sourcesContent")? is .Some(texts) {
+            loop {
+                let .Some(e) = texts.next_elem()? else { break }
+                if e.kind()? != .Null { return .None }
+            }
+        }
+        .Some(move map)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// Nothing at all when some of it is wrong: `DecodeMappings`.
+priv fn decode_mappings(text: str) -> Vec<Mapping> {
+    let out: Vec<Mapping> = []
+    let t: [u8] = text
+    let at: u64 = 0
+    // The generated character, and the source, line, character and name, each relative to the one before.
+    let state: [i64; 5] = [0; 5]
+    let line: u32 = 0
+    while at < t.len() {
+        if t[at] == ';' {
+            line += 1
+            state[0] = 0
+        }
+        if t[at] is ';' | ',' {
+            at += 1
+            continue
+        }
+        let count: u64 = 0
+        while at < t.len() && !(t[at] is ';' | ',') {
+            if count == 5 { return [] }
+            let (value, next) = decode_base64_vlq(t, at) ?? return []
+            at = next
+            state[count] += value
+            if state[count] < 0 { return [] }
+            count += 1
+        }
+        if count == 2 || count == 3 { return [] }
+        let m = Mapping { generated_line: line, generated_character: state[0].to_u32() }
+        if count >= 4 {
+            m.has_source = true
+            m.source_index = state[1].to_u32()
+            m.source_line = state[2].to_u32()
+            m.source_character = state[3].to_u32()
+        }
+        out.push(m)
+    }
+    out
+}
+
+/// The number at `at`, and where the next one starts.
+priv fn decode_base64_vlq(t: [u8], at: u64) -> Option<(i64, u64)> {
+    let value: i64 = 0
+    let shift: i64 = 0
+    let next = at
+    loop {
+        if next >= t.len() || shift > 30 { return .None }
+        let digit = base64_digit(t[next])?
+        next += 1
+        value |= (digit & 31) << shift
+        shift += 5
+        if digit & 32 == 0 { break }
+    }
+    .Some((if value & 1 == 0 { value >> 1 } else { -(value >> 1) }, next))
+}
+
+priv fn base64_digit(c: u8) -> Option<i64> {
+    if c >= 'A' && c <= 'Z' { return .Some((c - 'A').to_i64()) }
+    if c >= 'a' && c <= 'z' { return .Some((c - 'a').to_i64() + 26) }
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_i64() + 52) }
+    if c == '+' { .Some(62) } else if c == '/' { .Some(63) } else { .None }
+}
+
+/// The source of the nearest mapping at `pos` or after it.
+pub fn DocumentPositionMapper.get_source_position(m: DocumentPositionMapper, pos: u32) -> Option<DocumentPosition> {
+    let (low, high) = (0u64, m.mappings.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if m.mappings[middle].generated < pos { low = middle + 1 } else { high = middle }
+    }
+    if low == m.mappings.len() || !m.mappings[low].has_source { return .None }
+    let found = m.mappings[low]
+    .Some(DocumentPosition { file_name: m.sources[found.source_index].clone(), pos: found.source })
+}
+
+/// The generated offset of the nearest mapping at `pos` in a source or after it. `path` is the path key of the source.
+pub fn DocumentPositionMapper.get_generated_position(m: DocumentPositionMapper, path: str, pos: u32, case_sensitive: bool) -> Option<DocumentPosition> {
+    let is_of_file: Vec<bool> = []
+    for name in m.sources { is_of_file.push(!name.is_empty() && path_key(name, case_sensitive) == path) }
+    let best: Option<MappedPosition> = .None
+    for p in m.mappings {
+        if !p.has_source || !is_of_file[p.source_index] || p.source < pos { continue }
+        if best is .Some(b) && b.source <= p.source { continue }
+        best = .Some(p)
+    }
+    let found = best?
+    .Some(DocumentPosition { file_name: m.generated_file_name.clone(), pos: found.generated })
+}
+
+/// The mappers of the files that were asked about, by file name.
+pub struct DocumentPositionMappers {
+    rows: Map<str, u64> = Map.new()
+    mappers: Vec<Option<DocumentPositionMapper>> = []
+}
+
+/// The source of an offset in a declaration file, through as many maps as there are: `tryGetSourcePosition`. The source needn't
+/// belong to a program.
+pub fn DocumentPositionMappers.try_get_source_position(mut m: DocumentPositionMappers, file_name: str, pos: u32) -> Option<DocumentPosition>
+    needs { ts.vfs.Fs }
+{
+    if !is_declaration_file_name(file_name) { return .None }
+    let row = m.rows.lookup(file_name) ?? {
+        m.rows.insert(file_name.clone(), m.mappers.len())
+        m.mappers.push(get_document_position_mapper(file_name))
+        m.mappers.len() - 1
+    }
+    let found = if m.mappers[row] is .Some(mapper) { mapper.get_source_position(pos)? } else { return .None }
+    if found.file_name == file_name { return .Some(found) }
+    let deeper = m.try_get_source_position(found.file_name, found.pos)
+    if deeper.is_some() { deeper } else { .Some(found) }
+}
