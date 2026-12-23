@@ -1,0 +1,360 @@
+// What the language service asks the checker, beyond its own functions (services.go).
+namespace ts
+
+/// Every symbol with a meaning that a name at `location` could refer to. A symbol of an inner scope hides those of outer ones.
+pub fn Checker.get_symbols_in_scope(mut c: Checker, location: Node, meaning: u32) -> List<Symbol> {
+    // We cannot answer semantic questions within a with block, do not proceed any further
+    if c.a.node_flags(location) & NodeFlagsInWithStatement != 0 { return List { i: 0 } }
+    let symbols = c.a.new_table()
+    let is_static_symbol = false
+    let last_location = NIL
+    let location = location
+    while location.some() {
+        let kind = c.a.kind(location)
+        if kind is .ModuleDeclaration && last_location.some() && last_location == c.a.attributes(location) {
+            // Module declaration is not in scope inside its attributes.
+            last_location = location
+            location = c.a.parent(location)
+            continue
+        }
+        if c.can_have_locals(location) && !c.a.is_global_source_file(location) {
+            c.copy_symbols(symbols, c.a.locals(location), meaning)
+        }
+        match kind {
+            .SourceFile | .ModuleDeclaration => {
+                if kind is .ModuleDeclaration || c.a.is_external_module(location) {
+                    let symbol = c.get_symbol_of_declaration(location)
+                    c.copy_locally_visible_export_symbols(symbols, c.a.sym_exports(symbol), meaning & SymbolFlagsModuleMember)
+                }
+            }
+            .EnumDeclaration => {
+                let symbol = c.get_symbol_of_declaration(location)
+                c.copy_symbols(symbols, c.a.sym_exports(symbol), meaning & SymbolFlagsEnumMember)
+            }
+            .ClassExpression | .ClassDeclaration | .InterfaceDeclaration => {
+                if kind is .ClassExpression && c.a.name(location).some() { c.copy_symbol(symbols, c.a.symbol(location), meaning) }
+                // If we didn't come from static member of class or interface,
+                // add the type parameters into the symbol table
+                // (type parameters of classDeclaration/classExpression and interface are in member property of the symbol.
+                // Note: that the memberFlags come from previous iteration.
+                if !is_static_symbol {
+                    let symbol = c.get_symbol_of_declaration(location)
+                    let members = c.get_members_of_symbol(symbol)
+                    c.copy_symbols(symbols, members, meaning & SymbolFlagsType)
+                }
+            }
+            .FunctionExpression => {
+                if c.a.name(location).some() { c.copy_symbol(symbols, c.a.symbol(location), meaning) }
+            }
+            _ => {}
+        }
+        if c.introduces_arguments_exotic_object(location) { c.copy_symbol(symbols, c.arguments_symbol, meaning) }
+        is_static_symbol = c.a.is_static(location)
+        last_location = location
+        location = c.a.parent(location)
+    }
+    c.copy_symbols(symbols, c.globals, meaning)
+    c.a.table_remove(symbols, Atom.KW_THIS) // Not a symbol, a keyword
+    c.symbols_to_array(symbols)
+}
+
+// Copy the given symbol into symbol tables if the symbol has the given meaning
+// and it doesn't already exists in the symbol table.
+priv fn Checker.copy_symbol(mut c: Checker, symbols: SymbolTable, symbol: Symbol, meaning: u32) {
+    if c.a.combined_local_and_export_symbol_flags(symbol) & meaning == 0 { return }
+    let id = c.a.sym_name(symbol)
+    if c.a.get(symbols, id).nil() { c.a.set(symbols, id, symbol) }
+}
+
+priv fn Checker.copy_symbols(mut c: Checker, symbols: SymbolTable, source: SymbolTable, meaning: u32) {
+    if meaning == 0 { return }
+    for i in 0..c.a.table_len(source) { c.copy_symbol(symbols, c.a.table_symbol_at(source, i), meaning) }
+}
+
+priv fn Checker.copy_locally_visible_export_symbols(mut c: Checker, symbols: SymbolTable, source: SymbolTable, meaning: u32) {
+    if meaning == 0 { return }
+    for i in 0..c.a.table_len(source) {
+        let symbol = c.a.table_symbol_at(source, i)
+        // Similar condition as in `resolveNameHelper`
+        if c.a.get_declaration_of_kind(symbol, .ExportSpecifier).nil() && c.a.get_declaration_of_kind(symbol, .NamespaceExport).nil()
+            && c.a.sym_name(symbol) != Atom.KW_DEFAULT {
+            c.copy_symbol(symbols, symbol, meaning)
+        }
+    }
+}
+
+pub fn Checker.is_valid_property_access(mut c: Checker, node: Node, property_name: Atom) -> bool {
+    let is_super = false
+    let t = NIL_TYPE
+    match c.a.kind(node) {
+        .PropertyAccessExpression => {
+            let expression = c.a.expression(node)
+            is_super = c.a.kind(expression) is .SuperKeyword
+            let of = c.check_expression(expression)
+            t = c.get_widened_type(of)
+        }
+        .QualifiedName => {
+            let of = c.check_expression(c.a.left(node))
+            t = c.get_widened_type(of)
+        }
+        .ImportType => t = c.get_type_from_type_node(node),
+        _ => unreachable<()>("Unexpected node kind in isValidPropertyAccess: ${c.a.kind(node).name()}"),
+    }
+    // Short-circuiting for improved performance.
+    if c.is_type_any(t) { return true }
+    let prop = c.get_property_of_type(t, property_name)
+    prop.some() && c.is_property_accessible(node, is_super, false, t, prop)
+}
+
+pub fn Checker.get_all_possible_properties_of_types(mut c: Checker, types: List<Type>) -> List<Symbol> {
+    let union_type = c.get_union_type(types)
+    if c.type_flags(union_type) & TypeFlagsUnion == 0 { return c.get_augmented_properties_of_type(union_type) }
+    let props = c.a.new_table()
+    for i in 0..c.len(types) {
+        let augmented_props = c.get_augmented_properties_of_type(c.at(types, i))
+        for j in 0..c.len(augmented_props) {
+            let name = c.a.sym_name(c.at(augmented_props, j))
+            if c.a.get(props, name).nil() {
+                let prop = c.create_union_or_intersection_property(union_type, name, false)
+                // May be undefined if the property is private
+                if prop.some() { c.a.set(props, name, prop) }
+            }
+        }
+    }
+    c.list(c.table_symbols(props))
+}
+
+/// `GetApparentProperties`: a type's properties, with those of `Function` if it can be called or constructed.
+pub fn Checker.get_augmented_properties_of_type(mut c: Checker, t: Type) -> List<Symbol> {
+    let t = c.get_apparent_type(t)
+    let own = c.get_properties_of_type(t)
+    let props_by_name = c.create_symbol_table(own)
+    let calls = c.get_signatures_of_type(t, SignatureKindCall)
+    let function_type = NIL_TYPE
+    if c.len(calls) > 0 {
+        function_type = c.global_callable_function_type
+    } else {
+        let constructs = c.get_signatures_of_type(t, SignatureKindConstruct)
+        if c.len(constructs) > 0 { function_type = c.global_newable_function_type }
+    }
+    if function_type.some() {
+        if props_by_name.i == 0 { props_by_name = c.a.new_table() }
+        let inherited = c.get_properties_of_type(function_type)
+        for i in 0..c.len(inherited) {
+            let p = c.at(inherited, i)
+            let name = c.a.sym_name(p)
+            if c.a.get(props_by_name, name).nil() { c.a.set(props_by_name, name, p) }
+        }
+    }
+    c.get_named_members(props_by_name)
+}
+
+pub fn Checker.should_treat_properties_of_external_module_as_exports(mut c: Checker, resolved_external_module_type: Type) -> bool {
+    c.type_flags(resolved_external_module_type) & TypeFlagsPrimitive == 0
+        || c.type_object_flags(resolved_external_module_type) & ObjectFlagsClass != 0
+        // `isArrayOrTupleLikeType` is too expensive to use in this auto-imports hot path.
+        || c.is_array_type(resolved_external_module_type) || c.is_tuple_type(resolved_external_module_type)
+}
+
+/// Unlike `get_exports_of_module`, this includes properties of an `export =` value.
+pub fn Checker.get_exports_and_properties_of_module(mut c: Checker, module_symbol: Symbol) -> List<Symbol> {
+    let table = c.get_exports_of_module(module_symbol)
+    let exports = c.symbols_to_array(table)
+    let export_equals = c.resolve_external_module_symbol(module_symbol, false)
+    if export_equals != module_symbol {
+        let t = c.get_type_of_symbol(export_equals)
+        if c.should_treat_properties_of_external_module_as_exports(t) {
+            let properties = c.get_properties_of_type(t)
+            for i in 0..c.len(properties) { exports = c.append(exports, c.at(properties, i)) }
+        }
+    }
+    exports
+}
+
+/// What `get_contextual_type_for_services` puts aside, so that the calls around a node are resolved again.
+struct PausedSignatures {
+    signatures: Vec<(u32, Signature)>
+    types: Vec<(u32, Type)>
+}
+
+/// `GetContextualType`. The checker's own function doesn't look at `ContextFlagsIgnoreNodeInferences`.
+pub fn Checker.get_contextual_type_for_services(mut c: Checker, node: Node, context_flags: u32) -> Type {
+    if context_flags & ContextFlagsIgnoreNodeInferences == 0 { return c.get_contextual_type(node, context_flags) }
+    let paused = c.block_inference_from(node)
+    let result = c.get_contextual_type(node, context_flags)
+    c.unblock_inference(paused)
+    result
+}
+
+/// The first half of `runWithInferenceBlockedFromSourceNode`: inference passes over the node until `unblock_inference`.
+priv fn Checker.block_inference_from(mut c: Checker, node: Node) -> PausedSignatures {
+    let containing_call = c.a.find_ancestor(node, { n => c.a.is_call_like_expression(n) })
+    if containing_call.some() {
+        let to_mark_skip = node
+        while to_mark_skip.some() && to_mark_skip != containing_call {
+            c.skip_direct_inference_nodes.set(to_mark_skip.i, 1)
+            to_mark_skip = c.a.parent(to_mark_skip)
+        }
+        // The reference marks the node before it compares, which only matters when the node is the call.
+        c.skip_direct_inference_nodes.set(node.i, 1)
+    }
+    c.is_inference_partially_blocked = true
+    c.pause_resolved_signatures(node)
+}
+
+priv fn Checker.unblock_inference(mut c: Checker, paused: PausedSignatures) {
+    c.resume_resolved_signatures(paused)
+    c.is_inference_partially_blocked = false
+    c.skip_direct_inference_nodes = PagedMap {}
+}
+
+/// The first half of `runWithoutResolvedSignatureCaching`: the calls and functions around a node forget what they resolved to
+/// until `resume_resolved_signatures`.
+priv fn Checker.pause_resolved_signatures(mut c: Checker, node: Node) -> PausedSignatures {
+    let paused = PausedSignatures { signatures: [], types: [] }
+    let ancestor = c.a.find_ancestor(node, { n => c.a.is_call_like_or_function_like_expression(n) })
+    while ancestor.some() {
+        let links = c.signature_links.at(ancestor.i)
+        paused.signatures.push((links, c.signature_links.rows[links].resolved_signature))
+        c.signature_links.rows[links].resolved_signature = NIL_SIGNATURE
+        if c.a.is_function_expression_or_arrow_function(ancestor) {
+            let symbol = c.get_symbol_of_declaration(ancestor)
+            let value_links = c.value_symbol_links.at(symbol.i)
+            paused.types.push((value_links, c.value_symbol_links.rows[value_links].resolved_type))
+            c.value_symbol_links.rows[value_links].resolved_type = NIL_TYPE
+        }
+        ancestor = c.a.find_ancestor(c.a.parent(ancestor), { n => c.a.is_call_like_or_function_like_expression(n) })
+    }
+    paused
+}
+
+priv fn Checker.resume_resolved_signatures(mut c: Checker, paused: PausedSignatures) {
+    for (links, signature) in paused.signatures { c.signature_links.rows[links].resolved_signature = signature }
+    for (links, t) in paused.types { c.value_symbol_links.rows[links].resolved_type = t }
+}
+
+pub fn Checker.get_type_argument_constraint(mut c: Checker, node: Node) -> Type {
+    if !c.a.is_type_node(node) { return NIL_TYPE }
+    let parent = c.a.parent(node)
+    if parent.nil() || !c.a.has_type_arguments(parent) { return NIL_TYPE }
+    let type_args = c.a.type_arguments(parent)
+    let position: u32 = 0
+    while position < c.a.len(type_args) && c.a.at(type_args, position) != node { position += 1 }
+    if position == c.a.len(type_args) { return NIL_TYPE }
+    // The node could be a type argument of a call, a `new` expression, a decorator, an
+    // instantiation expression, or a generic type instantiation.
+    if c.a.is_call_like_expression(parent) {
+        let signatures = c.get_uninstantiated_signatures(parent)
+        return c.get_type_parameter_constraint_for_position_across_signatures(signatures, position)
+    }
+    let grandparent = c.a.parent(parent)
+    if c.a.kind(grandparent) is .Decorator {
+        let signatures = c.get_uninstantiated_signatures(grandparent)
+        return c.get_type_parameter_constraint_for_position_across_signatures(signatures, position)
+    }
+    if c.a.kind(parent) is .ExpressionWithTypeArguments && c.a.kind(grandparent) is .ExpressionStatement {
+        let uninstantiated_type = c.check_expression(c.a.expression(parent))
+        let calls = c.get_signatures_of_type(uninstantiated_type, SignatureKindCall)
+        let call_constraint = c.get_type_parameter_constraint_for_position_across_signatures(calls, position)
+        let constructs = c.get_signatures_of_type(uninstantiated_type, SignatureKindConstruct)
+        let construct_constraint = c.get_type_parameter_constraint_for_position_across_signatures(constructs, position)
+        // An instantiation expression instantiates both call and construct signatures, so
+        // if both exist type arguments must be assignable to both constraints.
+        if c.type_flags(construct_constraint) & TypeFlagsNever != 0 { return call_constraint }
+        if c.type_flags(call_constraint) & TypeFlagsNever != 0 { return construct_constraint }
+        let both = c.list([call_constraint, construct_constraint])
+        return c.get_intersection_type(both)
+    }
+    if c.a.is_type_reference_type(parent) {
+        let type_parameters = c.get_type_parameters_for_type_reference_or_import(parent)
+        if position >= c.len(type_parameters) { return NIL_TYPE }
+        let constraint = c.get_constraint_of_type_parameter(c.at(type_parameters, position))
+        if constraint.some() {
+            let arguments = c.get_effective_type_arguments(parent, type_parameters)
+            let mapper = c.new_type_mapper(type_parameters, arguments)
+            return c.instantiate_type(constraint, mapper)
+        }
+    }
+    NIL_TYPE
+}
+
+/// Gets generic signatures from the function's/constructor's type.
+priv fn Checker.get_uninstantiated_signatures(mut c: Checker, node: Node) -> List<Signature> {
+    let kind = SignatureKindCall
+    let expression = NIL
+    match c.a.kind(node) {
+        .CallExpression | .Decorator => expression = c.a.expression(node),
+        .NewExpression => {
+            expression = c.a.expression(node)
+            kind = SignatureKindConstruct
+        }
+        .JsxSelfClosingElement | .JsxOpeningElement => {
+            if c.is_jsx_intrinsic_tag_name(c.a.tag_name(node)) { return List { i: 0 } }
+            expression = c.a.tag_name(node)
+        }
+        .TaggedTemplateExpression => expression = c.a.tag(node),
+        _ => return List { i: 0 },
+    }
+    let t = c.get_type_of_expression(expression)
+    c.get_signatures_of_type(t, kind)
+}
+
+priv fn Checker.get_type_parameter_constraint_for_position_across_signatures(mut c: Checker, signatures: List<Signature>, position: u32) -> Type {
+    let relevant_constraints: Vec<Type> = []
+    for i in 0..c.len(signatures) {
+        let type_parameters = c.signature_type_parameters(c.at(signatures, i))
+        if position >= c.len(type_parameters) { continue }
+        let relevant_constraint = c.get_constraint_of_type_parameter(c.at(type_parameters, position))
+        if relevant_constraint.some() { relevant_constraints.push(relevant_constraint) }
+    }
+    let types = c.list(relevant_constraints)
+    c.get_union_type(types)
+}
+
+pub fn Checker.is_type_invalid_due_to_union_discriminant(mut c: Checker, contextual_type: Type, obj: Node) -> bool {
+    let properties = c.a.properties(obj)
+    for i in 0..c.a.len(properties) {
+        let property = c.a.at(properties, i)
+        let property_name = c.a.name(property)
+        if property_name.nil() { continue }
+        let name_type = if c.a.kind(property_name) is .JsxNamespacedName {
+            c.get_string_literal_type(c.str(c.a.text(property_name)))
+        } else {
+            c.get_literal_type_from_property_name(property_name)
+        }
+        if name_type.nil() || !c.is_type_usable_as_property_name(name_type) { continue }
+        let name = c.get_property_name_from_type(name_type)
+        if name == Atom.EMPTY { continue }
+        let expected = c.get_type_of_property_of_type(contextual_type, name)
+        if expected.some() && c.is_literal_type(expected) {
+            let actual = c.get_type_of_node(property)
+            if !c.is_type_assignable_to(actual, expected) { return true }
+        }
+    }
+    false
+}
+
+/// Returns all the properties of the Jsx.IntrinsicElements interface.
+pub fn Checker.get_jsx_intrinsic_tag_names_at(mut c: Checker, location: Node) -> List<Symbol> {
+    let intrinsics = c.get_jsx_type(Atom.JSX_INTRINSIC_ELEMENTS, location)
+    if intrinsics.nil() { List { i: 0 } } else { c.get_properties_of_type(intrinsics) }
+}
+
+/// The contextual type for an element at the given position in an array with the given contextual type.
+pub fn Checker.get_contextual_type_for_array_literal_at_position(mut c: Checker, contextual_array_type: Type, array_literal: Node, position: u32) -> Type {
+    if contextual_array_type.nil() { return NIL_TYPE }
+    let first_spread_index: i32 = -1
+    let last_spread_index: i32 = -1
+    let element_index: i32 = 0
+    let elements = c.a.elements(array_literal)
+    for i in 0..c.a.len(elements) {
+        let elem = c.a.at(elements, i)
+        if c.a.pos(elem) < position { element_index += 1 }
+        if c.a.kind(elem) is .SpreadElement {
+            if first_spread_index == -1 { first_spread_index = i.to_i32() }
+            last_spread_index = i.to_i32()
+        }
+    }
+    // The array may be incomplete, so we don't know its final length.
+    c.get_contextual_type_for_element_expression(contextual_array_type, element_index, -1, first_spread_index, last_spread_index)
+}
