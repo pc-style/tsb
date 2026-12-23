@@ -12,7 +12,7 @@ Every file lands in exactly one class:
 import argparse, collections, sys
 
 SECTIONS = {"C": "symbol count", "B": "node data", "G": "global exports", "P": "ambient module patterns", "S": "symbols",
-            "L": "flow graph", "D": "diagnostics", "DR": "diagnostics", "DRR": "diagnostics"}
+            "L": "flow graph", "D": "diagnostics", "DR": "diagnostics", "DRR": "diagnostics", "R": "name resolution"}
 
 
 def files(path):

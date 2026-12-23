@@ -125,6 +125,37 @@ fn main() {
 Not every such closure fails: with a `mut C` struct receiver, three forms built and ran (a closure that captures locals, one that
 doesn't, and two functions that recurse through each other's closures). We don't know what sets this one apart.
 
+## A generic call on a struct with a view field breaks callbacks elsewhere in the recursion
+
+```blood
+@derive(Copy)
+pub struct T { pub i: u32 }
+pub struct P { pub n: u32 }
+pub struct C { pub p: view P, pub n: u32, pub log: Vec<u32> }
+pub fn C.at(c: C, t: T, i: u32) -> T { T { i: t.i + c.n + i } }
+pub trait Host { fn look(mut h: Self, t: T) -> T }
+impl Host for C { fn look(mut c: C, t: T) -> T { t } }
+pub fn ask<X: Host>(mut h: X, t: T) -> T { h.look(t) }
+pub fn C.other(mut c: C, t: T) -> T { if t.i == 7 { c.union_of([t], 1) } else { ask(mut c, t) } }
+pub fn C.union_of(mut c: C, xs: [T], k: u32) -> T { if k > 3 { c.other(xs[0]) } else { c.map_by(xs[0], k + 1, C.other) } }
+pub fn C.map_by(mut c: C, t: T, n: u32, f: (mut C, T) -> T) -> T {
+    let out: Vec<T> = []
+    for i in 0u32..3 {
+        let s = c.at(t, i)
+        out.push(f(mut c, s))
+    }
+    c.union_of(out, n)
+}
+```
+
+`rejected cannot_mutate_immutable_borrow: cannot mutate read parameter c`, at the last line of `map_by`, although `c` is `mut`
+and nothing is wrong with `map_by`. It passes when `other` doesn't call `ask`, or when `C` lacks the `p` or the `log` field.
+Nearly every checker function is in one recursion, so one `f<X: Trait>(mut x: X)` called with a `mut Checker` anywhere refuses
+`map_type` and its relatives.
+
+Write the generic function as a default method of the trait (`fn ask(mut h: Self, t: T) -> T { h.look(t) }` inside `Host`, called
+`c.ask(t)`). That passes, and each implementation still gets its own compiled copy.
+
 ## An incremental build of mutually recursive code is slower than a build from nothing
 
 `tools/repro/recursive_package.py /tmp/rec` writes 2,500 small methods that call each other at random (48,000 lines). On a

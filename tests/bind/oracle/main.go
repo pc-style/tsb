@@ -22,6 +22,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/internal/ast"
 	"github.com/microsoft/TypeScript/tsc/internal/binder"
 	"github.com/microsoft/TypeScript/tsc/internal/core"
+	"github.com/microsoft/TypeScript/tsc/internal/diagnostics"
 	"github.com/microsoft/TypeScript/tsc/internal/parser"
 	"github.com/microsoft/TypeScript/tsc/internal/testrunner"
 	"github.com/microsoft/TypeScript/tsc/internal/tspath"
@@ -399,7 +400,59 @@ func dumpFile(path string, text string) (result string) {
 	for _, diag := range file.BindDiagnostics() {
 		d.diagnostic("D", diag)
 	}
+	d.resolveNames()
 	return d.sb.String()
+}
+
+// Resolves every identifier as a value, a type and a namespace, without a checker, and lists what the resolver answers
+// and what it tells its callbacks.
+func (d *dumper) resolveNames() {
+	var log strings.Builder
+	r := &binder.NameResolver{
+		CompilerOptions: &core.CompilerOptions{Target: core.ScriptTargetES2015, IsolatedModules: core.TSTrue},
+		Error: func(location *ast.Node, message *diagnostics.Message, args ...any) *ast.Diagnostic {
+			fmt.Fprintf(&log, " x=%s,%d", d.node(location), message.Code())
+			for _, a := range args {
+				log.WriteString("," + quote(a.(string)))
+			}
+			return nil
+		},
+		OnPropertyWithInvalidInitializer: func(_ *ast.Node, _ string, declaration *ast.Node, result *ast.Symbol) bool {
+			log.WriteString(" i=" + d.node(declaration) + "," + d.sym(result))
+			return result == nil
+		},
+		OnFailedToResolveSymbol: func(_ *ast.Node, _ string, _ ast.SymbolFlags, _ *diagnostics.Message) {
+			log.WriteString(" f")
+		},
+		OnSuccessfullyResolvedSymbol: func(_ *ast.Node, _ *ast.Symbol, _ ast.SymbolFlags, last *ast.Node, associated *ast.Node, deferred bool) {
+			fmt.Fprintf(&log, " l=%s,%s,%t", d.node(last), d.node(associated), deferred)
+		},
+	}
+	r.ArgumentsSymbol = ast.NewSymbol()
+	r.RequireSymbol = ast.NewSymbol()
+	name := func(s *ast.Symbol) string {
+		switch s {
+		case r.ArgumentsSymbol:
+			return "arguments"
+		case r.RequireSymbol:
+			return "require"
+		}
+		return d.sym(s)
+	}
+	r.SymbolReferenced = func(s *ast.Symbol, _ ast.SymbolFlags) { log.WriteString(" u=" + name(s)) }
+	for i, n := range d.list {
+		if n.Kind != ast.KindIdentifier {
+			continue
+		}
+		for m, meaning := range []ast.SymbolFlags{ast.SymbolFlagsValue | ast.SymbolFlagsExportValue | ast.SymbolFlagsAlias, ast.SymbolFlagsType, ast.SymbolFlagsNamespace} {
+			log.Reset()
+			s := r.Resolve(n, n.Text(), meaning, diagnostics.Cannot_find_name_0, true, false)
+			shown := name(s)
+			if shown != "-" || log.String() != " f" {
+				fmt.Fprintf(&d.sb, "R %d %d %s%s\n", i, m, shown, log.String())
+			}
+		}
+	}
 }
 
 func returnFlow(n *ast.Node) *ast.FlowNode {
