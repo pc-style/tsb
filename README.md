@@ -37,7 +37,7 @@ blood --db /tmp/tsb-db build --release --lto thin -o build/tsb
 ```
 
 The binary needs nothing else: TypeScript's library declarations are inside it. It takes the same command line as `tsc`: `build/tsb -p PROJECT`, or `build/tsb FILE.ts`. [examples/](examples)
-has small projects to try.
+has small projects to try, and a linter and a codemod written with tsb as a library.
 
 Use an empty `--db` directory for each full build. In Blood 0.0.19 an incremental build of a package this size is several
 times slower than a fresh one.

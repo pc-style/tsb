@@ -226,3 +226,131 @@ fn resolve(args: [str], sys: System, mut out: std.bytes.Bytes) -> ExitStatus
     if found.package_id.name != "" { out.push_str("package ${found.package_id.to_text()}\n") }
     .Success
 }
+
+// ---- Types
+
+/// `tsb types FILE`: the type of each name that FILE declares, one on a line. `tsb types FILE:LINE:COL`: the type of what is there.
+/// The options are those of PROJECT, or of the nearest tsconfig.json above FILE.
+fn inspect_types(args: [str], sys: System, mut out: std.bytes.Bytes) -> ExitStatus
+    needs { std.sys.Stdio, std.sys.Env, std.tasks.Tasks, ts.vfs.Fs, ts.module.Cache }
+{
+    let .Some(inspection) = read_inspection(args, sys, mut out) else { return .DiagnosticsPresent_OutputsSkipped }
+    let given: view ts.CompilerOptions = inspection.command.options
+    if inspection.command.file_names.len() != 1 { return usage("tsb types FILE[:LINE:COL] [-p PROJECT]") }
+    let name = inspection.command.file_names[0].clone()
+    let position: Option<ts.api.Position> = .None
+    if ts.api.parse_place(name) is .Some((file, at)) {
+        name = file
+        position = .Some(at)
+    }
+    if !ts.vfs.Fs.file_exists(name) { return inspection.reporter.fail(.File_0_not_found, [name], mut out) }
+
+    let config_name = given.project.clone()
+    if config_name.is_empty() && !given.ignore_config.is_true() {
+        config_name = find_config_file(ts.get_directory_path(name), "tsconfig.json")
+    }
+    let project = if config_name.is_empty() { ts.api.open_files([name.clone()], given) } else {
+        ts.api.open_project(config_name, given) catch {
+            ts.api.Error { message } => {
+                std.sys.Stdio.eprintln("tsb: $message")
+                return .DiagnosticsPresent_OutputsSkipped
+            }
+        }
+    }
+    if project.find_file(name).is_none() {
+        if !given.project.is_empty() {
+            std.sys.Stdio.eprintln("tsb: $name isn't part of the project")
+            return .DiagnosticsPresent_OutputsSkipped
+        }
+        // The nearest project leaves the file out, as it may do with tests. Its options are still the best guess.
+        project = ts.api.open_files([name.clone()], project.loaded.program.options)
+    }
+    let .Some(file) = project.find_file(name) else {
+        std.sys.Stdio.eprintln("tsb: $name can't be compiled with these options")
+        return .DiagnosticsPresent_OutputsSkipped
+    }
+    if push_types(project, file, position, mut out) { return .Success }
+    std.sys.Stdio.eprintln("tsb: there is nothing with a type at ${args[0]}")
+    .DiagnosticsPresent_OutputsSkipped
+}
+
+/// Returns whether there was anything to show.
+fn push_types(project: view ts.api.Project, file: ts.FileId, position: Option<ts.api.Position>, mut out: std.bytes.Bytes) -> bool {
+    let source = project.source(file)
+    let printer = TypePrinter { types: project.types(), out: std.bytes.Bytes.new() }
+    if position is .Some(at) {
+        let .Some(offset) = source.offset(at) else { return false }
+        let n = source.node_at(offset)
+        if n.nil() { return false }
+        let parent = source.parent(n)
+        if source.a.is_declaration(parent) && (source.a.name(parent) == n || source.a.property_name(parent) == n) {
+            printer.push(source, parent, n)
+        } else {
+            // In the fixed text of a template, the template is what has a type.
+            while n.some() && !source.a.is_statement(n) && !printer.types.has_type(n) { n = source.parent(n) }
+            let name = if source.a.is_declaration(n) { source.a.name(n) } else { ts.NIL }
+            if n.nil() || source.a.is_statement(n) && name.nil() { return false }
+            printer.push(source, n, if name.some() { name } else { n })
+        }
+    } else {
+        source.walk(source.root(), mut printer)
+    }
+    out.push_bytes(printer.out)
+    true
+}
+
+struct TypePrinter { types: ts.api.Types, out: std.bytes.Bytes }
+
+impl ts.api.Visitor for TypePrinter {
+    fn enter(mut p: Self, s: ts.api.Source, n: ts.Node) -> bool {
+        // An object's properties are part of the type of what holds it, and an export repeats a name declared elsewhere.
+        if s.kind(n) is .PropertyAssignment | .ShorthandPropertyAssignment | .ExportSpecifier | .NamespaceExport | .JsxAttribute | .TypeParameter {
+            return true
+        }
+        let name = s.a.name(n)
+        if s.a.is_declaration(n) && name.some() && !s.a.is_binding_pattern(name) && s.a.pos(name) < s.a.end(name) { p.push(s, n, name) }
+        true
+    }
+}
+
+/// `LINE:COL NAME: TYPE`, or for a type of its own `LINE:COL interface NAME`.
+fn TypePrinter.push(mut p: TypePrinter, s: ts.api.Source, n: ts.Node, name: ts.Node) {
+    push_position(s.file, s.start(name), mut p.out)
+    p.out.push_byte(' ')
+    // An import is shown as what it imports.
+    let shown = n
+    if s.kind(n) is .ImportSpecifier | .ImportClause | .ImportEqualsDeclaration | .ExportSpecifier {
+        let symbol = p.types.symbol_at(name)
+        let declarations = p.types.declarations(symbol)
+        if !declarations.is_empty() { shown = declarations[0] }
+    }
+    let keyword = match s.kind(shown) {
+        .ClassDeclaration => "class ",
+        .InterfaceDeclaration => "interface ",
+        .EnumDeclaration => "enum ",
+        .ModuleDeclaration => "namespace ",
+        .TypeAliasDeclaration | .JSTypeAliasDeclaration => "type ",
+        _ => "",
+    }
+    p.out.push_str(keyword)
+    p.out.push_str(on_one_line(s.text_of(name)))
+    let is_alias = keyword == "type "
+    if keyword == "" || is_alias {
+        p.out.push_str(if is_alias { " = " } else { ": " })
+        let t = p.types.type_at(if is_alias { shown } else { n })
+        let text = if is_alias { p.types.alias_text(t, shown) } else { p.types.text(t) }
+        p.out.push_str(text)
+    }
+    p.out.push_byte('\n')
+}
+
+/// The text with its space and line breaks made into single spaces, and only its start when it's long.
+fn on_one_line(text: str) -> str {
+    let words = std.text.join([w.clone() for w in text.split_whitespace()], " ")
+    let count: u64 = 0
+    for (at, _) in words.char_indices() {
+        if count == 60 { return "${words[..at]}..." }
+        count += 1
+    }
+    words
+}
