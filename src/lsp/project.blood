@@ -23,6 +23,8 @@ pub struct Project {
     published: str = ""
     /// Something changed since the program was loaded, so that it must be loaded again.
     stale: bool = false
+    /// The config file, or the list of files that it includes, may have changed as well.
+    config_is_stale: bool = false
     /// The files of the program that only got another text.
     edited: Vec<ts.FileId> = []
 }
@@ -32,16 +34,25 @@ pub fn Project.run(mut p: Project, libs: view ts.ParsedLibs, input: i32, output:
     needs { std.os.Libc, ts.vfs.Fs, std.tasks.Tasks }
 {
     let reader = FrameReader.new(input)
+    // As in the reference, the files that a config file includes are listed when its project is opened, and again only when some
+    // may have come or gone. Their order depends on which of them are open at that time.
+    let config_files = ts.DiagFileList {}
+    let config = p.parse_config(mut config_files)
     let next = p.next_request(mut reader, .None) ?? return
     let lib_store: Option<ts.LibStore> = .None
     loop {
+        if p.config_is_stale {
+            config_files = ts.DiagFileList {}
+            config = p.parse_config(mut config_files)
+        }
+        p.config_is_stale = false
         p.stale = false
         p.edited = []
         let open = p.documents.open_files()
-        let files = ts.DiagFileList {}
+        let files = config_files.clone()
         let loaded = provide { ts.vfs.Fs.Editor(open), ts.module.Cache.Live, ts.contentmapper.Tools.None } {
             ts.new_program(
-                p.parse_config(mut files), mut files, ts.vfs.LIB_PATH, .Some(libs), .Some(p.parsed), .None, std.mem.take(mut lib_store),
+                config.clone(), mut files, ts.vfs.LIB_PATH, .Some(libs), .Some(p.parsed), .None, std.mem.take(mut lib_store),
             )
         }
         p.parsed.add(std.mem.take(mut loaded.parsed))
@@ -58,19 +69,21 @@ pub fn Project.run(mut p: Project, libs: view ts.ParsedLibs, input: i32, output:
                 if !write_frame(output, answer) { return }
                 next = p.next_request(mut reader, .Some(loaded.program)) ?? return
             }
-            if !p.replace_edited_file(mut loaded) { break }
+            if !p.replace_edited_files(mut loaded) { break }
         }
         lib_store = ts.LoadedProgram.into_lib_store(move loaded)
     }
 }
 
-/// Whether a new text of one file was all that the program needed.
-fn Project.replace_edited_file(mut p: Project, mut loaded: ts.LoadedProgram) -> bool needs { ts.vfs.Fs } {
-    let edited = std.mem.take(mut p.edited)
-    if p.stale || edited.len() != 1 { return false }
-    let file: view ts.SourceFile = loaded.program.files[edited[0].i.to_u64()]
-    let text = p.text_of(file.path, file.file_name) ?? return false
-    loaded.replace_file(mut p.parsed, edited[0], move text)
+/// Whether new texts of some files were all that the program needed.
+fn Project.replace_edited_files(mut p: Project, mut loaded: ts.LoadedProgram) -> bool needs { ts.vfs.Fs } {
+    if p.stale { return false }
+    for id in std.mem.take(mut p.edited) {
+        let file: view ts.SourceFile = loaded.program.files[id.i.to_u64()]
+        let text = p.text_of(file.path, file.file_name) ?? return false
+        if !loaded.replace_file(mut p.parsed, id, move text) { return false }
+    }
+    true
 }
 
 /// The text of a file, which the client may have changed.
@@ -100,34 +113,41 @@ fn Project.notice(mut p: Project, m: Message, program: Option<view ts.Program>) 
         "workspace/didChangeWatchedFiles" => {
             ts.vfs.Fs.clear_cache()
             p.stale = true
+            p.config_is_stale = true
         }
         "workspace/didChangeConfiguration" => p.client.settings = Settings.new(field(m.params(), "settings") ?? b"{}"),
         "$/setRoots" => {
             p.roots = []
             for name in elements(m.params()) { p.roots.push(std.json.Cursor.new(name).as_str() ?? continue) }
             p.stale = true
+            p.config_is_stale = true
         }
         _ => {
             let file_name = file_name_of_uri(string_at(m.params(), "textDocument.uri") ?? "")
             let event = p.documents.apply(m.method, m.params())
-            if event is .None | .Saved || p.stale { return }
-            // Opening or closing a file changes nothing when the program has the same text.
+            if event is .None | .Saved || p.config_is_stale { return }
             let path = ts.path_key(file_name, p.documents.case_sensitive)
-            let text = p.text_of(path, file_name)
-            let .Some(known) = program else { return }
-            if known.get_source_file_by_path(path) is .Some(file) {
-                let is_same = text == .Some(known.files[file.i.to_u64()].text.clone())
-                p.stale = text.is_none()
-                if !is_same && !p.edited.contains(file) { p.edited.push(file) }
-            } else {
-                // It could be a config file, or the target of an import that led nowhere.
-                p.stale = event == .Changed || !ts.vfs.Fs.file_exists(file_name)
-            }
+            if program is .Some(known) && known.get_source_file_by_path(path) is .Some(file) {
+                if p.stale { return }
+                // Opening or closing a file changes nothing when the program has the same text.
+                if p.text_of(path, file_name) is .Some(text) {
+                    if text != known.files[file.i.to_u64()].text && !p.edited.contains(file) { p.edited.push(file) }
+                    return
+                }
+            } else if event != .Changed && ts.vfs.Fs.file_exists(file_name) { return }
+            // The file is gone or new, or it could be a config file, or the target of an import that led nowhere.
+            p.stale = true
+            p.config_is_stale = true
         }
     }
 }
 
 fn Project.parse_config(p: Project, mut files: ts.DiagFileList) -> ts.ParsedCommandLine needs { ts.vfs.Fs } {
+    let open = p.documents.open_files()
+    provide { ts.vfs.Fs.Editor(open) } { p.parse_config_with_open_files(mut files) }
+}
+
+fn Project.parse_config_with_open_files(p: Project, mut files: ts.DiagFileList) -> ts.ParsedCommandLine needs { ts.vfs.Fs } {
     if p.config_name == "" {
         return ts.ParsedCommandLine.new(inferred_options(), p.roots.clone(), p.base_directory)
     }
