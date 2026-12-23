@@ -1,36 +1,69 @@
 #!/usr/bin/env bash
-# Everything BENCHMARKS.md shows, for this machine: builds tsb from the checked-out commit, fetches the projects, times the
-# four scenarios one after the other and puts the tables into BENCHMARKS.md. Commit that file and benchmarks/results/ after it.
+# Everything BENCHMARKS.md shows, for this machine: fetches the projects, times the four scenarios one after the other and
+# puts the tables into BENCHMARKS.md. Commit that file and benchmarks/results/ after it.
 #
-#   benchmarks/all.sh             about 35 minutes on 4 logical CPUs, plus 5 to build and, the first time, 5 to fetch
-#   TYPE_FEST=1 benchmarks/all.sh also type-fest with 3 runs, which needs 6 GB of free memory
+#   benchmarks/all.sh                                     builds tsb from the checked-out commit first
+#   TSB=path/to/tsb BUILD="how it was built" benchmarks/all.sh     times that binary, which has to be of this commit;
+#                                                         for a build by tools/release.sh, BUILD has to say
+#                                                         "profile-guided, trained on typescript-5.9"
+#   TYPE_FEST=1 ...                                       also type-fest, which needs 6 GB of free memory and 3 minutes more
+#   RUNS=5 ...                                            fewer runs than 7
+#
+# Timing takes about 25 minutes. VS Code comes last, on machines with 12 GB of memory or more; everything else is in
+# BENCHMARKS.md by then. `python3 -I benchmarks/corpora.py fetch [vscode]` downloads the projects ahead of time.
 #
 # Leave the machine alone while it runs. The working tree has to be clean under src/, and stay on its commit.
 set -euo pipefail
+TSB=${TSB:+$(realpath "$TSB")}
 cd "$(git rev-parse --show-toplevel)"
 command -v pnpm >/dev/null || { echo "all.sh: needs pnpm (npm install -g pnpm)"; exit 1; }
 [ -x /usr/bin/time ] || sudo apt-get install -y -qq time
 [ -z "$(git status --porcelain src)" ] || { echo "all.sh: src/ has changes that aren't committed"; exit 1; }
-run() { python3 -I benchmarks/run.py --compilers "${COMPILERS:-tsc,tsrs,tsb}" --runs "${RUNS:-7}" "$@" >/dev/null; }
-newest() { ls benchmarks/results/*Z-"$1".json | tail -1; }
 
-if [ "${SKIP_BUILD:-0}" != 1 ]; then
+memory=$(awk '/^MemTotal/ {print int($2 / 1048576)}' /proc/meminfo)
+heavy=()
+[ "${TYPE_FEST:-0}" != 1 ] || heavy+=(type-fest)
+[ "$memory" -lt 12 ] || heavy+=(vscode)
+
+if [ -n "$TSB" ]; then
+  [ -n "${BUILD:-}" ] || { echo "all.sh: say how $TSB was built, in BUILD"; exit 1; }
+  if [ "$(stat -c %Y "$TSB")" -lt "$(git log -1 --format=%ct -- src package.blood)" ]; then
+    echo "all.sh: $TSB is older than the last commit to src/"; exit 1
+  fi
+else
   tools/port/stubs.sh >/dev/null
-  blood --db /tmp/rdb build --release --lto thin -o build/tsb
+  # With an old store and a job per CPU, this build has been killed for taking 6 GB on an 8 GB machine.
+  [ "$memory" -ge 12 ] || export BLOOD_JOBS=${BLOOD_JOBS:-2}
+  store=$(mktemp -d)
+  blood --db "$store" build --release --lto thin -o build/tsb
+  rm -rf "$store"
+  TSB=$PWD/build/tsb BUILD="\`blood build --release --lto thin\`"
 fi
+
 python3 -I benchmarks/corpora.py fetch
-[ "${TYPE_FEST:-0}" != 1 ] || python3 -I benchmarks/corpora.py fetch type-fest
+[ ${#heavy[@]} = 0 ] || python3 -I benchmarks/corpora.py fetch "${heavy[@]}"
 sleep 10
 
-run --scenario check
-python3 -I benchmarks/run.py --publish "$(newest check)"
-for scenario in build incremental solution; do
-  modes=parallel; [ $scenario != build ] || modes=single,parallel
-  run --scenario $scenario --modes $modes
-  python3 -I benchmarks/run.py --publish "$(newest $scenario)"
+run() {
+  python3 -I benchmarks/run.py --compilers "${COMPILERS:-tsc,tsrs,tsb}" --tsb "$TSB" --build "$BUILD" --runs "${RUNS:-7}" \
+    --phase-runs 1 "$@" >/dev/null
+}
+newest() { ls benchmarks/results/*Z-"$1".json | tail -1; }
+publish() { python3 -I benchmarks/run.py --publish "$@"; }
+
+# Each compiler already runs once to compare results, so checking and building need no other warmup.
+run --scenario check --warmups 0
+publish "$(newest check)"
+run --scenario build --warmups 0 --modes parallel
+publish "$(newest build)"
+for scenario in incremental solution; do
+  run --scenario $scenario --modes parallel --runs "${RUNS:-5}"
+  publish "$(newest $scenario)"
 done
-if [ "${TYPE_FEST:-0}" = 1 ]; then
-  run type-fest --runs 3 --phase-runs 1 --startup-runs 0 --label type-fest
-  python3 -I benchmarks/run.py --publish "$(newest check)" "$(newest type-fest)"
-fi
+files=("$(newest check)")
+for project in "${heavy[@]}"; do
+  run "$project" --warmups 0 --modes parallel --startup-runs 0 --label "$project"
+  files+=("$(newest "$project")")
+  publish "${files[@]}"
+done
 echo "BENCHMARKS.md has the new tables."

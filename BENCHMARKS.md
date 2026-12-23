@@ -28,11 +28,18 @@ A speed ratio appears only when both compilers did the same work:
 
 Anything else is labeled "not comparable", with the reason under the table, and gets no ratio.
 
-Every compiler gets the same project and flags and runs in the same directory. Runs are interleaved, the order rotates
-each round, and the first round isn't counted. "±" is half the distance between the fastest and slowest run. A bold ratio
+Every compiler gets the same project and flags and runs in the same directory. Runs are interleaved, and the order
+rotates each round. One run of each compiler comes first and isn't counted. Times are medians of 7 runs, or of the number
+that the table or the row names; the largest projects get 3. "±" is half the distance between the fastest and slowest run. A bold ratio
 is how many times faster than `tsc` that compiler is; below 1.00x it is slower. Files go to memory, not to a disk, except
 for `-b`.
 
+- Each table names the commit and the kind of build of the tsb it timed. `tsc` and tsrs are the binaries that their npm
+  packages contain.
+- **A profile-guided tsb has seen the typescript-5.9 project before.** `tools/release.sh` compiles tsb twice, the second
+  time with a profile of the first one at work, and it records that profile on TypeScript's compiler and type system
+  tests. 99% of those compiler lines are also in typescript-5.9, and most of the solution depends on them, so these two
+  can look better than unseen code would. No other project here is in the profile.
 - `tsc` is the native binary from the npm package, called directly. Its garbage collector runs on other cores even with
   `--singleThreaded`, so its CPU time is higher than its wall time there.
 - tsrs runs in its default mode, which follows `tsc`'s order of work. With `--fast` it was up to 1.4x faster still with
@@ -44,7 +51,8 @@ for `-b`.
 
 ## Checking
 
-`--noEmit` on every project: read, parse, bind and check, then report errors. The outputs compared are the errors.
+`--noEmit` on every project: read, parse, bind and check, then report errors. The outputs compared are the errors. VS
+Code runs only on the large machine, because it needs 10 GB, and only with four checkers, which is the default.
 
 <!-- begin check, small machine -->
 
@@ -60,7 +68,7 @@ Not run yet.
 
 ## Building with declarations and maps
 
-The same with files written: JavaScript, `.d.ts`, and source maps for both. The outputs compared are the errors and every
+The same with files written: JavaScript, `.d.ts`, and source maps for both, with four checkers. The outputs compared are the errors and every
 file written.
 
 <!-- begin build, small machine -->
@@ -158,7 +166,9 @@ reference's time includes its garbage collection.
 `benchmarks/corpora.json` pins every project to a commit and its dependencies to a lockfile or exact versions.
 `benchmarks/expected/<project>.json` records what `tsc` 7.1.2 reports: files, lines, types and every error.
 
-`type-fest` creates 6.4 million types and takes `tsc` 5 GB with four checkers, so it is skipped unless named.
+Two projects are too big for a small machine and are skipped unless named. `type-fest` creates 6.4 million types and takes
+`tsc` 5 GB with four checkers. `vscode` is VS Code's `src`: 12,834 files and 5.1 million lines, and 10 GB. It reports
+errors about Electron, whose types its own build downloads and this setup doesn't. It has no recorded result yet.
 
 Some configurations need a small change to run under TypeScript 7, such as dropping `baseUrl`. The change is in
 `corpora.json`, and every compiler gets the same one. Building turns `allowImportingTsExtensions` off, which TypeScript
@@ -168,6 +178,7 @@ allows only without JavaScript output; tRPC and TanStack Query then report one e
 
 ```sh
 benchmarks/all.sh                                          # builds tsb and fills in every table for this machine
+TSB=path/to/tsb BUILD="how it was built" benchmarks/all.sh # the same with a given binary of this commit
 
 python3 -I benchmarks/corpora.py list                      # projects and where their tsconfig is
 python3 -I benchmarks/corpora.py fetch                     # into ~/ref/corpora, about a minute and 4 GB

@@ -3,7 +3,7 @@
 
   benchmarks/all.sh                                                         everything BENCHMARKS.md shows
   python3 -I benchmarks/run.py [project ...] [--scenario check] [--compilers tsc,tsrs,tsb] [--modes single,parallel]
-                               [--runs 7] [--warmups 1] [--tsb build/tsb] [--no-save]
+                               [--runs 7] [--warmups 1] [--tsb build/tsb] [--build TEXT] [--no-save]
   python3 -I benchmarks/run.py --publish benchmarks/results/<file>.json    puts its tables into BENCHMARKS.md; later files
                                                                            of the same programs add projects
 
@@ -168,6 +168,7 @@ def summarize(samples):
 
 
 def measure(project, mode, compilers, options):
+    runs = min(options.runs, corpora.PROJECTS[project].get("runs", options.runs))
     take_output()
     checks = {c: preflight(c, project, mode, options.scenario) for c in compilers}
     reference = checks[compilers[0]]
@@ -183,7 +184,7 @@ def measure(project, mode, compilers, options):
             entry["compilers"][compiler]["stderr"] = check["stderr"]
     # A compiler that crashed has no time worth taking.
     running = [c for c in compilers if checks[c]["exit_code"] in (0, 1, 2)]
-    for kind, rounds in (("samples", options.warmups + options.runs), ("phase_samples", options.phase_runs)):
+    for kind, rounds in (("samples", options.warmups + runs), ("phase_samples", options.phase_runs)):
         for turn in range(rounds):
             shift = turn % len(running)
             for compiler in running[shift:] + running[:shift]:
@@ -277,13 +278,14 @@ def machine():
             "virtual": "hypervisor" in Path("/proc/cpuinfo").read_text()}
 
 
-def describe(compiler):
+def describe(compiler, build):
     binary = Path(COMPILERS[compiler]["binary"])
     version = subprocess.run([binary, "--version"], capture_output=True, text=True).stdout.strip()
     result = {"version": version, "path": str(binary), "bytes": binary.stat().st_size,
               "library_bytes": sum(p.stat().st_size for p in binary.parent.glob("lib*.d.ts")),
               "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}
     if compiler == "tsb":
+        result["build"] = build
         git = ["git", "-C", str(HERE.parent)]
         result["commit"] = subprocess.run([*git, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
         result["modified"] = bool(subprocess.run([*git, "status", "--porcelain", "src"], capture_output=True, text=True).stdout)
@@ -338,10 +340,15 @@ def render(result):
     names = {"single": "one thread (`--singleThreaded`)", "parallel": "four checkers (`--checkers 4`)"}
     tsb = result["compilers"].get("tsb", {})
     intro = [f"**{computer['logical_cpus']} logical CPUs**, {computer['cpu']}, {computer['memory'] / 2**30:.0f} GiB. tsb at "
-             f"`{tsb.get('commit')}`, {result['started'][:16].replace('T', ' ')} UTC, medians of {settings['runs']} runs.", ""]
+             f"`{tsb.get('commit')}`, {result['started'][:16].replace('T', ' ')} UTC, medians of {settings['runs']} runs. "
+             f"Build: {tsb.get('build', 'not recorded')}.", ""]
+
+    def fewer(entry):
+        runs = len(entry["compilers"][reference]["samples"])
+        return "" if runs in (0, settings["runs"]) else f" ({runs} runs)"
 
     def table(title, entries, cell):
-        rows = [f"| {label(e)} | " + " | ".join(cell(e, e["compilers"][c]) if c in e["compilers"] else "not run"
+        rows = [f"| {label(e)}{fewer(e)} | " + " | ".join(cell(e, e["compilers"][c]) if c in e["compilers"] else "not run"
                                                   for c in compilers) + " |" for e in entries]
         return [f"{title[0].upper()}{title[1:]}:", "", "| | " + " | ".join(compilers) + " |",
                 "| --- |" + " ---: |" * len(compilers), *rows, ""]
@@ -364,8 +371,8 @@ def render(result):
 
     def both_modes(key, show):
         def cell(entry, _data, compiler):
-            pair = [e["compilers"].get(compiler, {}) for e in result["results"] if label(e) == label(entry)]
-            return " / ".join(show(d["summary"][key]["median"]) if "summary" in d else "-" for d in pair)
+            pair = {e["mode"]: e["compilers"].get(compiler, {}) for e in result["results"] if label(e) == label(entry)}
+            return " / ".join(show(d["summary"][key]["median"]) if "summary" in (d := pair.get(mode, {})) else "-" for mode in names)
         return lambda entry, data: cell(entry, data, next(c for c, d in entry["compilers"].items() if d is data))
 
     main, notes = list(intro), []
@@ -433,6 +440,7 @@ def main():
     parser.add_argument("--startup-runs", type=int, default=20)
     parser.add_argument("--label", help="part of the results file's name, by default the scenario")
     parser.add_argument("--tsb", type=Path, help="the tsb binary, default build/tsb")
+    parser.add_argument("--build", default="not recorded", help="how that binary was built, for the tables")
     parser.add_argument("--scenario", choices=list(SCENARIOS), default="check")
     parser.add_argument("--no-save", action="store_true")
     parser.add_argument("--publish", type=Path, nargs="+", metavar="FILE")
@@ -449,7 +457,7 @@ def main():
     result = {"started": started.isoformat(timespec="seconds"), "scenario": options.scenario, "machine": machine(),
               "settings": {"runs": options.runs, "warmups": options.warmups, "phase_runs": options.phase_runs,
                            "minimum_types_share": MIN_TYPES},
-              "load_before": os.getloadavg(), "compilers": {c: describe(c) for c in compilers}, "results": []}
+              "load_before": os.getloadavg(), "compilers": {c: describe(c, options.build) for c in compilers}, "results": []}
     if options.startup_runs and options.scenario == "check":
         result["startup"] = measure_startup(compilers, options.startup_runs)
     for project in projects:
