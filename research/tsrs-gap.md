@@ -517,6 +517,58 @@ And on 16 CPUs, medians of 25 runs in random order:
 
 It gave the right handles in all 19,262 conformance cases and on 15 projects, but 60 more lines aren't worth 1 ms, so it was dropped.
 
+## `--incremental` after an edited body
+
+**With one thread tsb is as fast as tsrs here. With four it takes 1.15 times as long on trpc and 1.19 on query-core, because only then does
+it copy the trees.** Measured on 24 December 2026 at e49164e on 4 CPUs, release build against tsrs 7.1.0 from npm, four checkers, medians of
+21 interleaved runs in ms, tsrs / tsb. Both report the same errors and write the same `.tsbuildinfo`:
+
+| | first run | edited body | edited export |
+|---|---:|---:|---:|
+| trpc | 503 / 567 | 146 / 168 | 544 / 560 |
+| zod | 597 / 574 | 83 / 81 | 561 / 533 |
+| hono | 176 / 188 | 67 / 57 | 158 / 160 |
+| query-core | 265 / 273 | 70 / 83 | 214 / 208 |
+| typescript-5.9 | 508 / 481 | 115 / 115 | 426 / 416 |
+
+The machine was noisy, and times on it differ by 20% between hours, so compare within a cell. An earlier series of 5 runs has hono's first
+run at 0.96 times tsrs, not 1.07.
+
+After an edited body, with one thread, tsrs takes 382 ms on trpc and tsb 370, and on query-core 166 and 167 (medians of 9). By phase, with
+four checkers, medians of 15, tsrs / tsb:
+
+| | loading | reading `.tsbuildinfo`, meanwhile | finding changes | checking | writing |
+|---|---:|---:|---:|---:|---:|
+| trpc | 110 / 137 | 24 / 14 | 14 / 9 | 3 / 5 | 14 / 10 |
+| query-core | 43 / 57 | 5 / 4 | 5 / 3 | 5 / 6 | 6 / 4 |
+
+### Looking up names in batches gains nothing
+
+A fifth of the time in `SharedStore.add` goes to one load, the slot of a name in the program's table, which is seldom in the cache. We read
+the slots and spans of 32 names in loops of their own before comparing them, so that the processor waits for all at once, and moved field
+slots by one packed word for each kind. Plain builds, medians of 81 interleaved runs of an edited body: query-core 75.9 to 76.0 ms, trpc 147.2
+to 144.9. It was dropped.
+
+### Skimming what an edit can't reach could close the gap, but isn't built
+
+The step *no edit* skims declaration files (`src/parse/skim.blood`). After an edited body, only these files are needed in full: the edited
+one, those that affect the global scope, and all that they import. That is 778 of 1,805 files on trpc and 245 of 482 on query-core.
+
+A project with nothing but the edited file and its imports shows how much time depends on the other files, medians of 15 in ms:
+
+| | whole project | only what the edited file reaches | no edit | tsrs, whole project |
+|---|---:|---:|---:|---:|
+| trpc | 134 | 32 (203 files) | 76 | 121 |
+| query-core | 69 | 33 (190 files) | 37 | 62 |
+
+From these we expect about 114 ms on trpc and 55 on query-core. **That is an estimate, in proportion to the nodes, and nobody has built it.**
+What it would take:
+
+- When the edit changes the file's signature, the skimmed files are needed after all. An edited export would then take longer than now. We
+  didn't measure by how much.
+- `build_external_module_container_index` and `scan_external_module_containers` look at every module of the program. Asking for them would
+  have to load the rest too. Samples of an edited body show neither on the five projects.
+
 ## Four checkers cost CPU time because of their threads, not because of the CPUs
 
 **With four checkers on 4 CPUs, trpc takes tsb 1.09 times as long as tsrs.** Measured on 24 December 2026 at e49164e, release builds,

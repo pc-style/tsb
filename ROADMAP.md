@@ -63,8 +63,9 @@ row says otherwise:
       a profile. It only skims declaration files then. Check: the step *no edit* of `benchmarks/run.py --scenario incremental`.
 - [ ] Building. At f2b5331 on 16 CPUs with four checkers, tsb takes 0.74 times as long as tsrs on typescript-5.9, 0.95 on zod, the same on
       query-core, 1.04 on trpc and 1.06 on hono. What building adds to a check is less than in tsrs, so the rest is checking.
-- [ ] `--incremental` for the first time or after an edit, which is 1.1 to 1.7 times slower than tsrs. When only a body was edited, about 90%
-      of the instructions are loading.
+- [ ] `--incremental` for the first time or after an edit. At e49164e on 4 CPUs, a release build takes 1.15 times as long as tsrs on trpc and
+      1.19 on query-core when only a body was edited, and trpc's first run 1.13. The other 12 rows are between 0.84 and 1.07. What is left
+      after an edited body is copying trees while loading, see "`--incremental` after an edited body" in `research/tsrs-gap.md`.
 
 - [x] Build projects that don't depend on each other at the same time with `-b`. 16 small projects take 1.57 s instead of 2.67 on
       4 CPUs. The TypeScript 5.9 solution is nearly a chain and gains nothing, on 4 CPUs or on 16.
