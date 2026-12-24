@@ -22,6 +22,8 @@ pub struct FileOutput {
     /// What can't be written to the declaration file.
     pub diagnostics: Vec<Diagnostic> = []
     pub files: Vec<OutputFile> = []
+    /// With `leaves_js`: the JavaScript that `files` lacks.
+    left: Option<TransformedFile> = .None
 }
 
 @derive(Copy, Eq)
@@ -37,15 +39,20 @@ pub struct TransformedFile {
     notes: EmitData
 }
 
-/// How many transformed files can wait for a thread that prints them. It limits the memory that they take.
-pub const MAX_TRANSFORMED_FILES: u64 = 16
+/// When a checker sends the files that it has transformed to the threads that print. A channel wakes all the threads that wait for it,
+/// which costs the sender up to 0.03 ms for each. For every single file, that was 5% of building tRPC on 16 CPUs.
+const FILES_AT_ONCE: u64 = 8
+const TEXT_AT_ONCE: u64 = 65_536
+
+/// How often files can wait. It limits the memory that they take.
+pub const MAX_WAITING: u64 = 4
 
 /// Works out the output of a file. The transforms ask the checker in `c` about names, and it answers from what it worked out
-/// before. With `forced`, output that the options leave out is printed too, and nothing holds it back. If `waiting` has room, another
-/// thread is to print the JavaScript, and it isn't in the answer.
+/// before. With `forced`, output that the options leave out is printed too, and nothing holds it back. With `leaves_js`, the JavaScript is
+/// only transformed.
 pub fn Program.print_file(
     p: Program, file: FileId, only: EmitOnly, mut c: EmitContext, forced: bool = false,
-    waiting: Option<view std.sync.Channel<TransformedFile>> = .None,
+    leaves_js: bool = false,
 ) -> FileOutput {
     let r = FileOutput {}
     let path: view str = p.files[file.i.to_u64()].path
@@ -64,12 +71,9 @@ pub fn Program.print_file(
         // Both outputs share an emit context in the reference. So what the transforms to JavaScript note about a node of the
         // source, such as the name of a decorated parameter, also counts for the declarations.
         if has_declarations { c.check.e.copy_shared_notes(c.e) }
-        if waiting is .Some(channel) {
+        if leaves_js {
             let (store, notes) = c.take_transformed()
-            match channel.try_send(TransformedFile { file, paths: paths.clone(), node, store, notes }) {
-                .Ok(_) => {},
-                .Err(.Full { item }) | .Err(.Closed { item }) => r.files = p.print_transformed_file(move item),
-            }
+            r.left = .Some(TransformedFile { file, paths: paths.clone(), node, store, notes })
         } else { r.files = p.print_js_output(file, paths, c.reader(), node) }
         c.check.trace.end_output("emitJsFileOrBundle", "jsFilePath", paths.js_file_path)
     }
@@ -90,12 +94,45 @@ fn Program.print_transformed_file(p: Program, move f: TransformedFile) -> Vec<Ou
 }
 
 /// Prints the files that wait until `waiting` is closed.
-pub fn Program.print_transformed_files(p: Program, waiting: view std.sync.Channel<TransformedFile>) -> Vec<(FileId, Vec<OutputFile>)> {
+pub fn Program.print_waiting_files(p: Program, waiting: view std.sync.Channel<Vec<TransformedFile>>) -> Vec<(FileId, Vec<OutputFile>)> {
     let printed: Vec<(FileId, Vec<OutputFile>)> = []
     loop {
-        let next = try { waiting.recv()? } catch { std.sync.ChannelClosed { .. } => return printed }
-        let file = next.file
-        printed.push((file, p.print_transformed_file(move next)))
+        let files = try { waiting.recv()? } catch { std.sync.ChannelClosed { .. } => return printed }
+        p.print_transformed_files(move files, mut printed)
+    }
+}
+
+fn Program.print_transformed_files(p: Program, move files: Vec<TransformedFile>, mut printed: Vec<(FileId, Vec<OutputFile>)>) {
+    for f in move files {
+        let file = f.file
+        printed.push((file, p.print_transformed_file(move f)))
+    }
+}
+
+/// The files that a checker has transformed and not sent yet.
+struct TransformedFiles {
+    files: Vec<TransformedFile> = []
+    /// How much text their sources have.
+    text: u64 = 0
+}
+
+/// Takes the JavaScript that `output` has left.
+fn TransformedFiles.take_from(mut t: TransformedFiles, p: Program, mut output: FileOutput) {
+    if std.mem.replace(mut output.left, .None) is .Some(f) {
+        t.text += p.files[f.file.i.to_u64()].text.len()
+        t.files.push(move f)
+    }
+}
+
+fn TransformedFiles.are_enough(t: TransformedFiles) -> bool { t.files.len() >= FILES_AT_ONCE || t.text >= TEXT_AT_ONCE }
+
+/// Leaves the files to the threads that serve `waiting`, or adds them to `printed` when it is full, so that a checker never waits.
+fn TransformedFiles.send(mut t: TransformedFiles, p: Program, waiting: view std.sync.Channel<Vec<TransformedFile>>, mut printed: Vec<(FileId, Vec<OutputFile>)>) {
+    t.text = 0
+    if t.files.is_empty() { return }
+    match waiting.try_send(std.mem.take(mut t.files)) {
+        .Ok(_) => {},
+        .Err(.Full { item }) | .Err(.Closed { item }) => p.print_transformed_files(move item, mut printed),
     }
 }
 
@@ -161,7 +198,7 @@ pub fn write_outputs(p: Program, move outputs: Vec<Option<FileOutput>>, mut log:
     for o in move outputs {
         source += 1
         let .Some(one) = move o else { continue }
-        let FileOutput { skipped, diagnostics, files: own } = move one
+        let FileOutput { skipped, diagnostics, files: own, .. } = move one
         if skipped { r.emit_skipped = true }
         r.diagnostics.append_move(move diagnostics)
         for _ in own { sources.push(source - 1) }
