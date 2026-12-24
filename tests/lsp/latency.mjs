@@ -90,7 +90,10 @@ const summary = list => { const all = list.toSorted((a, b) => a - b); return [al
 console.log("| project | question | tsb: median | slowest | tsc: median | slowest | answers | different |\n|---|---|---:|---:|---:|---:|---:|---:|");
 const behind = [];
 for (const root of projects) {
-    const plan = choose(root), ours = await ask(options.tsb, root, plan), theirs = await ask(options.ref, root, plan);
+    const plan = choose(root);
+    // The first server to start would be the only one to read the files from disk.
+    await ask(options.ref, root, { ...plan, questions: [] });
+    const ours = await ask(options.tsb, root, plan), theirs = await ask(options.ref, root, plan);
     const name = basename(root) === "src" ? basename(dirname(root)) : basename(root);
     console.log(`| ${name} | first errors | ${number(ours.opened)} | | ${number(theirs.opened)} | | 1 | |`);
     for (const kind of KINDS) {
