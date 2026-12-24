@@ -41,7 +41,7 @@ error and needs a message to go on.
 
 ## Who owns what
 
-A finished thread keeps its context, so ask the one that wrote the code. As of 2026-12-24T08:16Z only the lead and 26 have work:
+A finished thread keeps its context, so ask the one that wrote the code. As of 2026-12-24T11:30Z only the lead and 26 have work:
 
 **The goal since 15:00Z is to be faster than tsrs.** The table under "Speed" in ROADMAP.md says which thread has which part of the work.
 
@@ -75,7 +75,8 @@ A finished thread keeps its context, so ask the one that wrote the code. As of 2
   of 0.91. The others load as fast as before.
   Every remembered answer in `src/check` was worked out again (`tools/audit`, 413e3ec), which found two mistakes: an error lost after
   `export type *` (23232ca) and one instantiation too many in vue (7179841). Inference and conditional types are done (22c6cd2).
-- 26: nothing at the moment. The editor's answers on zod, trpc, effect and VS Code are those of `tsc --lsp`, also after canceled requests, and
+- 26: import edits got slower with 7a363e0 (trpc 14.6 to 22.9 ms, VS Code 349 to 394, on 16 CPUs), because each load lists what it looked
+  for before the answer. The editor's answers on zod, trpc, effect and VS Code are those of `tsc --lsp`, also after canceled requests, and
   most come sooner (`tests/lsp/latency.mjs`). In effect with its packages installed, references of what `packages/effect` exports take 1.5 s
   (`tsc` 0.13 s): projects are only started when they have a file with the name that no other project has searched
   (`src/lsp/program_files.blood`; `tests/lsp/many_projects.mjs` compares the answers). Not certain in theory: a project counts as searched by
@@ -83,7 +84,9 @@ A finished thread keeps its context, so ask the one that wrote the code. As of 2
   Projects also tell which names they looked for, so a script that comes or goes only concerns those that looked for its name or include it.
   Projects with `typeRoots`, content mappers or a link that leads to nothing are asked again after any of them, and all projects after one in
   `node_modules`. Of 102,488 projects left out while files came and went at random, one had the file: it was written during the search.
-  Random edits (`random.mjs`) need more than 8 GB on effect and VS Code, so they haven't run there. The language server
+  Random edits (`random.mjs`) ran on effect at 43880c7, on the lead's orb: 704 edits and 3,798 questions. They found that `tsb` wasn't told of
+  edits to a config file above the opened folder (fixed in 17b672a) and one open difference, `errors-of-other-configs.json`. They haven't run on
+  VS Code. The language server
   no longer hangs on projects with 32 directories on one level (a6d9e23), and sorting and comparing is done (41f4610).
 - 27: nothing at the moment. trpc with four checkers takes 1.09 times as long as tsrs, on 4 CPUs at e49164e and on 16 at 43880c7. Copying each
   thread's trees into the program costs 58 ms of CPU time; avoiding it is a large change for at most 14 ms. Relations are done (9b65708).
@@ -276,7 +279,7 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 - `node tests/lsp/random.mjs --seed N --runs 10 ~/ref/corpora/modules` edits a copy of a project at random, compares the answers of
   `tsb --lsp` with those of `tsc --lsp` and of a new `tsb --lsp`, and shrinks what it finds to a few steps.
   `node tests/lsp/random.mjs --replay tests/lsp/findings/*.json` runs those steps again for the differences that are still open.
-  It also cancels a part of the questions and asks them again. Effect needs more than 8 GB for that; `tests/lsp/edits.mjs` works there.
+  It also cancels a part of the questions and asks them again. Effect takes about 7 GB and 1 to 3 minutes a seed for that; `tests/lsp/edits.mjs` works there with less.
 - `node tests/lsp/latency.mjs PROJECT...` prints a table of how long `tsb --lsp` and `tsc --lsp` take to answer.
 - `tests/differential/packages.py` compares 371 npm packages, and `tests/differential/repositories.py` the configs of 17 large
   repositories. Both download what they need with `--install`.
