@@ -233,6 +233,11 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 - `tests/differential/packages.py` compares 371 npm packages, and `tests/differential/repositories.py` the configs of 17 large
   repositories. Both download what they need with `--install`.
 - `python3 -I benchmarks/corpora.py fetch`, then `python3 -I benchmarks/run.py zod --compilers tsc,tsb` compares a real project.
+- `python3 -I tools/audit/memos.py /tmp/audit 1` copies the source and adds code that works out remembered answers again, and runs functions
+  that have a short way as they were in `bcf4a34`. Build the copy like the repository, with `BLOOD_JOBS=1`: that takes 5.5 GB and 8 minutes.
+  It prints a line `audit: ...` on stderr where an answer, or the types, instantiations and errors that come with it, differ. `2` instead of
+  `1` makes the other half of the audits; both at once need more than 6 GB. The normal build has none of this. The audits make more types,
+  so these builds' counts aren't `tsc`'s.
 - `tools/swarm/land.sh` queues your commits on the lead's orb, which rebases, runs `blood check`, builds a release and pushes.
 - `blood check` misses ownership errors. `tools/swarm/lower.sh FILE...` finds them. `blood build` doesn't report them for code that
   `main` can't reach.
