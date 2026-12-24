@@ -65,8 +65,8 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
   and writing files (656c3db) are done.
 - 25: working out every remembered answer in `src/check` again, to find memos that change what is made. It found one, an error that was lost
   after `export type *` (23232ca). Inference and conditional types are done (22c6cd2).
-- 26: the language server hangs on projects with 32 directories on one level since f51c86d. Then the editor after the changes to the checker, and
-  how long answers take beside `tsc --lsp`. Sorting and comparing is done (41f4610).
+- 26: the editor after the changes to the checker, and how long answers take beside `tsc --lsp`. Sorting and comparing is done (41f4610), and the
+  language server no longer hangs on projects with 32 directories on one level (a6d9e23).
 - 27: where trpc loses its time with four checkers: 1.11 times that of tsrs at f2b5331, and 1.05 with one. Relations are done (9b65708).
 - 28: smaller hot code, for fewer instruction cache misses. Member resolution (a1cfe43), unions and intersections (7fcfaa1) are done.
 - 29: nothing at the moment. The memory of the checkers' rows and link tables is done (6acb776).
@@ -218,6 +218,8 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   default). `tsc` runs `npm` for them, so names of an untyped package get types there and stay `any` in `tsb`.
 - `--api`, the server that the npm package `typescript` talks to, refuses three requests by name: `startCPUProfile`,
   `stopCPUProfile` and `saveHeapProfile`. `ts.api` is a library for Blood programs and doesn't replace the server.
+- A file that changes on the disk within about 20 ms of opening its project can keep its old text in the editor, until it changes again. `tsb`
+  asks the editor to watch files only once the project is loaded, and so does `tsc`.
 - After a change of settings in the editor, inlay hints and code lenses stay old until the editor asks again. `tsb` doesn't notice a
   package that is installed outside the workspace, where it looked for a name before and didn't find it. `tests/lsp/findings/` has the
   steps for other differences from `tsc --lsp`.
