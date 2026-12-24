@@ -233,8 +233,9 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   default). `tsc` runs `npm` for them, so names of an untyped package get types there and stay `any` in `tsb`.
 - `--api`, the server that the npm package `typescript` talks to, refuses three requests by name: `startCPUProfile`,
   `stopCPUProfile` and `saveHeapProfile`. `ts.api` is a library for Blood programs and doesn't replace the server.
-- A file that changes on the disk within about 20 ms of opening its project can keep its old text in the editor, until it changes again. `tsb`
-  asks the editor to watch files only once the project is loaded, and so does `tsc`.
+- When a file outside the workspace changes on the disk while its project is being loaded, `tsb --lsp` keeps the old text until the file
+  changes again, because it asks the editor to watch such places only afterwards. `tsc --lsp` asks that late for all files: it missed
+  every edit in the workspace that came 10 to 40 ms after a file was opened.
 - After a change of settings in the editor, inlay hints and code lenses stay old until the editor asks again. `tsb` doesn't notice a
   package that is installed outside the workspace, where it looked for a name before and didn't find it. `tests/lsp/findings/` has the
   steps for other differences from `tsc --lsp`.

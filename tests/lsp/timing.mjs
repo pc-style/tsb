@@ -127,6 +127,20 @@ for (let round = 0; round < 3; round++) {
     await asker.close();
 }
 
+// The first file comes along with the end of the start. The server asks to watch files before it looks for the project of that file, as the
+// client doesn't tell of what changes on the disk until then.
+const watcher = new Client(tsb, ["--lsp", "--stdio"], root), unknown = 100;
+await watcher.request("initialize", { rootUri: uriOf(root), capabilities: { ...capabilities, workspace: { didChangeWatchedFiles: { dynamicRegistration: true } } } });
+const isAsked = new Promise(done => watcher.waiting.set(unknown, { resolve: () => done(JSON.stringify(watcher.requests).includes("workspace/didChangeWatchedFiles")) }));
+watcher.raw([
+    { method: "initialized", params: {} },
+    { method: "textDocument/didOpen", params: { textDocument: { uri: uriOf(file("b")), languageId: "typescript", version: 1, text: texts.b } } },
+    // The server refuses this at once.
+    { id: unknown, method: "tsb/unknown", params: {} },
+].map(m => JSON.stringify({ jsonrpc: "2.0", ...m })).map(body => `Content-Length: ${body.length}\r\n\r\n${body}`).join(""));
+check("the server asks to watch files before it looks for a project", await isAsked);
+await watcher.close();
+
 // An import has looked for the folder of the new file.
 const creator = await start(), errors = async () => (await creator.request("textDocument/diagnostic", { textDocument: { uri: uriOf(file("b")) } })).result?.items.map(d => d.code).join();
 creator.open(file("b"), `import { two } from "./new/two";\nexport const one: string = two;\n`);
