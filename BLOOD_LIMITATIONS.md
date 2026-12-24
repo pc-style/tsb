@@ -463,6 +463,18 @@ of which `same` gets one field. Looking up the options in a config file spent 5 
 `NAMES[i].clone()` and `for n in NAMES` don't copy the array. Neither does a slice of it, which is what tsb uses:
 `let names: [str] = NAMES`, then `same(names[i], name)`. An array of numbers or plain enums isn't affected.
 
+## Passing a whole array to a function copies it to the stack
+
+```blood
+const SLOTS: [u8; 351] = slots()
+@inline(never)
+fn slot(kind: u64, slots: [u8; 351]) -> u8 { slots[kind] }  // slot(k, SLOTS) copies 351 bytes for each call
+```
+
+`slots: view [u8; 351]` copies them too. An inlined function doesn't copy, so this shows only when a function stops being inlined: with
+one shared `Ast.field` that took its table this way, a check of zod made 5.4 million calls of `memcpy` instead of 0.4 million, which
+cost 6.5% more instructions. `Ast.field` now gets a position in one big table, `SLOTS`, and reads the constant itself.
+
 ## A worker can't call a closure that comes from outside
 
 ```blood

@@ -368,6 +368,33 @@ On 4 logical CPUs, medians of 40 interleaved rounds, 15 for effect, whose single
 A mapping below 2 MiB gets small pages, which explains the page faults. The variants with 4 MiB don't have the extra ones and are no faster, so
 page faults can't be the whole reason. We didn't look further. With one thread the times on 16 CPUs were equal within the noise.
 
+## Sharing small functions saves cache misses, and little time
+
+Functions like `Ast.field` were copied into hundreds of callers, and the copies push each other out of the instruction cache. We made
+some of them one function each, one group at a time. **Two groups stay: `Ast.field`, and the lookups in `U64Map` and `ListPool`. The
+other two saved few misses and mostly took longer, so they are inlined again.**
+
+Measured on 24 December 2026 with `tools/release.sh`'s build on 4 logical CPUs. Each row is compared with the row above it, and the first
+with f2b5331. The misses are from valgrind's simulation. The times are wall times of 16 rounds, with each build linked at four addresses,
+because the place of the code alone moves a time by about 1.5%; the ± is the standard error from that spread.
+
+| shared | misses, zod and trpc | instructions, zod and trpc | | zod | trpc | effect |
+|---|---:|---:|---|---:|---:|---:|
+| `Ast.field` (kept) | -3.8%, -3.3% | +0.6%, +0.7% | 1 checker | -1.3% ±0.9 | -1.1% ±0.9 | -1.1% ±0.6 |
+| | | | 4 checkers | +0.2% ±1.1 | -2.3% ±1.0 | -0.2% ±1.0 |
+| `sym_declarations`, `sym_value_declaration` | -1.6%, -1.7% | +0.2%, +0.2% | 1 checker | +1.5% ±1.2 | -1.4% ±1.4 | +0.6% ±0.7 |
+| | | | 4 checkers | +0.5% ±1.4 | +1.6% ±0.6 | +0.1% ±0.6 |
+| `U64Map.get`, `U64Map.set`, `ListPool.settle` (kept) | -4.7%, -4.0% | +0.4%, +0.2% | 1 checker | -1.7% ±1.9 | -0.1% ±1.3 | -0.7% ±0.9 |
+| | | | 4 checkers | -0.2% ±0.6 | -0.9% ±0.8 | -0.8% ±0.8 |
+| `Ast.get`, `Parser.take_identifier` | -1.1%, -1.9% | +0.3%, +0.4% | 1 checker | +2.3% ±2.4 | +1.6% ±1.3 | -0.4% ±0.7 |
+| | | | 4 checkers | +0.9% ±2.3 | +3.1% ±2.4 | -1.7% ±2.3 |
+
+Most of these times are within their error, so the misses and the direction of all six times decided. The machine was slower and less even
+during the last group. The two groups that stay were not measured together without the second one.
+
+What is left is spread thin. The functions with the most copies, such as `type_flags`, `row_of` and `ListPool.len`, cost 130 to 350 misses
+for 1,000 runs, where `Ast.field` cost 840, so a call for each run would cost more than it saves.
+
 ## BOLT doesn't pay for tsb
 
 tsrs runs its Linux binaries through BOLT, which moves the code that runs often together after linking. By its notes that saves 1 to 4%
