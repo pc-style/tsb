@@ -24,6 +24,7 @@ ROADMAP.md has the order of the remaining work, and COMPATIBILITY.md has the mea
 | `-b` on TypeScript 5.9's solution, first build and four edits | errors equal; `.tsbuildinfo` files as described under "Known differences" |
 | Programs changed at random, `mutate.py`: 3,000 at 69256bc, with written files | equal, except for the path of the library and an id that `tsc` changes from run to run |
 | The audit (tsb 30): 32,000 programs one at a time, 223,000 more files in groups with all output compared, 840 edit sequences with `--incremental` and `-b`, and 185,000 files through both parsers | equal, except for what "Known differences" lists |
+| 2,130 random edits of query-core, trpc, react-query, hono, zod, typescript-5.9 and effect between two builds with `--incremental`, half of them writing files (`tests/differential/project_edits.py`, 85d3faa with skimming at any size) | all equal, `.tsbuildinfo` too. 1,176 skimmed, and 131 of those had to load the rest after all |
 | 1,436 editor answers after 145 edits (tsb 20) | 1,434 equal |
 
 ## How the swarm works
@@ -40,7 +41,7 @@ error and needs a message to go on.
 
 ## Who owns what
 
-A finished thread keeps its context, so ask the one that wrote the code. 17, 26 and 28 have work as of 2026-12-24T04:40Z; the others are done:
+A finished thread keeps its context, so ask the one that wrote the code. None has work as of 2026-12-24T07:00Z, besides the lead:
 
 **The goal since 15:00Z is to be faster than tsrs.** The table under "Speed" in ROADMAP.md says which thread has which part of the work.
 
@@ -82,7 +83,8 @@ A finished thread keeps its context, so ask the one that wrote the code. 17, 26 
   no longer hangs on projects with 32 directories on one level (a6d9e23), and sorting and comparing is done (41f4610).
 - 27: nothing at the moment. trpc with four checkers takes 1.09 times as long as tsrs on 4 CPUs at e49164e, and 1.02 to 1.04 on 16. Copying each
   thread's trees into the program costs 58 ms of CPU time; avoiding it is a large change for at most 14 ms. Relations are done (9b65708).
-- 28: smaller hot code, for fewer instruction cache misses. Node fields are read by one function now (39d7c41), which takes 1% off a check. Member resolution (a1cfe43), unions and intersections (7fcfaa1) are done.
+- 28: nothing at the moment. Smaller hot code for fewer instruction cache misses is done: shared functions for node fields (39d7c41) and for
+  looking up maps and lists (0111c52). Two more trials didn't save time. Member resolution (a1cfe43), unions and intersections (7fcfaa1) are done.
 - 29: nothing at the moment. The memory of the checkers' rows and link tables is done (6acb776).
 - 31: nothing at the moment. Loading with several threads (de1635e) and the memory of `U64Map`, `KeyTable` and `ListPool` (e8a2760) are done.
 - 32: nothing at the moment. An old `rootDir` in TS6059 (2b390d9) and slow config edits in effect (9331fed) are fixed. Editing a `tsconfig.json`
