@@ -40,15 +40,14 @@ error and needs a message to go on.
 
 ## Who owns what
 
-A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-24T00:47Z; the others are done:
+A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-24T01:10Z; the others are done:
 
 **The goal since 15:00Z is to be faster than tsrs.** The table under "Speed" in ROADMAP.md says which thread has which part of the work.
 
 - Lead: timings of release builds.
 - 01: the memory of `-b`. Its first build of the TypeScript 5.9 solution takes 760 ms on 16 CPUs where tsrs takes 1,189, but 509 MiB where
   `tsc` takes 416 (0f34301). With 5 of malloc's arenas instead of 17 it takes 427 MiB and the same time, so `-b` gets those.
-- 07: no huge pages before 0.5 MiB of text is read, then the tables that are copied as they grow while loading, then the shared store for the
-  editor, `--watch` and builders. All loading threads fill one store now (064ff6f).
+- 07: nothing at the moment. All loading threads fill one store (064ff6f), and there are no huge pages before 0.5 MiB of text is read (b75aa49).
 - 08: nothing at the moment. The program's columns (4aa61d7, dc5ff99, 0392999), parsing and scanning (a1dd6e2), formatting and organizing
   imports are done; `src/ls/format*.blood` and `src/ls/organize_imports.blood` stay with 08.
 - 10: a comparison of main with tsc on repositories, packages and random edits. Binding is done (1a9f9b4).
@@ -56,18 +55,18 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 15b: nothing at the moment. Finding, reading and resolving files takes 7 to 9% fewer instructions than before (81b2c62), but still 1.2 to
   1.6 times those of tsrs. What is left is spread over copies of short paths and lookups by path. The loading time hardly changed. The
   speed of control flow (79ba6a9) and of symbols and names (bf0e2bf) is done, and so are config, command line and `--watch` on Linux.
-- 17: giving back the memory of files that nobody imports once they are checked, which saves tsrs 700 MB on VS Code.
+- 17: `--incremental` against tsrs: the first build, and after an edit. Giving back the pages of files that nobody imports doesn't pay (3a7c075).
 - 20: nothing at the moment. Reducing intersections (88f799a) and listing their properties (6ade9ab) are done.
 - 21: the speed of snapshot updates in `--api`. Then code that nothing calls in `src/ls`.
-- 22: which tables the data cache misses on query-core and hono-spec are in: 1.48 and 1.34 times those of tsrs, with equal and 1.06 times the
-  instructions. effect is below tsrs in instructions (a094a4e).
+- 22: nothing at the moment. The extra data cache misses on query-core and hono-spec come from tables that grow, and room for them doesn't make a
+  check faster (e8f19d4). effect is below tsrs in instructions (a094a4e).
 - 23: nothing at the moment. BOLT saves less than 2% and stays out (975d409). The release build records two profiles (0f839ec).
-- 24: what building adds to a check on query-core, next to tsrs. Printing JavaScript and maps on free threads (9f17707), `key_bits` (7179841)
+- 24: nothing at the moment. Building adds less to a check than in tsrs. Printing JavaScript and maps on free threads (9f17707), `key_bits` (7179841)
   and writing files (656c3db) are done.
 - 25: working out every remembered answer in `src/check` again, to find memos that change what is made. It found one, an error that was lost
   after `export type *` (23232ca). Inference and conditional types are done (22c6cd2).
-- 26: the editor after today's changes to the checker, with canceled requests, and how long answers take beside `tsc --lsp`. Sorting and comparing
-  is done (41f4610).
+- 26: the language server hangs on projects with 32 directories on one level since f51c86d. Then the editor after the changes to the checker, and
+  how long answers take beside `tsc --lsp`. Sorting and comparing is done (41f4610).
 - 27: where trpc loses its time with four checkers: 1.11 times that of tsrs at f2b5331, and 1.05 with one. Relations are done (9b65708).
 - 28: smaller hot code, for fewer instruction cache misses. Member resolution (a1cfe43), unions and intersections (7fcfaa1) are done.
 - 29: nothing at the moment. The memory of the checkers' rows and link tables is done (6acb776).

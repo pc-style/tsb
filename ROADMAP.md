@@ -49,7 +49,7 @@ row says otherwise:
 | Start, loading files, output: at 8539494 | 15b | 81, 51 | 309, 257 | 218, 145 |
 | Instruction fetch: the build, done; the code | 23; 28 | | | |
 | trpc with four checkers, by phase | 27 | | | |
-| Data cache misses, by table | 22 | | | |
+| Data cache misses, by table: done, nothing to gain | 22 | | | |
 | Loading with several threads: done, at de1635e | 31 | | | |
 | Memory: huge pages; rows, done; columns, done | 07; 29; 08 | | | |
 | `-b` | 01 | | | |
@@ -60,7 +60,8 @@ row says otherwise:
 - [ ] A check with four checkers takes less time than tsrs, on 4 CPUs and on 16. Check: `benchmarks/`.
 - [x] `--incremental` when nothing changed takes less time than tsrs: 108 ms against 126 on trpc and 47 against 56 on zod, on 4 CPUs without
       a profile. It only skims declaration files then. Check: the step *no edit* of `benchmarks/run.py --scenario incremental`.
-- [ ] Building, which is slower than tsrs.
+- [ ] Building. At f2b5331 on 16 CPUs with four checkers, tsb takes 0.74 times as long as tsrs on typescript-5.9, 0.95 on zod, the same on
+      query-core, 1.04 on trpc and 1.06 on hono. What building adds to a check is less than in tsrs, so the rest is checking.
 - [ ] `--incremental` for the first time or after an edit, which is 1.1 to 1.7 times slower than tsrs. When only a body was edited, about 90%
       of the instructions are loading.
 
