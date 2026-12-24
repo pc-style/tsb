@@ -215,6 +215,20 @@ for (const [what, pause, cancels] of [["at once", 0], ["later", 300], ["after a 
     asker.process.kill("SIGKILL");
 }
 
+// The server reads the config file before it starts the project's process. From 32 directories on one level, reading can use more threads,
+// which that process wouldn't have.
+const wide = join(root, "wide"), inWide = i => join(wide, `src/part${i}/main.ts`);
+for (let i = 0; i < 40; i++) {
+    mkdirSync(join(inWide(i), ".."), { recursive: true });
+    writeFileSync(inWide(i), `export const part: string = ${i};\n`);
+}
+writeFileSync(join(wide, "tsconfig.json"), JSON.stringify({ include: ["src"] }));
+const reader = await start();
+reader.open(inWide(3), readFileSync(inWide(3), "utf8"));
+const wideErrors = await Promise.race([reader.request("textDocument/diagnostic", { textDocument: { uri: uriOf(inWide(3)) } }), wait(10000)]);
+check("a project with many directories answers", wideErrors.result?.items.map(d => d.code).join() === "2322");
+reader.process.kill("SIGKILL");
+
 rmSync(root, { recursive: true });
 console.log(failed ? `${failed} wrong` : "all right");
 process.exit(failed ? 1 : 0);
