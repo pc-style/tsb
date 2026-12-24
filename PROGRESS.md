@@ -82,6 +82,8 @@ A finished thread keeps its context, so ask the one that wrote the code. As of 2
   one with more global declarations, and those could change what is inferred. 1,451 projects left out in random searches had nothing new.
   Projects also tell which names they looked for, so a script that comes or goes only concerns those that looked for its name or include it.
   They find that out when a search over many projects asks them, not on each load: it made import edits in trpc 1.6 times as slow.
+  Since then an edit that changes a file's imports in VS Code takes 190 ms instead of 319 on 16 CPUs (`tsc` 267), because the names of the
+  program's files stay in one table that the requests for them refer to (`KeptProgram.ahead`).
   Projects with `typeRoots`, content mappers or a link that leads to nothing are asked again after any of them, and all projects after one in
   `node_modules`. Of 102,488 projects left out while files came and went at random, one had the file: it was written during the search.
   With hovers in between, none of 102,753 had it.
