@@ -330,9 +330,9 @@ paired differences.
 Peaks grow with the number of threads. With a preloaded library that reports 16 CPUs, the four took 103, 111, 127 and 159 MiB from the
 start, and 57, 65, 79 and 104 MiB after 8 MiB. No times were taken that way.
 
-The variant is the branch `wip/small-programs`, measured on an older `main` and without the settings for malloc that it makes after loading.
-It counts only the program's own files, and gives huge pages from the start to programs whose config names 32 files or more, so that zod and
-larger ones lose nothing. Its shared store also starts small, which saves 1 to 4 MiB.
+The variant never landed. It was measured on an older `main`, with malloc's settings after loading as they are now. It counts only the
+program's own files, and gives huge pages from the start to programs whose config names 32 files or more, so that zod and larger ones lose
+nothing. Its shared store also starts small, which saves 1 to 4 MiB.
 
 What tsb does now, against huge pages from the start, in 40 runs of one binary: "hello" 17.6 to 14.4 ms and 45 to 21 MiB, "errors" 18.7 to
 17.1 ms and 50 to 24 MiB. types-node takes 4% longer and 74 to 67 MiB, because it reads its lib files before it gets such pages. The other
