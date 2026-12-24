@@ -56,6 +56,7 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
   1.6 times those of tsrs. What is left is spread over copies of short paths and lookups by path. The loading time hardly changed. The
   speed of control flow (79ba6a9) and of symbols and names (bf0e2bf) is done, and so are config, command line and `--watch` on Linux.
 - 17: `--incremental` against tsrs: the first build, and after an edit. Giving back the pages of files that nobody imports doesn't pay (3a7c075).
+- 19: BENCHMARKS.md for e49164e, on 4 and 16 CPUs.
 - 20: nothing at the moment. Reducing intersections (88f799a) and listing their properties (6ade9ab) are done.
 - 21: the speed of snapshot updates in `--api`. Then code that nothing calls in `src/ls`.
 - 22: nothing at the moment. The extra data cache misses on query-core and hono-spec come from tables that grow, and room for them doesn't make a
@@ -65,12 +66,12 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
   and writing files (656c3db) are done.
 - 25: working out every remembered answer in `src/check` again, to find memos that change what is made. It found one, an error that was lost
   after `export type *` (23232ca). Inference and conditional types are done (22c6cd2).
-- 26: nothing at the moment. After the changes to the checker, the editor's answers on zod, trpc, effect and VS Code are those of `tsc --lsp`, also
-  after canceled requests, and most come sooner (`tests/lsp/latency.mjs`). Two take longer. References in effect take 1.6 s, where `tsc` takes
-  0.03 s after the first search, because each search starts the processes of about 65 projects again. The first completion of a session takes
-  0.2 to 0.4 s in trpc, where `tsc` takes 0.05 s because it lists what can be imported while the user pauses. Random edits
-  (`random.mjs`) need more than 8 GB on effect and VS Code, so they haven't run there. The language server no longer hangs on projects with 32
-  directories on one level (a6d9e23), and sorting and comparing is done (41f4610).
+- 26: references in effect, below: which of the projects needn't be searched. After the changes to the checker, the editor's answers on zod,
+  trpc, effect and VS Code are those of `tsc --lsp`, also after canceled requests, and most come sooner (`tests/lsp/latency.mjs`). Two take
+  longer. References in effect take 1.6 s, where `tsc` takes 0.03 s after the first search, because each search starts the processes of
+  about 65 projects again. The first completion of a session takes 0.2 to 0.4 s in trpc, where `tsc` takes 0.05 s because it lists what can
+  be imported while the user pauses. Random edits (`random.mjs`) need more than 8 GB on effect and VS Code, so they haven't run there. The
+  language server no longer hangs on projects with 32 directories on one level (a6d9e23), and sorting and comparing is done (41f4610).
 - 27: where trpc loses its time with four checkers: 1.11 times that of tsrs at f2b5331, and 1.05 with one. Relations are done (9b65708).
 - 28: smaller hot code, for fewer instruction cache misses. Member resolution (a1cfe43), unions and intersections (7fcfaa1) are done.
 - 29: nothing at the moment. The memory of the checkers' rows and link tables is done (6acb776).

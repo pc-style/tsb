@@ -84,7 +84,12 @@ row says otherwise:
 - [x] Stop requests that nobody waits for, and follow the user's `locale`.
 - [x] Pass TypeScript's own editor tests: 4,254 of 4,726 do, and the reference skips 408. The 64 left look inside the reference's
       server. Check: `tests/conformance/editor/failing.txt`.
-- [ ] Answers that agree with `tsc --lsp`, and with a freshly started `tsb --lsp`, after random edits of real projects.
+- [ ] Answers that agree with `tsc --lsp`, and with a freshly started `tsb --lsp`, after random edits of real projects. On zod, trpc and hono
+      they do. effect and VS Code need a machine with more than 8 GB. Check: `tests/lsp/random.mjs`.
+- [ ] References in effect as fast as in `tsc --lsp`: 1.6 s at dae5d97, where `tsc` takes 0.03 s after the first search. The solution has about
+      70 projects and `tsb` keeps 12 processes, so each search starts the others again. Check: `tests/lsp/latency.mjs`.
+- [ ] List what can be imported while the user pauses, as `tsc` does. The first completion of a session takes 0.2 to 0.4 s in trpc, where
+      `tsc` takes 0.05 s after a pause and 0.16 to 0.3 s without one.
 
 ## 3. JavaScript tools
 
