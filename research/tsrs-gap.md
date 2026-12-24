@@ -358,6 +358,28 @@ And on 16 CPUs, medians of 25 runs in random order:
 
 It gave the right handles in all 19,262 conformance cases and on 15 projects, but 60 more lines aren't worth 1 ms, so it was dropped.
 
+## Printing on free threads, and what moving the transforms would take
+
+Since 9f17707 a thread that no checker needs prints JavaScript and its map, as in tsrs. The transforms still run on the thread of the
+file's checker. **We decided against moving them: it would save about 80 ms of a build on typescript-5.9, 20 on trpc and less than 10
+elsewhere, and it could change the numbers of types.** Those figures come from a simulation on one recorded run of each project, at
+2700fab with four checkers on 4 CPUs.
+
+The transforms ask the checker 14 kinds of questions, through `EmitContext`: which imports are used and which of them stand for values,
+the values of enum members and of accesses to const enums, what an identifier refers to, the names of the JSX factories, and how to write
+types into decorator metadata. To run them on another thread:
+
+- The checker has to answer all of them before the file leaves, as plain data: Blood 0.0.19 lets nothing that has a view of the program
+  go to another thread, and the text of a constant is in the checker's own store.
+- It has to ask in the order of today and only about what is asked today. Constants are looked up after types are erased and modules are
+  transformed, so a walk over the source would ask about more accesses. Each question can make types, and `Types` and `Instantiations` are to
+  stay equal to tsc's.
+- Files with decorators have to stay. Their declarations take over what the transforms noted about decorated parameters, and the metadata
+  asks for types.
+
+Marking the used imports would stay on the checker's thread. It's most of what the transforms ask: 156 of 180 ms of CPU, over four
+threads, on typescript-5.9.
+
 ## How to repeat it
 
 `tools/profile/compare.py` reads the counts. It needs `~/ref/ts` and the source of tsrs.
