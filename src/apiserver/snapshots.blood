@@ -58,6 +58,7 @@ fn SnapshotProject.sort_key(p: SnapshotProject) -> (u32, str) {
 
 /// A process that answers for a project or a build, or the helper.
 struct Worker {
+    /// 0 for a copy of another process, which that one waits for.
     pid: i32
     connection: Connection
     alive: bool = true
@@ -69,6 +70,8 @@ struct Worker {
     preferences: str = ""
     /// What the project was made from. The helper has nothing.
     project: Option<ProjectOrigin>
+    /// Whether it reads the disk, and not files that a client or an editor supplied when it started.
+    reads_disk: bool = false
 }
 
 /// What the client's process has to know of a project to say what it is, and to make it again.
@@ -107,6 +110,7 @@ fn Session.start_worker(mut s: Session, move task: WorkerTask) -> u64
     } else {
         .None
     }
+    let reads_disk = task is .Project(_, .None)
     let pid = std.test.TrapChild.fork() ?? -1
     if pid == 0 {
         // Other projects end when nobody can write to them any more.
@@ -132,7 +136,7 @@ fn Session.start_worker(mut s: Session, move task: WorkerTask) -> u64
     }
     ts.lsp.close_fd(down.read)
     ts.lsp.close_fd(up.write)
-    s.workers.push(Worker { pid, connection: Connection.new(false, up.read, down.write), snapshots: 0, project })
+    s.workers.push(Worker { pid, connection: Connection.new(false, up.read, down.write), snapshots: 0, project, reads_disk })
     s.workers.len() - 1
 }
 
@@ -204,8 +208,35 @@ fn Session.ask_project(mut s: Session, method: str, params: [u8]) -> std.bytes.B
     if method == "getCompletionsAtPosition" || is_service_method(method) { s.tell_preferences(p.worker, s.preferences_of(params))? }
     let wants_symbols = method == "getCompletionsAtPosition" && ts.lsp.true_at(params, "includeSymbol")
     let question = if wants_symbols && p.is_prepared { "getPreparedCompletions" } else { method.clone() }
-    let _ = s.workers[p.worker].connection.write_request(question, params)
-    s.hear(p.worker)?
+    let worker = if method is "emit" | "emitToString" { s.process_to_emit(p) } else { p.worker }
+    let _ = s.workers[worker].connection.write_request(question, params)
+    let answer = try s.hear(worker)
+    if worker != p.worker { s.stop_worker(worker) }
+    answer?
+}
+
+/// Below this many bytes of source, a copy has emitted a program before another process has loaded it.
+const LARGE_EMIT: u64 = 200_000
+
+/// The process that emits a program. A copy has no threads, so another process loads a large program again for this, if the files still
+/// have the same texts.
+fn Session.process_to_emit(mut s: Session, p: SnapshotProject) -> u64
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    if s.workers[p.worker].pid != 0 { return p.worker }
+    let _ = s.workers[p.worker].connection.write_request(EMIT_SIZE, "{}")
+    let said = try s.hear(p.worker)
+    let size = if said is .Ok(answer) { std.num.parse_u64(std.text.from_utf8_lossy(answer)) ?? 0 } else { 0 }
+    if size < LARGE_EMIT { return p.worker }
+    let .Some(o) = s.workers[p.worker].project else { return p.worker }
+    // The client would hear the questions of its resolver again.
+    if o.resolver is .Some(r) && !r.callback.is_empty() { return p.worker }
+    let (config, config_files, resolver) = (o.config.clone(), o.config_files.clone(), o.resolver.clone())
+    let other = s.start_project(p.handle, move config, move config_files, .None, move resolver)
+    let loaded = try s.hear(other)
+    if loaded is .Ok(_) && s.file_ids(other).view_of() == s.file_ids(p.worker).view_of() { return other }
+    s.stop_worker(other)
+    p.worker
 }
 
 fn Session.preferences_of(s: Session, params: [u8]) -> str {
@@ -283,7 +314,7 @@ fn Session.stop_worker(mut s: Session, i: u64) needs { std.os.Libc, std.test.Tra
     s.workers[i].alive = false
     ts.lsp.close_fd(s.workers[i].connection.output)
     ts.lsp.close_fd(s.workers[i].connection.input)
-    let _ = std.test.wait_status(s.workers[i].pid) ?? 0
+    if s.workers[i].pid != 0 { let _ = std.test.wait_status(s.workers[i].pid) ?? 0 }
     s.workers[i].project = .None
 }
 

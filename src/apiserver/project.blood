@@ -15,9 +15,19 @@ struct ProjectSetup {
     case_sensitive: bool
 }
 
-/// Loads the program, says so with an answer to nothing, and answers requests from `connection` until it ends.
+/// Asks a project's process for a copy of itself that has the new text of one file.
+const COPY_WITH_FILE: str = "copyWithFile"
+
+/// What a copy of the process gets: its own connection, and the only file that has another text than in the program.
+struct ProjectCopy { process: u64, input: i32, output: i32, file: ts.FileId }
+
+/// Asks how much there is to emit, in bytes of source.
+const EMIT_SIZE: str = "emitSize"
+
+/// Loads the program, says so with an answer to nothing, and answers requests from `connection` until it ends. A copy of the process
+/// goes on here with a program of its own.
 fn run_project(move setup: ProjectSetup, libs: view ts.ParsedLibs, mut connection: Connection)
-    needs { Client, std.os.Libc, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+    needs { Client, std.os.Libc, std.sys.Clock, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
     let ProjectSetup { handle, process, config, config_files, resolver, in_progress, current_directory, case_sensitive } = move setup
     let earlier = ts.KnownTransforms {}
@@ -35,8 +45,44 @@ fn run_project(move setup: ProjectSetup, libs: view ts.ParsedLibs, mut connectio
         let _ = connection.answer_error("", message)
         return
     }
-    if !connection.answer("", "true") { return }
-    let p = OpenProject { program: loaded.program, current_directory, case_sensitive }
+    let first_process = std.sys.Process.pid()
+    loop {
+        if !connection.answer("", "true") { return }
+        let copied = if std.sys.Process.pid() == first_process {
+            serve_project(loaded, config_files, seen, handle, process, current_directory, case_sensitive, mut connection)
+        } else {
+            // A copy of the process has the thread pool but not its threads, and would wait forever for a task it gives to the pool.
+            provide { std.tasks.Tasks.Deterministic } {
+                serve_project(loaded, config_files, seen, handle, process, current_directory, case_sensitive, mut connection)
+            }
+        }
+        let copy = copied ?? return
+        // The server has to see when the first process ends.
+        ts.lsp.close_fd(connection.input)
+        ts.lsp.close_fd(connection.output)
+        connection = Connection.new(false, copy.input, copy.output)
+        Client.move_to(copy.input, copy.output)
+        process = copy.process
+        ts.vfs.Fs.clear_cache()
+        let i = copy.file.i.to_u64()
+        let is_done = false
+        if ts.vfs.Fs.read_file(loaded.program.files[i].file_name) is .Some(text) {
+            // Later changes are compared with this text.
+            seen.files.insert(loaded.program.files[i].path.clone(), ts.vfs.text_mark(text))
+            is_done = loaded.replace_file(copy.file, move text)
+        }
+        if !connection.answer("", if is_done { "true" } else { "false" }) || !is_done { return }
+    }
+}
+
+/// Answers requests about one program. Returns in a copy of the process that was forked, or with nothing when the server is gone.
+fn serve_project(
+    loaded: ts.LoadedProgram, config_files: ts.DiagFileList, seen: ts.vfs.SeenPaths, handle: u64, process: u64,
+    current_directory: str, case_sensitive: bool, mut connection: Connection,
+) -> Option<ProjectCopy>
+    needs { Client, std.os.Libc, std.sys.Clock, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    let p = OpenProject { program: loaded.program, current_directory: current_directory.clone(), case_sensitive }
     let h = Handles { project: handle, process }
     for i in 0..loaded.program.files.len() { h.add(loaded.program.files[i], p.module_options(ts.FileId { i: i.to_u32() })) }
     h.sort()
@@ -48,7 +94,13 @@ fn run_project(move setup: ProjectSetup, libs: view ts.ParsedLibs, mut connectio
     let registry = ts.ls.AutoImportRegistry {}
     let settings = settings_of(b"{}")
     loop {
-        let m = (connection.read() ?? return) ?? return
+        let m = (connection.read() ?? return .None) ?? return .None
+        if m.method == COPY_WITH_FILE {
+            let copy = fork_copy(loaded, seen, m.payload)
+            if copy is .Copy(c) { return .Some(c) }
+            if !connection.answer(m.id, if copy is .Forked { "true" } else { "false" }) { return .None }
+            continue
+        }
         h.snapshot = (ts.lsp.number_at(m.payload, "snapshot") ?? ts.lsp.number_at(m.payload, "symbol.snapshot") ?? 0).to_u64()
         let result: Result<std.bytes.Bytes, RequestError> = if m.method == "concerns" {
             .Ok(concern_of(loaded.program, seen, m.payload))
@@ -62,6 +114,12 @@ fn run_project(move setup: ProjectSetup, libs: view ts.ParsedLibs, mut connectio
             .Ok(bytes_of(if origins.prepare_auto_imports(mut c, mut registry, settings, path) { "true" } else { "false" }))
         } else if m.method == "fileIds" {
             .Ok(p.file_ids(h))
+        } else if m.method == EMIT_SIZE {
+            let size: u64 = 0
+            if !loaded.program.options.no_emit.is_true() {
+                for file in loaded.program.get_source_files_to_emit(false, false) { size += loaded.program.files[file.i.to_u64()].text.len() }
+            }
+            .Ok(bytes_of("$size"))
         } else if is_emit_method(m.method) {
             try origins.answer_emit(mut for_emit, m.method, m.payload)
         } else if m.method == "getCompletionsAtPosition" {
@@ -88,9 +146,44 @@ fn run_project(move setup: ProjectSetup, libs: view ts.ParsedLibs, mut connectio
             .Ok(result) => !connection.answer(m.id, result)
             .Err(e) => !connection.answer_error(m.id, e.message)
         }
-        if gone { return }
+        if gone { return .None }
     }
 }
+
+/// What `fork` leads to in each of the two processes.
+enum ForkedCopy { Refused, Forked, Copy(ProjectCopy) }
+
+/// Forks a copy of the process unless something but the text of the file would have to be loaded. The server has made the pipes, and
+/// this opens them by their places in /proc, because Blood can't pass descriptors on. Without /proc there are no copies.
+fn fork_copy(p: ts.LoadedProgram, seen: ts.vfs.SeenPaths, params: [u8]) -> ForkedCopy needs { std.os.Libc, std.test.TrapChild } {
+    // The process of a content mapper answers one program.
+    if !p.program.content_mappers.is_empty() { return .Refused }
+    let path = ts.lsp.string_at(params, "path") ?? ""
+    let .Some(file) = p.program.get_source_file_by_path(path) else { return .Refused }
+    // Another path with the same text can be a link to the file, and would keep the mark of the old text.
+    let mark = seen.files.lookup(path) ?? 0
+    let has_twin = false
+    seen.files.for_each { other, its => if its == mark && other != path { has_twin = true } }
+    if mark == 0 || has_twin { return .Refused }
+    let input = std.os.Libc.open(ts.lsp.string_at(params, "input") ?? "", O_RDONLY, 0) ?? return .Refused
+    let output = std.os.Libc.open(ts.lsp.string_at(params, "output") ?? "", O_WRONLY, 0) ?? -1
+    if output >= 0 {
+        // Copies that have ended meanwhile.
+        let status = std.sys.SpawnStatus { value: 0 }
+        while (std.test.TrapChild.wait(-1, mut status, WNOHANG) ?? 0) > 0 {}
+        let pid = std.test.TrapChild.fork() ?? -1
+        if pid == 0 { return .Copy(ProjectCopy { process: (ts.lsp.number_at(params, "process") ?? 0).to_u64(), input, output, file }) }
+        ts.lsp.close_fd(output)
+        ts.lsp.close_fd(input)
+        return if pid > 0 { .Forked } else { .Refused }
+    }
+    ts.lsp.close_fd(input)
+    .Refused
+}
+
+const O_RDONLY: i32 = 0
+const O_WRONLY: i32 = 1
+const WNOHANG: i32 = 1
 
 struct OpenProject {
     program: view ts.Program

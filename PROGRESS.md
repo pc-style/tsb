@@ -59,7 +59,8 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 17: `--incremental` against tsrs: the first build, and after an edit. Giving back the pages of files that nobody imports doesn't pay (3a7c075).
 - 19: nothing at the moment. BENCHMARKS.md is at e49164e, for 4 and 16 CPUs (60a6a6e).
 - 20: nothing at the moment. Reducing intersections (88f799a) and listing their properties (6ade9ab) are done.
-- 21: the speed of snapshot updates in `--api`. Then code that nothing calls in `src/ls`.
+- 21: code that nothing calls in `src/ls`. Snapshot updates in `--api` replace the file that changed, but not yet where an editor or a client
+  supplies files.
 - 22: nothing at the moment. The extra data cache misses on query-core and hono-spec come from tables that grow, and room for them doesn't make a
   check faster (e8f19d4). effect is below tsrs in instructions (a094a4e).
 - 23: nothing at the moment. BOLT saves less than 2% and stays out (975d409). The release build records two profiles (0f839ec).
@@ -205,12 +206,16 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 - `--api`: with a file system of kind `full`, `tsc` doesn't find its own libraries, and `tsb` does. `tsc` also asks a client that supplies
   files (`--callbacks`) for them, and `tsb` doesn't. When a build is cleaned twice, only `tsc` names files the second time; we think that
   they are the ones it deleted before. A tree that the client changed can be printed with other line breaks after a comma.
-  `getReferencedSymbolsForNode` answers with the symbols that other requests have, where `tsc` gives those of another checker new ids.
-  When a program is loaded again, `tsb` reads all its files from the disk, and `tsc` only those that the client named as changed. After a
-  change of `importModuleSpecifierEnding`, `tsc` offers prepared imports with the old ending. The hash of a file that a content mapper
-  translated is another one. For the type `[a: { value: V }]` of an argument, `typeToTypeNode` can name the place of `V` in the source in
-  `tsc`, and no place in `tsb`. `tsb` takes about twice as long to update snapshots and to build, because each project has a process of its
-  own.
+  `getReferencedSymbolsForNode` answers with the symbols that other requests have, where `tsc` gives those of another checker new ids. When
+  a program is loaded again, `tsb` reads all its files from the disk, and `tsc` only those that the client named as changed. So when a link
+  gives a file two names and the client names one, `tsc` keeps the old text under the other. `tsb` numbers a file by its text, so a text
+  that comes back has its old number, and `tsc` forgets the number with the last snapshot. After a change of `importModuleSpecifierEnding`,
+  `tsc` offers prepared imports with the old ending. The hash of a file that a content mapper translated is another one. For the type `[a:
+  { value: V }]` of an argument, `typeToTypeNode` can name the place of `V` in the source in `tsc`, and no place in `tsb`. An update takes
+  `tsb` longer than `tsc`: 6 ms on zod and 17 on effect when the text of one file has changed, which a copy of the project's process takes
+  in, and 100 and 400 when the program is loaded again. That happens after edits of imports or of several files, and always for files that
+  a client or an editor supplies. The errors or outputs asked for next take longer than either, and there `tsb` is faster. A copy has no
+  threads, so another process loads a large program to emit it. Check: `node tests/api/updates.mjs`.
 
 - Connections that extensions open to `tsb --lsp` with `custom/initializeAPISession`: their snapshots have the editor's projects in
   processes of their own, so a project takes its memory twice while an extension uses it. As in `tsc`, a snapshot has the text of the user's
