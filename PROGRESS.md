@@ -52,9 +52,8 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
   imports are done; `src/ls/format*.blood` and `src/ls/organize_imports.blood` stay with 08.
 - 10: nothing at the moment. At f2b5331 the errors of all 777 repository configs with four checkers and of 742 npm packages with one are those of
   `tsc`. Later commits haven't been compared this way: do it before the next copy to GitHub. Binding is done (1a9f9b4).
-- 15: two answers of completions that differ from `tsc` after edits in trpc (`tests/lsp/findings/augmented-by-other-name.json` and
-  `reexported-from-itself.json`). What a new file exports after it was saved and closed is fixed (5fad961), and so are the two that
-  differed after an edit of a module augmentation (8e78e7c, 9a18a5e).
+- 15: nothing at the moment. What a new file exports after it was saved and closed is offered (5fad961), and completions are right after an
+  edit of a module augmentation (8e78e7c, 9a18a5e). `new-files-in-deleted-folder.json` stays open.
 - 15b: nothing at the moment. Finding, reading and resolving files takes 7 to 9% fewer instructions than before (81b2c62), but still 1.2 to
   1.6 times those of tsrs. What is left is spread over copies of short paths and lookups by path. The loading time hardly changed. The
   speed of control flow (79ba6a9) and of symbols and names (bf0e2bf) is done, and so are config, command line and `--watch` on Linux.
@@ -198,6 +197,9 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   the editor asks for anything, and an edit to a linked package's file that the project exports from. `tsb --lsp` offers what a freshly
   started `tsc` does. Both keep old names from a linked package when a file of it that isn't an entry point changes, when an entry point
   is added, or when a file first imports the package while its `package.json` doesn't parse.
+- Neither compiler lists again what can be imported when only the file that the user types in changes. So names that other files export
+  through that file stay as they were when the list was made. When `random.mjs` reports `stale completion`, the reason can be that a
+  canceled question or a pause made the list in one server and not in the other: ask `tsc` the same without canceling first.
 - The error TS4118 can name a property such as `__@hasInstance@281474976713156`. `tsc` prints another number in each run.
 - References, implementations, renames, callers and workspace symbols come from the projects that are loaded. An earlier request can load
   more, so the same question can get another answer later, in both compilers. When many requests arrive at once, `tsb` answers them all
