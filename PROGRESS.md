@@ -10,14 +10,14 @@ ROADMAP.md has the order of the remaining work, and COMPATIBILITY.md has the mea
 - COMPATIBILITY.md has the results of TypeScript's own tests for the compiler and the command line: no case fails. 53 have no answer
   for one kind of output, because `tsc`'s binary can't tell us the right one. Of TypeScript's 4,726 editor tests, 4,254 pass and the reference skips 408. The other 64 are unsupported, and `tests/conformance/editor/failing.txt` lists them. BENCHMARKS.md has the times: faster than `tsc` in every row; against tsrs ahead in 27 of 119, level in 84 and behind in 8.
 - The binaries that were timed are from e49164e.
-- What else we compared with `tsc` 7.1.2, all on December 23:
+- What else we compared with `tsc` 7.1.2, on December 23 and 24:
 
 | Compared | Result |
 |---|---|
 | Errors and exit codes of the 15 projects in benchmarks/, with one checker and with several | all equal |
 | Declaration files and their maps on 13 of these projects (3,920 files) | all equal |
 | VS Code's `src` (12,834 files): errors, and 46,921 written files | all equal |
-| 777 configs of 16 large repositories, among them storybook, MUI, prisma, nest and vite, with 240,547 errors (final commit, `tests/differential/repositories.py`) | all equal |
+| 778 configs of 17 large repositories, among them VS Code, storybook, MUI, prisma, nest and vite, with 240,993 errors (9a3035a, `tests/differential/repositories.py`) | all equal, also in the numbers of types and instantiations |
 | 371 npm packages, each with two kinds of module resolution (tsb 24) | 742 of 742 equal, with the same numbers of types and instantiations |
 | 8,535 projects of DefinitelyTyped (tsb 24, a build of 04:11Z) | all equal |
 | 1,215 configs of 101 repositories (tsb 24, builds of 03:23Z and 04:11Z) | errors equal; 7 with syntax errors differ in the counts of `--extendedDiagnostics` |
@@ -40,18 +40,19 @@ error and needs a message to go on.
 
 ## Who owns what
 
-A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-24T03:00Z; the others are done:
+A finished thread keeps its context, so ask the one that wrote the code. 17, 26 and 28 have work as of 2026-12-24T04:40Z; the others are done:
 
 **The goal since 15:00Z is to be faster than tsrs.** The table under "Speed" in ROADMAP.md says which thread has which part of the work.
 
-- Lead: timings of release builds, and checking hono-spec, which takes 1.12 times as long as tsrs with one thread on 16 CPUs.
+- Lead: timings of release builds. hono-spec takes 1.12 times as long as tsrs with one thread on 16 CPUs; four trials on its tables gained
+  nothing (`research/tsrs-gap.md`). The first completion after a pause no longer waits (5d649e2).
 - 01: nothing at the moment. The memory of `-b` is done (c4035ff): its first build of the TypeScript 5.9 solution takes 412 MiB on 16 CPUs, where
   `tsc` takes 416.
 - 07: nothing at the moment. All loading threads fill one store (064ff6f), and there are no huge pages before 0.5 MiB of text is read (b75aa49).
 - 08: nothing at the moment. The program's columns (4aa61d7, dc5ff99, 0392999), parsing and scanning (a1dd6e2), formatting and organizing
   imports are done; `src/ls/format*.blood` and `src/ls/organize_imports.blood` stay with 08.
-- 10: nothing at the moment. At f2b5331 the errors of all 777 repository configs with four checkers and of 742 npm packages with one are those of
-  `tsc`. Later commits haven't been compared this way: do it before the next copy to GitHub. Binding is done (1a9f9b4).
+- 10: nothing at the moment. At 9a3035a the errors, types and instantiations of all 778 repository configs with four checkers are those of
+  `tsc`, VS Code included. The 742 npm packages were last compared at f2b5331, with one checker. Binding is done (1a9f9b4).
 - 15: nothing at the moment. What a new file exports after it was saved and closed is offered (5fad961), and completions are right after an
   edit of a module augmentation (8e78e7c, 9a18a5e). `new-files-in-deleted-folder.json` stays open.
 - 15b: nothing at the moment. Finding, reading and resolving files takes 7 to 9% fewer instructions than before (81b2c62), but still 1.2 to
