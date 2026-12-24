@@ -54,7 +54,19 @@ pub layer Fs.Live: Fs needs { std.sys.Fs } {
         forget(cache, path)
     }
     fn clear_cache() { clear(cache) }
+    fn last_listing(directory: str) -> Option<Entries> {
+        shard_of(cache, directory).with { mut s =>
+            if s.entries.get_cloned(directory) is .Some(now) { .Some(now) } else { s.earlier_entries.get_cloned(directory) }
+        }
+    }
     fn may_have_looked_at(path: str) -> bool { shard_of(cache, path).with { mut s => s.stats.contains(path) } }
+    fn lookups() -> Option<Vec<LookedAt>> { .Some(live_lookups(cache)) }
+    fn forget_lookups() {
+        for i in 0..cache.len() { cache[i].with { mut shard =>
+            shard.changes += 1
+            shard.stats = Map.new()
+        } }
+    }
 }
 
 /// What earlier calls found. The layer keeps many of these and picks one by path, so parallel tasks rarely wait for
@@ -63,6 +75,8 @@ pub layer Fs.Live: Fs needs { std.sys.Fs } {
 priv struct CacheShard {
     stats: Map<str, Option<FileInfo>> = Map.new()
     entries: Map<str, Entries> = Map.new()
+    /// The `entries` before the last `clear`.
+    earlier_entries: Map<str, Entries> = Map.new()
     realpaths: Map<str, str> = Map.new()
     /// How often something was forgotten. What a task found out before that may be wrong by the time it wants to note it.
     changes: u64 = 0
@@ -85,7 +99,12 @@ priv fn shard_of(cache: [Mutex<CacheShard>], path: str) -> view Mutex<CacheShard
 }
 
 priv fn clear(cache: [Mutex<CacheShard>]) {
-    for i in 0..cache.len() { cache[i].with { mut shard => shard = CacheShard { changes: shard.changes + 1 } } }
+    for i in 0..cache.len() { cache[i].with { mut shard =>
+        let earlier_entries = std.mem.take(mut shard.earlier_entries)
+        if earlier_entries.is_empty() { earlier_entries = std.mem.take(mut shard.entries) }
+        else { shard.entries.for_each { path, entries => let _ = earlier_entries.insert(path.clone(), entries.clone()) } }
+        shard = CacheShard { changes: shard.changes + 1, earlier_entries }
+    } }
 }
 
 priv fn forget(cache: [Mutex<CacheShard>], path: str) {
@@ -105,6 +124,45 @@ priv fn live_stat(cache: [Mutex<CacheShard>], path: str) -> Option<FileInfo> nee
     let found = stat_of_system(path)
     shard.with { mut s => if s.changes == changes { s.stats.insert(path.clone(), found) } }
     found
+}
+
+priv fn live_lookups(cache: [Mutex<CacheShard>]) -> Vec<LookedAt> needs { std.sys.Fs } {
+    let out: Vec<LookedAt> = []
+    for i in 0..cache.len() {
+        let stats = cache[i].with { mut s => s.stats.clone() }
+        stats.for_each { path, known =>
+            let is_directory = if known is .Some(info) { info.is_dir } else { false }
+            if !is_directory { out.push(LookedAt { path: path.clone(), found: if known.is_some() { .File } else { .Nothing } }) }
+        }
+    }
+    let directories: Map<str, Option<str>> = Map.new()
+    for l in mut out {
+        let parent = std.path.parent(l.path) ?? continue
+        let directory = if directories.get_cloned(parent) is .Some(known) { known } else {
+            let real = follow_links(cache, parent)
+            directories.insert(parent, real.clone())
+            real
+        }
+        if directory is .Some(real) {
+            if l.found == .Nothing && is_link(l.path) { l.found = .BrokenLink }
+            else if "$real/".contains("/node_modules/") { l.path = "" }
+            else { l.path = std.path.join(real, std.path.file_name(l.path) ?? "") }
+        } else { l.found = .BrokenLink }
+    }
+    out.retain { l => l.path != "" }
+    out
+}
+
+/// Where `directory` is without links, or would be if it were there. `.None` when a link on the way leads to nothing.
+priv fn follow_links(cache: [Mutex<CacheShard>], directory: str) -> Option<str> needs { std.sys.Fs } {
+    if live_stat(cache, directory) is .Some(st) && st.is_dir { return .Some(live_realpath(cache, directory)) }
+    if is_link(directory) { return .None }
+    let parent = std.path.parent(directory) ?? return .Some(directory.clone())
+    .Some(std.path.join(follow_links(cache, parent)?, std.path.file_name(directory) ?? ""))
+}
+
+priv fn is_link(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.lstat(path)?.kind == .Symlink } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn stat_of_system(path: str) -> Option<FileInfo> needs { std.sys.Fs } {

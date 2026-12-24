@@ -16,18 +16,26 @@ struct ProgramFiles {
     meanings: Vec<u64>
     /// `FileMeanings.additions`
     additions: Vec<u64>
+    /// What the program has looked for, sorted: `Project.looked_for`.
+    looked_for: Vec<u32>
 }
 
 /// What may have changed which files a program has, by the version since which it has them.
 struct FileChanges {
     /// A file came or went, or one that says what names lead to has changed. That can be about any program.
     any: u64 = 0
+    /// The scripts that came or went since a search last found out which programs that is about, and when one last did.
+    moved: Vec<MovedScript> = []
+    last_moved: u64 = 0
     /// The imports of a script changed. That is only about programs with the script.
     scripts: Map<u32, u64> = Map.new()
     /// The scripts that were edited since their imports were last compared.
     edits: Vec<EditedScript> = []
     /// The open files that the client saved, which explains why they changed on disk.
     saved: Set<str> = Set.new()
+    /// The open scripts that the client hasn't told of since it opened them. When it tells that one came, that can have been just before,
+    /// and what a project found out meanwhile is about either time.
+    coming: Set<str> = Set.new()
 }
 
 /// A script as it was before the first of some edits.
@@ -36,23 +44,60 @@ struct EditedScript { path: str, file_name: str, before: ScriptText, first: u64,
 @derive(Eq)
 struct ScriptText { text: str, kind: u32 }
 
+/// A script that came or went, with the numbers of what programs can have looked for: `number_of_name`, and `number_of_path` of the
+/// directories above it, one of which may have come with it.
+struct MovedScript { version: u64, names: Vec<u32> }
+
 fn number_of_path(path: str) -> u32 { (std.hash.wyhash(path, 0) & 0xffff_ffff).to_u32() }
+
+/// Stands for all names among those that a program has looked for.
+const ANY_NAME: u32 = 0
+
+/// The number of a file's name, without what follows the first dot: a source can stand for the declarations made from it. Nor does the
+/// directory count, since the one that a package was found in can be a link.
+fn number_of_name(file_name: str) -> u32 {
+    let name = ts.path_key(ts.get_base_file_name(file_name), false)
+    let end: u64 = 0
+    while end < name.len() && name.byte(end) != '.' { end += 1 }
+    number_of_path(name[..end])
+}
 
 fn ProgramFiles.has(f: ProgramFiles, path: u32) -> bool { f.row_of(path).is_some() }
 
-fn ProgramFiles.row_of(f: ProgramFiles, path: u32) -> Option<u64> {
+fn ProgramFiles.row_of(f: ProgramFiles, path: u32) -> Option<u64> { row_in(f.paths, path) }
+
+fn row_in(sorted: [u32], number: u32) -> Option<u64> {
     let low: u64 = 0
-    let high = f.paths.len()
+    let high = sorted.len()
     while low < high {
         let middle = (low + high) / 2
-        if f.paths[middle] < path { low = middle + 1 } else { high = middle }
+        if sorted[middle] < number { low = middle + 1 } else { high = middle }
     }
-    if low < f.paths.len() && f.paths[low] == path { .Some(low) } else { .None }
+    if low < sorted.len() && sorted[low] == number { .Some(low) } else { .None }
 }
 
 // ---- In a project
 
-fn Project.tell_files(mut p: Project, program: view ts.Program, m: ts.FileMeanings, output: i32) needs { std.os.Libc } {
+/// Adds what a new program has looked for. What it kept of the one before, that one has looked for.
+fn Project.note_lookups(mut p: Project, program: view ts.Program, config: ts.ParsedCommandLine) needs { ts.vfs.Fs } {
+    if p.config_name == "" { return }
+    // Directories of types are listed, and content mappers have files of their own.
+    if config.options.type_roots.is_some() || !config.content_mappers.is_empty() { p.looked_for.insert(ANY_NAME) }
+    program.files_by_path.for_each { path, _ => let _ = p.looked_for.insert(number_of_name(path)) }
+    for d in p.documents.open { p.looked_for.insert(number_of_name(d.file_name)) }
+    let .Some(lookups) = ts.vfs.Fs.lookups() else {
+        p.looked_for.insert(ANY_NAME)
+        return
+    }
+    for l in lookups {
+        p.looked_for.insert(if l.found == .BrokenLink { ANY_NAME } else { number_of_name(l.path) })
+        // When a directory isn't there, nobody looks for files in it, but they can come with it.
+        if l.found == .Nothing { p.looked_for.insert(number_of_path(ts.path_key(l.path, p.documents.case_sensitive))) }
+    }
+}
+
+/// `is_new` says that the program was loaded, and not only had files replaced that import the same as before.
+fn Project.tell_files(mut p: Project, program: view ts.Program, m: ts.FileMeanings, is_new: bool, output: i32) needs { std.os.Libc } {
     // The files of the project without a config file depend on what is open.
     if p.config_name == "" { return }
     let files: Vec<(u32, u64)> = []
@@ -69,6 +114,15 @@ fn Project.tell_files(mut p: Project, program: view ts.Program, m: ts.FileMeanin
     w.open('[')
     for (path, _) in files { w.raw("$path") }
     w.close(']')
+    if is_new {
+        let names: Vec<u32> = []
+        for name in p.looked_for.items_view() { names.push(name) }
+        names.sort()
+        w.key("lookedFor")
+        w.open('[')
+        for name in names { w.raw("$name") }
+        w.close(']')
+    }
     if p.told_meanings {
         w.key("meanings")
         w.open('[')
@@ -103,7 +157,12 @@ fn Server.take_program_files(mut s: Server, i: u64, params: [u8]) {
     for number in elements(field(params, "meanings") ?? b"[]") { meanings.push(std.num.parse_u64(number) ?? 0) }
     let additions: Vec<u64> = []
     for number in elements(field(params, "additions") ?? b"[]") { additions.push(std.num.parse_u64(number) ?? 0) }
-    s.program_files.insert(s.workers[i].config_name.clone(), ProgramFiles { version, paths, meanings, additions })
+    let looked_for: Vec<u32> = []
+    if field(params, "lookedFor") is .Some(names) {
+        for number in elements(names) { looked_for.push(std.num.parse_u32(number) ?? ANY_NAME) }
+    } else if s.program_files.get_view(s.workers[i].config_name) is .Some(known) { looked_for = known.looked_for.clone() }
+    else { looked_for.push(ANY_NAME) }
+    s.program_files.insert(s.workers[i].config_name.clone(), ProgramFiles { version, paths, meanings, additions, looked_for })
 }
 
 /// Any program can have other files from this version on.
@@ -111,6 +170,52 @@ fn Server.note_any_change(mut s: Server) {
     s.file_changes.any = s.version
     s.file_changes.scripts.clear()
     s.file_changes.edits.clear()
+    s.file_changes.moved.clear()
+}
+
+/// Where a directory is without links, or will be when it's made.
+fn follow_links(directory: str) -> str needs { ts.vfs.Fs } {
+    let above = ts.get_directory_path(directory)
+    if above == directory || ts.vfs.Fs.directory_exists(directory) { return ts.vfs.Fs.realpath(directory) }
+    ts.resolve_in_directory(follow_links(above), ts.get_base_file_name(directory))
+}
+
+/// Notes that a file came or went, on disk or in the editor.
+fn Server.note_moved(mut s: Server, file_name: str) needs { ts.vfs.Fs } {
+    if !is_script(file_name) || file_name.contains("/node_modules/") { return s.note_any_change() }
+    let names: Vec<u32> = [ANY_NAME, number_of_name(file_name)]
+    let directory = follow_links(ts.get_directory_path(file_name))
+    loop {
+        names.push(number_of_path(ts.path_key(directory, s.documents.case_sensitive)))
+        let above = ts.get_directory_path(directory)
+        if above == directory { break }
+        directory = above
+    }
+    s.file_changes.moved.push(MovedScript { version: s.version, names })
+    s.file_changes.last_moved = s.version
+}
+
+/// Forgets the lists of the projects that may have other files since these scripts came or went. The other lists still hold.
+fn Server.forget_lists(mut s: Server, moved: [MovedScript]) needs { ts.vfs.Fs } {
+    let older: Vec<str> = []
+    s.program_files.for_each { name, known => if moved.any({ m => m.version > known.version }) { older.push(name.clone()) } }
+    for name in older {
+        // This lists the root files as they are now.
+        if s.is_loaded(name) { let _ = s.config_facts(name) }
+        if !s.list_holds(name, moved) { s.program_files.remove(name) }
+    }
+}
+
+fn Server.list_holds(s: Server, config_name: str, moved: [MovedScript]) -> bool {
+    let .Some(known) = s.program_files.get_view(config_name) else { return false }
+    let .Some(roots) = s.root_files.get_view(config_name) else { return false }
+    // One can have come through a link, with another path than the file that the client told of.
+    for root in roots.items_view() { if !known.has(number_of_path(root)) { return false } }
+    for m in moved {
+        if m.version <= known.version { continue }
+        for name in m.names { if row_in(known.looked_for, name).is_some() { return false } }
+    }
+    true
 }
 
 /// The text of a script that is open or on disk.
@@ -122,9 +227,12 @@ fn Server.script_text(s: Server, path: str, file_name: str) -> Option<ScriptText
 
 /// Notes that the client opened, edited or closed a file. `before` is what `script_text` was.
 fn Server.note_edit(mut s: Server, event: DocumentEvent, path: str, file_name: str, move before: Option<ScriptText>) needs { ts.vfs.Fs } {
-    if event == .Opened { s.file_changes.saved.remove(path) }
-    let (.Some(was), .Some(now)) = (before, s.script_text(path, file_name)) else { return s.note_any_change() }
-    if event == .Opened && is_new_on_disk(file_name) { return s.note_any_change() }
+    if event == .Opened {
+        s.file_changes.saved.remove(path)
+        if is_script(file_name) { s.file_changes.coming.insert(path.clone()) }
+    } else if event == .Closed { s.file_changes.coming.remove(path) }
+    let (.Some(was), .Some(now)) = (before, s.script_text(path, file_name)) else { return s.note_moved(file_name) }
+    if event == .Opened && is_new_on_disk(file_name) { return s.note_moved(file_name) }
     if was == now { return }
     for e in mut s.file_changes.edits {
         if e.path != path { continue }
@@ -146,14 +254,20 @@ fn Server.changed_behind_client(s: Server, m: Message) -> Vec<str> {
 }
 
 /// Notes the changes that `changes_that_matter` found.
-fn Server.note_changes_on_disk(mut s: Server, m: Message) {
+fn Server.note_changes_on_disk(mut s: Server, m: Message) needs { ts.vfs.Fs } {
     for change in changes_on_disk(m) {
-        if !change.is_new_text() { return s.note_any_change() }
-        s.file_changes.scripts.insert(number_of_path(ts.path_key(change.file_name, s.documents.case_sensitive)), s.version)
+        let path = ts.path_key(change.file_name, s.documents.case_sensitive)
+        if change.is_new_text() { s.file_changes.scripts.insert(number_of_path(path), s.version) }
+        else if is_script(change.file_name) {
+            s.file_changes.coming.remove(path)
+            s.note_moved(change.file_name)
+        }
+        else { return s.note_any_change() }
     }
 }
 
-/// Finds out which of the edited scripts have other imports than before. This takes a parse, so it waits for a search.
+/// Finds out which of the edited scripts have other imports than before, and which programs those are about that came or went. This takes
+/// a parse and reads config files, so it waits for a search.
 fn Server.compare_edits(mut s: Server) needs { ts.vfs.Fs } {
     // Those before the version of an earlier search were compared when that began.
     if s.others.any({ o => o.version > s.version }) { return }
@@ -162,6 +276,8 @@ fn Server.compare_edits(mut s: Server) needs { ts.vfs.Fs } {
         let is_same = now is .Some(new) && (new == e.before || e.hash_of_imports(new) == e.hash_of_imports(e.before))
         if !is_same { s.file_changes.scripts.insert(number_of_path(e.path), e.last) }
     }
+    let moved = std.mem.take(mut s.file_changes.moved)
+    if !moved.is_empty() { s.forget_lists(moved) }
 }
 
 fn EditedScript.hash_of_imports(e: EditedScript, t: ScriptText) -> u64 { ts.hash_of_imports(e.file_name, e.path, t.text, t.kind) }
@@ -170,7 +286,9 @@ fn EditedScript.hash_of_imports(e: EditedScript, t: ScriptText) -> u64 { ts.hash
 fn Server.files_of(s: Server, config_name: str) -> Option<view ProgramFiles> {
     let known = s.program_files.get_view(config_name)?
     let since = std.num.min(known.version, s.version)
-    if s.file_changes.any > since || !s.is_loaded(config_name) { return .None }
+    if s.file_changes.any > since || !s.is_loaded(config_name) || s.file_changes.moved.any({ m => m.version > since }) { return .None }
+    // A search about an older text can't use a list that was made after a script came or went.
+    if known.version > s.version && s.file_changes.last_moved > s.version { return .None }
     let is_current = true
     s.file_changes.scripts.for_each { path, version => if version > since && known.has(path) { is_current = false } }
     if is_current { .Some(known) } else { .None }

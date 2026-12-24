@@ -80,6 +80,9 @@ A finished thread keeps its context, so ask the one that wrote the code. As of 2
   (`tsc` 0.13 s): projects are only started when they have a file with the name that no other project has searched
   (`src/lsp/program_files.blood`; `tests/lsp/many_projects.mjs` compares the answers). Not certain in theory: a project counts as searched by
   one with more global declarations, and those could change what is inferred. 1,451 projects left out in random searches had nothing new.
+  Projects also tell which names they looked for, so a script that comes or goes only concerns those that looked for its name or include it.
+  Projects with `typeRoots`, content mappers or a link that leads to nothing are asked again after any of them, and all projects after one in
+  `node_modules`. Of 102,488 projects left out while files came and went at random, one had the file: it was written during the search.
   Random edits (`random.mjs`) need more than 8 GB on effect and VS Code, so they haven't run there. The language server
   no longer hangs on projects with 32 directories on one level (a6d9e23), and sorting and comparing is done (41f4610).
 - 27: nothing at the moment. trpc with four checkers takes 1.09 times as long as tsrs, on 4 CPUs at e49164e and on 16 at 43880c7. Copying each

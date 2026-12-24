@@ -1,7 +1,7 @@
-// Asks tsb and the reference for the references, renames and callers of every name in a package that 18 projects use, and prints how many
+// Asks tsb and the reference for the references, renames and callers of every name in a package that 20 projects use, and prints how many
 // answers are the same. More projects than tsb keeps a process for, so it only asks those that can find something new: each project here
-// uses the package in another way that could fool that. All names are asked for three times: when nothing is known of the projects yet, when
-// it is, and after edits that give some projects a new use.
+// uses the package in another way that could fool that. All names are asked for four times: when nothing is known of the projects yet, when
+// it is, after edits that give some projects a new use, and after files came that do so and one went.
 //   node tests/lsp/many_projects.mjs [--tsb PATH] [--ref PATH] [--diff]
 // The order of the places isn't compared, because the reference's depends on which project is done first.
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -50,8 +50,14 @@ const uses = [
     `const area = 1;\nexport const size = area;\n`,
     `import { surface } from ${I};\nexport default surface;\n`,
     `import whatever from "../../p16/src/a";\nwhatever({ kind: "e", size: 4 });\n`,
+    `export const alone = 1;\n`,
+    `import { waited } from "../made/late";\nwaited({ kind: "g", size: 6 });\n`,
 ];
 const later = { 3: `import { area } from ${S};\narea({ kind: "new", size: 9 });\n`, 6: `export { Circle as renamedHere } from ${S};\n`, 15: `import again from ${M};\nagain({ kind: "f", size: 5 });\n` };
+
+// The first is only found by an `include`, and the second only by the import that has waited for it.
+const made = { "p18/src/new.ts": `import { area, colors } from ${S};\narea({ kind: "h", size: colors.red });\n`, "p19/made/late.ts": `export { area as waited } from ${S};\n` };
+const gone = "p12/src/a.ts";
 
 const root = mkdtempSync(join(tmpdir(), "many-projects-")), texts = new Map();
 const write = (name, text) => { mkdirSync(dirname(join(root, name)), { recursive: true }); writeFileSync(join(root, name), text); };
@@ -95,7 +101,14 @@ async function answers(executable) {
         c.notify("textDocument/didChange", { textDocument: { uri: uriOf(join(root, `p${i}/src/a.ts`)), version: 2 }, contentChanges: [{ text }] });
     }
     await ask("edited");
+    const tell = (name, type) => c.notify("workspace/didChangeWatchedFiles", { changes: [{ uri: uriOf(join(root, name)), type }] });
+    for (const [name, text] of Object.entries(made)) { write(name, text); tell(name, 1); }
+    rmSync(join(root, gone));
+    tell(gone, 3);
+    await ask("files came and went");
     await c.close();
+    for (const name of Object.keys(made)) rmSync(join(root, name));
+    write(gone, texts.get(gone));
     return out;
 }
 const ours = await answers(options.tsb), theirs = await answers(options.ref);

@@ -171,7 +171,12 @@ export class Workspace {
         const replace = text => document && !step.disk ? this.edit(path, text) : this.writeDisk(path, text);
         switch (step.do) {
             case "open": return document || !isFile(path) ? [] : [this.openDocument(path, readFileSync(path, "utf8"), step.language)];
-            case "new": return document || existsSync(path) ? [] : [this.openDocument(path, step.text, step.language)];
+            case "new": {
+                if (document || existsSync(path)) return [];
+                // An editor's "New File" makes the file, opens it, and reports it on disk later.
+                const events = step.onDisk ? this.writeDisk(path, step.text) : [];
+                return [this.openDocument(path, step.text, step.language), ...events];
+            }
             case "close": return document ? [this.closeDocument(path)] : [];
             case "save": return document ? [{ method: "textDocument/didSave", params: { textDocument: { uri: uriOf(path) } } }, ...this.writeDisk(path, document.text)] : [];
             case "type": {

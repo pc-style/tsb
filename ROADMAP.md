@@ -100,9 +100,11 @@ row says otherwise:
       keeps 12 processes. In our copy, where most packages don't find each other, a search takes 0.03 s (median), as in `tsc`. With all
       installed, nearly every project has the files of `packages/effect`. A search for a name from there takes 1.5 s (median of 15 names;
       `tsc` 0.13 s) and at most 5 s (`tsc` 3.4 s), because only projects with a file that no other has searched are started: 5 to 20 of
-      them, and nearly 50 for one of the 15. After a file came or went, a config file changed or an edit changed imports, all are asked
-      again, which takes 4 to 6 s. Starting a project takes 0.37 s of CPU time, most of it to parse 540 files on average, of which 206 are in
-      most projects. The rest of the way to `tsc` would take trees that projects share. Check: `tests/lsp/latency.mjs`.
+      them, and nearly 50 for one of the 15. The same search again takes as long, because more than 12 projects have the file. After a
+      script came or went, only projects that may have it now are asked again: 3.0 to 3.3 s in the installed copy, where it took 5.7
+      (`tsc` 1.4 to 1.6), and 0.6 s in ours, where it took 1.2 (`tsc` 0.4). After a config file changed, all still are, which takes 4 to
+      6 s. Starting a project takes 0.37 s of CPU time, most of it to parse 540 files on average, of which 206 are in most projects. The
+      rest of the way to `tsc` would take trees that projects share. Check: `tests/lsp/latency.mjs`.
 - [x] List what can be imported while the user pauses, as `tsc` does. The first completion of a session takes 26 ms in trpc after a pause of
       0.6 s, and 105 ms in VS Code after one of 1 s. `tsc` takes 24 and 74, and tsb took 300 and 360 before (dev builds, 16 CPUs). Until
       the list exists, another request can come while a part of it is made and has to wait: 70 to 110 ms on 16 CPUs, 115 to 200 on 4.

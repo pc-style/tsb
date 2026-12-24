@@ -232,7 +232,7 @@ export class Steps {
             case "openJson": { const closed = this.jsonFiles().filter(f => !ws.isOpen(f)); return closed.length ? { do: "open", file: r.pick(closed) } : undefined; }
             case "close": return open.length > 1 ? { do: "close", file: r.pick(open) } : undefined;
             case "save": return open.length ? { do: "save", file: ws.isOpen(file) ? file : r.pick(open) } : undefined;
-            case "newOpen": return { do: "new", file: this.last = add(join(folder, `zz${n}${r.pick([".ts", ".ts", ".tsx", ".d.ts", ".js"])}`)), text: this.smallModule(n) };
+            case "newOpen": return { do: "new", onDisk: r.chance(50), file: this.last = add(join(folder, `zz${n}${r.pick([".ts", ".ts", ".tsx", ".d.ts", ".js"])}`)), text: this.smallModule(n) };
             case "create": {
                 // Some take the place of a file that an import leads to now.
                 const name = r.pick([`${folder}/zz${n}.ts`, `${folder}/zz${n}.d.ts`, `${folder}/zz1.ts`, stem(file) + ".tsx", stem(file) + ".d.ts", stem(file) + ".js", stem(file) + "/index.ts", "src/zz1.ts", `${folder}/nothing.ts`, `zznew/zz${n}.ts`]);
