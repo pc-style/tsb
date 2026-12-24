@@ -445,6 +445,42 @@ Another 80 runs of zod gave 1.007 (0.999 to 1.018). We don't know why zod takes 
 go away on query-core. In 40 interleaved runs against 9b65708, whole checks took 0.99 to 1.00 of the time with one checker. With four they
 took 0.99 on query-core, 0.97 on hono-spec and 1.01 on zod, and every interval includes 1. query-core peaked 20 MB higher with four.
 
+## hono-spec on one thread: many small parts
+
+Checking hono-spec with one thread takes tsb longer than tsrs, 1.12 times as long at e49164e on 16 CPUs. **No single part explains it. A
+quarter of the gap is time in the kernel, two fifths are instantiation, and our trials to save cache misses in its tables gained nothing.**
+Plain builds of both on 16 CPUs, 25 interleaved runs of each with `perf`, in ms, and valgrind's instructions in millions:
+
+| | tsb | tsrs | gap | instructions: tsb, tsrs |
+|---|---:|---:|---:|---:|
+| instantiation | 240 | 197 | 43 | 867, 776 |
+| kernel | 104 | 77 | 27 | |
+| unions, intersections | 78 | 62 | 17 | 256, 207 |
+| member resolution | 143 | 128 | 14 | 527, 456 |
+| parsing | 106 | 93 | 13 | 467, 458 |
+| expressions, statements, calls, inference | 224 | 194 | 30 | 667, 590 |
+| binding | 50 | 67 | -17 | 254, 282 |
+| type nodes | 58 | 69 | -11 | 151, 158 |
+| symbols, names | 100 | 108 | -9 | 328, 303 |
+| relations | 122 | 124 | -3 | 466, 405 |
+| the rest | 266 | 263 | 3 | 818, 823 |
+| total | 1,490 | 1,383 | 106 | 4,800, 4,458 |
+
+In instantiation, tsb gives equal lists one handle, which tsrs doesn't. `ListPool` is asked for 747,000 lists, and 37% of them are new. The
+lists that it has already were nearly all made shortly before: 59 of the 63% are among the last 1,024 by their hash. So their memory is
+still in the cache, and what costs time are the new ones, whose place in the table can be anywhere.
+
+These trials changed no output and gained nothing. Each time is that of a whole check compared with the build before it, as the median of
+pairs of runs with its 95% interval:
+
+| | pairs | time |
+|---|---:|---:|
+| 64,000 lists of symbols, inferences and nodes that nobody looks up stay out of the table | 121 | 1.012 (0.998 to 1.026) |
+| malloc gives blocks from 4 MiB on, instead of 1, their own mapping, which takes 29 MB more | 41 | 1.004 (0.984 to 1.026) |
+
+Keeping the first instantiation with a list in the list's own words would save the search for at most 64,000 of 181,000 new ones, so we
+didn't build it.
+
 ## Loading with four threads
 
 Loading trpc with four threads takes tsb 113 ms and tsrs 84. **Both gain about the same from the threads now: tsb is 3.0 times as fast as
