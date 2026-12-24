@@ -402,6 +402,50 @@ To try it again, link with `-Wl,--emit-relocs -Wl,-z,separate-loadable-segments`
 find its runtime library. Record with `--instrument` on the programs of `tools/release.sh`, and rewrite with `--reorder-blocks=ext-tsp
 --reorder-functions=cdsort --split-functions --split-all-cold --split-eh --icf=1 --use-gnu-stack`, the main options of tsrs.
 
+## Second-level cache misses come from tables that grow, and cost little time
+
+tsb misses a second-level cache of 1.25 MB more often than tsrs: 7.05 million times against 5.02 on query-core, 10.02 against 7.34 on
+hono-spec, 12.09 against 10.33 on zod. **Growing tables cause more misses than the whole difference, but removing 1.2 of query-core's 7.05
+million made no whole check measurably faster.** Simulated with callgrind at 9b65708, one thread, plain builds, tsb with huge pages, in
+thousands. The first number of each pair is for reading and writing rows, the second for copying and clearing tables that grow:
+
+| | query-core | hono-spec | zod |
+|---|---:|---:|---:|
+| loading: tree and symbols | 540 + 1181 | 420 + 1173 | 384 + 1090 |
+| loading: the rest | 516 + 162 | 498 + 236 | 365 + 113 |
+| checking: rows of types, signatures, mappers | 459 + 1095 | 1122 + 1520 | 1439 + 1505 |
+| checking: tree and symbols | 533 + 229 | 850 + 276 | 1096 + 402 |
+| checking: `U64Map` | 411 + 304 | 643 + 444 | 1178 + 883 |
+| checking: from a number to its row in a link table | 150 + 339 | 342 + 432 | 418 + 586 |
+| checking: `ListPool` | 295 + 154 | 720 + 157 | 816 + 158 |
+| checking: rows of link tables | 71 + 2 | 122 + 4 | 221 + 4 |
+| checking: `KeyTable` | 39 + 20 | 108 + 46 | 122 + 47 |
+| checking: the rest | 420 + 126 | 792 + 107 | 1072 + 184 |
+
+The nearly empty link tables were the first suspect. Since 6acb776 they cause 7 to 8% of the misses, and more than half of those come from
+growing. In samples of real runs, all of `memcpy` takes about 3% of the time on query-core and hono-spec.
+
+Two trials gave each table room for 64 MiB from the start, which takes addresses and no memory. Both were dropped.
+
+**Room for the columns that a single loading thread fills makes loading faster, but not the whole check.** On query-core, 0.54 million misses
+go away. Loading alone (`--noCheck`) takes 2 to 6% less time on query-core, hono-spec, hono, zod and trpc. That is mostly system time:
+query-core has 1,400 page faults instead of 6,500. Whole checks with one checker don't keep that gain. These are
+plain builds of f2b5331 with and without the change on 4 CPUs, interleaved, with 95% intervals of the median ratio:
+
+| | runs | time with room, compared to without | system time | user time |
+|---|---:|---:|---:|---:|
+| query-core | 150 | 0.990 (0.979 to 1.005) | 48 to 40 ms | 570 to 568 ms |
+| hono | 150 | 0.990 (0.976 to 1.000) | 28 to 20 ms | 263 to 268 ms |
+| hono-spec | 100 | 1.005 (0.997 to 1.012) | 72 to 68 ms | 1058 to 1064 ms |
+| zod | 150 | 1.011 (1.000 to 1.020) | 92 to 80 ms | 1345 to 1364 ms |
+
+Another 80 runs of zod gave 1.007 (0.999 to 1.018). We don't know why zod takes more user time. The commit is on
+`wip/room-for-loading`.
+
+**Room for the checker's types, objects, structured types, signatures and lists as well gains nothing sure.** Another 0.62 million misses
+go away on query-core. In 40 interleaved runs against 9b65708, whole checks took 0.99 to 1.00 of the time with one checker. With four they
+took 0.99 on query-core, 0.97 on hono-spec and 1.01 on zod, and every interval includes 1. query-core peaked 20 MB higher with four.
+
 ## Loading with four threads
 
 Loading trpc with four threads takes tsb 113 ms and tsrs 84. **Both gain about the same from the threads now: tsb is 3.0 times as fast as
