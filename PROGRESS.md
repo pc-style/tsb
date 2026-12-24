@@ -18,7 +18,7 @@ ROADMAP.md has the order of the remaining work, and COMPATIBILITY.md has the mea
 | Declaration files and their maps on 13 of these projects (3,920 files) | all equal |
 | VS Code's `src` (12,834 files): errors, and 46,921 written files | all equal |
 | 778 configs of 17 large repositories, among them VS Code, storybook, MUI, prisma, nest and vite, with 240,993 errors (9a3035a, `tests/differential/repositories.py`) | all equal, also in the numbers of types and instantiations |
-| 371 npm packages, each with two kinds of module resolution (tsb 24) | 742 of 742 equal, with the same numbers of types and instantiations |
+| 371 npm packages, each with two kinds of module resolution, with one checker and with four (43880c7, `tests/differential/packages.py`) | 1,484 of 1,484 equal, with the same numbers of types and instantiations |
 | 8,535 projects of DefinitelyTyped (tsb 24, a build of 04:11Z) | all equal |
 | 1,215 configs of 101 repositories (tsb 24, builds of 03:23Z and 04:11Z) | errors equal; 7 with syntax errors differ in the counts of `--extendedDiagnostics` |
 | `-b` on TypeScript 5.9's solution, first build and four edits | errors equal; `.tsbuildinfo` files as described under "Known differences" |
@@ -41,7 +41,7 @@ error and needs a message to go on.
 
 ## Who owns what
 
-A finished thread keeps its context, so ask the one that wrote the code. None has work as of 2026-12-24T07:00Z, besides the lead:
+A finished thread keeps its context, so ask the one that wrote the code. As of 2026-12-24T08:16Z only the lead and 26 have work:
 
 **The goal since 15:00Z is to be faster than tsrs.** The table under "Speed" in ROADMAP.md says which thread has which part of the work.
 
@@ -53,14 +53,14 @@ A finished thread keeps its context, so ask the one that wrote the code. None ha
 - 08: nothing at the moment. The program's columns (4aa61d7, dc5ff99, 0392999), parsing and scanning (a1dd6e2), formatting and organizing
   imports are done; `src/ls/format*.blood` and `src/ls/organize_imports.blood` stay with 08.
 - 10: nothing at the moment. At 9a3035a the errors, types and instantiations of all 778 repository configs with four checkers are those of
-  `tsc`, VS Code included. The 742 npm packages were last compared at f2b5331, with one checker. Binding is done (1a9f9b4).
+  `tsc`, VS Code included, and so are those of the 371 npm packages at 43880c7. Binding is done (1a9f9b4).
 - 15: nothing at the moment. What a new file exports after it was saved and closed is offered (5fad961), and completions are right after an
   edit of a module augmentation (8e78e7c, 9a18a5e). `new-files-in-deleted-folder.json` stays open.
 - 15b: nothing at the moment. Finding, reading and resolving files takes 7 to 9% fewer instructions than before (81b2c62), but still 1.2 to
   1.6 times those of tsrs. What is left is spread over copies of short paths and lookups by path. The loading time hardly changed. The
   speed of control flow (79ba6a9) and of symbols and names (bf0e2bf) is done, and so are config, command line and `--watch` on Linux.
-- 17: nothing at the moment. After an edited body, `--incremental` skims the files that the edit can't reach: ahead of tsrs on trpc, level on
-  query-core. First runs and edited exports are as before. Giving back the pages of files that nobody imports doesn't pay (3a7c075).
+- 17: nothing at the moment. After an edited body, `--incremental` skims the files that the edit can't reach: 0.79 to 0.97 times
+  as long as tsrs on five projects at 43880c7. First runs and edited exports are as before. Giving back the pages of files that nobody imports doesn't pay (3a7c075).
 - 19: nothing at the moment. BENCHMARKS.md is at 43880c7, for 4 and 16 CPUs (f2e8c4c, 3260def). From 0ec00c2 on, a plain build takes 8 to 17%
   longer in the lexer benchmark, though that commit doesn't touch the lexer. Parsing is as fast as before. The release build wasn't measured.
 - 20: nothing at the moment. Reducing intersections (88f799a) and listing their properties (6ade9ab) are done.
