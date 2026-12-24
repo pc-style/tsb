@@ -517,6 +517,67 @@ And on 16 CPUs, medians of 25 runs in random order:
 
 It gave the right handles in all 19,262 conformance cases and on 15 projects, but 60 more lines aren't worth 1 ms, so it was dropped.
 
+## Four checkers cost CPU time because of their threads, not because of the CPUs
+
+**With four checkers on 4 CPUs, trpc takes tsb 1.09 times as long as tsrs.** Measured on 24 December 2026 at e49164e, release builds,
+medians of 150 interleaved runs: 461 ms against 415, and the median ratio is 1.094 (95% interval 1.084 to 1.119). At 9b65708 it was 1.110 in
+the same runs. tsb uses 1,363 ms of CPU time and tsrs 1,223.
+
+tsb's CPU time seemed to grow with the CPUs, by 9 to 14% from one to four, and that of tsrs by at most 4%. **That comparison misleads,
+because on one CPU tsb has a single thread and runs the four checkers one after another.** tsrs switches between four checker threads there
+and pays for them on any number of CPUs. With a preloaded library that reports four CPUs, tsb has its four threads on one CPU too. Medians
+of 30 rounds:
+
+| | CPU ms | peak MiB |
+|---|---:|---:|
+| tsb, one CPU, one thread | 1,269 | 214 |
+| tsb, one CPU, four threads | 1,456 | 327 |
+| tsb, four CPUs | 1,387 | 317 |
+| tsrs, one CPU | 1,276 | 256 |
+| tsrs, four CPUs | 1,341 | 256 |
+
+The four threads cost 1.12 times the CPU time on the same CPU (1.105 to 1.170). Four CPUs instead of one then add nothing: 0.97 (0.949 to
+1.000), with the library in both.
+
+What grows from one thread on one CPU to four CPUs, in ms of CPU time, by samples of 30 runs each. perf makes both slower, from 1,546 ms to
+1,781 in total:
+
+| | growth |
+|---|---:|
+| loading: copying each thread's trees to the program's store (see "Loading with four threads") | 58 |
+| loading: the kernel | 20 |
+| loading: the rest | 24 |
+| checking: the kernel, 27 of it for clearing pages | 55 |
+| checking: the rest, 7% spread over about 1,000 functions | 77 |
+
+### One thread reuses the memory of each finished checker
+
+**That explains the page clearing, but hardly any of the 77 ms.** On one thread the first checker gets 20 pages of 2 MiB, the next two none
+and the last one 7. With four threads each gets 16 or more, over 70 in all. To test it, we let one thread keep every checker until the end:
+a preloaded library made the function that frees an `EmitContext` return at once, in the same release build. All on one CPU. The samples are
+of 22 alternating runs each, in ms while checking:
+
+| | one thread | one thread, no checker freed | four threads |
+|---|---:|---:|---:|
+| peak memory, MiB | 214 | 321 | 327 |
+| pages of 2 MiB for the checkers | 27 | 81 | 74 |
+| kernel | 16 | 67 | 74 |
+| other code | 1,089 | 1,103 | 1,217 |
+
+Keeping the checkers costs 51 of the 58 ms that four threads add in the kernel, but only 14 of the 128 ms that they add elsewhere. The
+library without its change made no measurable difference, and against that run the other code grew by 0.7%.
+
+We don't know what causes the rest. It needs no CPUs that run at the same time, because four threads that take turns on one CPU show it too.
+One guess is that the checkers push each other's data out of a core's caches, and samples at 9b65708 fit it. Compared with one thread on one
+CPU, the time outside the kernel changed by -1% with two threads on two cores, by +2% with two on the two logical CPUs of one core, and by
++5% with four on two such cores.
+
+### Clearing the file caches in parallel gains nothing
+
+After loading, the main thread clears the module and file system caches (8539494), and the first check waits for that. Clearing them in four
+parallel parts didn't make trpc faster: 519.4 ms with it and 518.6 without, plain builds, 198 pairs, median ratio 1.002 without to with
+(0.991 to 1.013). It was dropped.
+
 ## Printing on free threads, and what moving the transforms would take
 
 Since 9f17707 a thread that no checker needs prints JavaScript and its map, as in tsrs. The transforms still run on the thread of the
