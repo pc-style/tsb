@@ -71,7 +71,7 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
   of 0.91. The others load as fast as before.
   Every remembered answer in `src/check` was worked out again (`tools/audit`, 413e3ec), which found two mistakes: an error lost after
   `export type *` (23232ca) and one instantiation too many in vue (7179841). Inference and conditional types are done (22c6cd2).
-- 26: nothing at the moment. The editor's answers on zod, trpc, effect and VS Code are those of `tsc --lsp`, also after canceled requests, and
+- 26: how long a search takes to start the projects it needs, about 0.75 s each in effect. The editor's answers on zod, trpc, effect and VS Code are those of `tsc --lsp`, also after canceled requests, and
   most come sooner (`tests/lsp/latency.mjs`). Two take longer. In effect with its packages installed, references of what `packages/effect`
   exports take 6 to 7 s, because nearly all of the 70 projects have to be started again; for other names, those that have none of the files
   are left out. The first completion of a session takes 0.2 to 0.4 s in trpc, where `tsc` takes 0.05 s because it lists what can be imported
