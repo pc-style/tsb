@@ -50,7 +50,8 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 07: nothing at the moment. All loading threads fill one store (064ff6f), and there are no huge pages before 0.5 MiB of text is read (b75aa49).
 - 08: nothing at the moment. The program's columns (4aa61d7, dc5ff99, 0392999), parsing and scanning (a1dd6e2), formatting and organizing
   imports are done; `src/ls/format*.blood` and `src/ls/organize_imports.blood` stay with 08.
-- 10: a comparison of main with tsc on repositories, packages and random edits. Binding is done (1a9f9b4).
+- 10: nothing at the moment. At f2b5331 the errors of all 777 repository configs with four checkers and of 742 npm packages with one are those of
+  `tsc`. Later commits haven't been compared this way: do it before the next copy to GitHub. Binding is done (1a9f9b4).
 - 15: nothing at the moment.
 - 15b: nothing at the moment. Finding, reading and resolving files takes 7 to 9% fewer instructions than before (81b2c62), but still 1.2 to
   1.6 times those of tsrs. What is left is spread over copies of short paths and lookups by path. The loading time hardly changed. The
