@@ -8,8 +8,8 @@ ROADMAP.md has the order of the remaining work, and COMPATIBILITY.md has the mea
   source maps, and runs `-b`, `--incremental`, `--watch`, `--generateTrace` and content mappers. `--lsp` serves editors, and
   `ts.api` is a library for linters and codemods. "Missing" below has what isn't there.
 - COMPATIBILITY.md has the results of TypeScript's own tests for the compiler and the command line: no case fails. 53 have no answer
-  for one kind of output, because `tsc`'s binary can't tell us the right one. Of TypeScript's 4,726 editor tests, 4,254 pass and the reference skips 408. The other 64 are unsupported, and `tests/conformance/editor/failing.txt` lists them. BENCHMARKS.md has the times: faster than `tsc` on every project, slower than tsrs on most.
-- The binaries that were timed are from 69256bc. Later commits add `--generateTrace` and fix two rare differences in output.
+  for one kind of output, because `tsc`'s binary can't tell us the right one. Of TypeScript's 4,726 editor tests, 4,254 pass and the reference skips 408. The other 64 are unsupported, and `tests/conformance/editor/failing.txt` lists them. BENCHMARKS.md has the times: faster than `tsc` in every row; against tsrs ahead in 27 of 119, level in 84 and behind in 8.
+- The binaries that were timed are from e49164e.
 - What else we compared with `tsc` 7.1.2, all on December 23:
 
 | Compared | Result |
@@ -40,11 +40,11 @@ error and needs a message to go on.
 
 ## Who owns what
 
-A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-24T01:10Z; the others are done:
+A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-24T02:20Z; the others are done:
 
 **The goal since 15:00Z is to be faster than tsrs.** The table under "Speed" in ROADMAP.md says which thread has which part of the work.
 
-- Lead: timings of release builds.
+- Lead: timings of release builds, and checking hono-spec, which takes 1.12 times as long as tsrs with one thread on 16 CPUs.
 - 01: nothing at the moment. The memory of `-b` is done (c4035ff): its first build of the TypeScript 5.9 solution takes 412 MiB on 16 CPUs, where
   `tsc` takes 416.
 - 07: nothing at the moment. All loading threads fill one store (064ff6f), and there are no huge pages before 0.5 MiB of text is read (b75aa49).
@@ -52,12 +52,12 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
   imports are done; `src/ls/format*.blood` and `src/ls/organize_imports.blood` stay with 08.
 - 10: nothing at the moment. At f2b5331 the errors of all 777 repository configs with four checkers and of 742 npm packages with one are those of
   `tsc`. Later commits haven't been compared this way: do it before the next copy to GitHub. Binding is done (1a9f9b4).
-- 15: nothing at the moment.
+- 15: two completions that differ from a new server's after an edit of a module augmentation (`tests/lsp/findings`).
 - 15b: nothing at the moment. Finding, reading and resolving files takes 7 to 9% fewer instructions than before (81b2c62), but still 1.2 to
   1.6 times those of tsrs. What is left is spread over copies of short paths and lookups by path. The loading time hardly changed. The
   speed of control flow (79ba6a9) and of symbols and names (bf0e2bf) is done, and so are config, command line and `--watch` on Linux.
 - 17: `--incremental` against tsrs: the first build, and after an edit. Giving back the pages of files that nobody imports doesn't pay (3a7c075).
-- 19: BENCHMARKS.md for e49164e, on 4 and 16 CPUs.
+- 19: nothing at the moment. BENCHMARKS.md is at e49164e, for 4 and 16 CPUs (60a6a6e).
 - 20: nothing at the moment. Reducing intersections (88f799a) and listing their properties (6ade9ab) are done.
 - 21: the speed of snapshot updates in `--api`. Then code that nothing calls in `src/ls`.
 - 22: nothing at the moment. The extra data cache misses on query-core and hono-spec come from tables that grow, and room for them doesn't make a
@@ -65,20 +65,23 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 23: nothing at the moment. BOLT saves less than 2% and stays out (975d409). The release build records two profiles (0f839ec).
 - 24: nothing at the moment. Building adds less to a check than in tsrs. Printing JavaScript and maps on free threads (9f17707), `key_bits` (7179841)
   and writing files (656c3db) are done.
-- 25: working out every remembered answer in `src/check` again, to find memos that change what is made. It found one, an error that was lost
-  after `export type *` (23232ca). Inference and conditional types are done (22c6cd2).
+- 25: nothing after a last decision: reading files ahead in projects with content mappers lands only if projects without them don't get slower.
+  Every remembered answer in `src/check` was worked out again (`tools/audit`, 413e3ec), which found two mistakes: an error lost after
+  `export type *` (23232ca) and one instantiation too many in vue (7179841). Inference and conditional types are done (22c6cd2).
 - 26: references in effect, below: which of the projects needn't be searched. After the changes to the checker, the editor's answers on zod,
   trpc, effect and VS Code are those of `tsc --lsp`, also after canceled requests, and most come sooner (`tests/lsp/latency.mjs`). Two take
   longer. References in effect take 1.6 s, where `tsc` takes 0.03 s after the first search, because each search starts the processes of
   about 65 projects again. The first completion of a session takes 0.2 to 0.4 s in trpc, where `tsc` takes 0.05 s because it lists what can
   be imported while the user pauses. Random edits (`random.mjs`) need more than 8 GB on effect and VS Code, so they haven't run there. The
   language server no longer hangs on projects with 32 directories on one level (a6d9e23), and sorting and comparing is done (41f4610).
-- 27: where trpc loses its time with four checkers: 1.11 times that of tsrs at f2b5331 and 1.02 at e49164e, on 16 CPUs. Relations are done (9b65708).
+- 27: nothing at the moment. trpc with four checkers takes 1.09 times as long as tsrs on 4 CPUs at e49164e, and 1.02 to 1.04 on 16. Copying each
+  thread's trees into the program costs 58 ms of CPU time; avoiding it is a large change for at most 14 ms. Relations are done (9b65708).
 - 28: smaller hot code, for fewer instruction cache misses. Member resolution (a1cfe43), unions and intersections (7fcfaa1) are done.
 - 29: nothing at the moment. The memory of the checkers' rows and link tables is done (6acb776).
 - 31: nothing at the moment. Loading with several threads (de1635e) and the memory of `U64Map`, `KeyTable` and `ListPool` (e8a2760) are done.
-- 32: a TS6059 that names an old `rootDir` after a config edit, then why effect takes 1.7 s after a `tsconfig.json` edit where `tsc` takes 0.3.
-  VS Code opens in the editor with 2.2 GB where `tsc` takes 3.6 (518a4e3), and searches are complete when a project's process ends (eaac334).
+- 32: nothing at the moment. An old `rootDir` in TS6059 (2b390d9) and slow config edits in effect (9331fed) are fixed. Editing a `tsconfig.json`
+  that is itself open still takes 0.7 s in effect, where `tsc` takes 0.2. VS Code opens in the editor with 2.2 GB where `tsc` takes 3.6
+  (518a4e3), and searches are complete when a project's process ends (eaac334).
 
 
 macOS and Windows wait: testing on a Mac needs a machine that costs money.

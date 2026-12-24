@@ -22,8 +22,9 @@ BENCHMARKS.md have the measured results.
 ## 1. Speed: faster than tsrs
 
 This comes before everything below. tsrs is the Rust port of the same compiler, and `tsb` has to beat it in every table of BENCHMARKS.md: checking
-with one thread and with several, building, `--incremental` and `-b`. At 976fde0,
-of 119 rows on both machines, tsb is ahead in 13, level in 62 and behind in 44, by at most 1.5 times. At e49164e, checking on 16
+with one thread and with several, building, `--incremental` and `-b`. At e49164e,
+of 119 rows on both machines, tsb is ahead in 27, level in 84 and behind in 8, by at most 1.17 times; at 976fde0 it was 13, 62 and 44. Behind are
+trpc in five rows, building it or after an edit among them, hono-spec, VS Code, and query-core after an edited body. At e49164e, checking on 16
 CPUs takes as long as tsrs, or up to 12% less, on zod, trpc, typescript-5.9 and effect, with one thread and with four checkers. The largest lead
 of tsrs is 4%, which is within the noise. The peak is 1.1 to 1.5 times that of tsrs.
 
@@ -48,7 +49,7 @@ row says otherwise:
 | Indexed and property access | 26 | 161, 178 | 97, 96 | 614, 619 |
 | Start, loading files, output: at 8539494 | 15b | 81, 51 | 309, 257 | 218, 145 |
 | Instruction fetch: the build, done; the code | 23; 28 | | | |
-| trpc with four checkers, by phase | 27 | | | |
+| trpc with four checkers: done, 1.09 times tsrs on 4 CPUs | 27 | | | |
 | Data cache misses, by table: done, nothing to gain | 22 | | | |
 | Loading with several threads: done, at de1635e | 31 | | | |
 | Memory: huge pages; rows, done; columns, done | 07; 29; 08 | | | |
@@ -78,8 +79,8 @@ row says otherwise:
       write what `tsc` does.
 - [ ] Less CPU time for `-b`. With 5 arenas the first build of the TypeScript 5.9 solution takes 5.2 s on 16 CPUs at 0f34301, where tsrs takes
       3.7. The early start is a part of that: at d2f8caf it took 4.9 s with it and 4.1 without.
-- [ ] Less memory with several checkers. Check: on 16 CPUs at 976fde0, no project over what `tsc` takes (8 of 17 are, all of them small), and
-      effect at 954 MiB where tsrs takes 622.
+- [ ] Less memory with several checkers. Check: on 16 CPUs, no project over what `tsc` takes. At e49164e 5 of 17 are, all of them below 180 MiB.
+      effect takes 692 MiB where tsrs takes 623, and trpc 375 where tsrs takes 273.
 
 ## 2. Editors
 
