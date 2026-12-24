@@ -45,8 +45,8 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 **The goal since 15:00Z is to be faster than tsrs.** The table under "Speed" in ROADMAP.md says which thread has which part of the work.
 
 - Lead: timings of release builds.
-- 01: the memory of `-b`. Its first build of the TypeScript 5.9 solution takes 760 ms on 16 CPUs where tsrs takes 1,189, but 509 MiB where
-  `tsc` takes 416 (0f34301). With 5 of malloc's arenas instead of 17 it takes 427 MiB and the same time, so `-b` gets those.
+- 01: nothing at the moment. The memory of `-b` is done (c4035ff): its first build of the TypeScript 5.9 solution takes 412 MiB on 16 CPUs, where
+  `tsc` takes 416.
 - 07: nothing at the moment. All loading threads fill one store (064ff6f), and there are no huge pages before 0.5 MiB of text is read (b75aa49).
 - 08: nothing at the moment. The program's columns (4aa61d7, dc5ff99, 0392999), parsing and scanning (a1dd6e2), formatting and organizing
   imports are done; `src/ls/format*.blood` and `src/ls/organize_imports.blood` stay with 08.

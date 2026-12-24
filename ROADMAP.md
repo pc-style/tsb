@@ -52,7 +52,7 @@ row says otherwise:
 | Data cache misses, by table: done, nothing to gain | 22 | | | |
 | Loading with several threads: done, at de1635e | 31 | | | |
 | Memory: huge pages; rows, done; columns, done | 07; 29; 08 | | | |
-| `-b` | 01 | | | |
+| `-b`: memory done, at c4035ff | 01 | | | |
 | `--incremental` | 17 | | | |
 | Writing files: what building adds to a check, at 57d3222 | 24 | 1611, 2266 | | |
 
@@ -71,9 +71,13 @@ row says otherwise:
       source alone, so it is printed first, and the projects that need it read it from memory. The TypeScript 5.9 solution takes 978 ms
       instead of 1,178 on 4 CPUs without a profile, where tsrs takes 1,031. It needs 4% more CPU time and 347 MiB instead of 305. **Only
       solutions that set the option gain**, and only projects without a usable `.tsbuildinfo` file. Check: `tests/model/run.sh early`.
-- [ ] Less memory and CPU time for `-b`. Check: the first build of the TypeScript 5.9 solution on 16 CPUs takes less than the 416 MiB of `tsc`. At 0f34301
-      it takes 509 MiB, 760 ms and 5.0 s of CPU time, where tsrs takes 169 MiB, 1,189 ms and 3.7 s. With 5 malloc arenas instead of 17,
-      which `-b` has now, it takes 427 MiB and the same time. `tools/repro/wide_solution.py` writes a solution whose projects load at the same time.
+- [x] Less memory for `-b` than `tsc` takes. At c4035ff the first build of the TypeScript 5.9 solution takes 412 MiB and 750 ms on 16 CPUs,
+      where `tsc` takes 416 MiB, and tsrs 168 MiB and 1,120 ms. The threads of `-b` share 5 malloc arenas. With 17 it would take 484 MiB and
+      2% less time. 0d9f4ea saves about 14 MiB more, measured on 4 CPUs with 16 threads. 16 small projects that load at the same time
+      (`tools/repro/wide_solution.py`) take 290 MiB and 599 ms, `tsc` 447 MiB and 1,656 ms, and tsrs 214 MiB and 652 ms, but tsrs doesn't
+      write what `tsc` does.
+- [ ] Less CPU time for `-b`. With 5 arenas the first build of the TypeScript 5.9 solution takes 5.2 s on 16 CPUs at 0f34301, where tsrs takes
+      3.7. The early start is a part of that: at d2f8caf it took 4.9 s with it and 4.1 without.
 - [ ] Less memory with several checkers. Check: on 16 CPUs at 976fde0, no project over what `tsc` takes (8 of 17 are, all of them small), and
       effect at 954 MiB where tsrs takes 622.
 
