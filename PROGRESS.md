@@ -194,10 +194,10 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   `asNoContent` of effect from `effect/Schema`, which doesn't have it, in 2 of 8 runs. `tsb --lsp` always names the right module. For
   names that a package exports from several files, such as `Service` of `protobufjs`, `tsc` also changes from run to run.
 - `tsc --lsp` goes on offering imports from a file that has left the program, and from a linked package as it was before an edit to its
-  `package.json`. It can miss a file that came just before another change, and an edit to a linked package's file that the project
-  exports from. `tsb --lsp` offers what a freshly started `tsc` does. Both keep old names from a linked package when a file of it that
-  isn't an entry point changes, when an entry point is added, or when a file first imports the package while its `package.json` doesn't
-  parse.
+  `package.json`. It can miss what a file exports that came just before another change, such as a new file that is saved and closed before
+  the editor asks for anything, and an edit to a linked package's file that the project exports from. `tsb --lsp` offers what a freshly
+  started `tsc` does. Both keep old names from a linked package when a file of it that isn't an entry point changes, when an entry point
+  is added, or when a file first imports the package while its `package.json` doesn't parse.
 - The error TS4118 can name a property such as `__@hasInstance@281474976713156`. `tsc` prints another number in each run.
 - References, implementations, renames, callers and workspace symbols come from the projects that are loaded. An earlier request can load
   more, so the same question can get another answer later, in both compilers. When many requests arrive at once, `tsb` answers them all
