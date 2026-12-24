@@ -221,7 +221,7 @@ def table(name, ty, vals):
 with open(f"{OUT}/node_gen.blood", "w") as o:
     o.write(HEAD)
     o.write("// A node's fields live in consecutive `extra` slots: children first, in visit order, then values, then the\n"
-            "// slots the binder fills. `SLOT_*` gives a field's slot for each kind, or 255 when the kind has no such field.\n\n")
+            "// slots the binder fills.\n\n")
     o.write(table("SLOT_START", "u16", starts))
     o.write("/// One letter per slot: N node, L list, M modifiers, P node that is not a child, A atom, B bool, K kind,\n"
             "/// V value, S symbol, T symbol table, F flow node.\n")
@@ -265,30 +265,37 @@ pub fn slot_shift(slot: u32) -> u8 { SLOT_SHIFT[slot] }
 pub fn slot_class(k: Kind, slot: u32) -> u8 { SLOT_CLASS[SLOT_START[k.ix()].to_u32() + slot] }
 
 """)
-    for f in field_names:
+    slots = {f: [next((i for i, (n, _) in enumerate(layouts.get(k, [])) if ident(n) == f), 255) for k in kinds] for f in field_names}
+    o.write("/// The slot of each field for each kind, or 255 when the kind has no such field: a row of kinds for each field, which\n"
+            "/// starts at the field's `SLOT_*`. It is one table because a function that takes an array gets a copy of it.\n")
+    o.write(table("SLOTS", "u8", [v for f in field_names for v in slots[f]]))
+    o.write("""/// The slot of the field whose row is `field`, or 255.
+@inline(always)
+@overflow(wrap)
+pub fn slot_of(field: u32, k: Kind) -> u8 { SLOTS[field + k.ix()] }
+
+""")
+    for row, f in enumerate(field_names):
         c = cls_of[f]
         ty, dec, enc = STORE[c]
-        vals = []
-        for k in kinds:
-            pos = [i for i, (n, _) in enumerate(layouts.get(k, [])) if ident(n) == f]
-            vals.append(pos[0] if pos else 255)
-        o.write(table(f"SLOT_{f}", "u8", vals))
+        vals = slots[f]
+        o.write(f"priv const SLOT_{f}: u32 = {row * NK}\n")
         if f in FALLBACK:
-            o.write(f"@inline\npub fn Ast.{f}(a: Ast, n: Node) -> {ty} {{\n    let s = SLOT_{f}[a.kind(n).ix()]\n"
+            o.write(f"@inline\npub fn Ast.{f}(a: Ast, n: Node) -> {ty} {{\n    let s = slot_of(SLOT_{f}, a.kind(n))\n"
                     f"    if s != 255 {{ return {dec.format('a.slot(n, s)')} }}\n    {FALLBACK[f]}\n}}\n\n")
         else:
             o.write(f"@inline\npub fn Ast.{f}(a: Ast, n: Node) -> {ty} {{ {dec.format(f'a.field(n, SLOT_{f})')} }}\n\n")
         if f in ("flow_node", "end_flow_node"):
             o.write(f"/// Whether nodes of this kind have the field. Setting it on others traps.\n@inline\n"
-                    f"pub fn has_{f}(k: Kind) -> bool {{ SLOT_{f}[k.ix()] != 255 }}\n\n")
+                    f"pub fn has_{f}(k: Kind) -> bool {{ slot_of(SLOT_{f}, k) != 255 }}\n\n")
         if f == "full_signature":
             o.write("/// The slot of the type that a JSDoc comment gives the whole function, or 255. The encoder of trees shows it without\n"
-                    f"/// naming it, as the schema's `noTS` says.\n@inline\npub fn full_signature_slot(k: Kind) -> u8 {{ SLOT_{f}[k.ix()] }}\n\n")
+                    f"/// naming it, as the schema's `noTS` says.\n@inline\npub fn full_signature_slot(k: Kind) -> u8 {{ slot_of(SLOT_{f}, k) }}\n\n")
         if f == "text":
             o.write(f"/// `text` of a node known to be an identifier.\n@inline(always)\n"
                     f"pub fn Ast.identifier_text(a: Ast, n: Node) -> Atom {{ Atom {{ i: a.slot(n, {vals[kinds.index('Identifier')]}) }} }}\n\n")
         if f == "symbol": o.write("@inline(always)\n")
-        o.write(f"pub fn Ast.set_{f}(mut a: Ast, n: Node, v: {ty}) {{ a.set_slot(n, SLOT_{f}[a.kind(n).ix()], {enc.format('v')}) }}\n\n")
+        o.write(f"pub fn Ast.set_{f}(mut a: Ast, n: Node, v: {ty}) {{ a.set_slot(n, slot_of(SLOT_{f}, a.kind(n)), {enc.format('v')}) }}\n\n")
     for name, ks, params, needs_kind, mask in factories:
         if name in ("Token", "KeywordExpression", "KeywordTypeNode"):
             o.write(f"pub fn Ast.new_{snake(name)}(mut a: Ast, kind: Kind) -> Node {{ a.new_node(kind) }}\n\n")
