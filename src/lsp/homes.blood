@@ -205,8 +205,12 @@ fn Server.search_projects(
         if !visited.insert(if must_be_loaded { "loaded $name" } else { name.clone() }) { continue }
         if must_be_loaded && !s.configs.contains(name) && !s.is_loaded(name) { continue }
         let facts = s.config_facts(name)
-        let may_have = facts.has_files && (!facts.is_composite || s.is_root_file(name, path))
-        if may_have && (!must_be_loaded || s.is_loaded(name)) {
+        if s.must_ask(name, must_be_loaded, path) {
+            if !s.is_root_file(name, path) {
+                let i = s.worker_for(name, libs)
+                s.ask_for_file(i, path, libs)
+                s.ask_ahead(queue[at..], path, visited, libs)
+            }
             let inclusion = s.has_file(name, path, libs)
             if inclusion == .Direct { return (name, .Direct) }
             if inclusion == .Referenced && fallback == "" { fallback = name.clone() }
@@ -217,28 +221,77 @@ fn Server.search_projects(
     (fallback, inclusion)
 }
 
+/// Whether a search for the project of a file has to load this one to know.
+fn Server.must_ask(mut s: Server, config_name: str, must_be_loaded: bool, path: str) -> bool needs { ts.vfs.Fs } {
+    if must_be_loaded && !s.is_loaded(config_name) { return false }
+    let facts = s.config_facts(config_name)
+    facts.has_files && (!facts.is_composite || s.is_root_file(config_name, path))
+}
+
+/// Asks the projects that a search comes to next before it is their turn, because each has to load its program first. The search still
+/// takes the answers in its own order, so what it finds stays the same, and a project counts as loaded only once its turn has come.
+/// One whose config file lists the file most likely ends the search, so nothing after it is asked.
+fn Server.ask_ahead(mut s: Server, next: [(str, bool)], path: str, visited: Set<str>, libs: view ts.ParsedLibs)
+    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    let left = std.num.min(std.tasks.Tasks.width(), MAX_PROJECTS / 2)
+    for (name, must_be_loaded) in next {
+        if left <= 1 { return }
+        if visited.contains(name) || must_be_loaded || !s.must_ask(name, false, path) { continue }
+        if s.workers.len() >= MAX_PROJECTS && s.row_of(name).is_none() {
+            // Only for one that is done, and that no open file needs.
+            let .Some(i) = s.least_needed() else { return }
+            if s.is_needed(i) || s.workers[i].asked_path != "" { return }
+        }
+        let row = s.process_for(name, libs)
+        s.ask_for_file(row, path, libs)
+        if s.is_root_file(name, path) { return }
+        left -= 1
+    }
+}
+
 fn Server.is_loaded(s: Server, config_name: str) -> bool { s.loaded.contains(config_name) }
 
-/// Asks a project's process, and waits for the answer. The process gets its edits first, even if a search may still ask it. When it
-/// ends instead, another one is asked: without the file's own project, a search or a rename would leave out places and not say so.
-/// If that one ends too, the project can't be loaded. Then a file that the config lists stays there, so that its requests fail.
+/// Asks a project's process, and waits for the answer. When it ends instead, another one is asked: without the file's own project, a
+/// search or a rename would leave out places and not say so. If that one ends too, the project can't be loaded. Then a file that the
+/// config lists stays there, so that its requests fail.
 fn Server.has_file(mut s: Server, config_name: str, path: str, libs: view ts.ParsedLibs) -> Inclusion
     needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
+    for _ in 0..2 {
+        let i = s.worker_for(config_name, libs)
+        s.ask_for_file(i, path, libs)
+        s.wait_for_inclusion(i, libs)
+        s.workers[i].asked_path = ""
+        if s.workers[i].contains is .Some(answer) && answer != .Unknown { return answer }
+    }
+    if s.is_root_file(config_name, path) { .Direct } else { .Missing }
+}
+
+fn Server.wait_for_inclusion(mut s: Server, i: u64, libs: view ts.ParsedLibs)
+    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    while s.workers[i].asked_path != "" && s.workers[i].contains.is_none() { s.hear(i, libs) }
+}
+
+/// Asks a project's process if it has a file, unless it was asked ahead. The process gets its edits first, even if a search may still
+/// ask it.
+fn Server.ask_for_file(mut s: Server, i: u64, path: str, libs: view ts.ParsedLibs)
+    needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    if s.workers[i].asked_path == path && s.workers[i].asked_version == s.version { return }
+    // The answer to a question that was asked ahead for nothing must not be taken for this one's.
+    s.wait_for_inclusion(i, libs)
     let w = JsonWriter.new()
     w.open('{')
     w.string_field("path", path)
     w.close('}')
     let body = call_message(OWN_QUESTION, CONTAINS_FILE, w.out)
-    for _ in 0..2 {
-        let i = s.worker_for(config_name, libs)
-        s.workers[i].contains = .None
-        s.workers[i].is_urgent = true
-        s.give(i, Queued { id: OWN_QUESTION.clone(), method: CONTAINS_FILE.clone(), version: s.version, body: body.clone() })
-        while s.workers[i].contains.is_none() { s.hear(i, libs) }
-        if s.workers[i].contains is .Some(answer) && answer != .Unknown { return answer }
-    }
-    if s.is_root_file(config_name, path) { .Direct } else { .Missing }
+    s.workers[i].contains = .None
+    s.workers[i].asked_path = path.clone()
+    s.workers[i].asked_version = s.version
+    s.workers[i].is_urgent = true
+    s.give(i, Queued { id: OWN_QUESTION.clone(), method: CONTAINS_FILE.clone(), version: s.version, body })
 }
 
 fn Server.files_without_config(s: Server) -> Vec<str> {
