@@ -1,82 +1,86 @@
 # Benchmarks
 
 tsb against Microsoft's `tsc` 7.1.2 and tsrs 7.1.0, the Rust port of the same compiler, on pinned versions of real
-projects. **tsb was faster than `tsc` in every row on both machines, by 1.6 to 7.8 times. Against tsrs it was ahead in 27 of
-119 rows, level in 84 and behind in 8. It needs more memory than tsrs in 103 of them.** A row counts only when the outputs
+projects. **tsb was faster than `tsc` in every row on both machines, by 1.47 to 7.85 times. Against tsrs it was ahead in 35 of
+119 rows, level in 82 and behind in 2. It needs more memory than tsrs in 101 of them.** A row counts only when the outputs
 were the same as `tsc`'s. "Level" means that the lead is at most 5%, or no larger than the "±" of either compiler in that row.
 
 | 4 logical CPUs | tsb against `tsc` | ahead of tsrs | level with tsrs | behind tsrs |
 | --- | --- | --- | --- | --- |
-| Checking, one thread, 15 projects | 2.23x to 3.01x as fast | 1, by 1.12x | 14 | none |
-| Checking, four checkers, 16 projects | 1.97x to 4.80x as fast | 2, by 1.13x and 1.22x | 12 | 1, by 1.06x |
-| Building, 5 projects | 3.51x to 4.81x as fast | 1, by 1.45x | 4 | none |
-| `--incremental`, 5 projects in 4 steps | 3.00x to 7.82x as fast | 7, by 1.09x to 1.65x | 10 | 3, by 1.10x to 1.17x |
-| `-b` on TypeScript 5.9, 4 steps | 1.72x to 3.13x as fast | 3, by 1.21x to 1.66x | 1 | none |
+| Checking, one thread, 15 projects | 2.13x to 3.02x as fast | 3, by 1.05x to 1.08x | 12 | none |
+| Checking, four checkers, 16 projects | 1.88x to 4.71x as fast | 3, by 1.10x to 1.21x | 12 | none |
+| Building, 5 projects | 3.50x to 4.91x as fast | 3, by 1.10x to 1.39x | 2 | none |
+| `--incremental`, 5 projects in 4 steps | 3.13x to 7.85x as fast | 8, by 1.12x to 1.65x | 12 | none |
+| `-b` on TypeScript 5.9, 4 steps | 1.47x to 3.35x as fast | 3, by 1.20x to 1.82x | 1 | none |
 
 | 16 logical CPUs | tsb against `tsc` | ahead of tsrs | level with tsrs | behind tsrs |
 | --- | --- | --- | --- | --- |
-| Checking, one thread, 15 projects | 2.21x to 3.43x as fast | none | 14 | 1, by 1.12x |
-| Checking, four checkers, 16 projects and VS Code | 1.61x to 4.02x as fast | 2, by 1.17x and 1.19x | 13 | 1, by 1.07x |
-| Building, 5 projects | 2.43x to 3.81x as fast | 1, by 1.31x | 3 | 1, by 1.15x |
-| `--incremental`, 5 projects in 4 steps | 2.37x to 5.69x as fast | 7, by 1.12x to 1.73x | 12 | 1, by 1.09x |
-| `-b` on TypeScript 5.9, 4 steps | 1.73x to 3.98x as fast | 3, by 1.22x to 1.82x | 1 | none |
+| Checking, one thread, 15 projects | 2.19x to 2.96x as fast | none | 15 | none |
+| Checking, four checkers, 16 projects and VS Code | 1.57x to 3.86x as fast | 2, by 1.06x and 1.20x | 13 | 1, by 1.08x |
+| Building, 5 projects | 2.60x to 3.66x as fast | 1, by 1.28x | 3 | 1, by 1.14x |
+| `--incremental`, 5 projects in 4 steps | 2.62x to 5.68x as fast | 9, by 1.06x to 1.61x | 11 | none |
+| `-b` on TypeScript 5.9, 4 steps | 1.78x to 4.05x as fast | 3, by 1.23x to 1.90x | 1 | none |
 
 On type-fest, tsb and tsrs can't be compared, because tsrs created 37% of `tsc`'s types there.
 
-Both machines timed the same tsb, which `tools/release.sh` built from `e49164e`. **Its profile was recorded on TypeScript's
+**Many of these verdicts are close.** Checking and building on 4 CPUs were timed twice, because `tsc` and tsrs took unusually
+long in the first runs. With those first runs, tsb would be ahead in 31 rows, level in 85 and behind in 3.
+
+Both machines timed the same tsb, which `tools/release.sh` built from `43880c7`. **Its profile was recorded on TypeScript's
 own compiler, so TypeScript 5.9 was also timed with the plain build of README.md, which has no profile.** On that project the
-plain build was 1.95x to 3.05x as fast as `tsc` when checking and building, 2.09x to 5.03x with `--incremental` and 1.71x to
-3.72x with `-b`. Against tsrs the plain build was behind when checking it, by 1.17x to 1.29x, where the profile-guided one is
-level. It was also behind in 4 of the 8 rows of `--incremental`, by 1.19x to 1.22x. The other projects aren't in the profile,
-and were timed only with the profile-guided build.
+plain build was 1.96x to 3.12x as fast as `tsc` when checking and building, 2.20x to 4.29x with `--incremental` and 1.49x to
+3.45x with `-b`. Against tsrs the plain build was behind in all 4 rows of checking it, by 1.09x to 1.29x, where the
+profile-guided one is ahead in 1 and level in 3. It was also behind in 5 of the 8 rows of `--incremental`, by 1.13x to 1.25x.
+The other projects aren't in the profile, and were timed only with the profile-guided build.
 
 ## Where tsrs is still ahead
 
 | | CPUs | tsb | tsrs | tsrs faster by |
 | --- | ---: | ---: | ---: | ---: |
-| Checking VS Code, four checkers | 16 | 8.59 s | 8.03 s | 1.07x |
-| Checking `hono-spec`, one thread | 16 | 1.10 s | 986 ms | 1.12x |
-| Checking tRPC, four checkers | 4 | 423 ms | 399 ms | 1.06x |
-| Building tRPC | 16 | 554 ms | 483 ms | 1.15x |
-| `--incremental`, tRPC after an edited function body | 4 | 143 ms | 122 ms | 1.17x |
-| `--incremental`, tRPC after an edited export | 4 | 486 ms | 441 ms | 1.10x |
-| `--incremental`, tRPC after an edited export | 16 | 524 ms | 480 ms | 1.09x |
-| `--incremental`, `query-core` after an edited function body | 4 | 78 ms | 68 ms | 1.15x |
+| Checking `hono-spec`, four checkers | 16 | 443 ms | 412 ms | 1.08x |
+| Building tRPC | 16 | 502 ms | 442 ms | 1.14x |
 
-**tsrs also leads by more than 10% in three rows that count as level only because their runs vary so much.**
-These are checking `hono-spec` with four checkers, by 1.11x with 4 CPUs and 1.14x with 16, and building Hono with 16 CPUs, by
-1.12x. tsrs was faster in at least 6 of the 7 rounds of each.
+**tsrs also leads by more than 10% in two rows that count as level only because their runs vary so much.** With 4 CPUs it was
+1.20x as fast in the first run of `--incremental` on tRPC, and faster in 4 of 5 rounds. With 16 CPUs it was 1.11x as fast when
+building Hono, and faster in all 7.
+
+VS Code is level, but tsrs was faster in all 3 rounds: 8.04 s against 8.28. tsrs also had the lower median in all 4 rows of
+`hono-spec`, all 4 of `openapi-types` and 10 of the 14 of tRPC.
 
 **Memory is where tsrs leads most clearly:**
 
 | Peak memory of tsb against tsrs | 4 logical CPUs | 16 logical CPUs |
 | --- | --- | --- |
-| Checking, one thread | less on 2, by 1.09x and 1.12x; more on 13, by 1.07x to 1.33x | less on 2, by 1.09x and 1.12x; more on 13, by 1.09x to 1.34x |
-| Checking, four checkers | less on 1, by 1.09x; level on 2; more on 12, by 1.23x to 1.65x | level on 2; more on 14, by 1.11x to 2.29x |
-| Building | more on all 5, by 1.09x to 1.27x | more on all 5, by 1.30x to 1.64x |
-| `--incremental` | less in 4, by 1.17x to 1.44x; more in 16, by 1.17x to 1.55x | level in 1; more in 19, by 1.08x to 1.89x |
-| `-b` | level in 1; more in 3, by 1.60x to 1.92x | level in 1; more in 3, by 1.76x to 2.40x |
+| Checking, one thread | less on 2, by 1.08x and 1.11x; more on 13, by 1.06x to 1.34x | less on 2, by 1.08x and 1.13x; more on 13, by 1.09x to 1.34x |
+| Checking, four checkers | less on 1, by 1.10x; level on 2; more on 12, by 1.25x to 1.69x | level on 2; more on 14, by 1.13x to 2.29x |
+| Building | more on all 5, by 1.09x to 1.28x | more on all 5, by 1.27x to 1.60x |
+| `--incremental` | less in 5, by 1.11x to 1.43x; level in 1; more in 14, by 1.18x to 1.55x | level in 1; more in 19, by 1.06x to 1.94x |
+| `-b` | level in 1; more in 3, by 1.61x to 1.96x | level in 1; more in 3, by 1.75x to 2.37x |
 
-VS Code takes 4.03 GiB with tsb, 2.64 with tsrs and 7.29 with `tsc`.
+VS Code takes 4.05 GiB with tsb, 2.64 with tsrs and 7.10 with `tsc`.
 
-**Against `tsc`, tsb loses only on memory, and only with 16 CPUs and several checkers.** There it needs 1.06x to 1.42x as much
-when checking 5 small projects, all of them below 180 MiB. It also needs up to 1.41x as much in 5 of the 20 rows of
-`--incremental`, and 1.10x with `-b` after an edited function body. With 4 CPUs it needs less or as much in every row.
+**Against `tsc`, tsb loses only on memory, and only with 16 CPUs and several checkers.** There it needs 1.07x to 1.43x as much
+when checking 5 small projects, all of them below 180 MiB. It also needs 1.09x to 1.39x as much in 4 of the 20 rows of
+`--incremental`, and 1.11x with `-b` after an edited function body. With 4 CPUs it needs less or as much in every row.
 
 ## Where tsb is ahead of tsrs, and level
 
-- **`--incremental` when nothing changed: ahead on all 5 projects on both machines**, by 1.29x to 1.73x.
-- **`-b` on TypeScript 5.9: ahead in every step but the one without an edit**, by 1.21x to 1.82x. From nothing it takes 823 ms
-  against 998 with 4 CPUs, and 573 against 1,045 with 16.
-- **Building TypeScript 5.9: ahead by 1.45x and 1.31x**, 554 ms against 803 with 4 CPUs and 766 against 1,001 with 16.
-- **Checking effect with four checkers: ahead by 1.13x and 1.17x.** With one thread it is level. When checking, tsb is also
-  ahead on `errors`, which takes less than 0.03 seconds.
-- **Four other rows of `--incremental` are ahead**, by 1.09x to 1.19x: zod after an edited body and TypeScript 5.9 after an edited
-  export with 4 CPUs, `query-core` from nothing and after an edited export with 16.
-- **11 of the 27 leads are on TypeScript 5.9, the project in the profile.** With the plain build, 6 of the 11 are still ahead,
-  among them `-b` from nothing on both machines, and 5 are level.
-- **Level: 84 rows.** tsb had the lower median in 51 of them, and tsrs in 33. In 11 of the 84 tsb was ahead by more than 5% and
-  faster in all rounds or all but one, and in 8 tsrs was, among them the three rows named above.
+- **`--incremental` when nothing changed: ahead on all 5 projects on both machines**, by 1.19x to 1.65x.
+- **`--incremental` after an edited function body: ahead in 5 of 10 rows**, by 1.07x to 1.27x, and level in the other 5. At
+  `e49164e` tsb was behind in 2 of the 10. Since `10206e9` it only skims the files that the edit can't reach. That happens when
+  one file changed, its declarations stayed the same, and at least 1 MB of declaration files can be left out.
+- **`-b` on TypeScript 5.9: ahead in every step but the one without an edit**, by 1.20x to 1.90x. From nothing it takes 769 ms
+  against 989 with 4 CPUs, and 636 against 1,206 with 16.
+- **Building TypeScript 5.9: ahead by 1.39x and 1.28x**, 555 ms against 772 with 4 CPUs and 628 against 805 with 16. With 4 CPUs,
+  tsb is also ahead when building zod, by 1.12x, and Hono, by 1.10x.
+- **Checking effect: ahead with four checkers, by 1.13x and 1.06x**, and with one thread on 4 CPUs, by 1.05x. Other leads when
+  checking are zod and TypeScript 5.9 with one thread on 4 CPUs, by 1.07x and 1.08x, and `errors` and `hello`, which take less
+  than 0.03 seconds.
+- **zod after an edited export: ahead by 1.12x and 1.06x.**
+- **11 of the 35 leads are on TypeScript 5.9, the project in the profile.** With the plain build, 5 of the 11 are still ahead,
+  among them building it on both machines, 5 are level, and checking with one thread on 4 CPUs is behind, by 1.09x.
+- **Level: 82 rows.** tsb had the lower median in 43 of them, and tsrs in 39. In 6 of the 82 tsb was ahead by more than 5% and
+  faster in all rounds or all but one, and in 5 tsrs was, among them the two rows named above.
 
 Each section below lists, under its tables, the projects on which tsb is ahead, level and behind.
 
@@ -112,11 +116,13 @@ disk, except for `-b`.
   four checkers (`benchmarks/results/20261222T2345Z-baseline.json`).
 - With `--singleThreaded`, tsrs also gets `RAYON_NUM_THREADS=1` and tsb gets `BLOOD_THREADS=1`, so their parsers use one
   thread too.
-- The machines are virtual and have no hardware counters, so there are no instruction counts. "±" reaches 27% on the smallest
-  projects, and a row with a large "±" counts as level more easily, whoever leads.
-- On the machine with 16 CPUs, a few small commands such as git ran during the checking tables. `tsc` and tsrs took up to 1.44x
-  as long there on the smallest projects as when `976fde0` was timed. The compilers take turns, so this slows all three, but
-  the rows below 0.4 seconds are less certain than the others.
+- The machines are virtual and have no hardware counters, so there are no instruction counts. "±" is above 25% in five places,
+  all below 0.2 seconds and up to 65% on `hello`. A row with a large "±" counts as level more easily, whoever leads.
+- **Four of the eight sets of times are second runs**, because `tsc` or tsrs took much longer in the first than when `e49164e` was
+  timed: checking and building with 4 CPUs, checking and `-b` with 16. With 4 CPUs the first runs gave tsb 5 leads and 1 row behind in
+  35, and the second ones 9 and none. They are kept as `benchmarks/results/20261224T07*-first-try.json`. With 16 CPUs the first
+  runs gave tsb two leads more; they aren't in the repository (`3e79e65`). In the second run of `-b` there, `tsc` and tsrs still
+  took 1.3x as long without an edit as at `e49164e`.
 
 ## Checking
 
@@ -125,227 +131,227 @@ Code runs only on the large machine, because it needs 10 GB, and only with four 
 
 <!-- begin check, small machine -->
 
-**4 logical CPUs**, Intel(R) Xeon(R) Processor @ 2.60GHz, 8 GiB. tsb at `e49164e`, 2026-12-24 01:31 UTC, medians of 7 runs. Build: profile-guided, trained on typescript-5.9.
+**4 logical CPUs**, Intel(R) Xeon(R) Processor @ 2.60GHz, 8 GiB. tsb at `43880c7`, 2026-12-24 07:37 UTC, medians of 7 runs. Build: profile-guided, trained on typescript-5.9.
 
 Startup and size:
 
 | | tsc | tsrs | tsb |
 | --- | ---: | ---: | ---: |
-| `--version` | 5.8 ms | 4.0 ms | 3.4 ms |
-| Program | 26.8 MB | 35.1 MB | 26.9 MB |
+| `--version` | 5.4 ms | 3.9 ms | 3.3 ms |
+| Program | 26.8 MB | 35.1 MB | 27.6 MB |
 | Library files beside it | 3.9 MB | 3.9 MB | 0.0 MB |
 
 Wall time, one thread (`--singleThreaded`):
 
 | | tsc | tsrs | tsb |
 | --- | ---: | ---: | ---: |
-| hello | 23 ms ±6% | 11 ms ±21%, **2.10x** | 10 ms ±17%, **2.31x** |
-| errors | 37 ms ±10% | 16 ms ±10%, **2.27x** | 15 ms ±4%, **2.53x** |
-| modules | 212 ms ±6% | 88 ms ±12%, **2.41x** | 86 ms ±15%, **2.48x** |
-| types-react | 333 ms ±7% | 124 ms ±6%, **2.70x** | 123 ms ±8%, **2.71x** |
-| types-node | 252 ms ±4% | 97 ms ±6%, **2.59x** | 95 ms ±27%, **2.64x** |
-| openapi-types | 382 ms ±3% | 146 ms ±4%, **2.61x** | 147 ms ±11%, **2.60x** |
-| typescript-5.9 | 1.92 s ±2% | 845 ms ±13%, **2.27x** | 822 ms ±5%, **2.34x** |
-| typescript-5.9, plain build |  |  | 987 ms ±8%, **1.95x** |
-| hono | 564 ms ±4% | 238 ms ±7%, **2.37x** | 252 ms ±11%, **2.23x** |
-| hono-spec | 2.05 s ±2% | 841 ms ±5%, **2.44x** | 870 ms ±4%, **2.36x** |
-| query-core | 1.35 s ±4% | 516 ms ±8%, **2.62x** | 497 ms ±8%, **2.72x** |
-| react-query | 1.23 s ±5% | 521 ms ±8%, **2.35x** | 501 ms ±22%, **2.45x** |
-| next-commerce | 469 ms ±2% | 196 ms ±10%, **2.39x** | 192 ms ±14%, **2.44x** |
-| zod | 3.26 s ±3% | 1.12 s ±8%, **2.91x** | 1.08 s ±5%, **3.01x** |
-| trpc | 2.26 s ±7% | 921 ms ±4%, **2.45x** | 963 ms ±11%, **2.34x** |
-| effect (3 runs) | 8.98 s ±1% | 3.90 s ±2%, **2.30x** | 3.78 s ±1%, **2.38x** |
+| hello | 20 ms ±16% | 10 ms ±4%, **2.07x** | 9 ms ±65%, **2.13x** |
+| errors | 36 ms ±2% | 15 ms ±16%, **2.38x** | 15 ms ±8%, **2.48x** |
+| modules | 208 ms ±4% | 77 ms ±3%, **2.72x** | 77 ms ±10%, **2.71x** |
+| types-react | 325 ms ±6% | 116 ms ±5%, **2.79x** | 116 ms ±4%, **2.80x** |
+| types-node | 254 ms ±4% | 102 ms ±12%, **2.49x** | 100 ms ±10%, **2.54x** |
+| openapi-types | 379 ms ±4% | 147 ms ±5%, **2.57x** | 149 ms ±9%, **2.54x** |
+| typescript-5.9 | 2.00 s ±4% | 906 ms ±6%, **2.21x** | 839 ms ±6%, **2.38x** |
+| typescript-5.9, plain build |  |  | 992 ms ±6%, **2.02x** |
+| hono | 572 ms ±11% | 255 ms ±10%, **2.24x** | 248 ms ±12%, **2.31x** |
+| hono-spec | 2.19 s ±11% | 868 ms ±11%, **2.53x** | 907 ms ±3%, **2.42x** |
+| query-core | 1.40 s ±5% | 519 ms ±10%, **2.71x** | 547 ms ±14%, **2.57x** |
+| react-query | 1.37 s ±8% | 516 ms ±12%, **2.64x** | 525 ms ±20%, **2.60x** |
+| next-commerce | 517 ms ±8% | 199 ms ±18%, **2.60x** | 213 ms ±11%, **2.42x** |
+| zod | 3.30 s ±5% | 1.17 s ±5%, **2.83x** | 1.09 s ±5%, **3.02x** |
+| trpc | 2.22 s ±5% | 955 ms ±3%, **2.32x** | 962 ms ±6%, **2.31x** |
+| effect (3 runs) | 9.19 s ±0% | 4.07 s ±1%, **2.26x** | 3.88 s ±1%, **2.37x** |
 
-- tsb against tsc: **faster on** all 15 (2.23x to 3.01x).
-- tsb against tsrs: **faster on** errors (1.12x); level on hello, modules, types-react, types-node, openapi-types, typescript-5.9, hono, hono-spec, query-core, react-query, next-commerce, zod, trpc, effect.
-- What `tools/release.sh` adds to the plain build, on the source that its profile was recorded on: 1.20x on typescript-5.9.
-
-Milliseconds for parse and bind + check, one thread (`--singleThreaded`):
-
-| | tsc | tsrs | tsb |
-| --- | ---: | ---: | ---: |
-| hello | 5 + 12 | 1 + 3 | 3 + 2 |
-| errors | 10 + 19 | 5 + 6 | 5 + 6 |
-| modules | 47 + 159 | 19 + 60 | 18 + 51 |
-| types-react | 71 + 241 | 23 + 84 | 28 + 96 |
-| types-node | 98 + 194 | 28 + 65 | 28 + 57 |
-| openapi-types | 139 + 220 | 53 + 90 | 55 + 101 |
-| typescript-5.9 | 328 + 1563 | 162 + 688 | 151 + 667 |
-| typescript-5.9, plain build |  |  | 183 + 799 |
-| hono | 159 + 357 | 69 + 156 | 65 + 174 |
-| hono-spec | 366 + 1767 | 174 + 662 | 152 + 817 |
-| query-core | 316 + 939 | 152 + 363 | 129 + 351 |
-| react-query | 362 + 741 | 153 + 302 | 164 + 298 |
-| next-commerce | 214 + 233 | 89 + 82 | 96 + 80 |
-| zod | 269 + 2891 | 120 + 965 | 111 + 901 |
-| trpc | 678 + 1480 | 284 + 628 | 298 + 631 |
-| effect (3 runs) | 922 + 7881 | 435 + 3467 | 398 + 3206 |
-
-Wall time, four checkers (`--checkers 4`):
-
-| | tsc | tsrs | tsb |
-| --- | ---: | ---: | ---: |
-| hello | 21 ms ±16% | 13 ms ±15%, **1.67x** | 11 ms ±19%, **1.97x** |
-| errors | 36 ms ±6% | 16 ms ±4%, **2.32x** | 13 ms ±4%, **2.82x** |
-| modules | 201 ms ±11% | 76 ms ±6%, **2.65x** | 78 ms ±10%, **2.57x** |
-| types-react | 278 ms ±3% | 85 ms ±16%, **3.26x** | 80 ms ±6%, **3.47x** |
-| types-node | 181 ms ±5% | 52 ms ±5%, **3.50x** | 49 ms ±7%, **3.65x** |
-| openapi-types | 325 ms ±8% | 100 ms ±9%, **3.23x** | 103 ms ±21%, **3.17x** |
-| typescript-5.9 | 1.12 s ±2% | 368 ms ±3%, **3.05x** | 370 ms ±5%, **3.03x** |
-| typescript-5.9, plain build |  |  | 449 ms ±5%, **2.50x** |
-| hono | 474 ms ±6% | 133 ms ±5%, **3.57x** | 137 ms ±8%, **3.47x** |
-| hono-spec | 1.39 s ±2% | 351 ms ±4%, **3.96x** | 389 ms ±11%, **3.57x** |
-| query-core | 800 ms ±5% | 180 ms ±7%, **4.44x** | 183 ms ±6%, **4.36x** |
-| react-query | 784 ms ±2% | 195 ms ±8%, **4.02x** | 204 ms ±14%, **3.85x** |
-| next-commerce | 450 ms ±4% | 122 ms ±1%, **3.68x** | 120 ms ±8%, **3.74x** |
-| zod | 1.99 s ±2% | 432 ms ±2%, **4.61x** | 414 ms ±7%, **4.80x** |
-| trpc | 1.60 s ±4% | 399 ms ±3%, **4.01x** | 423 ms ±3%, **3.78x** |
-| effect (3 runs) | 5.04 s ±1% | 1.54 s ±4%, **3.27x** | 1.36 s ±3%, **3.70x** |
-| type-fest (3 runs) | 12.79 s ±4% | 2.60 s ±3%, not comparable | 3.33 s ±2%, **3.84x** |
-
-- tsb against tsc: **faster on** all 16 (1.97x to 4.80x).
-- tsb against tsrs: **faster on** errors, effect (1.13x to 1.22x); level on hello, modules, types-react, types-node, openapi-types, typescript-5.9, hono, hono-spec, query-core, react-query, next-commerce, zod; **slower on** trpc (1.06x).
-- What `tools/release.sh` adds to the plain build, on the source that its profile was recorded on: 1.21x on typescript-5.9.
-
-Milliseconds for parse and bind + check, four checkers (`--checkers 4`):
-
-| | tsc | tsrs | tsb |
-| --- | ---: | ---: | ---: |
-| hello | 6 + 8 | 2 + 3 | 4 + 3 |
-| errors | 11 + 16 | 4 + 4 | 5 + 4 |
-| modules | 61 + 131 | 19 + 51 | 19 + 48 |
-| types-react | 67 + 197 | 21 + 51 | 24 + 49 |
-| types-node | 55 + 116 | 12 + 28 | 15 + 26 |
-| openapi-types | 144 + 169 | 37 + 49 | 46 + 49 |
-| typescript-5.9 | 259 + 839 | 63 + 299 | 63 + 289 |
-| typescript-5.9, plain build |  |  | 67 + 352 |
-| hono | 127 + 291 | 32 + 87 | 27 + 101 |
-| hono-spec | 229 + 1082 | 57 + 293 | 52 + 316 |
-| query-core | 242 + 548 | 47 + 115 | 50 + 120 |
-| react-query | 289 + 428 | 47 + 120 | 61 + 129 |
-| next-commerce | 148 + 291 | 44 + 77 | 39 + 66 |
-| zod | 193 + 1714 | 35 + 377 | 40 + 363 |
-| trpc | 438 + 1026 | 82 + 280 | 104 + 311 |
-| effect (3 runs) | 627 + 4389 | 144 + 1432 | 137 + 1259 |
-| type-fest (3 runs) | 256 + 13108 | 39 + 2364 | 45 + 3056 |
-
-- type-fest, parallel, tsrs: not comparable (Types 3388646, expected 9227455).
-
-From `benchmarks/results/20261224T0131Z-check.json` and `benchmarks/results/20261224T0146Z-type-fest.json`.
-
-<!-- end check, small machine -->
-
-<!-- begin check, large machine -->
-
-**16 logical CPUs**, Intel(R) Xeon(R) Processor @ 2.60GHz, 31 GiB. tsb at `e49164e`, 2026-12-24 01:41 UTC, medians of 7 runs. Build: profile-guided, trained on typescript-5.9.
-
-Startup and size:
-
-| | tsc | tsrs | tsb |
-| --- | ---: | ---: | ---: |
-| `--version` | 7.8 ms | 5.4 ms | 4.4 ms |
-| Program | 26.8 MB | 35.1 MB | 26.9 MB |
-| Library files beside it | 3.9 MB | 3.9 MB | 0.0 MB |
-
-Wall time, one thread (`--singleThreaded`):
-
-| | tsc | tsrs | tsb |
-| --- | ---: | ---: | ---: |
-| hello | 30 ms ±16% | 13 ms ±16%, **2.29x** | 11 ms ±20%, **2.68x** |
-| errors | 62 ms ±13% | 20 ms ±15%, **3.14x** | 18 ms ±27%, **3.43x** |
-| modules | 291 ms ±10% | 125 ms ±24%, **2.33x** | 131 ms ±24%, **2.22x** |
-| types-react | 396 ms ±13% | 178 ms ±21%, **2.23x** | 160 ms ±9%, **2.48x** |
-| types-node | 352 ms ±14% | 137 ms ±22%, **2.56x** | 122 ms ±14%, **2.89x** |
-| openapi-types | 461 ms ±8% | 179 ms ±17%, **2.58x** | 188 ms ±10%, **2.45x** |
-| typescript-5.9 | 2.41 s ±7% | 1.03 s ±7%, **2.33x** | 1.05 s ±8%, **2.29x** |
-| typescript-5.9, plain build |  |  | 1.24 s ±6%, **1.95x** |
-| hono | 734 ms ±10% | 291 ms ±8%, **2.53x** | 303 ms ±14%, **2.42x** |
-| hono-spec | 2.44 s ±7% | 986 ms ±8%, **2.47x** | 1.10 s ±7%, **2.21x** |
-| query-core | 1.50 s ±4% | 592 ms ±5%, **2.53x** | 608 ms ±5%, **2.46x** |
-| react-query | 1.37 s ±5% | 564 ms ±5%, **2.44x** | 599 ms ±7%, **2.29x** |
-| next-commerce | 521 ms ±4% | 211 ms ±14%, **2.47x** | 209 ms ±9%, **2.50x** |
-| zod | 3.73 s ±5% | 1.34 s ±7%, **2.78x** | 1.31 s ±9%, **2.85x** |
-| trpc | 2.88 s ±9% | 1.20 s ±13%, **2.40x** | 1.18 s ±12%, **2.45x** |
-| effect (3 runs) | 10.25 s ±4% | 4.67 s ±8%, **2.19x** | 4.45 s ±3%, **2.30x** |
-
-- tsb against tsc: **faster on** all 15 (2.21x to 3.43x).
-- tsb against tsrs: level on hello, errors, modules, types-react, types-node, openapi-types, typescript-5.9, hono, query-core, react-query, next-commerce, zod, trpc, effect; **slower on** hono-spec (1.12x).
+- tsb against tsc: **faster on** all 15 (2.13x to 3.02x).
+- tsb against tsrs: **faster on** typescript-5.9, zod, effect (1.05x to 1.08x); level on hello, errors, modules, types-react, types-node, openapi-types, hono, hono-spec, query-core, react-query, next-commerce, trpc.
 - What `tools/release.sh` adds to the plain build, on the source that its profile was recorded on: 1.18x on typescript-5.9.
 
 Milliseconds for parse and bind + check, one thread (`--singleThreaded`):
 
 | | tsc | tsrs | tsb |
 | --- | ---: | ---: | ---: |
-| hello | 6 + 17 | 2 + 4 | 4 + 4 |
-| errors | 19 + 35 | 9 + 13 | 9 + 12 |
-| modules | 66 + 255 | 27 + 82 | 27 + 83 |
-| types-react | 80 + 263 | 44 + 104 | 46 + 143 |
-| types-node | 86 + 203 | 28 + 74 | 47 + 100 |
-| openapi-types | 153 + 304 | 56 + 105 | 66 + 123 |
-| typescript-5.9 | 422 + 1930 | 201 + 831 | 201 + 862 |
-| typescript-5.9, plain build |  |  | 215 + 1083 |
-| hono | 181 + 417 | 71 + 172 | 113 + 205 |
-| hono-spec | 388 + 2114 | 172 + 878 | 174 + 1010 |
-| query-core | 323 + 1109 | 153 + 443 | 147 + 449 |
-| react-query | 454 + 878 | 156 + 327 | 176 + 381 |
-| next-commerce | 237 + 286 | 117 + 109 | 107 + 97 |
-| zod | 310 + 3788 | 146 + 1406 | 143 + 1243 |
-| trpc | 1050 + 1994 | 406 + 871 | 382 + 912 |
-| effect (3 runs) | 956 + 9287 | 474 + 3972 | 438 + 3847 |
+| hello | 4 + 9 | 1 + 3 | 3 + 2 |
+| errors | 10 + 19 | 4 + 6 | 6 + 8 |
+| modules | 49 + 148 | 16 + 50 | 18 + 48 |
+| types-react | 76 + 254 | 26 + 91 | 27 + 90 |
+| types-node | 75 + 182 | 25 + 63 | 40 + 63 |
+| openapi-types | 138 + 241 | 58 + 93 | 49 + 97 |
+| typescript-5.9 | 361 + 1585 | 169 + 697 | 177 + 649 |
+| typescript-5.9, plain build |  |  | 173 + 774 |
+| hono | 156 + 378 | 70 + 153 | 70 + 168 |
+| hono-spec | 384 + 1844 | 163 + 700 | 161 + 717 |
+| query-core | 329 + 1069 | 128 + 384 | 143 + 372 |
+| react-query | 431 + 832 | 159 + 296 | 224 + 418 |
+| next-commerce | 217 + 265 | 101 + 92 | 105 + 81 |
+| zod | 279 + 2893 | 123 + 1005 | 126 + 944 |
+| trpc | 668 + 1453 | 278 + 585 | 290 + 618 |
+| effect (3 runs) | 981 + 8187 | 455 + 3510 | 415 + 3332 |
 
 Wall time, four checkers (`--checkers 4`):
 
 | | tsc | tsrs | tsb |
 | --- | ---: | ---: | ---: |
-| hello | 29 ms ±19% | 21 ms ±7%, **1.40x** | 18 ms ±16%, **1.61x** |
-| errors | 58 ms ±10% | 30 ms ±13%, **1.92x** | 25 ms ±9%, **2.28x** |
-| modules | 258 ms ±9% | 105 ms ±4%, **2.46x** | 107 ms ±17%, **2.42x** |
-| types-react | 336 ms ±7% | 118 ms ±8%, **2.85x** | 126 ms ±13%, **2.67x** |
-| types-node | 214 ms ±5% | 82 ms ±10%, **2.60x** | 76 ms ±11%, **2.82x** |
-| openapi-types | 450 ms ±19% | 168 ms ±17%, **2.69x** | 160 ms ±16%, **2.82x** |
-| typescript-5.9 | 1.27 s ±4% | 472 ms ±13%, **2.69x** | 471 ms ±6%, **2.70x** |
-| typescript-5.9, plain build |  |  | 611 ms ±11%, **2.08x** |
-| hono | 492 ms ±10% | 166 ms ±7%, **2.97x** | 174 ms ±13%, **2.83x** |
-| hono-spec | 1.51 s ±5% | 456 ms ±16%, **3.32x** | 521 ms ±11%, **2.91x** |
-| query-core | 704 ms ±6% | 211 ms ±16%, **3.34x** | 214 ms ±10%, **3.28x** |
-| react-query | 710 ms ±5% | 211 ms ±9%, **3.36x** | 196 ms ±5%, **3.62x** |
-| next-commerce | 444 ms ±6% | 140 ms ±19%, **3.17x** | 131 ms ±10%, **3.39x** |
-| zod | 2.25 s ±7% | 593 ms ±9%, **3.80x** | 560 ms ±9%, **4.02x** |
-| trpc | 1.71 s ±7% | 524 ms ±22%, **3.26x** | 546 ms ±7%, **3.12x** |
-| effect (3 runs) | 5.18 s ±2% | 1.88 s ±7%, **2.76x** | 1.60 s ±3%, **3.24x** |
-| type-fest (3 runs) | 10.54 s ±5% | 2.91 s ±2%, not comparable | 3.54 s ±2%, **2.98x** |
-| vscode (3 runs) | 27.45 s ±3% | 8.03 s ±2%, **3.42x** | 8.59 s ±4%, **3.19x** |
+| hello | 20 ms ±6% | 12 ms ±4%, **1.72x** | 11 ms ±6%, **1.88x** |
+| errors | 35 ms ±4% | 15 ms ±4%, **2.33x** | 13 ms ±5%, **2.82x** |
+| modules | 192 ms ±6% | 73 ms ±3%, **2.62x** | 73 ms ±7%, **2.62x** |
+| types-react | 280 ms ±8% | 84 ms ±9%, **3.34x** | 78 ms ±15%, **3.58x** |
+| types-node | 176 ms ±4% | 50 ms ±10%, **3.50x** | 49 ms ±21%, **3.62x** |
+| openapi-types | 321 ms ±5% | 94 ms ±13%, **3.39x** | 101 ms ±15%, **3.17x** |
+| typescript-5.9 | 1.15 s ±5% | 382 ms ±3%, **3.00x** | 372 ms ±8%, **3.08x** |
+| typescript-5.9, plain build |  |  | 438 ms ±8%, **2.62x** |
+| hono | 523 ms ±5% | 146 ms ±12%, **3.59x** | 138 ms ±13%, **3.80x** |
+| hono-spec | 1.44 s ±3% | 388 ms ±10%, **3.72x** | 405 ms ±5%, **3.56x** |
+| query-core | 837 ms ±6% | 199 ms ±12%, **4.20x** | 198 ms ±15%, **4.22x** |
+| react-query | 830 ms ±4% | 193 ms ±5%, **4.31x** | 203 ms ±11%, **4.09x** |
+| next-commerce | 467 ms ±5% | 140 ms ±7%, **3.33x** | 126 ms ±16%, **3.69x** |
+| zod | 2.07 s ±2% | 448 ms ±3%, **4.61x** | 439 ms ±9%, **4.71x** |
+| trpc | 1.62 s ±3% | 407 ms ±5%, **3.98x** | 428 ms ±9%, **3.78x** |
+| effect (3 runs) | 5.16 s ±2% | 1.63 s ±5%, **3.16x** | 1.45 s ±7%, **3.56x** |
+| type-fest (3 runs) | 13.73 s ±5% | 2.64 s ±3%, not comparable | 3.20 s ±1%, **4.29x** |
 
-- tsb against tsc: **faster on** all 17 (1.61x to 4.02x).
-- tsb against tsrs: **faster on** errors, effect (1.17x to 1.19x); level on hello, modules, types-react, types-node, openapi-types, typescript-5.9, hono, hono-spec, query-core, react-query, next-commerce, zod, trpc; **slower on** vscode (1.07x).
-- What `tools/release.sh` adds to the plain build, on the source that its profile was recorded on: 1.30x on typescript-5.9.
+- tsb against tsc: **faster on** all 16 (1.88x to 4.71x).
+- tsb against tsrs: **faster on** hello, errors, effect (1.10x to 1.21x); level on modules, types-react, types-node, openapi-types, typescript-5.9, hono, hono-spec, query-core, react-query, next-commerce, zod, trpc.
+- What `tools/release.sh` adds to the plain build, on the source that its profile was recorded on: 1.18x on typescript-5.9.
 
 Milliseconds for parse and bind + check, four checkers (`--checkers 4`):
 
 | | tsc | tsrs | tsb |
 | --- | ---: | ---: | ---: |
-| hello | 8 + 12 | 2 + 3 | 9 + 4 |
-| errors | 21 + 24 | 9 + 6 | 11 + 5 |
-| modules | 65 + 187 | 31 + 93 | 39 + 78 |
-| types-react | 69 + 225 | 31 + 65 | 38 + 58 |
-| types-node | 56 + 128 | 17 + 32 | 25 + 37 |
-| openapi-types | 190 + 247 | 61 + 68 | 56 + 59 |
-| typescript-5.9 | 217 + 1049 | 70 + 396 | 103 + 450 |
-| typescript-5.9, plain build |  |  | 111 + 468 |
-| hono | 111 + 341 | 45 + 91 | 44 + 125 |
-| hono-spec | 171 + 1199 | 48 + 329 | 52 + 401 |
-| query-core | 175 + 488 | 43 + 143 | 46 + 185 |
-| react-query | 183 + 425 | 44 + 118 | 47 + 146 |
-| next-commerce | 130 + 306 | 36 + 85 | 41 + 74 |
-| zod | 168 + 2117 | 47 + 562 | 61 + 522 |
-| trpc | 325 + 1163 | 70 + 386 | 79 + 384 |
-| effect (3 runs) | 466 + 4891 | 129 + 1694 | 91 + 1578 |
-| type-fest (3 runs) | 153 + 9790 | 51 + 2949 | 45 + 3333 |
-| vscode (3 runs) | 3427 + 23387 | 552 + 7973 | 715 + 8552 |
+| hello | 4 + 9 | 2 + 3 | 4 + 2 |
+| errors | 11 + 17 | 4 + 5 | 5 + 3 |
+| modules | 48 + 133 | 16 + 48 | 19 + 47 |
+| types-react | 62 + 192 | 18 + 51 | 21 + 54 |
+| types-node | 52 + 115 | 13 + 29 | 16 + 27 |
+| openapi-types | 147 + 165 | 35 + 50 | 41 + 49 |
+| typescript-5.9 | 255 + 927 | 61 + 332 | 65 + 305 |
+| typescript-5.9, plain build |  |  | 68 + 381 |
+| hono | 140 + 294 | 33 + 89 | 33 + 98 |
+| hono-spec | 270 + 1186 | 55 + 341 | 62 + 322 |
+| query-core | 239 + 463 | 45 + 120 | 53 + 123 |
+| react-query | 306 + 482 | 55 + 114 | 63 + 127 |
+| next-commerce | 161 + 268 | 40 + 78 | 48 + 69 |
+| zod | 216 + 1801 | 37 + 386 | 45 + 364 |
+| trpc | 457 + 941 | 85 + 324 | 106 + 320 |
+| effect (3 runs) | 667 + 4459 | 138 + 1481 | 134 + 1319 |
+| type-fest (3 runs) | 235 + 13107 | 35 + 2407 | 48 + 3232 |
 
 - type-fest, parallel, tsrs: not comparable (Types 3388646, expected 9227455).
 
-From `benchmarks/results/20261224T0141Z-check-16cpu.json` and `benchmarks/results/20261224T0157Z-type-fest-16cpu.json` and `benchmarks/results/20261224T0159Z-vscode-16cpu.json`.
+From `benchmarks/results/20261224T0737Z-check.json` and `benchmarks/results/20261224T0733Z-type-fest.json`.
+
+<!-- end check, small machine -->
+
+<!-- begin check, large machine -->
+
+**16 logical CPUs**, Intel(R) Xeon(R) Processor @ 2.60GHz, 31 GiB. tsb at `43880c7`, 2026-12-24 07:37 UTC, medians of 7 runs. Build: profile-guided, trained on typescript-5.9.
+
+Startup and size:
+
+| | tsc | tsrs | tsb |
+| --- | ---: | ---: | ---: |
+| `--version` | 7.0 ms | 4.7 ms | 3.8 ms |
+| Program | 26.8 MB | 35.1 MB | 27.6 MB |
+| Library files beside it | 3.9 MB | 3.9 MB | 0.0 MB |
+
+Wall time, one thread (`--singleThreaded`):
+
+| | tsc | tsrs | tsb |
+| --- | ---: | ---: | ---: |
+| hello | 27 ms ±10% | 13 ms ±11%, **2.02x** | 12 ms ±18%, **2.19x** |
+| errors | 46 ms ±16% | 20 ms ±15%, **2.34x** | 18 ms ±32%, **2.61x** |
+| modules | 249 ms ±7% | 91 ms ±12%, **2.74x** | 92 ms ±16%, **2.70x** |
+| types-react | 373 ms ±6% | 137 ms ±10%, **2.71x** | 151 ms ±11%, **2.47x** |
+| types-node | 307 ms ±9% | 118 ms ±15%, **2.59x** | 111 ms ±10%, **2.77x** |
+| openapi-types | 418 ms ±6% | 175 ms ±18%, **2.39x** | 176 ms ±17%, **2.37x** |
+| typescript-5.9 | 2.16 s ±7% | 917 ms ±10%, **2.36x** | 894 ms ±9%, **2.42x** |
+| typescript-5.9, plain build |  |  | 1.10 s ±11%, **1.96x** |
+| hono | 622 ms ±7% | 270 ms ±7%, **2.30x** | 278 ms ±11%, **2.23x** |
+| hono-spec | 2.37 s ±11% | 975 ms ±15%, **2.43x** | 1.02 s ±11%, **2.32x** |
+| query-core | 1.58 s ±6% | 609 ms ±11%, **2.59x** | 609 ms ±9%, **2.59x** |
+| react-query | 1.39 s ±5% | 581 ms ±9%, **2.40x** | 581 ms ±8%, **2.39x** |
+| next-commerce | 587 ms ±11% | 235 ms ±9%, **2.50x** | 235 ms ±6%, **2.49x** |
+| zod | 3.75 s ±7% | 1.34 s ±10%, **2.80x** | 1.27 s ±9%, **2.96x** |
+| trpc | 2.56 s ±4% | 1.15 s ±8%, **2.22x** | 1.17 s ±19%, **2.20x** |
+| effect (3 runs) | 11.43 s ±6% | 4.62 s ±11%, **2.47x** | 4.62 s ±1%, **2.47x** |
+
+- tsb against tsc: **faster on** all 15 (2.19x to 2.96x).
+- tsb against tsrs: level on hello, errors, modules, types-react, types-node, openapi-types, typescript-5.9, hono, hono-spec, query-core, react-query, next-commerce, zod, trpc, effect.
+- What `tools/release.sh` adds to the plain build, on the source that its profile was recorded on: 1.23x on typescript-5.9.
+
+Milliseconds for parse and bind + check, one thread (`--singleThreaded`):
+
+| | tsc | tsrs | tsb |
+| --- | ---: | ---: | ---: |
+| hello | 4 + 14 | 2 + 4 | 3 + 3 |
+| errors | 14 + 25 | 6 + 8 | 6 + 7 |
+| modules | 50 + 167 | 27 + 73 | 20 + 67 |
+| types-react | 87 + 303 | 33 + 109 | 33 + 115 |
+| types-node | 74 + 193 | 33 + 70 | 47 + 83 |
+| openapi-types | 150 + 273 | 50 + 97 | 57 + 111 |
+| typescript-5.9 | 357 + 1905 | 164 + 868 | 201 + 913 |
+| typescript-5.9, plain build |  |  | 197 + 970 |
+| hono | 180 + 423 | 85 + 176 | 81 + 225 |
+| hono-spec | 356 + 2177 | 164 + 852 | 174 + 900 |
+| query-core | 309 + 1093 | 158 + 388 | 133 + 385 |
+| react-query | 434 + 879 | 172 + 355 | 193 + 385 |
+| next-commerce | 271 + 295 | 127 + 115 | 143 + 99 |
+| zod | 338 + 3517 | 159 + 1317 | 127 + 1170 |
+| trpc | 735 + 1747 | 370 + 733 | 389 + 822 |
+| effect (3 runs) | 956 + 9245 | 498 + 4303 | 452 + 3916 |
+
+Wall time, four checkers (`--checkers 4`):
+
+| | tsc | tsrs | tsb |
+| --- | ---: | ---: | ---: |
+| hello | 27 ms ±8% | 19 ms ±17%, **1.47x** | 17 ms ±11%, **1.57x** |
+| errors | 45 ms ±6% | 24 ms ±8%, **1.84x** | 20 ms ±8%, **2.20x** |
+| modules | 224 ms ±9% | 108 ms ±22%, **2.08x** | 97 ms ±23%, **2.31x** |
+| types-react | 315 ms ±3% | 116 ms ±26%, **2.72x** | 112 ms ±14%, **2.80x** |
+| types-node | 182 ms ±6% | 70 ms ±12%, **2.62x** | 72 ms ±18%, **2.53x** |
+| openapi-types | 371 ms ±7% | 125 ms ±26%, **2.97x** | 129 ms ±17%, **2.87x** |
+| typescript-5.9 | 1.19 s ±4% | 460 ms ±10%, **2.60x** | 450 ms ±7%, **2.65x** |
+| typescript-5.9, plain build |  |  | 592 ms ±10%, **2.02x** |
+| hono | 456 ms ±3% | 150 ms ±5%, **3.03x** | 155 ms ±6%, **2.93x** |
+| hono-spec | 1.35 s ±3% | 412 ms ±5%, **3.27x** | 443 ms ±5%, **3.04x** |
+| query-core | 727 ms ±7% | 220 ms ±17%, **3.30x** | 198 ms ±16%, **3.67x** |
+| react-query | 731 ms ±12% | 236 ms ±8%, **3.09x** | 227 ms ±10%, **3.22x** |
+| next-commerce | 429 ms ±6% | 135 ms ±4%, **3.19x** | 129 ms ±16%, **3.32x** |
+| zod | 2.06 s ±6% | 558 ms ±13%, **3.69x** | 532 ms ±7%, **3.86x** |
+| trpc | 1.43 s ±5% | 411 ms ±7%, **3.49x** | 431 ms ±21%, **3.33x** |
+| effect (3 runs) | 5.29 s ±4% | 1.75 s ±5%, **3.02x** | 1.65 s ±6%, **3.21x** |
+| type-fest (3 runs) | 10.16 s ±3% | 2.95 s ±1%, not comparable | 3.55 s ±3%, **2.86x** |
+| vscode (3 runs) | 26.31 s ±1% | 8.04 s ±2%, **3.27x** | 8.28 s ±1%, **3.18x** |
+
+- tsb against tsc: **faster on** all 17 (1.57x to 3.86x).
+- tsb against tsrs: **faster on** errors, effect (1.06x to 1.20x); level on hello, modules, types-react, types-node, openapi-types, typescript-5.9, hono, query-core, react-query, next-commerce, zod, trpc, vscode; **slower on** hono-spec (1.08x).
+- What `tools/release.sh` adds to the plain build, on the source that its profile was recorded on: 1.31x on typescript-5.9.
+
+Milliseconds for parse and bind + check, four checkers (`--checkers 4`):
+
+| | tsc | tsrs | tsb |
+| --- | ---: | ---: | ---: |
+| hello | 8 + 12 | 4 + 5 | 10 + 3 |
+| errors | 18 + 17 | 7 + 4 | 9 + 4 |
+| modules | 79 + 152 | 23 + 54 | 28 + 86 |
+| types-react | 74 + 216 | 22 + 65 | 42 + 76 |
+| types-node | 44 + 140 | 15 + 32 | 24 + 33 |
+| openapi-types | 139 + 208 | 44 + 68 | 53 + 49 |
+| typescript-5.9 | 203 + 938 | 59 + 377 | 83 + 345 |
+| typescript-5.9, plain build |  |  | 98 + 448 |
+| hono | 99 + 298 | 34 + 95 | 38 + 109 |
+| hono-spec | 151 + 1136 | 54 + 320 | 49 + 422 |
+| query-core | 193 + 519 | 41 + 145 | 47 + 137 |
+| react-query | 186 + 417 | 45 + 142 | 46 + 138 |
+| next-commerce | 104 + 292 | 32 + 111 | 54 + 75 |
+| zod | 152 + 1687 | 45 + 520 | 43 + 426 |
+| trpc | 284 + 1101 | 62 + 337 | 64 + 371 |
+| effect (3 runs) | 381 + 4900 | 113 + 1651 | 82 + 1694 |
+| type-fest (3 runs) | 153 + 9608 | 57 + 2992 | 43 + 3704 |
+| vscode (3 runs) | 3322 + 22240 | 425 + 7010 | 595 + 7334 |
+
+- type-fest, parallel, tsrs: not comparable (Types 3388646, expected 9227455).
+
+From `benchmarks/results/20261224T0737Z-check-16cpu.json` and `benchmarks/results/20261224T0731Z-type-fest-16cpu.json` and `benchmarks/results/20261224T0732Z-vscode-16cpu.json`.
 
 <!-- end check, large machine -->
 
@@ -356,73 +362,73 @@ file written.
 
 <!-- begin build, small machine -->
 
-**4 logical CPUs**, Intel(R) Xeon(R) Processor @ 2.60GHz, 8 GiB. tsb at `e49164e`, 2026-12-24 01:40 UTC, medians of 7 runs. Build: profile-guided, trained on typescript-5.9.
+**4 logical CPUs**, Intel(R) Xeon(R) Processor @ 2.60GHz, 8 GiB. tsb at `43880c7`, 2026-12-24 07:35 UTC, medians of 7 runs. Build: profile-guided, trained on typescript-5.9.
 
 Wall time, four checkers (`--checkers 4`):
 
 | | tsc | tsrs | tsb |
 | --- | ---: | ---: | ---: |
-| zod | 2.40 s ±7% | 572 ms ±12%, **4.19x** | 499 ms ±18%, **4.81x** |
-| trpc | 1.71 s ±6% | 460 ms ±6%, **3.72x** | 488 ms ±6%, **3.51x** |
-| hono | 549 ms ±6% | 163 ms ±12%, **3.37x** | 146 ms ±8%, **3.77x** |
-| query-core | 845 ms ±3% | 191 ms ±6%, **4.42x** | 190 ms ±9%, **4.44x** |
-| typescript-5.9 | 2.07 s ±3% | 803 ms ±6%, **2.57x** | 554 ms ±8%, **3.73x** |
-| typescript-5.9, plain build |  |  | 677 ms ±8%, **3.05x** |
+| zod | 2.28 s ±3% | 520 ms ±3%, **4.38x** | 464 ms ±5%, **4.91x** |
+| trpc | 1.66 s ±4% | 445 ms ±6%, **3.74x** | 475 ms ±7%, **3.50x** |
+| hono | 532 ms ±4% | 158 ms ±5%, **3.36x** | 144 ms ±9%, **3.70x** |
+| query-core | 814 ms ±2% | 185 ms ±4%, **4.40x** | 188 ms ±8%, **4.32x** |
+| typescript-5.9 | 2.02 s ±4% | 772 ms ±5%, **2.62x** | 555 ms ±6%, **3.65x** |
+| typescript-5.9, plain build |  |  | 648 ms ±5%, **3.12x** |
 
-- tsb against tsc: **faster on** all 5 (3.51x to 4.81x).
-- tsb against tsrs: **faster on** typescript-5.9 (1.45x); level on zod, trpc, hono, query-core.
-- What `tools/release.sh` adds to the plain build, on the source that its profile was recorded on: 1.22x on typescript-5.9.
-- Peak memory of tsb against tsc: **less on** all 5 (1.50x to 2.36x).
-- Peak memory of tsb against tsrs: **more on** all 5 (1.09x to 1.27x).
+- tsb against tsc: **faster on** all 5 (3.50x to 4.91x).
+- tsb against tsrs: **faster on** zod, hono, typescript-5.9 (1.10x to 1.39x); level on trpc, query-core.
+- What `tools/release.sh` adds to the plain build, on the source that its profile was recorded on: 1.17x on typescript-5.9.
+- Peak memory of tsb against tsc: **less on** all 5 (1.48x to 2.40x).
+- Peak memory of tsb against tsrs: **more on** all 5 (1.09x to 1.28x).
 
 Milliseconds for parse and bind + check + emit, four checkers (`--checkers 4`):
 
 | | tsc | tsrs | tsb |
 | --- | ---: | ---: | ---: |
-| zod | 201 + 1760 + 299 | 34 + 370 + 77 | 41 + 417 + 22 |
-| trpc | 457 + 1081 + 182 | 88 + 334 + 78 | 112 + 338 + 40 |
-| hono | 122 + 321 + 68 | 34 + 90 + 33 | 30 + 95 + 17 |
-| query-core | 217 + 518 + 67 | 47 + 128 + 34 | 55 + 116 + 13 |
-| typescript-5.9 | 246 + 894 + 919 | 71 + 319 + 396 | 63 + 302 + 194 |
-| typescript-5.9, plain build |  |  | 68 + 388 + 247 |
+| zod | 195 + 1781 + 198 | 52 + 395 + 78 | 47 + 373 + 22 |
+| trpc | 432 + 1070 + 151 | 83 + 292 + 71 | 103 + 325 + 39 |
+| hono | 127 + 322 + 62 | 36 + 87 + 37 | 27 + 98 + 17 |
+| query-core | 217 + 522 + 69 | 36 + 102 + 30 | 50 + 104 + 12 |
+| typescript-5.9 | 261 + 899 + 942 | 63 + 317 + 402 | 60 + 278 + 192 |
+| typescript-5.9, plain build |  |  | 66 + 352 + 204 |
 
-From `benchmarks/results/20261224T0140Z-build.json`.
+From `benchmarks/results/20261224T0735Z-build.json`.
 
 <!-- end build, small machine -->
 
 <!-- begin build, large machine -->
 
-**16 logical CPUs**, Intel(R) Xeon(R) Processor @ 2.60GHz, 31 GiB. tsb at `e49164e`, 2026-12-24 01:51 UTC, medians of 7 runs. Build: profile-guided, trained on typescript-5.9.
+**16 logical CPUs**, Intel(R) Xeon(R) Processor @ 2.60GHz, 31 GiB. tsb at `43880c7`, 2026-12-24 07:25 UTC, medians of 7 runs. Build: profile-guided, trained on typescript-5.9.
 
 Wall time, four checkers (`--checkers 4`):
 
 | | tsc | tsrs | tsb |
 | --- | ---: | ---: | ---: |
-| zod | 2.39 s ±4% | 630 ms ±23%, **3.80x** | 627 ms ±12%, **3.81x** |
-| trpc | 1.63 s ±5% | 483 ms ±11%, **3.38x** | 554 ms ±8%, **2.95x** |
-| hono | 564 ms ±7% | 207 ms ±10%, **2.72x** | 232 ms ±15%, **2.43x** |
-| query-core | 762 ms ±5% | 237 ms ±12%, **3.22x** | 230 ms ±14%, **3.32x** |
-| typescript-5.9 | 2.21 s ±7% | 1.00 s ±13%, **2.21x** | 766 ms ±11%, **2.89x** |
-| typescript-5.9, plain build |  |  | 912 ms ±8%, **2.42x** |
+| zod | 2.11 s ±2% | 571 ms ±7%, **3.69x** | 576 ms ±7%, **3.66x** |
+| trpc | 1.41 s ±4% | 442 ms ±6%, **3.18x** | 502 ms ±8%, **2.80x** |
+| hono | 489 ms ±6% | 170 ms ±8%, **2.87x** | 188 ms ±13%, **2.60x** |
+| query-core | 725 ms ±6% | 201 ms ±10%, **3.60x** | 211 ms ±9%, **3.43x** |
+| typescript-5.9 | 1.85 s ±2% | 805 ms ±8%, **2.30x** | 628 ms ±15%, **2.95x** |
+| typescript-5.9, plain build |  |  | 742 ms ±6%, **2.50x** |
 
-- tsb against tsc: **faster on** all 5 (2.43x to 3.81x).
-- tsb against tsrs: **faster on** typescript-5.9 (1.31x); level on zod, hono, query-core; **slower on** trpc (1.15x).
-- What `tools/release.sh` adds to the plain build, on the source that its profile was recorded on: 1.19x on typescript-5.9.
-- Peak memory of tsb against tsc: **less on** zod, trpc, query-core, typescript-5.9 (1.24x to 1.84x); level on hono.
-- Peak memory of tsb against tsrs: **more on** all 5 (1.30x to 1.64x).
+- tsb against tsc: **faster on** all 5 (2.60x to 3.66x).
+- tsb against tsrs: **faster on** typescript-5.9 (1.28x); level on zod, hono, query-core; **slower on** trpc (1.14x).
+- What `tools/release.sh` adds to the plain build, on the source that its profile was recorded on: 1.18x on typescript-5.9.
+- Peak memory of tsb against tsc: **less on** all 5 (1.09x to 1.79x).
+- Peak memory of tsb against tsrs: **more on** all 5 (1.27x to 1.60x).
 
 Milliseconds for parse and bind + check + emit, four checkers (`--checkers 4`):
 
 | | tsc | tsrs | tsb |
 | --- | ---: | ---: | ---: |
-| zod | 154 + 2052 + 135 | 48 + 509 + 51 | 55 + 635 + 43 |
-| trpc | 286 + 1039 + 164 | 73 + 352 + 53 | 81 + 406 + 71 |
-| hono | 110 + 357 + 60 | 55 + 103 + 25 | 41 + 111 + 27 |
-| query-core | 171 + 529 + 63 | 39 + 155 + 28 | 49 + 174 + 19 |
-| typescript-5.9 | 185 + 1075 + 939 | 80 + 418 + 563 | 99 + 396 + 254 |
-| typescript-5.9, plain build |  |  | 112 + 494 + 250 |
+| zod | 139 + 1750 + 89 | 42 + 499 + 46 | 43 + 469 + 37 |
+| trpc | 280 + 998 + 113 | 56 + 298 + 43 | 64 + 327 + 60 |
+| hono | 97 + 319 + 51 | 36 + 87 + 23 | 36 + 106 + 25 |
+| query-core | 165 + 448 + 51 | 34 + 122 + 38 | 54 + 143 + 19 |
+| typescript-5.9 | 183 + 846 + 733 | 56 + 319 + 430 | 108 + 342 + 210 |
+| typescript-5.9, plain build |  |  | 84 + 399 + 233 |
 
-From `benchmarks/results/20261224T0151Z-build-16cpu.json`.
+From `benchmarks/results/20261224T0725Z-build-16cpu.json`.
 
 <!-- end build, large machine -->
 
@@ -442,87 +448,87 @@ round that isn't counted.
 
 <!-- begin incremental, small machine -->
 
-**4 logical CPUs**, Intel(R) Xeon(R) Processor @ 2.60GHz, 8 GiB. tsb at `e49164e`, 2026-12-24 01:42 UTC, medians of 5 runs. Build: profile-guided, trained on typescript-5.9.
+**4 logical CPUs**, Intel(R) Xeon(R) Processor @ 2.60GHz, 8 GiB. tsb at `43880c7`, 2026-12-24 07:29 UTC, medians of 5 runs. Build: profile-guided, trained on typescript-5.9.
 
 Wall time, four checkers (`--checkers 4`):
 
 | | tsc | tsrs | tsb |
 | --- | ---: | ---: | ---: |
-| zod (first run) | 2.12 s ±3% | 496 ms ±3%, **4.27x** | 511 ms ±9%, **4.14x** |
-| zod (no edit) | 274 ms ±3% | 58 ms ±14%, **4.73x** | 35 ms ±6%, **7.82x** |
-| zod (edited body) | 300 ms ±7% | 68 ms ±3%, **4.38x** | 63 ms ±2%, **4.79x** |
-| zod (edited export) | 1.88 s ±2% | 429 ms ±6%, **4.38x** | 403 ms ±9%, **4.67x** |
-| trpc (first run) | 1.67 s ±2% | 412 ms ±3%, **4.04x** | 448 ms ±11%, **3.72x** |
-| trpc (no edit) | 579 ms ±3% | 113 ms ±9%, **5.12x** | 79 ms ±13%, **7.36x** |
-| trpc (edited body) | 658 ms ±6% | 122 ms ±4%, **5.38x** | 143 ms ±8%, **4.60x** |
-| trpc (edited export) | 1.75 s ±7% | 441 ms ±4%, **3.97x** | 486 ms ±8%, **3.60x** |
-| hono (first run) | 526 ms ±2% | 147 ms ±14%, **3.58x** | 141 ms ±6%, **3.72x** |
-| hono (no edit) | 156 ms ±7% | 46 ms ±5%, **3.35x** | 30 ms ±11%, **5.22x** |
-| hono (edited body) | 187 ms ±6% | 55 ms ±12%, **3.43x** | 54 ms ±31%, **3.48x** |
-| hono (edited export) | 459 ms ±6% | 125 ms ±3%, **3.66x** | 127 ms ±18%, **3.63x** |
-| query-core (first run) | 824 ms ±5% | 176 ms ±8%, **4.68x** | 176 ms ±6%, **4.70x** |
-| query-core (no edit) | 289 ms ±5% | 57 ms ±13%, **5.06x** | 43 ms ±9%, **6.65x** |
-| query-core (edited body) | 310 ms ±6% | 68 ms ±9%, **4.56x** | 78 ms ±8%, **3.98x** |
-| query-core (edited export) | 772 ms ±4% | 200 ms ±10%, **3.87x** | 183 ms ±11%, **4.22x** |
-| typescript-5.9 (first run) | 1.15 s ±5% | 383 ms ±10%, **3.00x** | 383 ms ±9%, **3.00x** |
-| typescript-5.9 (first run), plain build |  |  | 457 ms ±4%, **2.51x** |
-| typescript-5.9 (no edit) | 285 ms ±5% | 69 ms ±6%, **4.14x** | 53 ms ±7%, **5.33x** |
-| typescript-5.9 (no edit), plain build |  |  | 57 ms ±13%, **5.03x** |
-| typescript-5.9 (edited body) | 351 ms ±9% | 97 ms ±5%, **3.62x** | 93 ms ±7%, **3.79x** |
-| typescript-5.9 (edited body), plain build |  |  | 111 ms ±32%, **3.17x** |
-| typescript-5.9 (edited export) | 1.25 s ±4% | 470 ms ±9%, **2.66x** | 396 ms ±15%, **3.16x** |
-| typescript-5.9 (edited export), plain build |  |  | 485 ms ±10%, **2.58x** |
+| zod (first run) | 2.23 s ±2% | 493 ms ±4%, **4.53x** | 460 ms ±9%, **4.86x** |
+| zod (no edit) | 275 ms ±3% | 57 ms ±12%, **4.79x** | 36 ms ±6%, **7.54x** |
+| zod (edited body) | 308 ms ±6% | 73 ms ±7%, **4.20x** | 71 ms ±22%, **4.36x** |
+| zod (edited export) | 1.98 s ±5% | 506 ms ±11%, **3.91x** | 450 ms ±8%, **4.40x** |
+| trpc (first run) | 1.97 s ±7% | 459 ms ±22%, **4.28x** | 551 ms ±12%, **3.57x** |
+| trpc (no edit) | 623 ms ±5% | 126 ms ±9%, **4.94x** | 85 ms ±7%, **7.31x** |
+| trpc (edited body) | 726 ms ±7% | 148 ms ±11%, **4.91x** | 132 ms ±10%, **5.52x** |
+| trpc (edited export) | 1.84 s ±6% | 470 ms ±15%, **3.91x** | 503 ms ±9%, **3.65x** |
+| hono (first run) | 520 ms ±5% | 143 ms ±9%, **3.64x** | 150 ms ±10%, **3.46x** |
+| hono (no edit) | 152 ms ±3% | 45 ms ±4%, **3.35x** | 27 ms ±17%, **5.54x** |
+| hono (edited body) | 169 ms ±5% | 52 ms ±9%, **3.24x** | 41 ms ±26%, **4.13x** |
+| hono (edited export) | 439 ms ±9% | 124 ms ±12%, **3.56x** | 124 ms ±12%, **3.55x** |
+| query-core (first run) | 828 ms ±17% | 187 ms ±14%, **4.44x** | 180 ms ±10%, **4.59x** |
+| query-core (no edit) | 327 ms ±12% | 59 ms ±5%, **5.55x** | 42 ms ±21%, **7.85x** |
+| query-core (edited body) | 296 ms ±6% | 66 ms ±14%, **4.50x** | 60 ms ±7%, **4.92x** |
+| query-core (edited export) | 741 ms ±6% | 198 ms ±12%, **3.73x** | 175 ms ±17%, **4.24x** |
+| typescript-5.9 (first run) | 1.22 s ±6% | 409 ms ±5%, **2.99x** | 390 ms ±5%, **3.13x** |
+| typescript-5.9 (first run), plain build |  |  | 471 ms ±6%, **2.59x** |
+| typescript-5.9 (no edit) | 275 ms ±3% | 72 ms ±6%, **3.81x** | 51 ms ±16%, **5.39x** |
+| typescript-5.9 (no edit), plain build |  |  | 64 ms ±15%, **4.29x** |
+| typescript-5.9 (edited body) | 365 ms ±7% | 101 ms ±12%, **3.60x** | 98 ms ±8%, **3.71x** |
+| typescript-5.9 (edited body), plain build |  |  | 106 ms ±23%, **3.45x** |
+| typescript-5.9 (edited export) | 1.25 s ±7% | 407 ms ±10%, **3.07x** | 376 ms ±8%, **3.31x** |
+| typescript-5.9 (edited export), plain build |  |  | 470 ms ±9%, **2.65x** |
 
-- tsb against tsc: **faster on** all 20 (3.00x to 7.82x).
-- tsb against tsrs: **faster on** zod (no edit), zod (edited body), trpc (no edit), hono (no edit), query-core (no edit), typescript-5.9 (no edit), typescript-5.9 (edited export) (1.09x to 1.65x); level on zod (first run), zod (edited export), trpc (first run), hono (first run), hono (edited body), hono (edited export), query-core (first run), query-core (edited export), typescript-5.9 (first run), typescript-5.9 (edited body); **slower on** trpc (edited body), trpc (edited export), query-core (edited body) (1.10x to 1.17x).
-- What `tools/release.sh` adds to the plain build, on the source that its profile was recorded on: 1.19x on typescript-5.9 (first run), 1.06x on typescript-5.9 (no edit), 1.20x on typescript-5.9 (edited body), 1.23x on typescript-5.9 (edited export).
-- Peak memory of tsb against tsc: **less on** all 20 (1.11x to 2.65x).
-- Peak memory of tsb against tsrs: **less on** zod (no edit), trpc (no edit), hono (no edit), query-core (no edit) (1.17x to 1.44x); **more on** zod (first run), zod (edited body), zod (edited export), trpc (first run), trpc (edited body), trpc (edited export), hono (first run), hono (edited body), hono (edited export), query-core (first run), query-core (edited body), query-core (edited export), typescript-5.9 (first run), typescript-5.9 (no edit), typescript-5.9 (edited body), typescript-5.9 (edited export) (1.17x to 1.55x).
+- tsb against tsc: **faster on** all 20 (3.13x to 7.85x).
+- tsb against tsrs: **faster on** zod (no edit), zod (edited export), trpc (no edit), trpc (edited body), hono (no edit), hono (edited body), query-core (no edit), typescript-5.9 (no edit) (1.12x to 1.65x); level on zod (first run), zod (edited body), trpc (first run), trpc (edited export), hono (first run), hono (edited export), query-core (first run), query-core (edited body), query-core (edited export), typescript-5.9 (first run), typescript-5.9 (edited body), typescript-5.9 (edited export).
+- What `tools/release.sh` adds to the plain build, on the source that its profile was recorded on: 1.21x on typescript-5.9 (first run), 1.25x on typescript-5.9 (no edit), 1.07x on typescript-5.9 (edited body), 1.25x on typescript-5.9 (edited export).
+- Peak memory of tsb against tsc: **less on** zod (first run), zod (no edit), zod (edited body), zod (edited export), trpc (first run), trpc (no edit), trpc (edited body), trpc (edited export), hono (first run), hono (no edit), hono (edited export), query-core (first run), query-core (no edit), query-core (edited body), query-core (edited export), typescript-5.9 (first run), typescript-5.9 (no edit), typescript-5.9 (edited body), typescript-5.9 (edited export) (1.11x to 2.65x); level on hono (edited body).
+- Peak memory of tsb against tsrs: **less on** zod (no edit), trpc (no edit), trpc (edited body), hono (no edit), query-core (no edit) (1.11x to 1.43x); level on query-core (edited body); **more on** zod (first run), zod (edited body), zod (edited export), trpc (first run), trpc (edited export), hono (first run), hono (edited body), hono (edited export), query-core (first run), query-core (edited export), typescript-5.9 (first run), typescript-5.9 (no edit), typescript-5.9 (edited body), typescript-5.9 (edited export) (1.18x to 1.55x).
 
-From `benchmarks/results/20261224T0142Z-incremental.json`.
+From `benchmarks/results/20261224T0729Z-incremental.json`.
 
 <!-- end incremental, small machine -->
 
 <!-- begin incremental, large machine -->
 
-**16 logical CPUs**, Intel(R) Xeon(R) Processor @ 2.60GHz, 31 GiB. tsb at `e49164e`, 2026-12-24 01:53 UTC, medians of 5 runs. Build: profile-guided, trained on typescript-5.9.
+**16 logical CPUs**, Intel(R) Xeon(R) Processor @ 2.60GHz, 31 GiB. tsb at `43880c7`, 2026-12-24 07:27 UTC, medians of 5 runs. Build: profile-guided, trained on typescript-5.9.
 
 Wall time, four checkers (`--checkers 4`):
 
 | | tsc | tsrs | tsb |
 | --- | ---: | ---: | ---: |
-| zod (first run) | 2.20 s ±9% | 647 ms ±13%, **3.40x** | 603 ms ±7%, **3.65x** |
-| zod (no edit) | 210 ms ±11% | 70 ms ±7%, **3.00x** | 40 ms ±13%, **5.20x** |
-| zod (edited body) | 290 ms ±12% | 98 ms ±14%, **2.96x** | 92 ms ±18%, **3.16x** |
-| zod (edited export) | 2.04 s ±7% | 543 ms ±23%, **3.76x** | 524 ms ±12%, **3.90x** |
-| trpc (first run) | 1.57 s ±6% | 485 ms ±13%, **3.24x** | 500 ms ±12%, **3.14x** |
-| trpc (no edit) | 434 ms ±11% | 100 ms ±5%, **4.32x** | 76 ms ±16%, **5.69x** |
-| trpc (edited body) | 459 ms ±7% | 106 ms ±9%, **4.32x** | 101 ms ±10%, **4.55x** |
-| trpc (edited export) | 1.70 s ±7% | 480 ms ±8%, **3.53x** | 524 ms ±9%, **3.24x** |
-| hono (first run) | 546 ms ±7% | 166 ms ±12%, **3.29x** | 178 ms ±14%, **3.07x** |
-| hono (no edit) | 132 ms ±6% | 55 ms ±8%, **2.43x** | 37 ms ±7%, **3.58x** |
-| hono (edited body) | 172 ms ±13% | 71 ms ±10%, **2.44x** | 65 ms ±9%, **2.63x** |
-| hono (edited export) | 424 ms ±3% | 144 ms ±15%, **2.94x** | 154 ms ±13%, **2.74x** |
-| query-core (first run) | 727 ms ±5% | 241 ms ±16%, **3.01x** | 205 ms ±8%, **3.54x** |
-| query-core (no edit) | 214 ms ±8% | 60 ms ±6%, **3.55x** | 46 ms ±15%, **4.63x** |
-| query-core (edited body) | 227 ms ±10% | 67 ms ±18%, **3.37x** | 66 ms ±8%, **3.41x** |
-| query-core (edited export) | 660 ms ±5% | 198 ms ±10%, **3.34x** | 176 ms ±9%, **3.75x** |
-| typescript-5.9 (first run) | 1.14 s ±2% | 449 ms ±12%, **2.54x** | 446 ms ±9%, **2.56x** |
-| typescript-5.9 (first run), plain build |  |  | 533 ms ±4%, **2.14x** |
-| typescript-5.9 (no edit) | 206 ms ±12% | 83 ms ±4%, **2.48x** | 64 ms ±27%, **3.22x** |
-| typescript-5.9 (no edit), plain build |  |  | 75 ms ±11%, **2.73x** |
-| typescript-5.9 (edited body) | 302 ms ±2% | 118 ms ±11%, **2.55x** | 127 ms ±6%, **2.37x** |
-| typescript-5.9 (edited body), plain build |  |  | 144 ms ±10%, **2.09x** |
-| typescript-5.9 (edited export) | 1.17 s ±2% | 436 ms ±8%, **2.69x** | 425 ms ±10%, **2.76x** |
-| typescript-5.9 (edited export), plain build |  |  | 523 ms ±4%, **2.24x** |
+| zod (first run) | 1.95 s ±2% | 501 ms ±4%, **3.89x** | 519 ms ±5%, **3.75x** |
+| zod (no edit) | 189 ms ±3% | 58 ms ±6%, **3.28x** | 36 ms ±8%, **5.28x** |
+| zod (edited body) | 223 ms ±5% | 76 ms ±7%, **2.95x** | 69 ms ±5%, **3.26x** |
+| zod (edited export) | 1.75 s ±4% | 463 ms ±3%, **3.77x** | 438 ms ±2%, **3.99x** |
+| trpc (first run) | 1.47 s ±3% | 462 ms ±7%, **3.19x** | 467 ms ±16%, **3.16x** |
+| trpc (no edit) | 384 ms ±5% | 84 ms ±3%, **4.57x** | 67 ms ±10%, **5.68x** |
+| trpc (edited body) | 429 ms ±6% | 92 ms ±5%, **4.65x** | 87 ms ±10%, **4.91x** |
+| trpc (edited export) | 1.54 s ±3% | 422 ms ±7%, **3.66x** | 453 ms ±9%, **3.40x** |
+| hono (first run) | 472 ms ±2% | 160 ms ±14%, **2.96x** | 168 ms ±8%, **2.81x** |
+| hono (no edit) | 131 ms ±10% | 53 ms ±6%, **2.50x** | 35 ms ±12%, **3.75x** |
+| hono (edited body) | 142 ms ±14% | 60 ms ±2%, **2.38x** | 53 ms ±9%, **2.68x** |
+| hono (edited export) | 396 ms ±6% | 127 ms ±9%, **3.11x** | 137 ms ±7%, **2.88x** |
+| query-core (first run) | 673 ms ±2% | 181 ms ±13%, **3.72x** | 181 ms ±6%, **3.72x** |
+| query-core (no edit) | 192 ms ±5% | 52 ms ±10%, **3.71x** | 40 ms ±6%, **4.80x** |
+| query-core (edited body) | 202 ms ±11% | 59 ms ±4%, **3.41x** | 56 ms ±4%, **3.64x** |
+| query-core (edited export) | 633 ms ±5% | 183 ms ±9%, **3.46x** | 179 ms ±14%, **3.54x** |
+| typescript-5.9 (first run) | 1.11 s ±1% | 401 ms ±2%, **2.78x** | 414 ms ±6%, **2.69x** |
+| typescript-5.9 (first run), plain build |  |  | 499 ms ±5%, **2.23x** |
+| typescript-5.9 (no edit) | 212 ms ±9% | 72 ms ±13%, **2.94x** | 61 ms ±13%, **3.50x** |
+| typescript-5.9 (no edit), plain build |  |  | 67 ms ±7%, **3.15x** |
+| typescript-5.9 (edited body) | 273 ms ±5% | 104 ms ±5%, **2.62x** | 101 ms ±14%, **2.69x** |
+| typescript-5.9 (edited body), plain build |  |  | 118 ms ±4%, **2.31x** |
+| typescript-5.9 (edited export) | 1.17 s ±6% | 455 ms ±5%, **2.56x** | 445 ms ±6%, **2.62x** |
+| typescript-5.9 (edited export), plain build |  |  | 530 ms ±2%, **2.20x** |
 
-- tsb against tsc: **faster on** all 20 (2.37x to 5.69x).
-- tsb against tsrs: **faster on** zod (no edit), trpc (no edit), hono (no edit), query-core (first run), query-core (no edit), query-core (edited export), typescript-5.9 (no edit) (1.12x to 1.73x); level on zod (first run), zod (edited body), zod (edited export), trpc (first run), trpc (edited body), hono (first run), hono (edited body), hono (edited export), query-core (edited body), typescript-5.9 (first run), typescript-5.9 (edited body), typescript-5.9 (edited export); **slower on** trpc (edited export) (1.09x).
-- What `tools/release.sh` adds to the plain build, on the source that its profile was recorded on: 1.19x on typescript-5.9 (first run), 1.18x on typescript-5.9 (no edit), 1.13x on typescript-5.9 (edited body), 1.23x on typescript-5.9 (edited export).
-- Peak memory of tsb against tsc: **less on** zod (first run), zod (no edit), zod (edited export), trpc (first run), trpc (no edit), trpc (edited body), trpc (edited export), query-core (first run), query-core (no edit), query-core (edited export), typescript-5.9 (first run), typescript-5.9 (edited export) (1.07x to 1.71x); level on hono (first run), hono (no edit), hono (edited export); **more on** zod (edited body), hono (edited body), query-core (edited body), typescript-5.9 (no edit), typescript-5.9 (edited body) (1.08x to 1.41x).
-- Peak memory of tsb against tsrs: level on trpc (no edit); **more on** zod (first run), zod (no edit), zod (edited body), zod (edited export), trpc (first run), trpc (edited body), trpc (edited export), hono (first run), hono (no edit), hono (edited body), hono (edited export), query-core (first run), query-core (no edit), query-core (edited body), query-core (edited export), typescript-5.9 (first run), typescript-5.9 (no edit), typescript-5.9 (edited body), typescript-5.9 (edited export) (1.08x to 1.89x).
+- tsb against tsc: **faster on** all 20 (2.62x to 5.68x).
+- tsb against tsrs: **faster on** zod (no edit), zod (edited body), zod (edited export), trpc (no edit), hono (no edit), hono (edited body), query-core (no edit), query-core (edited body), typescript-5.9 (no edit) (1.06x to 1.61x); level on zod (first run), trpc (first run), trpc (edited body), trpc (edited export), hono (first run), hono (edited export), query-core (first run), query-core (edited export), typescript-5.9 (first run), typescript-5.9 (edited body), typescript-5.9 (edited export).
+- What `tools/release.sh` adds to the plain build, on the source that its profile was recorded on: 1.21x on typescript-5.9 (first run), 1.11x on typescript-5.9 (no edit), 1.17x on typescript-5.9 (edited body), 1.19x on typescript-5.9 (edited export).
+- Peak memory of tsb against tsc: **less on** zod (first run), zod (no edit), zod (edited export), trpc (first run), trpc (no edit), trpc (edited body), trpc (edited export), query-core (first run), query-core (no edit), query-core (edited body), query-core (edited export), typescript-5.9 (first run), typescript-5.9 (edited export) (1.08x to 1.70x); level on hono (first run), hono (no edit), hono (edited export); **more on** zod (edited body), hono (edited body), typescript-5.9 (no edit), typescript-5.9 (edited body) (1.09x to 1.39x).
+- Peak memory of tsb against tsrs: level on trpc (no edit); **more on** zod (first run), zod (no edit), zod (edited body), zod (edited export), trpc (first run), trpc (edited body), trpc (edited export), hono (first run), hono (no edit), hono (edited body), hono (edited export), query-core (first run), query-core (no edit), query-core (edited body), query-core (edited export), typescript-5.9 (first run), typescript-5.9 (no edit), typescript-5.9 (edited body), typescript-5.9 (edited export) (1.06x to 1.94x).
 
-From `benchmarks/results/20261224T0153Z-incremental-16cpu.json`.
+From `benchmarks/results/20261224T0727Z-incremental-16cpu.json`.
 
 <!-- end incremental, large machine -->
 
@@ -534,55 +540,55 @@ outputs compared are the errors and every file written, build info included.
 
 <!-- begin solution, small machine -->
 
-**4 logical CPUs**, Intel(R) Xeon(R) Processor @ 2.60GHz, 8 GiB. tsb at `e49164e`, 2026-12-24 01:45 UTC, medians of 5 runs. Build: profile-guided, trained on typescript-5.9.
+**4 logical CPUs**, Intel(R) Xeon(R) Processor @ 2.60GHz, 8 GiB. tsb at `43880c7`, 2026-12-24 07:31 UTC, medians of 5 runs. Build: profile-guided, trained on typescript-5.9.
 
 Wall time, four checkers (`--checkers 4`):
 
 | | tsc | tsrs | tsb |
 | --- | ---: | ---: | ---: |
-| typescript-5.9 solution (first run) | 2.46 s ±3% | 998 ms ±9%, **2.46x** | 823 ms ±5%, **2.99x** |
-| typescript-5.9 solution (first run), plain build |  |  | 893 ms ±6%, **2.75x** |
-| typescript-5.9 solution (no edit) | 35 ms ±4% | 20 ms ±7%, **1.76x** | 21 ms ±5%, **1.72x** |
-| typescript-5.9 solution (no edit), plain build |  |  | 20 ms ±3%, **1.77x** |
-| typescript-5.9 solution (edited body) | 361 ms ±4% | 192 ms ±4%, **1.88x** | 115 ms ±11%, **3.13x** |
-| typescript-5.9 solution (edited body), plain build |  |  | 133 ms ±11%, **2.72x** |
-| typescript-5.9 solution (edited export) | 2.36 s ±3% | 1.00 s ±3%, **2.36x** | 830 ms ±4%, **2.85x** |
-| typescript-5.9 solution (edited export), plain build |  |  | 996 ms ±5%, **2.37x** |
+| typescript-5.9 solution (first run) | 2.37 s ±4% | 989 ms ±4%, **2.40x** | 769 ms ±8%, **3.09x** |
+| typescript-5.9 solution (first run), plain build |  |  | 905 ms ±10%, **2.62x** |
+| typescript-5.9 solution (no edit) | 33 ms ±11% | 24 ms ±13%, **1.37x** | 23 ms ±12%, **1.47x** |
+| typescript-5.9 solution (no edit), plain build |  |  | 23 ms ±8%, **1.49x** |
+| typescript-5.9 solution (edited body) | 366 ms ±4% | 199 ms ±3%, **1.84x** | 109 ms ±7%, **3.35x** |
+| typescript-5.9 solution (edited body), plain build |  |  | 124 ms ±5%, **2.95x** |
+| typescript-5.9 solution (edited export) | 2.46 s ±4% | 1.02 s ±7%, **2.42x** | 847 ms ±8%, **2.91x** |
+| typescript-5.9 solution (edited export), plain build |  |  | 1.01 s ±5%, **2.43x** |
 
-- tsb against tsc: **faster on** all 4 (1.72x to 3.13x).
-- tsb against tsrs: **faster on** typescript-5.9 solution (first run), typescript-5.9 solution (edited body), typescript-5.9 solution (edited export) (1.21x to 1.66x); level on typescript-5.9 solution (no edit).
-- What `tools/release.sh` adds to the plain build, on the source that its profile was recorded on: 1.09x on typescript-5.9 solution (first run), 0.98x on typescript-5.9 solution (no edit), 1.15x on typescript-5.9 solution (edited body), 1.20x on typescript-5.9 solution (edited export).
-- Peak memory of tsb against tsc: **less on** all 4 (1.12x to 1.37x).
-- Peak memory of tsb against tsrs: level on typescript-5.9 solution (no edit); **more on** typescript-5.9 solution (first run), typescript-5.9 solution (edited body), typescript-5.9 solution (edited export) (1.60x to 1.92x).
+- tsb against tsc: **faster on** all 4 (1.47x to 3.35x).
+- tsb against tsrs: **faster on** typescript-5.9 solution (first run), typescript-5.9 solution (edited body), typescript-5.9 solution (edited export) (1.20x to 1.82x); level on typescript-5.9 solution (no edit).
+- What `tools/release.sh` adds to the plain build, on the source that its profile was recorded on: 1.18x on typescript-5.9 solution (first run), 0.99x on typescript-5.9 solution (no edit), 1.14x on typescript-5.9 solution (edited body), 1.20x on typescript-5.9 solution (edited export).
+- Peak memory of tsb against tsc: **less on** all 4 (1.11x to 1.54x).
+- Peak memory of tsb against tsrs: level on typescript-5.9 solution (no edit); **more on** typescript-5.9 solution (first run), typescript-5.9 solution (edited body), typescript-5.9 solution (edited export) (1.61x to 1.96x).
 
-From `benchmarks/results/20261224T0145Z-solution.json`.
+From `benchmarks/results/20261224T0731Z-solution.json`.
 
 <!-- end solution, small machine -->
 
 <!-- begin solution, large machine -->
 
-**16 logical CPUs**, Intel(R) Xeon(R) Processor @ 2.60GHz, 31 GiB. tsb at `e49164e`, 2026-12-24 01:56 UTC, medians of 5 runs. Build: profile-guided, trained on typescript-5.9.
+**16 logical CPUs**, Intel(R) Xeon(R) Processor @ 2.60GHz, 31 GiB. tsb at `43880c7`, 2026-12-24 07:47 UTC, medians of 5 runs. Build: profile-guided, trained on typescript-5.9.
 
 Wall time, four checkers (`--checkers 4`):
 
 | | tsc | tsrs | tsb |
 | --- | ---: | ---: | ---: |
-| typescript-5.9 solution (first run) | 2.28 s ±2% | 1.05 s ±6%, **2.18x** | 573 ms ±7%, **3.98x** |
-| typescript-5.9 solution (first run), plain build |  |  | 612 ms ±10%, **3.72x** |
-| typescript-5.9 solution (no edit) | 36 ms ±8% | 21 ms ±13%, **1.72x** | 21 ms ±5%, **1.73x** |
-| typescript-5.9 solution (no edit), plain build |  |  | 21 ms ±9%, **1.71x** |
-| typescript-5.9 solution (edited body) | 309 ms ±4% | 196 ms ±6%, **1.58x** | 129 ms ±7%, **2.39x** |
-| typescript-5.9 solution (edited body), plain build |  |  | 148 ms ±8%, **2.09x** |
-| typescript-5.9 solution (edited export) | 2.38 s ±6% | 1.16 s ±6%, **2.05x** | 951 ms ±4%, **2.51x** |
-| typescript-5.9 solution (edited export), plain build |  |  | 1.11 s ±4%, **2.14x** |
+| typescript-5.9 solution (first run) | 2.58 s ±8% | 1.21 s ±13%, **2.14x** | 636 ms ±8%, **4.05x** |
+| typescript-5.9 solution (first run), plain build |  |  | 746 ms ±11%, **3.45x** |
+| typescript-5.9 solution (no edit) | 48 ms ±11% | 27 ms ±5%, **1.75x** | 27 ms ±14%, **1.78x** |
+| typescript-5.9 solution (no edit), plain build |  |  | 23 ms ±12%, **2.07x** |
+| typescript-5.9 solution (edited body) | 332 ms ±8% | 214 ms ±6%, **1.55x** | 142 ms ±10%, **2.33x** |
+| typescript-5.9 solution (edited body), plain build |  |  | 169 ms ±13%, **1.97x** |
+| typescript-5.9 solution (edited export) | 2.52 s ±7% | 1.25 s ±6%, **2.00x** | 1.02 s ±7%, **2.46x** |
+| typescript-5.9 solution (edited export), plain build |  |  | 1.16 s ±11%, **2.17x** |
 
-- tsb against tsc: **faster on** all 4 (1.73x to 3.98x).
-- tsb against tsrs: **faster on** typescript-5.9 solution (first run), typescript-5.9 solution (edited body), typescript-5.9 solution (edited export) (1.22x to 1.82x); level on typescript-5.9 solution (no edit).
-- What `tools/release.sh` adds to the plain build, on the source that its profile was recorded on: 1.07x on typescript-5.9 solution (first run), 1.01x on typescript-5.9 solution (no edit), 1.14x on typescript-5.9 solution (edited body), 1.17x on typescript-5.9 solution (edited export).
-- Peak memory of tsb against tsc: **less on** typescript-5.9 solution (no edit), typescript-5.9 solution (edited export) (1.19x to 1.31x); level on typescript-5.9 solution (first run); **more on** typescript-5.9 solution (edited body) (1.10x).
-- Peak memory of tsb against tsrs: level on typescript-5.9 solution (no edit); **more on** typescript-5.9 solution (first run), typescript-5.9 solution (edited body), typescript-5.9 solution (edited export) (1.76x to 2.40x).
+- tsb against tsc: **faster on** all 4 (1.78x to 4.05x).
+- tsb against tsrs: **faster on** typescript-5.9 solution (first run), typescript-5.9 solution (edited body), typescript-5.9 solution (edited export) (1.23x to 1.90x); level on typescript-5.9 solution (no edit).
+- What `tools/release.sh` adds to the plain build, on the source that its profile was recorded on: 1.17x on typescript-5.9 solution (first run), 0.86x on typescript-5.9 solution (no edit), 1.19x on typescript-5.9 solution (edited body), 1.14x on typescript-5.9 solution (edited export).
+- Peak memory of tsb against tsc: **less on** typescript-5.9 solution (no edit), typescript-5.9 solution (edited export) (1.35x to 1.49x); level on typescript-5.9 solution (first run); **more on** typescript-5.9 solution (edited body) (1.11x).
+- Peak memory of tsb against tsrs: level on typescript-5.9 solution (no edit); **more on** typescript-5.9 solution (first run), typescript-5.9 solution (edited body), typescript-5.9 solution (edited export) (1.75x to 2.37x).
 
-From `benchmarks/results/20261224T0156Z-solution-16cpu.json`.
+From `benchmarks/results/20261224T0747Z-solution-16cpu.json`.
 
 <!-- end solution, large machine -->
 
@@ -592,7 +598,7 @@ From the same runs as the checking tables. Peak memory is the most the process h
 
 <!-- begin memory, small machine -->
 
-**4 logical CPUs**, Intel(R) Xeon(R) Processor @ 2.60GHz, 8 GiB. tsb at `e49164e`, 2026-12-24 01:31 UTC, medians of 7 runs. Build: profile-guided, trained on typescript-5.9.
+**4 logical CPUs**, Intel(R) Xeon(R) Processor @ 2.60GHz, 8 GiB. tsb at `43880c7`, 2026-12-24 07:37 UTC, medians of 7 runs. Build: profile-guided, trained on typescript-5.9.
 
 Peak memory, one thread / four checkers:
 
@@ -600,119 +606,119 @@ Peak memory, one thread / four checkers:
 | --- | ---: | ---: | ---: |
 | hello | 21 MiB / 22 MiB | 15 MiB / 15 MiB | 14 MiB / 14 MiB |
 | errors | 27 MiB / 30 MiB | 17 MiB / 19 MiB | 16 MiB / 17 MiB |
-| modules | 61 MiB / 65 MiB | 35 MiB / 38 MiB | 40 MiB / 61 MiB |
-| types-react | 88 MiB / 105 MiB | 46 MiB / 55 MiB | 60 MiB / 82 MiB |
-| types-node | 72 MiB / 83 MiB | 40 MiB / 45 MiB | 48 MiB / 63 MiB |
-| openapi-types | 105 MiB / 109 MiB | 59 MiB / 62 MiB | 78 MiB / 103 MiB |
-| typescript-5.9 | 236 MiB / 281 MiB | 117 MiB / 139 MiB | 156 MiB / 189 MiB |
-| typescript-5.9, plain build |  |  | 159 MiB / 191 MiB |
-| hono | 132 MiB / 179 MiB | 74 MiB / 99 MiB | 89 MiB / 133 MiB |
-| hono-spec | 347 MiB / 434 MiB | 167 MiB / 211 MiB | 213 MiB / 279 MiB |
-| query-core | 261 MiB / 306 MiB | 125 MiB / 144 MiB | 157 MiB / 190 MiB |
-| react-query | 245 MiB / 288 MiB | 123 MiB / 144 MiB | 152 MiB / 183 MiB |
-| next-commerce | 130 MiB / 155 MiB | 66 MiB / 82 MiB | 87 MiB / 125 MiB |
-| zod | 509 MiB / 683 MiB | 193 MiB / 255 MiB | 239 MiB / 329 MiB |
-| trpc | 432 MiB / 543 MiB | 209 MiB / 256 MiB | 257 MiB / 315 MiB |
-| effect (3 runs) | 1.04 GiB / 1.25 GiB | 531 MiB / 602 MiB | 567 MiB / 586 MiB |
-| type-fest (3 runs) | - / 4.76 GiB | - / 1.40 GiB | - / 1.42 GiB |
+| modules | 60 MiB / 65 MiB | 35 MiB / 38 MiB | 40 MiB / 64 MiB |
+| types-react | 88 MiB / 105 MiB | 46 MiB / 56 MiB | 60 MiB / 87 MiB |
+| types-node | 71 MiB / 83 MiB | 40 MiB / 45 MiB | 49 MiB / 63 MiB |
+| openapi-types | 105 MiB / 109 MiB | 59 MiB / 63 MiB | 77 MiB / 90 MiB |
+| typescript-5.9 | 236 MiB / 286 MiB | 117 MiB / 139 MiB | 156 MiB / 190 MiB |
+| typescript-5.9, plain build |  |  | 159 MiB / 193 MiB |
+| hono | 132 MiB / 181 MiB | 74 MiB / 99 MiB | 88 MiB / 131 MiB |
+| hono-spec | 348 MiB / 435 MiB | 167 MiB / 211 MiB | 217 MiB / 279 MiB |
+| query-core | 263 MiB / 309 MiB | 125 MiB / 144 MiB | 159 MiB / 189 MiB |
+| react-query | 244 MiB / 293 MiB | 123 MiB / 144 MiB | 153 MiB / 183 MiB |
+| next-commerce | 129 MiB / 156 MiB | 66 MiB / 82 MiB | 88 MiB / 126 MiB |
+| zod | 505 MiB / 686 MiB | 193 MiB / 254 MiB | 236 MiB / 317 MiB |
+| trpc | 407 MiB / 540 MiB | 209 MiB / 256 MiB | 257 MiB / 319 MiB |
+| effect (3 runs) | 1.06 GiB / 1.25 GiB | 531 MiB / 602 MiB | 565 MiB / 605 MiB |
+| type-fest (3 runs) | - / 4.72 GiB | - / 1.39 GiB | - / 1.43 GiB |
 
 With one thread (`--singleThreaded`):
 
-- Peak memory of tsb against tsc: **less on** all 15 (1.35x to 2.13x).
-- Peak memory of tsb against tsrs: **less on** hello, errors (1.09x to 1.12x); **more on** modules, types-react, types-node, openapi-types, typescript-5.9, hono, hono-spec, query-core, react-query, next-commerce, zod, trpc, effect (1.07x to 1.33x).
+- Peak memory of tsb against tsc: **less on** all 15 (1.35x to 2.14x).
+- Peak memory of tsb against tsrs: **less on** hello, errors (1.08x to 1.11x); **more on** modules, types-react, types-node, openapi-types, typescript-5.9, hono, hono-spec, query-core, react-query, next-commerce, zod, trpc, effect (1.06x to 1.34x).
 
 With four checkers (`--checkers 4`):
 
-- Peak memory of tsb against tsc: **less on** hello, errors, types-react, types-node, typescript-5.9, hono, hono-spec, query-core, react-query, next-commerce, zod, trpc, effect, type-fest (1.24x to 3.36x); level on modules, openapi-types.
-- Peak memory of tsb against tsrs: **less on** errors (1.09x); level on hello, effect; **more on** modules, types-react, types-node, openapi-types, typescript-5.9, hono, hono-spec, query-core, react-query, next-commerce, zod, trpc (1.23x to 1.65x).
+- Peak memory of tsb against tsc: **less on** hello, errors, types-react, types-node, openapi-types, typescript-5.9, hono, hono-spec, query-core, react-query, next-commerce, zod, trpc, effect, type-fest (1.20x to 3.29x); level on modules.
+- Peak memory of tsb against tsrs: **less on** errors (1.10x); level on hello, effect; **more on** modules, types-react, types-node, openapi-types, typescript-5.9, hono, hono-spec, query-core, react-query, next-commerce, zod, trpc (1.25x to 1.69x).
 
 CPU time, one thread / four checkers:
 
 | | tsc | tsrs | tsb |
 | --- | ---: | ---: | ---: |
-| hello | 29 ms / 30 ms | 11 ms / 16 ms | 10 ms / 13 ms |
-| errors | 52 ms / 98 ms | 17 ms / 30 ms | 15 ms / 25 ms |
-| modules | 271 ms / 362 ms | 88 ms / 97 ms | 86 ms / 103 ms |
-| types-react | 442 ms / 734 ms | 124 ms / 177 ms | 123 ms / 173 ms |
-| types-node | 337 ms / 599 ms | 98 ms / 134 ms | 96 ms / 138 ms |
-| openapi-types | 480 ms / 717 ms | 147 ms / 172 ms | 147 ms / 178 ms |
-| typescript-5.9 | 2.18 s / 3.31 s | 844 ms / 902 ms | 822 ms / 946 ms |
-| typescript-5.9, plain build |  |  | 988 ms / 1.15 s |
-| hono | 709 ms / 1.51 s | 236 ms / 324 ms | 253 ms / 341 ms |
-| hono-spec | 2.48 s / 4.55 s | 837 ms / 955 ms | 865 ms / 1.06 s |
-| query-core | 1.71 s / 3.03 s | 516 ms / 597 ms | 497 ms / 603 ms |
-| react-query | 1.47 s / 2.73 s | 521 ms / 605 ms | 501 ms / 642 ms |
-| next-commerce | 572 ms / 1.31 s | 196 ms / 275 ms | 192 ms / 295 ms |
-| zod | 3.98 s / 6.78 s | 1.12 s / 1.35 s | 1.08 s / 1.36 s |
-| trpc | 2.89 s / 5.44 s | 921 ms / 1.19 s | 963 ms / 1.27 s |
-| effect (3 runs) | 10.96 s / 16.41 s | 3.90 s / 4.58 s | 3.77 s / 4.26 s |
-| type-fest (3 runs) | - / 44.97 s | - / 7.99 s | - / 10.01 s |
+| hello | 26 ms / 29 ms | 10 ms / 15 ms | 10 ms / 13 ms |
+| errors | 48 ms / 95 ms | 16 ms / 29 ms | 15 ms / 24 ms |
+| modules | 268 ms / 344 ms | 77 ms / 95 ms | 77 ms / 95 ms |
+| types-react | 424 ms / 754 ms | 117 ms / 175 ms | 116 ms / 171 ms |
+| types-node | 344 ms / 598 ms | 102 ms / 134 ms | 99 ms / 137 ms |
+| openapi-types | 484 ms / 713 ms | 148 ms / 164 ms | 149 ms / 180 ms |
+| typescript-5.9 | 2.30 s / 3.37 s | 893 ms / 935 ms | 834 ms / 968 ms |
+| typescript-5.9, plain build |  |  | 985 ms / 1.15 s |
+| hono | 714 ms / 1.64 s | 255 ms / 348 ms | 247 ms / 364 ms |
+| hono-spec | 2.65 s / 4.70 s | 868 ms / 1.05 s | 905 ms / 1.14 s |
+| query-core | 1.68 s / 3.10 s | 517 ms / 653 ms | 538 ms / 667 ms |
+| react-query | 1.59 s / 2.84 s | 513 ms / 594 ms | 524 ms / 647 ms |
+| next-commerce | 656 ms / 1.32 s | 199 ms / 307 ms | 214 ms / 314 ms |
+| zod | 4.20 s / 6.96 s | 1.17 s / 1.39 s | 1.08 s / 1.40 s |
+| trpc | 2.81 s / 5.49 s | 953 ms / 1.18 s | 961 ms / 1.28 s |
+| effect (3 runs) | 11.30 s / 16.90 s | 4.07 s / 4.75 s | 3.86 s / 4.44 s |
+| type-fest (3 runs) | - / 48.43 s | - / 8.02 s | - / 9.58 s |
 
-From `benchmarks/results/20261224T0131Z-check.json` and `benchmarks/results/20261224T0146Z-type-fest.json`.
+From `benchmarks/results/20261224T0737Z-check.json` and `benchmarks/results/20261224T0733Z-type-fest.json`.
 
 <!-- end memory, small machine -->
 
 <!-- begin memory, large machine -->
 
-**16 logical CPUs**, Intel(R) Xeon(R) Processor @ 2.60GHz, 31 GiB. tsb at `e49164e`, 2026-12-24 01:41 UTC, medians of 7 runs. Build: profile-guided, trained on typescript-5.9.
+**16 logical CPUs**, Intel(R) Xeon(R) Processor @ 2.60GHz, 31 GiB. tsb at `43880c7`, 2026-12-24 07:37 UTC, medians of 7 runs. Build: profile-guided, trained on typescript-5.9.
 
 Peak memory, one thread / four checkers:
 
 | | tsc | tsrs | tsb |
 | --- | ---: | ---: | ---: |
 | hello | 22 MiB / 23 MiB | 15 MiB / 16 MiB | 14 MiB / 16 MiB |
-| errors | 27 MiB / 32 MiB | 17 MiB / 21 MiB | 15 MiB / 20 MiB |
+| errors | 27 MiB / 32 MiB | 17 MiB / 21 MiB | 16 MiB / 20 MiB |
 | modules | 64 MiB / 66 MiB | 35 MiB / 41 MiB | 40 MiB / 94 MiB |
-| types-react | 89 MiB / 105 MiB | 46 MiB / 59 MiB | 60 MiB / 119 MiB |
-| types-node | 74 MiB / 84 MiB | 40 MiB / 52 MiB | 48 MiB / 89 MiB |
-| openapi-types | 107 MiB / 111 MiB | 59 MiB / 66 MiB | 78 MiB / 142 MiB |
-| typescript-5.9 | 242 MiB / 284 MiB | 117 MiB / 155 MiB | 156 MiB / 243 MiB |
-| typescript-5.9, plain build |  |  | 159 MiB / 247 MiB |
-| hono | 131 MiB / 180 MiB | 74 MiB / 107 MiB | 89 MiB / 178 MiB |
-| hono-spec | 339 MiB / 429 MiB | 167 MiB / 224 MiB | 214 MiB / 326 MiB |
-| query-core | 251 MiB / 290 MiB | 125 MiB / 160 MiB | 158 MiB / 244 MiB |
-| react-query | 240 MiB / 281 MiB | 123 MiB / 159 MiB | 153 MiB / 229 MiB |
-| next-commerce | 127 MiB / 158 MiB | 66 MiB / 96 MiB | 88 MiB / 172 MiB |
-| zod | 491 MiB / 641 MiB | 193 MiB / 265 MiB | 237 MiB / 384 MiB |
-| trpc | 426 MiB / 525 MiB | 209 MiB / 273 MiB | 260 MiB / 375 MiB |
-| effect (3 runs) | 1.06 GiB / 1.19 GiB | 519 MiB / 623 MiB | 567 MiB / 692 MiB |
-| type-fest (3 runs) | - / 4.45 GiB | - / 1.40 GiB | - / 1.63 GiB |
-| vscode (3 runs) | - / 7.29 GiB | - / 2.64 GiB | - / 4.03 GiB |
+| types-react | 89 MiB / 100 MiB | 46 MiB / 59 MiB | 60 MiB / 118 MiB |
+| types-node | 74 MiB / 83 MiB | 40 MiB / 51 MiB | 49 MiB / 89 MiB |
+| openapi-types | 108 MiB / 111 MiB | 59 MiB / 66 MiB | 77 MiB / 140 MiB |
+| typescript-5.9 | 240 MiB / 284 MiB | 117 MiB / 154 MiB | 156 MiB / 247 MiB |
+| typescript-5.9, plain build |  |  | 160 MiB / 243 MiB |
+| hono | 132 MiB / 180 MiB | 74 MiB / 110 MiB | 89 MiB / 178 MiB |
+| hono-spec | 341 MiB / 433 MiB | 167 MiB / 227 MiB | 213 MiB / 328 MiB |
+| query-core | 254 MiB / 290 MiB | 125 MiB / 159 MiB | 156 MiB / 245 MiB |
+| react-query | 237 MiB / 282 MiB | 123 MiB / 160 MiB | 153 MiB / 228 MiB |
+| next-commerce | 128 MiB / 159 MiB | 66 MiB / 95 MiB | 88 MiB / 172 MiB |
+| zod | 489 MiB / 634 MiB | 193 MiB / 266 MiB | 234 MiB / 387 MiB |
+| trpc | 425 MiB / 528 MiB | 209 MiB / 271 MiB | 257 MiB / 374 MiB |
+| effect (3 runs) | 1.06 GiB / 1.24 GiB | 518 MiB / 625 MiB | 565 MiB / 706 MiB |
+| type-fest (3 runs) | - / 4.33 GiB | - / 1.40 GiB | - / 1.61 GiB |
+| vscode (3 runs) | - / 7.10 GiB | - / 2.64 GiB | - / 4.05 GiB |
 
 With one thread (`--singleThreaded`):
 
-- Peak memory of tsb against tsc: **less on** all 15 (1.38x to 2.07x).
-- Peak memory of tsb against tsrs: **less on** hello, errors (1.09x to 1.12x); **more on** modules, types-react, types-node, openapi-types, typescript-5.9, hono, hono-spec, query-core, react-query, next-commerce, zod, trpc, effect (1.09x to 1.34x).
+- Peak memory of tsb against tsc: **less on** all 15 (1.39x to 2.09x).
+- Peak memory of tsb against tsrs: **less on** hello, errors (1.08x to 1.13x); **more on** modules, types-react, types-node, openapi-types, typescript-5.9, hono, hono-spec, query-core, react-query, next-commerce, zod, trpc, effect (1.09x to 1.34x).
 
 With four checkers (`--checkers 4`):
 
-- Peak memory of tsb against tsc: **less on** hello, errors, typescript-5.9, hono-spec, query-core, react-query, zod, trpc, effect, type-fest, vscode (1.17x to 2.73x); level on hono; **more on** modules, types-react, types-node, openapi-types, next-commerce (1.06x to 1.42x).
-- Peak memory of tsb against tsrs: level on hello, errors; **more on** modules, types-react, types-node, openapi-types, typescript-5.9, hono, hono-spec, query-core, react-query, next-commerce, zod, trpc, effect, vscode (1.11x to 2.29x).
+- Peak memory of tsb against tsc: **less on** hello, errors, typescript-5.9, hono-spec, query-core, react-query, zod, trpc, effect, type-fest, vscode (1.15x to 2.69x); level on hono; **more on** modules, types-react, types-node, openapi-types, next-commerce (1.07x to 1.43x).
+- Peak memory of tsb against tsrs: level on hello, errors; **more on** modules, types-react, types-node, openapi-types, typescript-5.9, hono, hono-spec, query-core, react-query, next-commerce, zod, trpc, effect, vscode (1.13x to 2.29x).
 
 CPU time, one thread / four checkers:
 
 | | tsc | tsrs | tsb |
 | --- | ---: | ---: | ---: |
-| hello | 41 ms / 46 ms | 14 ms / 31 ms | 11 ms / 29 ms |
-| errors | 82 ms / 200 ms | 20 ms / 76 ms | 18 ms / 52 ms |
-| modules | 393 ms / 506 ms | 125 ms / 160 ms | 131 ms / 150 ms |
-| types-react | 498 ms / 1.06 s | 178 ms / 270 ms | 160 ms / 260 ms |
-| types-node | 449 ms / 1.06 s | 138 ms / 235 ms | 122 ms / 249 ms |
-| openapi-types | 658 ms / 1.05 s | 179 ms / 315 ms | 188 ms / 283 ms |
-| typescript-5.9 | 2.92 s / 4.71 s | 1.03 s / 1.28 s | 1.05 s / 1.31 s |
-| typescript-5.9, plain build |  |  | 1.24 s / 1.59 s |
-| hono | 1.00 s / 2.25 s | 291 ms / 469 ms | 303 ms / 486 ms |
-| hono-spec | 3.19 s / 6.85 s | 984 ms / 1.33 s | 1.10 s / 1.53 s |
-| query-core | 1.94 s / 4.11 s | 592 ms / 773 ms | 609 ms / 819 ms |
-| react-query | 1.77 s / 3.87 s | 562 ms / 769 ms | 600 ms / 800 ms |
-| next-commerce | 676 ms / 1.97 s | 211 ms / 397 ms | 209 ms / 402 ms |
-| zod | 5.02 s / 10.41 s | 1.34 s / 1.95 s | 1.31 s / 1.89 s |
-| trpc | 3.63 s / 9.11 s | 1.20 s / 1.73 s | 1.18 s / 2.05 s |
-| effect (3 runs) | 12.44 s / 22.39 s | 4.67 s / 5.72 s | 4.45 s / 5.33 s |
-| type-fest (3 runs) | - / 48.97 s | - / 9.45 s | - / 11.00 s |
-| vscode (3 runs) | - / 148.39 s | - / 34.77 s | - / 38.61 s |
+| hello | 36 ms / 43 ms | 13 ms / 30 ms | 12 ms / 28 ms |
+| errors | 65 ms / 167 ms | 20 ms / 62 ms | 18 ms / 44 ms |
+| modules | 364 ms / 462 ms | 91 ms / 158 ms | 92 ms / 132 ms |
+| types-react | 476 ms / 1.02 s | 137 ms / 243 ms | 151 ms / 226 ms |
+| types-node | 432 ms / 968 ms | 119 ms / 217 ms | 111 ms / 226 ms |
+| openapi-types | 587 ms / 880 ms | 175 ms / 245 ms | 177 ms / 235 ms |
+| typescript-5.9 | 2.58 s / 4.40 s | 916 ms / 1.22 s | 894 ms / 1.28 s |
+| typescript-5.9, plain build |  |  | 1.10 s / 1.55 s |
+| hono | 849 ms / 2.00 s | 270 ms / 404 ms | 278 ms / 455 ms |
+| hono-spec | 3.20 s / 6.05 s | 975 ms / 1.20 s | 1.02 s / 1.36 s |
+| query-core | 1.99 s / 4.10 s | 609 ms / 805 ms | 610 ms / 786 ms |
+| react-query | 1.77 s / 4.14 s | 581 ms / 825 ms | 582 ms / 905 ms |
+| next-commerce | 751 ms / 1.87 s | 235 ms / 384 ms | 236 ms / 406 ms |
+| zod | 5.02 s / 9.50 s | 1.34 s / 1.75 s | 1.26 s / 1.83 s |
+| trpc | 3.29 s / 8.04 s | 1.15 s / 1.46 s | 1.17 s / 1.56 s |
+| effect (3 runs) | 14.17 s / 21.89 s | 4.62 s / 5.25 s | 4.61 s / 5.51 s |
+| type-fest (3 runs) | - / 47.74 s | - / 9.49 s | - / 11.30 s |
+| vscode (3 runs) | - / 139.58 s | - / 34.32 s | - / 36.48 s |
 
-From `benchmarks/results/20261224T0141Z-check-16cpu.json` and `benchmarks/results/20261224T0157Z-type-fest-16cpu.json` and `benchmarks/results/20261224T0159Z-vscode-16cpu.json`.
+From `benchmarks/results/20261224T0737Z-check-16cpu.json` and `benchmarks/results/20261224T0731Z-type-fest-16cpu.json` and `benchmarks/results/20261224T0732Z-vscode-16cpu.json`.
 
 <!-- end memory, large machine -->
 
@@ -722,19 +728,23 @@ From `benchmarks/results/20261224T0141Z-check-16cpu.json` and `benchmarks/result
 memory. It gives a ratio only when both sides produce the same tokens, or the same tree (kind, start and end of every
 node). Both stages match on all 994 files.
 
-Medians of 5 processes, each with the best of 10 rounds, tsb at `e49164e`, on the machine with 4 logical CPUs. This is a
+Medians of 5 processes, each with the best of 10 rounds, tsb at `43880c7`, on the machine with 4 logical CPUs. This is a
 `blood build --release` without a profile. The reference's time includes its garbage collection.
 
 | Stage | Files | tsb | reference | tsb faster by |
 | --- | --- | ---: | ---: | ---: |
-| lex | TypeScript 5.9 compiler, 9.9 MB | 381 MB/s | 306 MB/s | 1.25x |
-| lex | declaration files, 6.8 MB | 783 MB/s | 451 MB/s | 1.74x |
-| lex | TSX, 5.0 MB | 322 MB/s | 247 MB/s | 1.30x |
-| parse | TypeScript 5.9 compiler, 9.9 MB | 101 MB/s | 60 MB/s | 1.69x |
-| parse | declaration files, 6.8 MB | 190 MB/s | 99 MB/s | 1.92x |
-| parse | TSX, 5.0 MB | 63 MB/s | 33 MB/s | 1.95x |
+| lex | TypeScript 5.9 compiler, 9.9 MB | 349 MB/s | 313 MB/s | 1.11x |
+| lex | declaration files, 6.8 MB | 701 MB/s | 453 MB/s | 1.55x |
+| lex | TSX, 5.0 MB | 266 MB/s | 252 MB/s | 1.05x |
+| parse | TypeScript 5.9 compiler, 9.9 MB | 100 MB/s | 60 MB/s | 1.66x |
+| parse | declaration files, 6.8 MB | 190 MB/s | 105 MB/s | 1.81x |
+| parse | TSX, 5.0 MB | 63 MB/s | 33 MB/s | 1.94x |
 
-From `benchmarks/results/20261224T014922Z-stages.json`.
+The lexer is 8% to 17% slower here than at `e49164e`, though its source is the same. It lost that speed with `0ec00c2`, which only
+changes how a program loads its files, so the compiler must translate or place the same code differently. Parsing, which
+includes lexing, kept its speed.
+
+From `benchmarks/results/20261224T074759Z-stages.json`.
 
 ## Projects
 
