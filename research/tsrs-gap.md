@@ -555,8 +555,9 @@ It gave the right handles in all 19,262 conformance cases and on 15 projects, bu
 
 ## `--incremental` after an edited body
 
-**With one thread tsb is as fast as tsrs here. With four it takes 1.15 times as long on trpc and 1.19 on query-core, because only then does
-it copy the trees.** Measured on 24 December 2026 at e49164e on 4 CPUs, release build against tsrs 7.1.0 from npm, four checkers, medians of
+**tsb is ahead of tsrs on trpc and level with it on query-core since it skims what the edit can't reach, see below.** Before that it was as
+fast as tsrs with one thread, but took 1.15 times as long on trpc and 1.19 on query-core with four, because only then does it copy the trees.
+The times before, of 24 December 2026 at e49164e on 4 CPUs, release build against tsrs 7.1.0 from npm, four checkers, medians of
 21 interleaved runs in ms, tsrs / tsb. Both report the same errors and write the same `.tsbuildinfo`:
 
 | | first run | edited body | edited export |
@@ -585,25 +586,39 @@ the slots and spans of 32 names in loops of their own before comparing them, so 
 slots by one packed word for each kind. Plain builds, medians of 81 interleaved runs of an edited body: query-core 75.9 to 76.0 ms, trpc 147.2
 to 144.9. It was dropped.
 
-### Skimming what an edit can't reach could close the gap, but isn't built
+### Skimming what an edit can't reach closes the gap
 
-The step *no edit* skims declaration files (`src/parse/skim.blood`). After an edited body, only these files are needed in full: the edited
-one, those that affect the global scope, and all that they import. That is 778 of 1,805 files on trpc and 245 of 482 on query-core.
+After an edit to one file, tsb takes from the last `.tsbuildinfo` what that file can reach, and parses and binds only this, the libs and the
+files with global names. It skims the others for the modules that they name (`src/program/partial_program.blood`). On trpc it loads 473 of 1,805
+files in full, and on query-core 135 of 482. Plain builds on df08755, 4 CPUs, four checkers, medians of 21 interleaved runs in ms, tsrs 7.1.0
+from npm / tsb before / tsb after. All three report the same errors and write the same `.tsbuildinfo`:
 
-A project with nothing but the edited file and its imports shows how much time depends on the other files, medians of 15 in ms:
+| | first run | edited body | edited export |
+|---|---:|---:|---:|
+| trpc | 468 / 560 / 562 | 142 / 171 / **127** | 488 / 585 / 570 |
+| zod | 520 / 591 / 593 | 78 / 88 / 82 | 502 / 568 / 557 |
+| hono | 166 / 187 / 178 | 61 / 56 / 55 | 140 / 147 / 152 |
+| query-core | 203 / 238 / 240 | 68 / 86 / **66** | 183 / 221 / 215 |
+| typescript-5.9 | 433 / 502 / 513 | 107 / 118 / 117 | 422 / 508 / 527 |
 
-| | whole project | only what the edited file reaches | no edit | tsrs, whole project |
-|---|---:|---:|---:|---:|
-| trpc | 134 | 32 (203 files) | 76 | 121 |
-| query-core | 69 | 33 (190 files) | 37 | 62 |
+Where the new tsb looks slower, more runs without tsrs in between show less: hono's edited export goes from 129.8 to 130.5 ms (80 runs), and on
+typescript-5.9 the first run goes from 497 to 489 and the edited export from 483 to 494 (50 runs).
 
-From these we expect about 114 ms on trpc and 55 on query-core. **That is an estimate, in proportion to the nodes, and nobody has built it.**
-What it would take:
+The code that landed also decides by names and sizes first, see below. Its edited body, medians of 41 runs in the same order: trpc 128 / 155 /
+122, query-core 61 / 78 / 61. Without tsrs in between, zod goes from 77 to 78, hono stays at 51 and typescript-5.9 goes from 117 to 119.
+Over four series, trpc takes 0.90 to 0.96 times as long as tsrs and query-core 0.97 to 1.02. Nobody has timed a release build with it yet.
 
-- When the edit changes the file's signature, the skimmed files are needed after all. An edited export would then take longer than now. We
-  didn't measure by how much.
-- `build_external_module_container_index` and `scan_external_module_containers` look at every module of the program. Asking for them would
-  have to load the rest too. Samples of an edited body show neither on the five projects.
+- It is only tried when it would leave out 1 MB of declaration files or more. Finding out whether it can takes time too: 4 ms on
+  typescript-5.9, whose edited file has 104 KB. So names and sizes decide first. Without `@types` and the packages in `types`, trpc has 14.0 MB of
+  declaration files and query-core 4.5, but the other three have less than 0.5, and load everything as before.
+- An edited export needs the files after all. So tsb first prints the declarations of the edited file without the rest of the program, while it
+  reads the last `.tsbuildinfo`, and loads everything when they are different. Without that, an edited export took 7% longer on trpc.
+- The first edit of a file after a new build gains nothing without `declaration`: its signature isn't in `.tsbuildinfo` yet.
+- When the checker asks for a file that was only skimmed, or for every module of the program (`build_external_module_container_index`), tsb
+  adds the missing trees and starts the check again. Nothing was written until then.
+- Following the imports of every file with global names, as `@types/node` has them, brings in 778 files on trpc. Few sources use the names of
+  packages that the project doesn't ask for, so tsb binds those files but not what they import.
+- `-b` and `--watch` don't do it.
 
 ## Four checkers cost CPU time because of their threads, not because of the CPUs
 

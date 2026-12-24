@@ -24,8 +24,8 @@ BENCHMARKS.md have the measured results.
 This comes before everything below. tsrs is the Rust port of the same compiler, and `tsb` has to beat it in every table of BENCHMARKS.md: checking
 with one thread and with several, building, `--incremental` and `-b`. At e49164e,
 of 119 rows on both machines, tsb is ahead in 27, level in 84 and behind in 8, by at most 1.17 times; at 976fde0 it was 13, 62 and 44. Behind are
-trpc in five rows, building it or after an edit among them, hono-spec, VS Code, and query-core after an edited body. At e49164e, checking on 16
-CPUs takes as long as tsrs, or up to 12% less, on zod, trpc, typescript-5.9 and effect, with one thread and with four checkers. The largest lead
+trpc in five rows, building it or after an edit among them, hono-spec, VS Code, and query-core after an edited body (level since, see below).
+At e49164e, checking on 16 CPUs takes as long as tsrs, or up to 12% less, on zod, trpc, typescript-5.9 and effect, with one thread and with four checkers. The largest lead
 of tsrs is 4%, which is within the noise. The peak is 1.1 to 1.5 times that of tsrs.
 
 At 729232e with 41f4610, tsb runs 5.8 billion instructions on zod where tsrs runs 6.0, 4.6 on trpc where tsrs runs 4.4, and 19.8 on effect
@@ -63,9 +63,10 @@ row says otherwise:
       a profile. It only skims declaration files then. Check: the step *no edit* of `benchmarks/run.py --scenario incremental`.
 - [ ] Building. At f2b5331 on 16 CPUs with four checkers, tsb takes 0.74 times as long as tsrs on typescript-5.9, 0.95 on zod, the same on
       query-core, 1.04 on trpc and 1.06 on hono. What building adds to a check is less than in tsrs, so the rest is checking.
-- [ ] `--incremental` for the first time or after an edit. At e49164e on 4 CPUs, a release build takes 1.15 times as long as tsrs on trpc and
-      1.19 on query-core when only a body was edited, and trpc's first run 1.13. The other 12 rows are between 0.84 and 1.07. What is left
-      after an edited body is copying trees while loading, see "`--incremental` after an edited body" in `research/tsrs-gap.md`.
+- [ ] `--incremental` for the first time or after an edit. After an edited body, a plain build takes 0.90 to 0.96 times as long as tsrs on
+      trpc and 0.97 to 1.02 on query-core on 4 CPUs, because it only skims what the edit can't reach, see "`--incremental` after an edited
+      body" in `research/tsrs-gap.md`. Of a release build at e49164e, trpc's first run took 1.13 times as long, and the other first runs and edited
+      exports 0.95 to 1.07.
 
 - [x] Build projects that don't depend on each other at the same time with `-b`. 16 small projects take 1.57 s instead of 2.67 on
       4 CPUs. The TypeScript 5.9 solution is nearly a chain and gains nothing, on 4 CPUs or on 16.

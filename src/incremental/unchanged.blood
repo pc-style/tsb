@@ -4,25 +4,39 @@
 // over with the whole program, so this can only cost time.
 namespace ts.incremental
 
-/// Whether it's worth looking for changes this way: the last build left no errors to report again, no file is newer than its
-/// `.tsbuildinfo` file, and nothing asks for more output than errors.
-pub fn LastBuild.may_be_current(last: LastBuild, config: ts.ParsedCommandLine) -> bool needs { std.tasks.Tasks, ts.vfs.Fs } {
+/// The files of the last build and the root files of this one.
+pub struct FilesSeen {
+    /// The files that are newer than the `.tsbuildinfo` file.
+    pub newer: Vec<str>
+    names: Vec<str>
+    sizes: Vec<u64>
+}
+
+/// Nothing when it isn't worth looking for changes this way: the last build left errors to report again, or something asks for more
+/// output than errors.
+pub fn LastBuild.look_at_files(last: LastBuild, config: ts.ParsedCommandLine) -> Option<FilesSeen> needs { std.tasks.Tasks, ts.vfs.Fs } {
     let o: view ts.CompilerOptions = config.options
     if o.trace_resolution.is_true() || o.list_files.is_true() || o.list_files_only.is_true() || o.explain_files.is_true()
-        || o.diagnostics.is_true() || o.extended_diagnostics.is_true() || !o.generate_trace.is_empty() { return false }
-    if config.project_references.is_some() || !config.content_mappers.is_empty() || !config.errors.is_empty() { return false }
-    let .Some(info) = ts.vfs.Fs.stat(last.build_info_file_name) else { return false }
-    let text = ts.vfs.Fs.read_file(last.build_info_file_name) ?? return false
+        || o.diagnostics.is_true() || o.extended_diagnostics.is_true() || !o.generate_trace.is_empty() { return .None }
+    if config.project_references.is_some() || !config.content_mappers.is_empty() || !config.errors.is_empty() { return .None }
+    let .Some(info) = ts.vfs.Fs.stat(last.build_info_file_name) else { return .None }
+    let text = ts.vfs.Fs.read_file(last.build_info_file_name) ?? return .None
     // A file or an error can have such a name in it. Then this only costs the shortcut.
     if ["\"errors\":", "\"checkPending\":", "\"semanticDiagnosticsPerFile\":", "\"emitDiagnosticsPerFile\":", "\"changeFileSet\":"]
-        .any({ member => text.contains(member) }) { return false }
-    let files = config.file_names.clone()
+        .any({ member => text.contains(member) }) { return .None }
+    let names = config.file_names.clone()
     let directory = ts.get_directory_path(last.build_info_file_name)
     for name in get_file_names_in(text) {
-        if !is_build_info_file_name_default_library(name) { files.push(ts.resolve_in_directory(directory, name)) }
+        if !is_build_info_file_name_default_library(name) { names.push(ts.resolve_in_directory(directory, name)) }
     }
-    let are_newer = std.tasks.par_map_dynamic(files, 64) { name => ts.vfs.Fs.stat(name) is .Some(f) && f.modified.ns > info.modified.ns }
-    !are_newer.any { is_newer => is_newer }
+    // Most sources are in both lists.
+    names.sort()
+    names.dedup()
+    let found = std.tasks.par_map_dynamic(names, 64) { name =>
+        if ts.vfs.Fs.stat(name) is .Some(f) { (f.size, f.modified.ns > info.modified.ns) } else { (0u64, false) }
+    }
+    let newer = [names[i].clone() for i in 0..names.len() if found[i].1]
+    .Some(FilesSeen { newer, names, sizes: [f.0 for f in found] })
 }
 
 /// The `fileNames` of a `.tsbuildinfo` file, as they stand in the text. Those with an escape in them are wrong.
@@ -132,4 +146,109 @@ fn get_module_file(p: ts.Program, file: u32, name: ts.Node) -> Option<u32> {
     let found = p.get_source_file_for_resolved_module(resolved)?
     let node = p.files[found.i].node
     if p.ast.is_external_or_commonjs_module(node) || p.ast.is_json_source_file(node) { .Some(found.i) } else { .None }
+}
+
+// ---- After an edit that may have changed nothing but a body
+
+/// The text of the declaration files that skimming must save the build from parsing. Finding out whether it can takes as long as parsing
+/// about half of this.
+const LEFT_OUT_AT_LEAST: u64 = 1_000_000
+
+/// Whether there can be that much to leave out, judged by names and sizes alone.
+pub fn FilesSeen.may_leave_out_enough(seen: FilesSeen, options: ts.CompilerOptions) -> bool {
+    let types = options.types ?? []
+    let size: u64 = 0
+    for i in 0..seen.names.len() {
+        if ts.is_declaration_file_name(seen.names[i]) && !is_asked_for(seen.names[i], types) { size += seen.sizes[i] }
+    }
+    size >= LEFT_OUT_AT_LEAST
+}
+
+/// The declarations of a file as they are without any other file, or "". For most sources those are the same as in the program.
+pub fn get_declarations_alone(file_name: str, options: ts.CompilerOptions) -> str needs { std.tasks.Tasks, ts.vfs.Fs } {
+    let own = options.clone()
+    own.declaration_map = .Unknown
+    let text = ts.vfs.Fs.read_file(file_name) ?? return ""
+    let made = ts.transpile(text, file_name, own, false, true) ?? return ""
+    made.text.clone()
+}
+
+/// The files that checking `edited` is likely to ask about: what it refers to, near or far, and the files that affect the global scope.
+/// Nothing when leaving out the others isn't worth it, or when the edit is likely to concern more files. `declarations` are from
+/// `get_declarations_alone`.
+pub fn Snapshot.find_needed_files(old: Snapshot, edited: str, declarations: str, seen: FilesSeen, options: ts.CompilerOptions) -> Option<Set<str>> {
+    let first = old.find_file(edited)?
+    let info: view FileInfo = old.files[first].info
+    if info.affects_global_scope || old.has_errors.is_true() || info.signature != compute_hash(declarations, false) { return .None }
+    let is_needed: Vec<bool> = Vec.filled(old.files.len(), false)
+    let waiting: Vec<u32> = [first]
+    let needed: Set<str> = Set.new()
+    let types = options.types ?? []
+    for i in 0..old.files.len().to_u32() {
+        if !old.files[i].info.affects_global_scope { continue }
+        if is_asked_for(old.paths[i], types) { waiting.push(i) } else { needed.insert(old.paths[i].clone()) }
+    }
+    while !waiting.is_empty() {
+        let i = waiting.pop() ?? break
+        if i.to_u64() >= is_needed.len() || is_needed[i] { continue }
+        is_needed[i] = true
+        needed.insert(old.paths[i].clone())
+        for r in old.files[i].references { waiting.push(r) }
+    }
+    let left_out: u64 = 0
+    for i in 0..seen.names.len() {
+        if ts.is_declaration_file_name(seen.names[i]) && !needed.contains(seen.names[i]) { left_out += seen.sizes[i] }
+    }
+    if left_out < LEFT_OUT_AT_LEAST { return .None }
+    .Some(needed)
+}
+
+/// Whether `p` has the files of the last build in the same order.
+pub fn Snapshot.has_files_of(old: Snapshot, p: ts.Program) -> bool {
+    if p.files.len() != old.files.len() { return false }
+    for i in 0..p.files.len() { if p.files[i].path != old.paths[i] { return false } }
+    true
+}
+
+/// Whether the project itself asks for the global names of a file. Others come along with something that is imported, sometimes with
+/// hundreds of files behind them, and hardly any source uses their names.
+fn is_asked_for(path: str, types: [str]) -> bool {
+    !path.contains("/node_modules/") || path.contains("/node_modules/@types/")
+        || types.any({ name => path.contains("/node_modules/${ts.module.parse_package_name(name).0}/") })
+}
+
+/// `program_to_snapshot` for a program from `ts.new_partial_program` with the same files as `old`, and the place of `edited`. Nothing
+/// when the edit concerns more than the files that are bound.
+pub fn partial_program_to_snapshot(p: ts.Program, old: Snapshot, edited: str, mut c: ts.Checker) -> Option<(Snapshot, ts.FileId)>
+    needs { std.tasks.Tasks }
+{
+    for i in 0..p.files.len().to_u32() {
+        // All files refer to those with ambient modules, so only those that add to a module can be missing. A file that is bound for
+        // its global names alone can be such a module.
+        if p.files[i].is_bound { continue }
+        for name in p.files[i].module_augmentations {
+            if p.ast.is_string_literal(name) && get_module_file(p, i, name) is .Some(target) && p.files[target].is_bound { return .None }
+        }
+    }
+    let s = Snapshot.of_files(p, false)
+    let at = s.find_file(edited)?
+    let infos = scope {
+        let infos = fork { compute_file_infos(p, false) }
+        c.start()
+        std.tasks.Task.join_ok(move infos)
+    }
+    let i: u64 = 0
+    for references in move find_references_without_checker(p, mut s)? {
+        s.files[i].references = references
+        i += 1
+    }
+    s.files[at].references = s.get_referenced_files(p, at, get_files_of_ambient_modules(mut c), mut c)
+    i = 0
+    for info in move infos {
+        s.files[i].info = info
+        i += 1
+    }
+    s.compare_with(p, old, mut c)
+    for i in 0..s.files.len().to_u32() { if s.files[i].is_changed != (i == at) { return .None } }
+    .Some((s, ts.FileId { i: at }))
 }

@@ -58,7 +58,8 @@ A finished thread keeps its context, so ask the one that wrote the code. 17, 26 
 - 15b: nothing at the moment. Finding, reading and resolving files takes 7 to 9% fewer instructions than before (81b2c62), but still 1.2 to
   1.6 times those of tsrs. What is left is spread over copies of short paths and lookups by path. The loading time hardly changed. The
   speed of control flow (79ba6a9) and of symbols and names (bf0e2bf) is done, and so are config, command line and `--watch` on Linux.
-- 17: `--incremental` against tsrs after an edit: skimming the files that an edited body can't reach. Giving back the pages of files that nobody imports doesn't pay (3a7c075).
+- 17: nothing at the moment. After an edited body, `--incremental` skims the files that the edit can't reach: ahead of tsrs on trpc, level on
+  query-core. First runs and edited exports are as before. Giving back the pages of files that nobody imports doesn't pay (3a7c075).
 - 19: nothing at the moment. BENCHMARKS.md is at e49164e, for 4 and 16 CPUs (60a6a6e).
 - 20: nothing at the moment. Reducing intersections (88f799a) and listing their properties (6ade9ab) are done.
 - 21: nothing at the moment. Snapshot updates in `--api` replace the file that changed (36042fb), but not yet where an editor or a client

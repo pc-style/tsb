@@ -143,6 +143,8 @@ def write_folder(at, files, links):
     for name, text in files.items():
         (at / name).parent.mkdir(parents=True, exist_ok=True)
         (at / name).write_text(text)
+        if "node_modules" in name:  # Packages are older than every build. `same_times` leaves them out.
+            os.utime(at / name, (10**9, 10**9))
     if links:
         (at / "node_modules").mkdir(parents=True)
         for link in links:
@@ -467,6 +469,30 @@ def mapped(*wrong):
             [("both", ["-b", "--runExternalCode", "--singleThreaded"])] * 2)
 
 
+FAR = "export interface F { far: 1 }\nexport declare function far(): F;\n"
+SMALL_LIB = "".join(f"interface {name} {{}}\n" for name in (
+    "Array<T>", "Boolean", "CallableFunction", "Function", "IArguments", "NewableFunction", "Number", "Object", "RegExp", "String"))
+
+
+def edited(old, new, *more, between=(), last=(), **far):
+    """A folder with a build before and one after m.ts changes from `old` to `new`, and `more` does. After such an edit tsb goes on without
+    the trees of what m.ts can't reach, here "far" with its files `far`, when those are long enough. When that turns out to be wrong
+    it needs them after all."""
+    far = {"index": FAR, "long": "export {};\n//" + "x" * 1_000_000, **far}
+    return ({"tsconfig.json": json.dumps({"compilerOptions": {
+                 "incremental": True, "strict": True, "skipLibCheck": True, "declaration": True, "rootDir": "src", "outDir": "out", "types": [],
+                 "noLib": True, "module": "esnext", "moduleResolution": "bundler", "target": "es2020"}, "include": ["src"]}),
+             "src/m.ts": old, "src/f.ts": 'import { far } from "far";\nexport const f = far();\n', "src/lib.d.ts": SMALL_LIB,
+             "node_modules/near/index.d.ts": "export interface N { near: 1 }\nexport declare function make(): N;\n",
+             **{f"node_modules/far/{name}.d.ts": text for name, text in far.items()},
+             "src/g.ts": 'import "far/long";\n'}, [],
+            [("both", ["-p", "."]), *between, ("change", [("write", "src/m.ts", new), *more]), ("both", ["-p", ".", *last]), ("both", ["-p", "."])])
+
+
+def with_body(body, before=""):
+    return f'import {{ make }} from "near";\n{before}export function m(): void {{\n    {body}\n}}\n'
+
+
 # The files, the links and the steps of each case.
 FIXED = [
     # b.ts is outside of rootDir, so its output isn't where --clean looks.
@@ -523,6 +549,35 @@ FIXED = [
       "a.js": 'exports.c = require("./c");\n', "b.ts": "export const b: number = '';\n", "c.js": "exports.x = 1;\n"}, [],
      [("both", ["-p", "."]), ("change", [("remove", "c.js")]), ("both", ["-p", "."]), ("change", [("write", "b.ts", "export const b = 1;\n")]), ("both", ["-p", "."]),
       ("change", [("write", "c.js", "exports.x = 1;\n")]), ("both", ["-p", "."])]),
+    # Edits to a body after which the files that it can reach are enough, without and with an error. An ambient module, a global name for a
+    # module and what a module adds to one of those files are among them.
+    edited(with_body("make();"), with_body("make().near;")),
+    edited(with_body("make();"), with_body("make().far;")),
+    edited(with_body("make();"), with_body('let a: import("amb").A = "";'), index='/// <reference path="./amb.d.ts" />\n' + FAR,
+           amb='declare module "amb" { export type A = 1; }\n'),
+    edited(with_body("make();"), with_body("Far.far();"), index=FAR + "export as namespace Far;\n"),
+    edited(with_body("make();"), with_body("make().added.x;"), index=FAR + 'declare module "near" { interface N { added: 1 } }\n'),
+    # And edits that need more: the body names another module, also when that has its trees but not those of what is added to it,
+    edited(with_body("make();"), with_body('let a: import("far").F = make();')),
+    edited(with_body("make();"), with_body('(0 as any as import("far").F).added.x;'), index=FAR + "declare global { interface String { far: 1 } }\n",
+           long='import "far";\ndeclare module "far" { interface F { added: 1 } }\n//' + "x" * 1_000_000),
+    # its declarations change, which for the second is only clear from "near",
+    edited(with_body("make();"), with_body("make();", "export const n = 1;\n")),
+    edited(with_body("", "export function g() { const a: any = 1; return a; }\n"), with_body("", "export function g() { return make(); }\n")),
+    edited(with_body("make();"), with_body("make();", 'export * from "far";\n')),
+    edited(with_body("make();"), with_body("make();", "declare global { interface Array<T> { far: 1 } }\n")),
+    edited("var a = 1;\n", "var a = '';\n"),
+    # there are other files, or one changed that looks as old as before,
+    edited(with_body("make();"), with_body('let a: typeof import("far/more");'), more="export {};\n"),
+    edited(with_body("make();"), with_body("make().near;"), ("write", "src/new.ts", "export {};\n"), ("age", "src/new.ts")),
+    edited(with_body("make();"), with_body("make().near;"), ("remove", "src/f.ts")),
+    edited(with_body("make();"), with_body("make().near;"), ("write", "node_modules/far/index.d.ts", FAR.replace("1", "2")), ("age", "node_modules/far/index.d.ts")),
+    # there are other options, or files that an earlier build didn't write, also when an error in syntax comes before all checks,
+    edited(with_body("make();"), with_body("make().near;"), last=["--strict", "false"]),
+    *(edited(with_body("make();"), with_body(body), between=[("change", [("append", "src/f.ts", "\n")]), ("both", ["-p", ".", "--noEmit"])])
+      for body in ("make().near;", "let = ;")),
+    # and one of the files that it needs then is too deep for any thread but the first.
+    edited(with_body("make();"), with_body('let a: import("far").F = make();'), index=FAR + f"export type Deep = {'[' * 3000}{']' * 3000};\n"),
     # Tools that don't keep to the protocol. A build that couldn't start its tool isn't up to date.
     *(mapped(*wrong) for wrong in (("none", ""), ("initialize", "error"), ("transform", "array"), ("transform", "no result"), ("transform", "null first"))),
 ]

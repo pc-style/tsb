@@ -21,6 +21,8 @@ struct Earlier {
     last: Option<ts.incremental.LastBuild> = .None
     /// Has the trees, which `--watch` uses again for files whose text is the same.
     kept: ts.KeptProgram = ts.KeptProgram {}
+    /// The only file that changed since `snapshot`, and the files that it needs.
+    edit: Option<(str, Set<str>)> = .None
 }
 
 /// What the last command left in the `.tsbuildinfo` file, and the time that reading it took.
@@ -58,7 +60,16 @@ fn find_nothing_changed(config: ts.ParsedCommandLine, mut config_files: ts.DiagF
     -> Option<(ts.LoadedProgram, Compiled)> needs { std.tasks.Tasks, ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools }
 {
     let .Some(last) = earlier.last else { return .None }
-    if !last.may_be_current(config) { return .None }
+    let seen = last.look_at_files(config) ?? return .None
+    if seen.newer.len() == 1 && last.is_case_sensitive() && !config.options.no_check.is_true() && seen.may_leave_out_enough(config.options) {
+        let edited = seen.newer[0].clone()
+        let (old, declarations) = all { last.read(), ts.incremental.get_declarations_alone(edited, config.options) }
+        if old is .Some(o) && o.find_needed_files(edited, declarations, seen, config.options) is .Some(needed) { earlier.edit = .Some((edited, needed)) }
+        earlier.snapshot = move old
+        earlier.last = .None
+        return .None
+    }
+    if !seen.newer.is_empty() { return .None }
     let old: Option<ts.incremental.Snapshot> = .None
     // Not in the cache of the whole program, because its `.tsbuildinfo` file names each package.json that was looked for.
     let (p, is_current) = provide { ts.module.Cache.Live } {
@@ -94,12 +105,17 @@ fn compile(
     let old: Option<ts.incremental.Snapshot> = .None
     let loaded = scope {
         let reading = fork { read_last_build(earlier.last) }
-        let made = ts.new_program(move config, mut config_files, sys.default_library_path, .None, .None, .None, move kept)
+        let made = if earlier.edit is .Some(edit) { ts.new_partial_program(move config, mut config_files, sys.default_library_path, edit.1.clone()) }
+            else { ts.new_program(move config, mut config_files, sys.default_library_path, .None, .None, .None, move kept) }
         times.parse = std.sys.Clock.now() - start
         let (snapshot, time) = std.tasks.Task.join_ok(move reading)
         old = move snapshot
         if earlier.last.is_some() { times.build_info_read = time }
         made
+    }
+    let from: view Option<ts.incremental.Snapshot> = if earlier.snapshot.is_some() { earlier.snapshot } else { old }
+    if loaded.program.is_partial && from is .Some(last) && !last.has_files_of(loaded.program) {
+        loaded = ts.new_program(loaded.config.clone(), mut config_files, sys.default_library_path)
     }
     tracing.add_loading(loaded, traced_from)
     // `--build` doesn't, because it loads projects while it checks others.
@@ -107,8 +123,18 @@ fn compile(
     // A `.tsbuildinfo` file and `--watch` ask for files again.
     let asks_again = loaded.program.options.is_incremental() || loaded.program.options.watch.is_true()
     let _ = all { ts.module.Cache.loading_is_over(), forget_files(asks_again) }
-    let from: view Option<ts.incremental.Snapshot> = if earlier.snapshot.is_some() { earlier.snapshot } else { old }
-    let c = emit_and_report(loaded, config_files, from, sys, reporter, .Some(summary), times, mut tracing, mut out)
+    let first: Option<Compiled> = .None
+    if loaded.program.is_partial && earlier.edit is .Some(edit) {
+        first = emit_and_report(loaded, config_files, from, sys, reporter, .Some(summary.clone()), times.clone(), mut tracing, mut out, edit.0)
+        if first.is_none() && !loaded.complete() {
+            loaded = ts.new_program(loaded.config.clone(), mut config_files, sys.default_library_path)
+        }
+    }
+    let c = match move first {
+        .Some(done) => done,
+        .None => emit_and_report(loaded, config_files, from, sys, reporter, .Some(summary), times, mut tracing, mut out)
+            ?? ts.unreachable("a whole program"),
+    }
     // They are different in every run.
     if std.mem.take(mut c.statistics) is .Some(own) && !sys.testing {
         own.note_memory()
@@ -122,11 +148,13 @@ fn compile(
 fn forget_files(asks_again: bool) needs { ts.vfs.Fs } { if !asks_again { ts.vfs.Fs.clear_cache() } }
 
 /// Checks a program, writes its output and reports on both: `EmitAndReportStatistics`, but the caller prints the statistics.
-/// Without a `summary`, `--build` reports the number of errors itself, for all projects.
+/// Without a `summary`, `--build` reports the number of errors itself, for all projects. `edited` is the only file that changed, for a
+/// partial program. Then the answer is nothing, and nothing was done, when that needs the whole program.
 fn emit_and_report(
     loaded: ts.LoadedProgram, config_files: ts.DiagFileList, old: Option<ts.incremental.Snapshot>, sys: System,
     reporter: Reporter, summary: Option<Reporter>, move times: CompileTimes, mut tracing: ts.Tracing, mut out: std.bytes.Bytes,
-) -> Compiled needs { std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.module.Cache } {
+    edited: str = "",
+) -> Option<Compiled> needs { std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.module.Cache } {
     if !loaded.traces.is_empty() {
         mark(sys.testing, "Trace", "start", mut out)
         for t in loaded.traces {
@@ -146,7 +174,7 @@ fn emit_and_report(
     let check_start = std.sys.Clock.now()
     let snapshot: Option<ts.incremental.Snapshot> = .None
     let done = if has_snapshot {
-        let (compilation, state) = compile_changes(loaded, files, old, sys.testing, mut times, mut tracing)
+        let (compilation, state) = compile_changes(loaded, files, old, sys.testing, edited, mut times, mut tracing)?
         snapshot = .Some(move state)
         compilation
     } else { loaded.check_and_emit(files, mut tracing) }
@@ -180,7 +208,7 @@ fn emit_and_report(
     let status: ExitStatus = if all.is_empty() { .Success }
         else if emitted.emit_skipped { .DiagnosticsPresent_OutputsSkipped }
         else { .DiagnosticsPresent_OutputsGenerated }
-    Compiled { snapshot, errors: shown, emitted, status, statistics }
+    .Some(Compiled { snapshot, errors: shown, emitted, status, statistics })
 }
 
 /// Without a trace when its files can't be written.
@@ -205,28 +233,35 @@ fn Compiled.describe_for_tests(c: Compiled, program: ts.Program, sys: System, mu
 
 /// Checks and writes what changed since the build that left `old`. Answers what to keep for the next build too.
 fn compile_changes(
-    loaded: ts.LoadedProgram, files: ts.ReportedFiles, old: Option<ts.incremental.Snapshot>, testing: bool, mut times: CompileTimes,
-    mut tracing: ts.Tracing,
-) -> (ts.Compilation, ts.incremental.Snapshot) needs { std.tasks.Tasks, std.sys.Clock, ts.vfs.Fs, ts.module.Cache } {
+    loaded: ts.LoadedProgram, files: ts.ReportedFiles, old: Option<ts.incremental.Snapshot>, testing: bool, edited: str,
+    mut times: CompileTimes, mut tracing: ts.Tracing,
+) -> Option<(ts.Compilation, ts.incremental.Snapshot)> needs { std.tasks.Tasks, std.sys.Clock, ts.vfs.Fs, ts.module.Cache } {
     let program: view ts.Program = loaded.program
     let start = std.sys.Clock.now()
     let c = ts.EmitContext.new(program)
     // The only checker of a program has all the work, so it's number 0 there. Otherwise it comes after the others.
     let checkers = program.checker_count().to_u32()
     c.check.trace = ts.TraceLog { start: tracing.log.start, checker: if checkers == 1 { 0 } else { checkers } }
-    let snapshot = if old is .Some(o) { ts.incremental.program_to_snapshot(program, .Some(o), testing, mut c.check) }
+    let work = ts.FileWork.new(program)
+    let snapshot = if program.is_partial && old is .Some(o) {
+        let (s, at) = ts.incremental.partial_program_to_snapshot(program, o, edited, mut c.check)?
+        work.edited = .Some(at)
+        s
+    } else if old is .Some(o) { ts.incremental.program_to_snapshot(program, .Some(o), testing, mut c.check) }
         else { ts.incremental.program_to_snapshot(program, .None, testing, mut c.check) }
     times.changes_compute = std.sys.Clock.now() - start
-    let work = ts.FileWork.new(program)
     tracing.checks_from = std.perf.now_ns()
     work.tracing = std.mem.take(mut tracing)
     let diagnostics = snapshot.get_diagnostics_of_any_program(loaded, files, false, mut c, mut work)
+    if work.edited.is_some() && c.check.needs_whole_program { work.gave_up = true }
+    if work.gave_up { return .None }
     // The checkers may have printed the output too.
     let checked_at = if work.checked_at != 0 { work.checked_at } else { std.sys.Clock.now() }
     let emitted = if program.options.list_files_only.is_true() {
         work.tracing.add_phases(false)
         ts.EmitResult { emit_skipped: true }
     } else { snapshot.emit(loaded, files, mut c, mut work) }
+    if work.gave_up { return .None }
     let counts = work.counts
     let own = c.check.counts()
     // The reference has no checker but those of the files, and each of them made the same to begin with.
@@ -236,7 +271,7 @@ fn compile_changes(
         let types = c.check.dump_types()
         tracing.add_checker(std.mem.take(mut c.check.trace), types)
     }
-    (ts.Compilation { diagnostics, emitted, counts, checked_at }, snapshot)
+    .Some((ts.Compilation { diagnostics, emitted, counts, checked_at }, snapshot))
 }
 
 fn list_files(loaded: ts.LoadedProgram, current_directory: str, translation: ts.Translation, mut out: std.bytes.Bytes) {

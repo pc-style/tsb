@@ -1,0 +1,88 @@
+// The program for a build after an edit to one file. Most files are declaration files that the edited one can't reach, and those are
+// only skimmed for the modules that they name, which decide what files the program has and in which order. A checker that is asked for
+// more notes that in `Checker.needs_whole_program`. Then `complete` adds what is missing.
+namespace ts
+
+/// The program that `new_program` loads for a config without references and content mappers, but only the files in `needed` and the
+/// libs are bound. The trees of other declaration files are those of `skim_statements`.
+pub fn new_partial_program(move config: ParsedCommandLine, mut config_files: DiagFileList, default_library_path: str, move needed: Set<str>)
+    -> LoadedProgram needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks }
+{
+    assert config.project_references.is_none() && config.content_mappers.is_empty()
+    let p = process_all_program_files(
+        move config, .None, mut config_files, default_library_path, .None, .None, KeptProgram {}, false, .None, false, .None, false, .Some(needed),
+    ) ?? unreachable("a program that the main thread can't load")
+    p.finish_loading()
+    p
+}
+
+/// The length of the text of the files that a thread parses into one store.
+const COMPLETED_AT_ONCE: u64 = 0x1_0000
+
+/// A file that `complete` parsed and bound, and its row in what `SharedStore.finish` tells.
+struct CompletedFile { id: FileId, file: SourceFile, store: u32, helpers: Node, jsx: Node }
+
+/// Parses and binds the files that `new_partial_program` left out. Their trees go to the end of the store, as in kept_program.blood.
+/// Answers false when the program has to be loaded again, because a file nests too deeply for a worker thread or because a tree asks
+/// for other files than skimming it did.
+pub fn LoadedProgram.complete(mut p: LoadedProgram) -> bool needs { std.tasks.Tasks } {
+    let together = SharedStore.going_on(p.program.ast.take_own_parts())
+    let program: view Program = p.program
+    // Each thread takes about as many nodes at once as it does while a program loads.
+    let groups: Vec<Vec<u32>> = [[]]
+    let (count, size) = (0u64, 0u64)
+    for i in 0..program.files.len() {
+        if program.files[i].is_bound { continue }
+        count += 1
+        size += program.files[i].text.len()
+        groups[groups.len() - 1].push(i.to_u32())
+        if size < COMPLETED_AT_ONCE { continue }
+        groups.push([])
+        size = 0
+    }
+    let made = std.tasks.par_map_dynamic(groups, 1) { files => program.complete_files(files, together) }
+    let (parts, moves) = together.finish()
+    p.program.ast = Ast.from_parts(move parts)
+    for files in move made {
+        for one in move files {
+            let CompletedFile { id, file, store, helpers, jsx } = move one
+            let by = moves[store]
+            file.shift(by)
+            file.set_id(id)
+            if !p.program.asks_for_the_same_files(id, p.program.ast, file) { return false }
+            p.program.facts[id.i].import_helpers_specifier = shift_node(helpers, by.node)
+            p.program.facts[id.i].jsx_runtime_specifier = shift_node(jsx, by.node)
+            p.program.files[id.i] = move file
+            count -= 1
+        }
+    }
+    p.program.find_tree_starts()
+    p.program.is_partial = false
+    count == 0
+}
+
+/// Parses and binds files into one store and adds that to the shared one. Answers nothing when a file is too deep.
+fn Program.complete_files(p: Program, files: [u32], together: SharedStore) -> Vec<CompletedFile> {
+    let out: Vec<CompletedFile> = []
+    let own = Ast.into_parts(Ast.new())
+    for i in files { if !p.complete_file(FileId { i }, mut own, mut out) { return [] } }
+    let store = together.add(mut own, mut [])
+    for i in 0..out.len() { out[i].store = store }
+    out
+}
+
+fn Program.complete_file(p: Program, id: FileId, mut own: AstParts, mut out: Vec<CompletedFile>) -> bool {
+    let old: view SourceFile = p.files[id.i]
+    let options: view CompilerOptions = p.options_of_file(id)
+    let ParsedFile { ast, file } = bind_source_file(parse_source_file(
+        old.file_name.clone(), old.path.clone(), old.text.clone(), old.script_kind,
+        get_external_module_indicator_options(old.file_name, options, p.facts[id.i].meta), false, true, std.mem.take(mut own),
+    ))
+    if file.nests_deeply { return false }
+    let (helpers, jsx) = add_synthetic_imports(mut ast, file, options)
+    file.node_hi = ast.heads.len().to_u32()
+    file.implied_node_format = old.implied_node_format
+    own = Ast.into_parts(move ast)
+    out.push(CompletedFile { id, file, store: NOT_SHARED_YET, helpers, jsx })
+    true
+}
