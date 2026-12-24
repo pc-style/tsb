@@ -439,8 +439,7 @@ plain builds of f2b5331 with and without the change on 4 CPUs, interleaved, with
 | hono-spec | 100 | 1.005 (0.997 to 1.012) | 72 to 68 ms | 1058 to 1064 ms |
 | zod | 150 | 1.011 (1.000 to 1.020) | 92 to 80 ms | 1345 to 1364 ms |
 
-Another 80 runs of zod gave 1.007 (0.999 to 1.018). We don't know why zod takes more user time. The commit is on
-`wip/room-for-loading`.
+Another 80 runs of zod gave 1.007 (0.999 to 1.018). We don't know why zod takes more user time.
 
 **Room for the checker's types, objects, structured types, signatures and lists as well gains nothing sure.** Another 0.62 million misses
 go away on query-core. In 40 interleaved runs against 9b65708, whole checks took 0.99 to 1.00 of the time with one checker. With four they
