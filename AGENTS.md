@@ -34,11 +34,11 @@ fast, honest about what fails. `ARCHITECTURE.md` holds the contracts and `PORTIN
 ## Commands
 
 ```sh
-tools/setup.sh            # toolchain, reference source and oracle (once per machine)
+tools/setup.sh                  # toolchain, reference source and oracle (once per machine)
 blood check                     # type-check everything (incremental)
 rm -rf /tmp/cdb; blood --db /tmp/cdb check   # after a pull: 15 s, where an old store can take minutes
 DRAFTS=1 tools/port/stubs.sh     # run programs early: unreviewed drafts stand in for stubs; `tools/port/stubs.sh` undoes it
-tools/lower.sh FILE...     # lower every function of these files: finds ownership errors that check misses and build skips
+tools/lower.sh FILE...          # lower every function of these files: finds ownership errors that check misses and build skips
 blood test src/scan             # tests under a path
 blood build -o build/tsb        # release binary; add --dev for a fast unoptimized one
 blood build tsb_test.main -o build/tsb-test --dev --opt 2     # the test runner; tests/conformance/README.md has its commands

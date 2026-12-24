@@ -3,14 +3,15 @@
 A TypeScript compiler written in [Blood](https://blood-lang.org). It follows TypeScript 7.1.2: the same options, the same
 errors and the same output.
 
-**It is new, and runs on Linux only.** AI agents wrote it in about two days in December 2026, so try it beside `tsc` before you rely on it.
-It isn't affiliated with Microsoft or with the TypeScript or Blood projects.
+**It is new, and has only run on x86-64 Linux.** AI agents wrote it in about two days in December 2026, so try it beside `tsc` before
+you rely on it. It isn't affiliated with Microsoft or with the TypeScript or Blood projects.
 
 It checks types, writes JavaScript, declaration files and source maps, builds projects with `-b` and `--incremental`, watches
 files, runs content mappers, and serves editors with `--lsp`. The errors it reports equal those of `tsc` 7.1.2, byte for byte, on
-the 15 projects in our benchmarks, on VS Code (12,834 files), on 777 configs of 16 other repositories, and on 371 npm packages. Every file it writes for VS Code is the
-same as well. [COMPATIBILITY.md](COMPATIBILITY.md) has the results of TypeScript's own test suite, with every test in the total,
-and [PROGRESS.md](PROGRESS.md) lists what is missing or different.
+the 15 projects in our benchmarks, on VS Code (12,834 files), on 777 configs of 16 other repositories, and on 371 npm packages.
+Every file it writes for VS Code is the same as well. [COMPATIBILITY.md](COMPATIBILITY.md) has the
+results of TypeScript's own test suite, with every test in the total, and [PROGRESS.md](PROGRESS.md) lists what is missing or
+different.
 
 On 16 projects and VS Code, the binary that `tools/release.sh` builds checks 1.6 to 4.6 times as fast as `tsc`, Microsoft's compiler
 in Go. The plain build below is slower; on TypeScript 5.9 it was 1.9 to 2.6 times as fast as `tsc`. Compared with tsrs, a port of the
