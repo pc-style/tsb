@@ -229,13 +229,14 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   Check: `node tests/api/updates.mjs`.
 
 - Connections that extensions open to `tsb --lsp` with `custom/initializeAPISession`: their snapshots have the editor's projects in
-  processes of their own, so a project takes its memory twice while an extension uses it. As in `tsc`, a snapshot has the text of the user's
-  last question about a project, and calls the project dirty after later edits. `tsb` loads that state when an extension asks for it, so
-  files that aren't open have the text that is on the disk by then, and two projects that the user asked about with an edit in between both
-  have the newer text. `tsc` also takes in the edits 500 ms after the user closed a file, so a project that is still dirty can have another
-  one of its earlier states then. `tsc` can list a project that it hasn't loaded and then answer "project has no program", where `tsb`
-  loads it. The socket has mode 755 instead of 600, in a directory that only the user can enter. Check:
-  `node tests/lsp/api_sessions.mjs --seeds 1,2,3`.
+  processes of their own, so a project takes its memory twice while an extension uses it. As in `tsc`, a snapshot has the text of the
+  user's last question about a project, and calls the project dirty after later edits. `tsb` loads that state when an extension asks for
+  it, so files that aren't open have the text that is on the disk by then, and two projects that the user asked about with an edit in
+  between both have the newer text. `tsc` also takes in the edits 500 ms after the user closed a file, so a project that is still dirty can
+  have another one of its earlier states then. `tsc` can list a project that it hasn't loaded and then answer "project has no program",
+  where `tsb` loads it. The socket has mode 755 instead of 600, in a directory that only the user can enter. One process of `tsb` serves
+  all sessions, so while one client doesn't read its answer or doesn't answer a question, the others wait, and so does an editor that asks
+  for a new session. Check: `node tests/lsp/api_sessions.mjs --seeds 1,2,3`.
 
 ## Missing
 

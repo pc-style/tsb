@@ -12,6 +12,8 @@ pub struct Connection {
     /// What has arrived and isn't read yet. JSON-RPC has a buffer of its own in `frames`.
     buffer: std.bytes.Bytes
     frames: ts.lsp.FrameReader
+    /// The editor's end of a pipe. When it's closed, nothing waits for the client of a session any more. -1 without an editor.
+    editor: i32 = -1
 }
 
 @derive(Copy, Eq)
@@ -120,7 +122,7 @@ fn Connection.read_json_rpc(mut c: Connection) -> Option<Message> needs { std.os
     let body = loop {
         match c.frames.next() {
             .Message(b) => break b
-            .Partial => { if !c.frames.fill() { return .None } }
+            .Partial => { if !c.wait_for_client(std.os.POLLIN) || !c.frames.fill() { return .None } }
             .Broken => fail ConnectionError { message: "jsonrpc: invalid header" }
         }
     }
@@ -157,7 +159,7 @@ pub fn Connection.answer(c: Connection, id: str, result: [u8]) -> bool needs { s
     out.push_str(",\"result\":")
     out.push_bytes(result)
     out.push_str("}")
-    ts.lsp.write_frame(c.output, out)
+    c.write_json_rpc(out)
 }
 
 /// Asks a project's process. Returns false when it's gone.
@@ -179,7 +181,7 @@ pub fn Connection.ask(c: Connection, n: u64, method: str, params: [u8]) -> str n
     w.string_field("method", method)
     w.raw_field("params", params)
     w.close('}')
-    let _ = ts.lsp.write_frame(c.output, w.out)
+    let _ = c.write_json_rpc(w.out)
     id
 }
 
@@ -204,7 +206,36 @@ pub fn Connection.answer_error(c: Connection, id: str, message: str) -> bool nee
     w.string_field("message", message)
     w.close('}')
     w.close('}')
-    ts.lsp.write_frame(c.output, w.out)
+    c.write_json_rpc(w.out)
+}
+
+fn Connection.write_json_rpc(c: Connection, body: [u8]) -> bool needs { std.os.Libc } {
+    if c.editor < 0 { return ts.lsp.write_frame(c.output, body) }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 32)
+    out.push_str("Content-Length: ${body.len()}\r\n\r\n")
+    out.push_bytes(body)
+    let at: u64 = 0
+    while at < out.len() {
+        // A socket that is ready has room for this much, so that the write itself doesn't wait.
+        let end = std.num.min(at + 16384, out.len())
+        if !c.wait_for_client(std.os.POLLOUT) || !ts.lsp.write_fully(c.output, out.view_range(at, end)) { return false }
+        at = end
+    }
+    true
+}
+
+/// Waits until the client of a session has sent something or takes more. Returns false when the editor has gone. A client that never reads
+/// would otherwise keep the language server from ending.
+fn Connection.wait_for_client(c: Connection, events: i16) -> bool needs { std.os.Libc } {
+    if c.editor < 0 { return true }
+    loop {
+        let batch = std.os.poll_batch(c.output, events)
+        // Only its end is of interest here, which `poll` always tells.
+        batch.items[1] = std.os.PollFd { fd: c.editor, events: 0, revents: 0 }
+        let _ = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(2), -1)? } catch { std.os.Errno { .. } => 0 }
+        if batch.items[1].revents != 0 { return false }
+        if batch.items[0].revents != 0 { return true }
+    }
 }
 
 fn Connection.write_message_pack(c: Connection, kind: u8, method: str, payload: [u8]) -> bool needs { std.os.Libc } {

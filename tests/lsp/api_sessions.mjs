@@ -289,6 +289,32 @@ const steps = {
         run.say("ended", ended);
     },
 
+    /** The end of the server's input while a client doesn't read its answer, and while one doesn't answer a question. */
+    async unread(run) {
+        const send = (socket, id, method, params) => {
+            const body = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+            socket.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+        };
+        const ask = { compilerOptions: { module: 99, moduleResolution: 100 }, resolveModuleNameCallback: "never" };
+        const clients = {
+            answer: socket => { socket.pause(); send(socket, 1, "echo", "x".repeat(4 << 20)); },
+            question: socket => {
+                socket.on("data", data => { if (String(data).includes('"id":1,')) send(socket, 2, "resolveModuleName", { resolver: 1, moduleName: "m", containingDirectory: root }); });
+                send(socket, 1, "createModuleResolver", ask);
+            },
+        };
+        for (const [name, talk] of Object.entries(clients)) {
+            const client = await run.start(), socket = connect((await run.request()).pipe);
+            socket.on("error", () => {});
+            talk(socket);
+            await wait(1000);
+            client.process.stdin.end();
+            run.say(name, await Promise.race([client.exited.then(() => "the server ends"), wait(3000).then(() => "the server waits")]));
+            client.process.kill("SIGKILL");
+            socket.destroy();
+        }
+    },
+
     /** Names for the socket, wrong parameters, and a client that doesn't speak the protocol. */
     async pipes(run) {
         await run.start();
