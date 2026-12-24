@@ -131,6 +131,44 @@ What tsb's memory holds when malloc's blocks take the most, with four checkers, 
 The same count for tsrs isn't possible from its binary. It has no symbols, and `MIMALLOC_SHOW_STATS=1` prints sizes instead of tables:
 on zod 36 MiB go through mimalloc, while 256 MiB are resident. The rest is in large mappings that tsrs makes itself.
 
+## Memory on VS Code
+
+**With four checkers tsb peaks at 4,085 MiB and tsrs at 2,655. But 680 MiB of that gap is memory that tsrs gives back early: with
+`TSRS_FREE_LEAVES=0` it peaks at 3,336.** Those are the trees and symbols of 3,670 test files that no other file imports. tsrs
+frees them once they are checked, if nothing gets written. Measured on 4 CPUs: tsb at f26f48b, median of 14 runs; tsrs built from
+source, two runs of each kind.
+
+Before 6acb776 tsb peaked at 4,587 MiB. Its four checkers reserved 3,320 MB and used 2,375, about 420 bytes for each type. The largest part
+was maps from nodes and symbols to rows, with 1,238 MB. `signature_links` filled 8% of its slots, `type_node_links` 7% and `node_links` 2%.
+
+### Giving back the pages of checked test files doesn't pay
+
+The rows of a file lie side by side in the columns of the store, so `madvise(MADV_DONTNEED)` can give whole pages back while the columns
+stay as they are. We tried that at 49ea4fa for these 3,670 files and 43 others that nobody imports. They have 782 MB of rows. **Small pages
+save 614 to 664 MiB but make the check 4 to 6% slower. Huge pages cost no measurable time, but save only 132 MiB. So tsb keeps the rows.**
+Mean differences over pairs of runs with and without it, with their standard errors, release builds, four checkers on 4 CPUs. All runs
+printed the same errors:
+
+| pages | order of loading | rows in whole pages | peak | time | CPU time | pairs |
+|---|---|---:|---:|---:|---:|---:|
+| 4 KiB | as it is | 756 MB | -614 ± 9 MiB | +5.7 ± 1.7% | +5.3 ± 1.5% | 9 |
+| 4 KiB | tests last | 774 MB | -664 ± 12 MiB | +4.2 ± 1.3% | +4.3 ± 0.9% | 9 |
+| 2 MiB | as it is | 123 MB | -100 ± 30 MiB | +3.7 ± 5.8% | +7.3 ± 3.9% | 3 |
+| 2 MiB | tests last | 146 MB | -132 ± 24 MiB | +0.4 ± 2.3% | +0.5 ± 2.2% | 9 |
+
+Loading the tests last does put them side by side: 96% of the nodes in the second half of the store are theirs. But a page of 2 MiB has the
+nodes of about 70 files, and what only tests import is loaded between them. In the last 30% of the store, 85 such files have 1.5% of the
+nodes, and each of them keeps the pages it lies in. A place of their own for these files would change that, but it's a second kind of
+store.
+
+It also takes more than a small change in one place:
+
+- Each file has to remember its rows in every column, the record types need a fixed layout, and the checkers' threads need access to the
+  system call.
+- The checker can still ask for a freed file. To name a type in an error, `get_alternative_containing_modules` goes through all modules.
+  With freed pages locked instead of empty, a small project made for this crashed there. VS Code didn't, and the test suite wasn't run this
+  way. tsrs has a check in such places (`is_unreadable_check_leaf`).
+
 ## zod at bcf4a34, in millions of instructions
 
 "Skipped" is what tsrs needs more when its shortcuts are off. "Price" is the rest of the gap: what the same work costs tsb extra.
