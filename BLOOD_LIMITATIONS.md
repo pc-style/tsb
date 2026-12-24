@@ -609,3 +609,13 @@ fn has_colon(path: str) -> bool { for b in std.bytes.of_str(path) { if b == ':' 
 
 The name suggests a view, but `of_str` answers a `Vec<u8>`, so each call allocates and copies. A search of one byte in a short path
 then costs more for the copy than for the search. `text.byte(i)` and `std.text.find_byte_in(text, from, to, byte)` read the text in place.
+
+## A parameter that is a view of an atomic number is refused with `invalid_bir`
+
+```blood
+fn take(next: view std.sync.Atomic<u64>) -> u64 { next.fetch_add(1, .AcqRel) }
+```
+
+`blood check` says `unsupported construct: invalid_bir (rule 44)`, or `(rule 33)` for `load`, and in a longer function it points at a
+loop or a result far from the call. Leave out `view`: parameters are borrowed anyway, so `next: std.sync.Atomic<u64>` counts on in the
+caller's number.
