@@ -274,6 +274,19 @@ priv struct GlobVisitor {
     visited: Set<str>
     /// The files each include pattern found first.
     results: Vec<Vec<str>>
+    /// What `read_ahead` found, by the path of the directory.
+    ahead: Map<str, GlobListing>
+}
+
+/// A directory to read. `real_path` is where it really is, or "" when it's a link or not known.
+priv struct GlobDirectory { path: str, real_path: str }
+
+/// What a directory has for the patterns.
+priv struct GlobListing {
+    /// Each with the first include pattern that it matches.
+    files: Vec<(u64, str)> = []
+    /// Those that can have matching files in them.
+    directories: Vec<GlobDirectory> = []
 }
 
 /// The files below `path` that match `includes` and not `excludes`, in the order of `includes`. `depth` limits how many
@@ -281,6 +294,21 @@ priv struct GlobVisitor {
 pub fn read_directory(path: str, extensions: [str], excludes: [str], includes: [str], depth: Option<u64>) -> Vec<str>
     needs { ts.vfs.Fs }
 {
+    let v = GlobVisitor.new(path, extensions, excludes, includes)
+    v.visit_all(get_base_paths(path, includes, v.case_sensitive), depth)
+}
+
+/// `read_directory` for all levels, with as many directories at once as there are threads.
+pub fn read_directory_in_parallel(path: str, extensions: [str], excludes: [str], includes: [str]) -> Vec<str>
+    needs { ts.vfs.Fs, std.tasks.Tasks }
+{
+    let v = GlobVisitor.new(path, extensions, excludes, includes)
+    let base_paths = get_base_paths(path, includes, v.case_sensitive)
+    v.read_ahead(base_paths)
+    v.visit_all(base_paths, .None)
+}
+
+priv fn GlobVisitor.new(path: str, extensions: [str], excludes: [str], includes: [str]) -> GlobVisitor needs { ts.vfs.Fs } {
     let case_sensitive = ts.vfs.Fs.use_case_sensitive_file_names()
     let v = GlobVisitor {
         had_includes: includes.len() > 0,
@@ -291,36 +319,68 @@ pub fn read_directory(path: str, extensions: [str], excludes: [str], includes: [
         case_sensitive,
         visited: Set.new(),
         results: [[]],
+        ahead: Map.new(),
     }
     while v.results.len() < v.file_includes.len() { v.results.push([]) }
-    for base_path in get_base_paths(path, includes, case_sensitive) { v.visit(base_path, depth, "") }
+    v
+}
+
+priv fn GlobVisitor.visit_all(mut v: GlobVisitor, base_paths: Vec<str>, depth: Option<u64>) -> Vec<str> needs { ts.vfs.Fs } {
+    for path in base_paths { v.visit(GlobDirectory { path: path.clone(), real_path: "" }, depth) }
     let files: Vec<str> = []
     for found in mut v.results { files.append_move(std.mem.take(mut found)) }
     files
 }
 
-/// Reads one directory. `known_real_path` is where it really is, or "" when it's a link or not known.
-priv fn GlobVisitor.visit(mut v: GlobVisitor, path: str, depth: Option<u64>, known_real_path: str) needs { ts.vfs.Fs } {
-    let real_path = if known_real_path != "" { known_real_path.clone() } else { ts.vfs.Fs.realpath(path) }
+/// Lists the directories below `base_paths`, one level after another. Those behind links are left out, because only `visit`, which
+/// goes in order, knows whether it has been there.
+priv fn GlobVisitor.read_ahead(mut v: GlobVisitor, base_paths: Vec<str>) needs { ts.vfs.Fs, std.tasks.Tasks } {
+    let level: Vec<GlobDirectory> = []
+    for path in base_paths { level.push(GlobDirectory { path: path.clone(), real_path: ts.vfs.Fs.realpath(path) }) }
+    while !level.is_empty() {
+        // One thread lists 32 directories in about 0.5 ms. Waking the others for fewer took 2 ms longer on zod.
+        let at_once = if level.len() < 32 { level.len() } else { 4 }
+        let found = std.tasks.par_map_dynamic(level, at_once) { d => v.list(d.path, d.real_path) }
+        let next: Vec<GlobDirectory> = []
+        let i: u64 = 0
+        for listing in move found {
+            for d in listing.directories { if d.real_path != "" { next.push(d.clone()) } }
+            v.ahead.insert(level[i].path.clone(), move listing)
+            i += 1
+        }
+        level = move next
+    }
+}
+
+/// Takes in one directory and what is below it.
+priv fn GlobVisitor.visit(mut v: GlobVisitor, directory: GlobDirectory, depth: Option<u64>) needs { ts.vfs.Fs } {
+    let path = directory.path.clone()
+    let real_path = if directory.real_path != "" { directory.real_path.clone() } else { ts.vfs.Fs.realpath(path) }
     if !v.visited.insert(path_key(real_path, v.case_sensitive)) { return }
+    let GlobListing { files, directories } = v.ahead.remove(path) ?? v.list(path, real_path)
+    for (ix, file) in move files { v.results[ix].push(move file) }
+    let below: Option<u64> = .None
+    if depth is .Some(levels) {
+        if levels <= 1 { return }
+        below = .Some(levels - 1)
+    }
+    for d in directories { v.visit(d, below) }
+}
+
+/// Reads one directory, which is at `real_path`.
+priv fn GlobVisitor.list(v: GlobVisitor, path: str, real_path: str) -> GlobListing from {} needs { ts.vfs.Fs } {
+    let out = GlobListing {}
     let entries = ts.vfs.Fs.get_accessible_entries(path)
     let name = ensure_trailing_directory_separator(path)
     let prefix = name.len()
-
     for file in entries.files {
         if !v.extensions.is_empty() && !file_extension_is_one_of(file, v.extensions) { continue }
         name.push(file)
         if find_match(v.excludes, name, false).is_none() {
             let found: Option<u64> = if v.had_includes { find_match(v.file_includes, name, false) } else { .Some(0) }
-            if found is .Some(ix) { v.results[ix].push(resolved_entry(path, name, file)) }
+            if found is .Some(ix) { out.files.push((ix, resolved_entry(path, name, file))) }
         }
         name = name[..prefix].clone()
-    }
-
-    let below: Option<u64> = .None
-    if depth is .Some(levels) {
-        if levels <= 1 { return }
-        below = .Some(levels - 1)
     }
     for directory in entries.directories {
         name.push(directory)
@@ -328,10 +388,11 @@ priv fn GlobVisitor.visit(mut v: GlobVisitor, path: str, depth: Option<u64>, kno
             && (!v.had_includes || find_match(v.directory_includes, name, true).is_some())
         if could_match {
             let child = if entries.symlinks.contains(directory) { "" } else { resolve_in_directory(real_path, directory) }
-            v.visit(resolved_entry(path, name, directory), below, child)
+            out.directories.push(GlobDirectory { path: resolved_entry(path, name, directory), real_path: child })
         }
         name = name[..prefix].clone()
     }
+    out
 }
 
 /// `name`, which is `entry` of the directory `path`. A backslash in an entry separates directories, as in every other path, so

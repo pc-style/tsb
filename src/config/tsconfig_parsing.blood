@@ -43,7 +43,7 @@ priv fn list_config_file(name: str, text: str, mut files: DiagFileList) -> FileI
 /// `options_raw` is how they were written, under `compilerOptions`. Fails when the file can't be read.
 pub fn get_parsed_command_line_of_config_file(
     config_file_name: str, options: CompilerOptions, options_raw: ConfigObject, mut files: DiagFileList,
-) -> ParsedCommandLine needs { ts.vfs.Fs } fails { Diagnostic } {
+) -> ParsedCommandLine needs { ts.vfs.Fs, std.tasks.Tasks } fails { Diagnostic } {
     let .Some(text) = ts.vfs.Fs.read_file(config_file_name) else {
         fail new_compiler_diagnostic(.Cannot_read_file_0, [config_file_name.clone()])
     }
@@ -68,7 +68,7 @@ pub fn parse_config_file_text_to_json(file_name: str, text: str, mut files: Diag
 pub fn parse_json_source_file_config_file_content(
     source: TsConfigSourceFile, base_path: str, existing_options: CompilerOptions,
     existing_options_raw: ConfigObject, mut files: DiagFileList,
-) -> ParsedCommandLine needs { ts.vfs.Fs } {
+) -> ParsedCommandLine needs { ts.vfs.Fs, std.tasks.Tasks } {
     let errors: Vec<Diagnostic> = []
     let config = parse_config(source, base_path, [], mut files, mut errors)
     let file = ConfigFile.new(source)
@@ -83,7 +83,7 @@ pub fn parse_json_source_file_config_file_content(
 pub fn parse_json_config_file_content(
     move json: ConfigObject, base_path: str, existing_options: CompilerOptions, config_file_name: str,
     mut files: DiagFileList,
-) -> ParsedCommandLine needs { ts.vfs.Fs } {
+) -> ParsedCommandLine needs { ts.vfs.Fs, std.tasks.Tasks } {
     let errors: Vec<Diagnostic> = []
     let config = parse_own_config_of_json(move json, base_path, config_file_name, mut errors)
     config.apply_extended_configs(config_file_name, base_path, [], mut files, mut errors)
@@ -420,7 +420,7 @@ priv fn RawArray.to_json(a: RawArray) -> str {
 priv fn parse_config_file_content(
     move source: Option<ConfigFile>, move config: ParsedTsconfig, config_file_name: str, base_path: str,
     existing_options: CompilerOptions, existing_options_raw: ConfigObject, move errors: Vec<Diagnostic>,
-) -> ParsedCommandLine needs { ts.vfs.Fs } {
+) -> ParsedCommandLine needs { ts.vfs.Fs, std.tasks.Tasks } {
     let base_directory = if config_file_name != "" { get_directory_path(config_file_name) } else { base_path.clone() }
     let existing = ParsedCompilerOptions { options: existing_options.clone(), unresolved_paths: ConfigObject.new() }
     merge_parsed_compiler_options(mut config.options, existing, raw_compiler_options(existing_options_raw))
@@ -623,7 +623,7 @@ priv fn project_reference_location(source: Option<ConfigFile>, index: u64, name:
 // ---- root files
 
 /// Looks for the root files again: `ReloadFileNamesOfParsedCommandLine`.
-pub fn ParsedCommandLine.reload_file_names(mut line: ParsedCommandLine) needs { ts.vfs.Fs } {
+pub fn ParsedCommandLine.reload_file_names(mut line: ParsedCommandLine) needs { ts.vfs.Fs, std.tasks.Tasks } {
     let .Some(specs) = line.config_file_specs else { return }
     let (names, literal_count) = get_file_names_from_config_specs(specs, line.base_directory, line.options, line.content_mappers)
     line.file_names = names
@@ -634,15 +634,20 @@ pub fn ParsedCommandLine.reload_file_names(mut line: ParsedCommandLine) needs { 
 /// that an `include` ending in `.json` finds.
 priv fn get_file_names_from_config_specs(
     specs: ConfigFileSpecs, base_path: str, options: CompilerOptions, content_mappers: Vec<ts.contentmapper.Mapper>,
-) -> (Vec<str>, u64) needs { ts.vfs.Fs } {
+) -> (Vec<str>, u64) needs { ts.vfs.Fs, std.tasks.Tasks } {
     let case_sensitive = ts.vfs.Fs.use_case_sensitive_file_names()
     let mapper_matcher = new_content_mapper_file_matcher(content_mappers, base_path, case_sensitive)
     // By path key, so that spellings of one path count once where case doesn't matter.
     let literal: std.OrderedMap<str, str> = std.OrderedMap.new()
     let wildcard: std.OrderedMap<str, str> = std.OrderedMap.new()
     let wildcard_json: std.OrderedMap<str, str> = std.OrderedMap.new()
+    // Where these files are, up to the first dot of their names. Files that differ only in their extensions share that.
+    let places: Set<str> = Set.new()
     for name in specs.validated_file_names {
-        if !mapper_matcher.is_unclaimed(name) { literal.insert(path_key(name, case_sensitive), name.clone()) }
+        if mapper_matcher.is_unclaimed(name) { continue }
+        let key = path_key(name, case_sensitive)
+        places.insert(path_to_first_dot(key))
+        literal.insert(move key, name.clone())
     }
 
     let groups = get_supported_extensions(options, ts.contentmapper.extensions_of(content_mappers))
@@ -653,8 +658,8 @@ priv fn get_file_names_from_config_specs(
         let json_specs: Vec<str> = []
         for spec in specs.validated_include_specs { if spec.ends_with(EXTENSION_JSON) { json_specs.push(spec.clone()) } }
         let json_matcher = SpecMatcher.new(json_specs, base_path, .Files, case_sensitive)
-        let found = read_directory(
-            base_path, extensions, specs.validated_exclude_specs, specs.validated_include_specs, .None,
+        let found = read_directory_in_parallel(
+            base_path, extensions, specs.validated_exclude_specs, specs.validated_include_specs,
         )
         for file in found {
             if mapper_matcher.is_unclaimed(file) { continue }
@@ -664,6 +669,10 @@ priv fn get_file_names_from_config_specs(
                 if is_included && !literal.contains(key) && !wildcard_json.contains(key) {
                     wildcard_json.insert(move key, file.clone())
                 }
+                continue
+            }
+            if places.insert(path_to_first_dot(key)) {
+                wildcard.insert(move key, file.clone())
                 continue
             }
             // Of `a.ts`, `a.d.ts` and `a.js` in one directory, only the first is a source; the others are its outputs.
@@ -677,6 +686,12 @@ priv fn get_file_names_from_config_specs(
     wildcard.for_each { _, name => files.push(name.clone()) }
     wildcard_json.for_each { _, name => files.push(name.clone()) }
     (files, literal.len())
+}
+
+priv fn path_to_first_dot(path: str) -> str {
+    let base = base_name_of(path)
+    let dot = base.find(".") catch { NotFound { .. } => return path.clone() }
+    path[..path.len() - base.len() + dot].clone()
 }
 
 /// The extensions of source files. Each group belongs to one module format and goes from high to low priority.
