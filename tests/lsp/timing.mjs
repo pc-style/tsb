@@ -139,6 +139,25 @@ const now = await errors();
 check(`the import leads to the new file: ${now}, not 6307,2322`, now === "6307,2322");
 await creator.close();
 
+// The client tells of new files, but not of their new folders. A project without references keeps what only packages had a say in, and a
+// folder that wasn't there isn't one of them: for a file in it, for a name with a slash at the end, and for types.
+const unreferenced = join(root, "unreferenced"), user = join(unreferenced, "main.ts"), userText = `import { two } from "./new/two";\nimport { three } from "./other/";\ntwo; three; four;\n`;
+mkdirSync(unreferenced);
+writeFileSync(join(unreferenced, "tsconfig.json"), JSON.stringify({ compilerOptions: { module: "esnext", moduleResolution: "bundler", typeRoots: ["types"], types: ["four"] }, files: ["main.ts"] }));
+writeFileSync(user, userText);
+const teller = await start(), codes = async () => (await teller.request("textDocument/diagnostic", { textDocument: { uri: uriOf(user) } })).result?.items.map(d => d.code).join();
+teller.open(user, userText);
+check("the folders are missing at first", await codes() === "2307,2307,2304");
+const come = { "new/two.ts": "export const two = 2;\n", "other/index.ts": "export const three = 3;\n", "types/four/index.d.ts": "declare const four: number;\n" };
+for (const [name, text] of Object.entries(come)) {
+    mkdirSync(join(unreferenced, name, ".."), { recursive: true });
+    writeFileSync(join(unreferenced, name), text);
+    teller.notify("workspace/didChangeWatchedFiles", { changes: [{ uri: uriOf(join(unreferenced, name)), type: 1 }] });
+    const left = await codes(), wanted = { "new/two.ts": "2307,2304", "other/index.ts": "2304", "types/four/index.d.ts": "" }[name];
+    check(`${name} is found in its new folder: ${left}, not ${wanted}`, left === wanted);
+}
+await teller.close();
+
 // A search in more projects than run at once ends the process of the open file. Requests for that file need it again meanwhile.
 const many = join(root, "many"), names = Array.from({ length: 60 }, (_, i) => `user${i}`);
 const add = (name, text, config) => { mkdirSync(join(many, name), { recursive: true }); writeFileSync(join(many, name, "main.ts"), text); writeFileSync(join(many, name, "tsconfig.json"), JSON.stringify(config)); };
