@@ -40,7 +40,7 @@ error and needs a message to go on.
 
 ## Who owns what
 
-A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-24T00:05Z; the others are done:
+A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-24T00:47Z; the others are done:
 
 **The goal since 15:00Z is to be faster than tsrs.** The table under "Speed" in ROADMAP.md says which thread has which part of the work.
 
@@ -68,12 +68,13 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
   after `export type *` (23232ca). Inference and conditional types are done (22c6cd2).
 - 26: the editor after today's changes to the checker, with canceled requests, and how long answers take beside `tsc --lsp`. Sorting and comparing
   is done (41f4610).
-- 27: where trpc loses its time with four checkers, 1.17 times that of tsrs. Relations are done (9b65708).
+- 27: where trpc loses its time with four checkers: 1.11 times that of tsrs at f2b5331, and 1.05 with one. Relations are done (9b65708).
 - 28: smaller hot code, for fewer instruction cache misses. Member resolution (a1cfe43), unions and intersections (7fcfaa1) are done.
 - 29: nothing at the moment. The memory of the checkers' rows and link tables is done (6acb776).
 - 31: nothing at the moment. Loading with several threads (de1635e) and the memory of `U64Map`, `KeyTable` and `ListPool` (e8a2760) are done.
-- 32: nothing at the moment. VS Code opens in the editor with 2.2 GB, where `tsc` takes 3.6, now that a reload doesn't copy trees. Searches ask
-  again or fail when a project's process ends, and edits no longer wait for a search in other projects (49a01fe).
+- 32: a TS6059 that names an old `rootDir` after a config edit, then why effect takes 1.7 s after a `tsconfig.json` edit where `tsc` takes 0.3.
+  VS Code opens in the editor with 2.2 GB where `tsc` takes 3.6 (518a4e3), and searches are complete when a project's process ends (eaac334).
+
 
 macOS and Windows wait: testing on a Mac needs a machine that costs money.
 
