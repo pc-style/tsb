@@ -10,11 +10,9 @@ const ALL_SUPPORTED_EXTENSIONS: [str; 11] = [".ts", ".tsx", ".d.ts", ".js", ".js
 const NO_TASK: u32 = 0xffff_ffff
 
 /// One request for a file. Most lead to a file that another request has loaded already, and a big program has ten for each file.
-/// The worker that loads a file makes those for the files it needs.
+/// The worker that loads a file makes those for the files it needs. One thread goes through all of them again and again, so what few
+/// of them have is in `details`.
 struct ParseTask {
-    /// Empty with a row in `FilesParser.ahead`, which has the names. `FilesParser.file_name` and `path_of` find them.
-    file_name: str
-    path: str
     include_reason: ReasonId = NO_REASON
     package_id: Option<Box<ts.module.PackageId>> = .None
     is_lib_file: bool = false
@@ -35,15 +33,40 @@ struct ParseTask {
     /// The tasks of the files that this one needs, from the first to before the last. They are made together.
     sub_tasks: u32 = 0
     sub_tasks_end: u32 = 0
-    problems: Vec<ProcessingDiagnostic> = []
     /// The task for the output that replaces this source of a referenced project.
     redirected: u32 = NO_TASK
-    /// The text of a supplemental file, which was made together with the file that asks for it.
-    mapped: Option<Box<MappedSource>> = .None
     /// The row of `FilesParser.fresh` that has what was loaded for the task. `load_ahead` gives out the first ones.
     row: u32 = NO_TASK
     /// The row of `FilesParser.loaded`, once that was taken in.
     result: u32 = NO_TASK
+    /// The names among them, but for a task with a row in `FilesParser.ahead`, which has them too. `FilesParser.file_name` and
+    /// `path_of` know where to look.
+    details: Option<Box<TaskDetails>> = .None
+}
+
+struct TaskDetails {
+    file_name: str
+    path: str
+    problems: Vec<ProcessingDiagnostic> = []
+    /// The text of a supplemental file, which was made together with the file that asks for it.
+    mapped: Option<Box<MappedSource>> = .None
+}
+
+fn ParseTask.new(move file_name: str, move path: str) -> ParseTask {
+    ParseTask { details: .Some(Box.new(TaskDetails { file_name, path })) }
+}
+
+fn ParseTask.add_problem(mut t: ParseTask, move problem: ProcessingDiagnostic) {
+    let details = std.mem.take(mut t.details) ?? Box.new(TaskDetails { file_name: "", path: "" })
+    details.slot[0].problems.push(move problem)
+    t.details = .Some(move details)
+}
+
+fn ParseTask.take_problems(mut t: ParseTask) -> Vec<ProcessingDiagnostic> from {} {
+    let .Some(details) = std.mem.take(mut t.details) else { return [] }
+    let problems = std.mem.take(mut details.slot[0].problems)
+    t.details = .Some(move details)
+    problems
 }
 
 fn boxed_package_id(id: ts.module.PackageId) -> Option<Box<ts.module.PackageId>> {
@@ -283,7 +306,11 @@ fn FilesParser.add_root_tasks(mut w: FilesParser, l: FileLoader, config: ParsedC
     let i: u32 = 0
     for task in move tasks {
         task.include_reason = w.includes.add_reason(FileIncludeReason { kind: .RootFile, index: i })
-        for problem in mut task.problems { problem.reason = task.include_reason }
+        let problems = task.take_problems()
+        for problem in move problems {
+            problem.reason = task.include_reason
+            task.add_problem(move problem)
+        }
         w.tasks.push(move task)
         i += 1
     }
@@ -301,16 +328,18 @@ fn FilesParser.add_root_tasks(mut w: FilesParser, l: FileLoader, config: ParsedC
     }
     let containing_file = resolve_in_directory(l.base_directory, ts.module.INFERRED_TYPES_CONTAINING_FILE)
     let path = l.to_path(containing_file)
-    w.tasks.push(ParseTask { file_name: containing_file, path, is_for_automatic_type_directive: true })
+    w.tasks.push(ParseTask { is_for_automatic_type_directive: true, ..ParseTask.new(containing_file, path) })
 }
 
 fn FileLoader.root_file_task(l: FileLoader, file_name: str, reference_text: str) -> ParseTask needs { ts.vfs.Fs } {
     match l.get_source_file_from_reference(file_name, reference_text) {
-        .Ok((name, path)) => ParseTask { file_name: name.clone(), path: path.clone() },
-        .Err((msg, args)) => ParseTask {
-            file_name: file_name.clone(), path: l.to_path(file_name), failed_lookup: true,
-            problems: [ProcessingDiagnostic { reason: NO_REASON, msg, args: args.clone() }],
-        },
+        .Ok((name, path)) => ParseTask.new(name.clone(), path.clone()),
+        .Err((msg, args)) => {
+            let task = ParseTask.new(file_name.clone(), l.to_path(file_name))
+            task.failed_lookup = true
+            task.add_problem(ProcessingDiagnostic { reason: NO_REASON, msg, args: args.clone() })
+            task
+        }
     }
 }
 
@@ -404,7 +433,7 @@ fn FilesParser.load_rest(
             w.tasks[t].row = row
         } else {
             let job = w.tasks[t].load_job()
-            if std.mem.take(mut w.tasks[t].mapped) is .Some(source) { job.mapped = .Some([source.take()]) }
+            if w.tasks[t].take_mapped() is .Some(source) { job.mapped = .Some([source.take()]) }
             rest.push(move job)
             rest_tasks.push(t)
         }
@@ -427,11 +456,19 @@ fn FilesParser.load_rest(
     }
 }
 
+/// For a task that has its names.
 fn ParseTask.load_job(t: ParseTask) -> LoadJob {
     LoadJob {
-        file_name: t.file_name.clone(), path: t.path.clone(), is_lib_file: t.is_lib_file,
+        file_name: t.names().file_name.clone(), path: t.names().path.clone(), is_lib_file: t.is_lib_file,
         is_for_automatic_type_directive: t.is_for_automatic_type_directive,
     }
+}
+
+fn ParseTask.take_mapped(mut t: ParseTask) -> Option<Box<MappedSource>> from {} {
+    let .Some(details) = std.mem.take(mut t.details) else { return .None }
+    let mapped = std.mem.take(mut details.slot[0].mapped)
+    t.details = .Some(move details)
+    mapped
 }
 
 /// What a file is loaded as. Tasks with the same key load the same.
@@ -446,19 +483,30 @@ fn is_path_key(path: view str, file_name: view str, is_lib_file: bool, is_for_au
     path == file_name && !is_lib_file && !is_for_automatic_type_directive
 }
 
-fn ParseTask.has_path_as_key(t: ParseTask) -> bool { is_path_key(t.path, t.file_name, t.is_lib_file, t.is_for_automatic_type_directive) }
+/// For a task that has its names, as the next two.
+fn ParseTask.names(t: ParseTask) -> view TaskDetails from { t } {
+    if t.details is .Some(details) { details.slot[0] } else { unreachable("a request without names") }
+}
 
-fn ParseTask.key(t: ParseTask) -> str { load_key(t.path, t.file_name, t.is_lib_file, t.is_for_automatic_type_directive) }
+fn ParseTask.has_path_as_key(t: ParseTask) -> bool {
+    is_path_key(t.names().path, t.names().file_name, t.is_lib_file, t.is_for_automatic_type_directive)
+}
+
+fn ParseTask.key(t: ParseTask) -> str {
+    load_key(t.names().path, t.names().file_name, t.is_lib_file, t.is_for_automatic_type_directive)
+}
 fn LoadJob.key(job: LoadJob) -> str { load_key(job.path, job.file_name, job.is_lib_file, job.is_for_automatic_type_directive) }
 
 fn FilesParser.file_name(w: FilesParser, t: u32) -> view str {
     let task: view ParseTask = w.tasks[t]
-    if task.row.to_u64() < w.ahead.len() { w.ahead[task.row].file_name } else { task.file_name }
+    if task.row.to_u64() < w.ahead.len() { return w.ahead[task.row].file_name }
+    if task.details is .Some(details) { details.slot[0].file_name } else { "" }
 }
 
 fn FilesParser.path_of(w: FilesParser, t: u32) -> view str {
     let task: view ParseTask = w.tasks[t]
-    if task.row.to_u64() < w.ahead.len() { w.ahead[task.row].path } else { task.path }
+    if task.row.to_u64() < w.ahead.len() { return w.ahead[task.row].path }
+    if task.details is .Some(details) { details.slot[0].path } else { "" }
 }
 
 fn FilesParser.key_of(w: FilesParser, t: u32) -> str {
@@ -514,15 +562,16 @@ struct LoadQueue {
 /// The row of the file that a task asks for, which waits in the queue if it's new. `key` is the task's, or "" when that is its path.
 /// The names of a new file move from the task to the queue.
 fn LoadQueue.ask(mut q: LoadQueue, mut task: ParseTask, move key: str) -> u32 {
-    let known = if key.is_empty() { q.rows.lookup(task.path) } else { q.rows.lookup(key) }
+    let known = if key.is_empty() { q.rows.lookup(task.names().path) } else { q.rows.lookup(key) }
     if known is .Some(row) { return row }
     let row = q.rows.len().to_u32()
-    q.rows.insert(if key.is_empty() { task.path.clone() } else { key }, row)
+    let .Some(details) = std.mem.take(mut task.details) else { return unreachable("a request without names") }
+    let TaskDetails { file_name, path, .. } = details.take()
+    q.rows.insert(if key.is_empty() { path.clone() } else { key }, row)
     q.unfinished += 1
     if task.is_lib_file { q.libs.push(row) } else { q.files.push(row) }
     q.jobs.push(LoadJob {
-        row, file_name: std.mem.take(mut task.file_name), path: std.mem.take(mut task.path), is_lib_file: task.is_lib_file,
-        is_for_automatic_type_directive: task.is_for_automatic_type_directive,
+        row, file_name, path, is_lib_file: task.is_lib_file, is_for_automatic_type_directive: task.is_for_automatic_type_directive,
     })
     row
 }
@@ -610,8 +659,7 @@ fn FileLoader.load_from_queue(
         for i in 0..rows.len() {
             if rows[i] == NO_TASK { continue }
             loaded.refs[i].row = rows[i]
-            loaded.refs[i].file_name = ""
-            loaded.refs[i].path = ""
+            loaded.refs[i].details = .None
         }
         if shares && std.mem.take(mut loaded.parts) is .Some(parts) { loaded.store = together.add(mut parts, mut []) }
         files.push((job.row, Box.new(move loaded)))
@@ -657,7 +705,7 @@ fn finish_job(
     let (new, all_done) = queue.with { mut q =>
         let before = q.unfinished
         if redirect is .Some((file_name, path)) {
-            let output = ParseTask { file_name: file_name.clone(), path: path.clone(), is_lib_file: job.is_lib_file }
+            let output = ParseTask { is_lib_file: job.is_lib_file, ..ParseTask.new(file_name.clone(), path.clone()) }
             let key = output.key()
             let _ = q.ask(mut output, move key)
         }
@@ -739,7 +787,7 @@ fn FilesParser.finish(mut w: FilesParser, t: u32, case_sensitive: bool) {
         // The output counts as included for the same reason. Its depth is the source's, not one more.
         let (is_lib_file, include_reason) = (w.tasks[t].is_lib_file, w.tasks[t].include_reason)
         w.tasks[t].redirected = w.tasks.len().to_u32()
-        w.tasks.push(ParseTask { file_name: file_name.clone(), path: path.clone(), is_lib_file, include_reason })
+        w.tasks.push(ParseTask { is_lib_file, include_reason, ..ParseTask.new(file_name.clone(), path.clone()) })
         w.tasks[t].sub_tasks_end = w.tasks.len().to_u32()
         if w.kept.is_wanted { w.keep(w.key_of(t), move loaded) }
         return
@@ -758,8 +806,7 @@ fn FilesParser.finish(mut w: FilesParser, t: u32, case_sensitive: bool) {
         // The next program has other rows.
         for r in mut loaded.slot[0].refs {
             if r.row == NO_TASK { continue }
-            r.file_name = w.ahead[r.row].file_name.clone()
-            r.path = w.ahead[r.row].path.clone()
+            r.details = .Some(Box.new(TaskDetails { file_name: w.ahead[r.row].file_name.clone(), path: w.ahead[r.row].path.clone() }))
             r.row = NO_TASK
         }
     } else {
@@ -775,7 +822,7 @@ fn FilesParser.finish(mut w: FilesParser, t: u32, case_sensitive: bool) {
             r.file = file
             id = w.includes.add_reason(move r)
         }
-        w.tasks[t].problems.push(ProcessingDiagnostic { reason: id, msg, args })
+        w.tasks[t].add_problem(ProcessingDiagnostic { reason: id, msg, args })
     }
     for i in 0..refs.len() {
         refs[i].include_reason = ReasonId { i: (w.includes.reasons.len() + i).to_u32() }
@@ -789,9 +836,8 @@ fn FilesParser.finish(mut w: FilesParser, t: u32, case_sensitive: bool) {
         let include_reason = w.includes.add_reason(FileIncludeReason {
             kind: .ContentMapperSupplemental, file: (w.includes.paths.len() - 1).to_u32(),
         })
-        w.tasks.push(ParseTask {
-            path: path_key(file_name, case_sensitive), file_name, include_reason, mapped: .Some(Box.new(source.clone())),
-        })
+        let details = TaskDetails { path: path_key(file_name, case_sensitive), file_name, mapped: .Some(Box.new(source.clone())) }
+        w.tasks.push(ParseTask { include_reason, details: .Some(Box.new(move details)) })
     }
     w.tasks[t].sub_tasks_end = w.tasks.len().to_u32()
     w.libs.append_move(move libs)
