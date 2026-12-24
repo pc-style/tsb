@@ -152,6 +152,8 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   `tsb --watch` reports what a fresh run of either compiler reports.
 - `tsc --watch` can keep its old answer when `tsconfig.json` is saved during a build, or twice at once. `tsb --watch` reports what a
   fresh run reports.
+- `tsc -b --watch` misses a file that is added to a project while the only config that refers to the project is gone. When that config is
+  back, `tsb` builds the file, as a fresh run of either compiler does.
 - `TS_WATCH_DEBUG` has one line for the events of all directories, where `tsc` has one for each, and doesn't say which files are read again.
 - `--explainFiles` can list the importers of a referenced project's source in another order, and `--traceResolution` can say "Found" at
   another lookup of a `package.json`. `tsc`'s threads decide both, so they vary between runs. With `--singleThreaded` both are equal.
