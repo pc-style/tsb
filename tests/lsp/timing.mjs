@@ -329,6 +329,26 @@ const wideErrors = await Promise.race([reader.request("textDocument/diagnostic",
 check("a project with many directories answers", wideErrors.result?.items.map(d => d.code).join() === "2322");
 reader.process.kill("SIGKILL");
 
+// The implementations of a module are its imports. One search finds them all, so they take about as long as its references, not 1500 times.
+const imported = join(root, "imported"), importer = `import { one } from "./main";\none;\n${"// no import\n".repeat(200)}`;
+mkdirSync(imported);
+writeFileSync(join(imported, "main.ts"), texts.a);
+for (let i = 0; i < 1500; i++) writeFileSync(join(imported, `user${i}.ts`), importer);
+writeFileSync(join(imported, "tsconfig.json"), JSON.stringify({ include: ["*"] }));
+const seeker = await start(), onModule = { textDocument: { uri: uriOf(join(imported, "user0.ts")) }, position: { line: 0, character: 24 } };
+seeker.open(join(imported, "user0.ts"), importer);
+await seeker.request("textDocument/hover", onModule);
+const timed = async (method, params) => {
+    const begun = performance.now(), { result } = await seeker.request(method, params);
+    return { count: result?.length, ms: performance.now() - begun };
+};
+const references = await timed("textDocument/references", { ...onModule, context: { includeDeclaration: true } });
+const implementations = await timed("textDocument/implementation", onModule);
+console.log(`references of a module: ${references.ms.toFixed()} ms, implementations: ${implementations.ms.toFixed()} ms`);
+check(`the module has ${references.count} references and ${implementations.count} implementations`, implementations.count >= 1500);
+check("implementations of a module take one search", implementations.ms < 20 * references.ms + 100);
+seeker.process.kill("SIGKILL");
+
 rmSync(root, { recursive: true });
 console.log(failed ? `${failed} wrong` : "all right");
 process.exit(failed ? 1 : 0);

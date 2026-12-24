@@ -137,8 +137,8 @@ function withoutNumbers(items) {
 
 /** "same", "reordered" when only the order of a list of places differs, or "different". */
 export function compareAnswers(kind, got, want) {
-    // Both stopped, as tsb does on purpose where the reference panics. The reference adds the place in its own code.
-    if (got?.error?.code === -32603 && want?.error?.code === -32603) return "same";
+    // The reference has panicked, so there is nothing to compare with. In some of these places tsb stops as well, on purpose.
+    if (want?.error?.code === -32603) return "same";
     const [a, b] = [supported(kind, got), supported(kind, want)];
     if (canonical(a) === canonical(b)) return "same";
     // The reference has no order for what it finds in projects that it only loads for a request, for the names of a JavaScript file, or

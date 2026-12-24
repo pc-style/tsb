@@ -12,12 +12,13 @@
 // question that nobody waits for. What a difference can be:
 //   wrong        a new tsb answers something else than a new reference, or every tsb something else than every reference
 //   stale        the running tsb answers something else than a new one and than the running reference
-//   stale-both   the running servers agree, and so do the new ones. Questions that go through several projects aren't reported here,
-//                because every one that an earlier question has loaded counts.
+//   crash        a process of tsb ends while it works on the answer, whatever the reference says
+//   stale-both   the running servers agree, and so do the new ones. Questions that go through several projects and the errors in config
+//                files aren't reported here, because every project that an earlier question has loaded counts.
 // Not reported: `reference`, when only the running reference differs from a new one; and `undecided`, when several sessions of the
-// reference don't agree, because the order in which it goes through files is random, or when a question that goes through several
-// projects gets the same answer from both once they have brought all projects up to date; and `left out`, when tsb writes that a part
-// of its answer isn't there yet.
+// reference don't agree, because the order in which it goes through files is random, when only the reference needs longer than
+// --timeout seconds (60), or when a question that goes through several projects gets the same answer from both once they have brought all
+// projects up to date; and `left out`, when tsb writes that a part of its answer isn't there yet.
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -135,6 +136,8 @@ function openProject(project) {
 const start = (command, workspace) => new Server(command, workspace).start();
 /** A server that knows nothing of what came before, and so gets no question that is canceled. */
 const startFresh = async (command, workspace) => Object.assign(await start(command, workspace), { isFresh: true });
+const isLate = answer => answer?.error?.code === "timeout";
+const hasCrashed = (server, from) => server.isOurs && server.client.stderr.includes("blood trap", from) && !server.client.stderr.includes("todo.blood", from);
 const same = (step, a, b) => compareAnswers(step.kind, a, b) !== "different";
 /** Nobody types faster than this. Some mistakes only show when a server has gone on with one edit before the next one comes. */
 const breath = () => new Promise(done => setTimeout(done, 20));
@@ -157,6 +160,9 @@ async function judge(workspace, steps, refs = 1) {
         const answers = { tsb: ours, "new tsb": newOurs, reference: theirs[0], "new reference": newTheirs[0] };
         const agree = (a, list) => list.some(b => same(last, a, b)), areSure = list => list.every(a => same(last, a, list[0]));
         if (ours === undefined) return { answers };
+        if (all.some((s, i) => hasCrashed(s, written[i]))) return { verdict: "crash", answers };
+        // The reference can need minutes for a question about something that thousands of files use. That says nothing about tsb's answer.
+        if (![ours, newOurs].some(isLate) && [...theirs, ...newTheirs].some(isLate)) return { verdict: "undecided", answers };
         const verdict = same(last, ours, newOurs)
             ? agree(ours, theirs) ? undefined : agree(ours, newTheirs) ? "reference" : areSure([...theirs, ...newTheirs]) ? "wrong" : "undecided"
             : !agree(newOurs, newTheirs) ? areSure(newTheirs) ? "wrong" : "undecided" : agree(ours, theirs) ? "stale-both" : "stale";
@@ -263,6 +269,7 @@ async function explore(workspace, seed, times) {
                 const question = chooser.question();
                 if (!question) continue;
                 if (question.kind !== "published" && chooser.r.chance(+options.cancel)) question.stopAfter = chooser.r.pick(DELAYS);
+                const ours = [running[0], fresh], written = ours.map(s => s.client.stderr.length);
                 const begun = performance.now(), [got, want, renewed] = await Promise.all([running[0], running[1], fresh].map(async (s, k) => {
                     const answer = await s.ask(question);
                     if (i === 0 && question.kind !== "published") times.push([k, step?.do ?? "start", performance.now() - begun]);
@@ -271,8 +278,8 @@ async function explore(workspace, seed, times) {
                 const count = asked[question.kind] ??= [0, 0, 0], result = want?.result?.items ?? want?.result;
                 count[want?.error ? 2 : !result || result.length === 0 ? 1 : 0]++;
                 steps.push(question);
-                const verdict = !same(question, got, renewed) ? same(question, got, want) ? "stale-both" : "stale" : same(question, got, want) ? undefined : "wrong";
-                if (verdict === "stale-both" && throughProjects.test(question.kind)) continue;
+                const verdict = ours.some((s, k) => hasCrashed(s, written[k])) ? "crash" : !same(question, got, renewed) ? same(question, got, want) ? "stale-both" : "stale" : same(question, got, want) ? undefined : "wrong";
+                if (verdict === "stale-both" && (throughProjects.test(question.kind) || question.kind === "published")) continue;
                 const key = `${verdict} ${question.kind}`;
                 if (verdict && !found.has(key)) found.set(key, { verdict, steps: [...steps] });
             }
@@ -305,7 +312,7 @@ if (flags.has("--replay")) {
         for (const { steps } of [...found.values()].slice(0, +options.most)) {
             const kind = steps.at(-1).kind, first = await judge(workspace, steps, +options.refs);
             const count = verdict => { counts[`${verdict} ${kind}`] = (counts[`${verdict} ${kind}`] ?? 0) + 1; };
-            if (!["wrong", "stale", "stale-both"].includes(first.verdict)) {
+            if (!["wrong", "stale", "stale-both", "crash"].includes(first.verdict)) {
                 count(first.verdict ?? "gone");
                 console.log(`  ${first.verdict ?? "gone"} when repeated: ${describe(steps.at(-1))}`);
                 continue;
