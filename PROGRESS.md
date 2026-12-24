@@ -41,7 +41,7 @@ error and needs a message to go on.
 
 ## Who owns what
 
-A finished thread keeps its context, so ask the one that wrote the code. As of 2026-12-24T11:30Z only the lead and 26 have work:
+A finished thread keeps its context, so ask the one that wrote the code. As of 2026-12-24T14:50Z only the lead has work:
 
 **The goal since 15:00Z is to be faster than tsrs.** The table under "Speed" in ROADMAP.md says which thread has which part of the work.
 
@@ -88,8 +88,11 @@ A finished thread keeps its context, so ask the one that wrote the code. As of 2
   `node_modules`. Of 102,488 projects left out while files came and went at random, one had the file: it was written during the search.
   With hovers in between, none of 102,753 had it.
   Random edits (`random.mjs`) ran on effect at 43880c7, on the lead's orb: 704 edits and 3,798 questions. They found that `tsb` wasn't told of
-  edits to a config file above the opened folder (fixed in 17b672a) and one open difference, `errors-of-other-configs.json`. They haven't run on
-  VS Code. The language server
+  edits to a config file above the opened folder (fixed in 17b672a) and one open difference, `errors-of-other-configs.json`. On
+  VS Code, 11 runs with 352 edits and 1,818 questions found three mistakes, all fixed: an augmented class was offered twice (a9fa15c), a
+  search for the implementations of a module went through all files once per import (938d438; `log.js` has 2,421: 0.4 s, `tsc` 369 s), and a
+  decorator whose class had lost its first line ended the project's process (40bcdaa). On trpc they found that projects stayed loaded for
+  files that were open before (d5ae8e5). The language server
   no longer hangs on projects with 32 directories on one level (a6d9e23), and sorting and comparing is done (41f4610).
 - 27: nothing at the moment. trpc with four checkers takes 1.09 times as long as tsrs, on 4 CPUs at e49164e and on 16 at 43880c7. Copying each
   thread's trees into the program costs 58 ms of CPU time; avoiding it is a large change for at most 14 ms. Relations are done (9b65708).
@@ -217,6 +220,9 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   through that file stay as they were when the list was made. When `random.mjs` reports `stale completion`, the reason can be that a
   canceled question or a pause made the list in one server and not in the other: ask `tsc` the same without canceling first.
 - The error TS4118 can name a property such as `__@hasInstance@281474976713156`. `tsc` prints another number in each run.
+- When the parser leaves out a name because of a syntax error, such as a decorator in `constructor(@Service private x: T)` without the first
+  line of its class, `tsc --lsp` answers references and organizing imports with an error. `tsb --lsp` leaves the name out of references, and
+  keeps its import.
 - References, implementations, renames, callers and workspace symbols come from the projects that are loaded. An earlier request can load
   more, so the same question can get another answer later, in both compilers. When many requests arrive at once, `tsb` answers them all
   from the projects at that time, while in `tsc` it depends on which is done first.

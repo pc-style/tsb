@@ -95,8 +95,8 @@ row says otherwise:
 - [x] Pass TypeScript's own editor tests: 4,254 of 4,726 do, and the reference skips 408. The 64 left look inside the reference's
       server. Check: `tests/conformance/editor/failing.txt`.
 - [ ] Answers that agree with `tsc --lsp`, and with a freshly started `tsb --lsp`, after random edits of real projects. On zod, trpc and hono
-      they do, and on effect but for one case with a broken config file (17 seeds at 43880c7). VS Code is left, and needs a machine with more
-      than 8 GB. Check: `tests/lsp/random.mjs`.
+      they do, on VS Code too (11 seeds, the last at 938d438), and on effect but for one case with a broken config file (17 seeds at 43880c7).
+      What is left are the steps in `tests/lsp/findings/`. VS Code takes 17 GB for this. Check: `tests/lsp/random.mjs`.
 - [ ] References in effect as fast as in `tsc --lsp`, also with its packages installed (`pnpm install`). The solution has 72 projects and `tsb`
       keeps 12 processes. In our copy, where most packages don't find each other, a search takes 0.03 s (median), as in `tsc`. With all
       installed, nearly every project has the files of `packages/effect`. A search for a name from there takes 1.5 s (median of 15 names;
