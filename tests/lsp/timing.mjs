@@ -221,6 +221,24 @@ const moved = (await mover.request("textDocument/diagnostic", core)).result?.ite
 check(`the file goes to lib, and its import is outside of that: ${moved}`, moved?.includes(`'rootDir' '${join(homes, "lib")}'`));
 await mover.close();
 
+// No project has `loose.ts`, so the one above was loaded to look for it, and a search goes there, too. Once another file is opened, that project
+// is let go. A change of the config file has `loose.ts` looked for again, but that doesn't bring the project back.
+const above = join(root, "above"), below = { "main.ts": texts.a, "loose.ts": "export {};\n", "second.ts": "export {};\n" };
+mkdirSync(join(above, "inner"), { recursive: true });
+writeFileSync(join(above, "user.ts"), "import { one } from './inner/main';\none;\n");
+writeFileSync(join(above, "tsconfig.json"), JSON.stringify({ files: ["user.ts"] }));
+writeFileSync(join(above, "inner/tsconfig.json"), JSON.stringify({ files: ["main.ts", "second.ts"] }));
+for (const [name, text] of Object.entries(below)) writeFileSync(join(above, "inner", name), text);
+const opener = await start(), uses = async () => (await opener.request("textDocument/references", {
+    textDocument: { uri: uriOf(join(above, "inner/main.ts")) }, position: { line: 1, character: 1 }, context: { includeDeclaration: true } })).result?.length;
+for (const [name, wanted] of [["main.ts", 2], ["loose.ts", 4], ["second.ts", 2]]) {
+    if (name === "second.ts") opener.notify("workspace/didChangeWatchedFiles", { changes: [{ uri: uriOf(join(above, "inner/tsconfig.json")), type: 2 }] });
+    opener.open(join(above, "inner", name), below[name]);
+    const found = await uses();
+    check(`after ${name} was opened, the search finds ${found} places, not ${wanted}`, found === wanted);
+}
+await opener.close();
+
 // A search in more projects than run at once ends the process of the open file. Requests for that file need it again meanwhile.
 const many = join(root, "many"), names = Array.from({ length: 60 }, (_, i) => `user${i}`);
 const add = (name, text, config) => { mkdirSync(join(many, name), { recursive: true }); writeFileSync(join(many, name, "main.ts"), text); writeFileSync(join(many, name, "tsconfig.json"), JSON.stringify(config)); };
