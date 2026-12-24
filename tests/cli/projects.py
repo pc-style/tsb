@@ -174,6 +174,9 @@ def change(at, edits):
     time.sleep(0.02)
     for kind, name, *text in edits:
         for file in [at / name] if "*" not in name else sorted(at.glob(name)):
+            # `tsc -w` can read a config file while it's empty, and then leaves outputs beside the sources. tsb waits, see `waits_for_saves`.
+            if file.name == "tsconfig.json" and file.exists() and kind in ("write", "append"):
+                kind, text = "replace", [text[0] if kind == "write" else file.read_text() + text[0]]
             if kind == "write":
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_text(text[0])
