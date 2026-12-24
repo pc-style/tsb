@@ -158,6 +158,28 @@ for (const [name, text] of Object.entries(come)) {
 }
 await teller.close();
 
+// Its own config file doesn't include the file any more, and two loaded projects import it. The solution names the older one first.
+const homes = join(root, "homes"), inHomes = name => join(homes, name, "main.ts");
+const home = (name, text, ...references) => {
+    mkdirSync(join(homes, name), { recursive: true });
+    writeFileSync(inHomes(name), text);
+    const config = { compilerOptions: { composite: true, rootDir: ".", outDir: "out" }, include: ["*.ts"], references: references.map(path => ({ path: `../${path}` })) };
+    writeFileSync(join(homes, name, "tsconfig.json"), JSON.stringify(config));
+};
+home("core", "export { one } from './inner';\n");
+writeFileSync(join(homes, "core/inner.ts"), "export const one = 1;\n");
+home("lib", "import { one } from '../core/main';\nexport const two = one;\n", "core");
+home("app", "import { two } from '../lib/main';\ntwo;\n", "lib");
+writeFileSync(join(homes, "tsconfig.json"), JSON.stringify({ files: [], references: ["core", "lib", "app"].map(path => ({ path })) }));
+const mover = await start(), core = { textDocument: { uri: uriOf(inHomes("core")) } };
+for (const name of ["lib", "core"]) mover.open(inHomes(name), readFileSync(inHomes(name), "utf8"));
+await mover.request("textDocument/references", { textDocument: { uri: uriOf(inHomes("lib")) }, position: { line: 1, character: 13 }, context: { includeDeclaration: true } });
+writeFileSync(join(homes, "core/tsconfig.json"), JSON.stringify({ compilerOptions: { composite: true }, files: [] }));
+mover.notify("workspace/didChangeWatchedFiles", { changes: [{ uri: uriOf(join(homes, "core/tsconfig.json")), type: 2 }] });
+const moved = (await mover.request("textDocument/diagnostic", core)).result?.items.find(d => d.code === 6059)?.message;
+check(`the file goes to lib, and its import is outside of that: ${moved}`, moved?.includes(`'rootDir' '${join(homes, "lib")}'`));
+await mover.close();
+
 // A search in more projects than run at once ends the process of the open file. Requests for that file need it again meanwhile.
 const many = join(root, "many"), names = Array.from({ length: 60 }, (_, i) => `user${i}`);
 const add = (name, text, config) => { mkdirSync(join(many, name), { recursive: true }); writeFileSync(join(many, name, "main.ts"), text); writeFileSync(join(many, name, "tsconfig.json"), JSON.stringify(config)); };
