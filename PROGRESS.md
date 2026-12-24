@@ -8,8 +8,8 @@ ROADMAP.md has the order of the remaining work, and COMPATIBILITY.md has the mea
   source maps, and runs `-b`, `--incremental`, `--watch`, `--generateTrace` and content mappers. `--lsp` serves editors, and
   `ts.api` is a library for linters and codemods. "Missing" below has what isn't there.
 - COMPATIBILITY.md has the results of TypeScript's own tests for the compiler and the command line: no case fails. 53 have no answer
-  for one kind of output, because `tsc`'s binary can't tell us the right one. Of TypeScript's 4,726 editor tests, 4,254 pass and the reference skips 408. The other 64 are unsupported, and `tests/conformance/editor/failing.txt` lists them. BENCHMARKS.md has the times: faster than `tsc` in every row; against tsrs ahead in 27 of 119, level in 84 and behind in 8.
-- The binaries that were timed are from e49164e.
+  for one kind of output, because `tsc`'s binary can't tell us the right one. Of TypeScript's 4,726 editor tests, 4,254 pass and the reference skips 408. The other 64 are unsupported, and `tests/conformance/editor/failing.txt` lists them. BENCHMARKS.md has the times: faster than `tsc` in every row; against tsrs ahead in 35 of 119, level in 82 and behind in 2.
+- The binaries that were timed are from 43880c7.
 - What else we compared with `tsc` 7.1.2, on December 23 and 24:
 
 | Compared | Result |
@@ -45,8 +45,8 @@ A finished thread keeps its context, so ask the one that wrote the code. None ha
 
 **The goal since 15:00Z is to be faster than tsrs.** The table under "Speed" in ROADMAP.md says which thread has which part of the work.
 
-- Lead: timings of release builds. hono-spec takes 1.12 times as long as tsrs with one thread on 16 CPUs; four trials on its tables gained
-  nothing (`research/tsrs-gap.md`). The first completion after a pause no longer waits (5d649e2).
+- Lead: timings of release builds. On 16 CPUs with four checkers, checking trpc takes 1.09 times as long as tsrs and building it 1.12 (41
+  pairs at 43880c7); hono-spec is level. Four trials on its tables gained nothing (`research/tsrs-gap.md`). The first completion after a pause no longer waits (5d649e2).
 - 01: nothing at the moment. The memory of `-b` is done (c4035ff): its first build of the TypeScript 5.9 solution takes 412 MiB on 16 CPUs, where
   `tsc` takes 416.
 - 07: nothing at the moment. All loading threads fill one store (064ff6f), and there are no huge pages before 0.5 MiB of text is read (b75aa49).
@@ -61,7 +61,8 @@ A finished thread keeps its context, so ask the one that wrote the code. None ha
   speed of control flow (79ba6a9) and of symbols and names (bf0e2bf) is done, and so are config, command line and `--watch` on Linux.
 - 17: nothing at the moment. After an edited body, `--incremental` skims the files that the edit can't reach: ahead of tsrs on trpc, level on
   query-core. First runs and edited exports are as before. Giving back the pages of files that nobody imports doesn't pay (3a7c075).
-- 19: nothing at the moment. BENCHMARKS.md is at e49164e, for 4 and 16 CPUs (60a6a6e).
+- 19: nothing at the moment. BENCHMARKS.md is at 43880c7, for 4 and 16 CPUs (f2e8c4c, 3260def). From 0ec00c2 on, a plain build takes 8 to 17%
+  longer in the lexer benchmark, though that commit doesn't touch the lexer. Parsing is as fast as before. The release build wasn't measured.
 - 20: nothing at the moment. Reducing intersections (88f799a) and listing their properties (6ade9ab) are done.
 - 21: nothing at the moment. Snapshot updates in `--api` replace the file that changed (36042fb), but not yet where an editor or a client
   supplies files.
@@ -81,7 +82,7 @@ A finished thread keeps its context, so ask the one that wrote the code. None ha
   one with more global declarations, and those could change what is inferred. 1,451 projects left out in random searches had nothing new.
   Random edits (`random.mjs`) need more than 8 GB on effect and VS Code, so they haven't run there. The language server
   no longer hangs on projects with 32 directories on one level (a6d9e23), and sorting and comparing is done (41f4610).
-- 27: nothing at the moment. trpc with four checkers takes 1.09 times as long as tsrs on 4 CPUs at e49164e, and 1.02 to 1.04 on 16. Copying each
+- 27: nothing at the moment. trpc with four checkers takes 1.09 times as long as tsrs, on 4 CPUs at e49164e and on 16 at 43880c7. Copying each
   thread's trees into the program costs 58 ms of CPU time; avoiding it is a large change for at most 14 ms. Relations are done (9b65708).
 - 28: nothing at the moment. Smaller hot code for fewer instruction cache misses is done: shared functions for node fields (39d7c41) and for
   looking up maps and lists (0111c52). Two more trials didn't save time. Member resolution (a1cfe43), unions and intersections (7fcfaa1) are done.
