@@ -72,8 +72,8 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 28: smaller hot code, for fewer instruction cache misses. Member resolution (a1cfe43), unions and intersections (7fcfaa1) are done.
 - 29: nothing at the moment. The memory of the checkers' rows and link tables is done (6acb776).
 - 31: nothing at the moment. Loading with several threads (de1635e) and the memory of `U64Map`, `KeyTable` and `ListPool` (e8a2760) are done.
-- 32: opening VS Code in the editor, which takes more than 6 GB because the loader copies every tree. Then answers that miss places when a project's
-  process ends. Edits no longer wait for a search in other projects (49a01fe).
+- 32: nothing at the moment. VS Code opens in the editor with 2.2 GB, where `tsc` takes 3.6, now that a reload doesn't copy trees. Searches ask
+  again or fail when a project's process ends, and edits no longer wait for a search in other projects (49a01fe).
 
 macOS and Windows wait: testing on a Mac needs a machine that costs money.
 
