@@ -40,7 +40,7 @@ error and needs a message to go on.
 
 ## Who owns what
 
-A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-24T02:20Z; the others are done:
+A finished thread keeps its context, so ask the one that wrote the code. These have work as of 2026-12-24T03:00Z; the others are done:
 
 **The goal since 15:00Z is to be faster than tsrs.** The table under "Speed" in ROADMAP.md says which thread has which part of the work.
 
@@ -52,11 +52,12 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
   imports are done; `src/ls/format*.blood` and `src/ls/organize_imports.blood` stay with 08.
 - 10: nothing at the moment. At f2b5331 the errors of all 777 repository configs with four checkers and of 742 npm packages with one are those of
   `tsc`. Later commits haven't been compared this way: do it before the next copy to GitHub. Binding is done (1a9f9b4).
-- 15: two completions that differ from a new server's after an edit of a module augmentation (`tests/lsp/findings`).
+- 15: what completions miss of a new file that was saved and closed (`tests/lsp/findings/file-saved-then-closed.json`). The two that differed after
+  an edit of a module augmentation are fixed (8e78e7c, 9a18a5e).
 - 15b: nothing at the moment. Finding, reading and resolving files takes 7 to 9% fewer instructions than before (81b2c62), but still 1.2 to
   1.6 times those of tsrs. What is left is spread over copies of short paths and lookups by path. The loading time hardly changed. The
   speed of control flow (79ba6a9) and of symbols and names (bf0e2bf) is done, and so are config, command line and `--watch` on Linux.
-- 17: `--incremental` against tsrs: the first build, and after an edit. Giving back the pages of files that nobody imports doesn't pay (3a7c075).
+- 17: `--incremental` against tsrs after an edit: skimming the files that an edited body can't reach. Giving back the pages of files that nobody imports doesn't pay (3a7c075).
 - 19: nothing at the moment. BENCHMARKS.md is at e49164e, for 4 and 16 CPUs (60a6a6e).
 - 20: nothing at the moment. Reducing intersections (88f799a) and listing their properties (6ade9ab) are done.
 - 21: nothing at the moment. Snapshot updates in `--api` replace the file that changed (36042fb), but not yet where an editor or a client
@@ -66,7 +67,8 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 23: nothing at the moment. BOLT saves less than 2% and stays out (975d409). The release build records two profiles (0f839ec).
 - 24: nothing at the moment. Building adds less to a check than in tsrs. Printing JavaScript and maps on free threads (9f17707), `key_bits` (7179841)
   and writing files (656c3db) are done.
-- 25: nothing after a last decision: reading files ahead in projects with content mappers lands only if projects without them don't get slower.
+- 25: nothing at the moment. Projects with content mappers read files ahead, too (0ec00c2): 3,700 files, 600 of them mapped, load in 0.53 s instead
+  of 0.91. The others load as fast as before.
   Every remembered answer in `src/check` was worked out again (`tools/audit`, 413e3ec), which found two mistakes: an error lost after
   `export type *` (23232ca) and one instantiation too many in vue (7179841). Inference and conditional types are done (22c6cd2).
 - 26: references in effect, below: which of the projects needn't be searched. After the changes to the checker, the editor's answers on zod,
@@ -77,7 +79,7 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
   language server no longer hangs on projects with 32 directories on one level (a6d9e23), and sorting and comparing is done (41f4610).
 - 27: nothing at the moment. trpc with four checkers takes 1.09 times as long as tsrs on 4 CPUs at e49164e, and 1.02 to 1.04 on 16. Copying each
   thread's trees into the program costs 58 ms of CPU time; avoiding it is a large change for at most 14 ms. Relations are done (9b65708).
-- 28: smaller hot code, for fewer instruction cache misses. Member resolution (a1cfe43), unions and intersections (7fcfaa1) are done.
+- 28: smaller hot code, for fewer instruction cache misses. Node fields are read by one function now (39d7c41), which takes 1% off a check. Member resolution (a1cfe43), unions and intersections (7fcfaa1) are done.
 - 29: nothing at the moment. The memory of the checkers' rows and link tables is done (6acb776).
 - 31: nothing at the moment. Loading with several threads (de1635e) and the memory of `U64Map`, `KeyTable` and `ListPool` (e8a2760) are done.
 - 32: nothing at the moment. An old `rootDir` in TS6059 (2b390d9) and slow config edits in effect (9331fed) are fixed. Editing a `tsconfig.json`
