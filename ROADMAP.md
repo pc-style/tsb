@@ -22,13 +22,16 @@ BENCHMARKS.md have the measured results.
 ## 1. Speed: faster than tsrs
 
 This comes before everything below. tsrs is the Rust port of the same compiler, and `tsb` has to beat it in every table of BENCHMARKS.md: checking
-with one thread and with several, building, `--incremental` and `-b`. **At 43880c7, of 119 rows on both machines, tsb is ahead in 35, level in 82
-and behind in 2**; at e49164e it was 27, 84 and 8, and at 976fde0 13, 62 and 44. Both rows are on 16 CPUs: building trpc takes 1.14 times as
-long, and checking hono-spec with four checkers 1.08 times.
+with one thread and with several, building, `--incremental` and `-b`. **At 146c8fb, of 119 rows on both machines, tsb is ahead in 28, level in 87
+and behind in 4**; at 43880c7 it was 35, 82 and 2, and at 976fde0 13, 62 and 44. On 16 CPUs it is behind in none. On 4 CPUs the first
+`--incremental` run on trpc takes 1.14 times as long, and checking openapi-types with four checkers, next-commerce and types-react with one
+thread 1.10 to 1.12 times. Those three were level when the table was timed again, and the checker didn't change since 43880c7.
 
-Level isn't faster, and longer series show more than the tables. In 41 interleaved pairs on 16 CPUs with four checkers, at 43880c7, trpc takes
-1.09 times as long as tsrs to check (95% interval 1.07 to 1.11) and 1.12 to build (1.09 to 1.16), hono 1.06 to build (1.04 to 1.07), and
-hono-spec is level (0.98 to 1.05). Loading makes 4 of the 34 ms on trpc. The rest is what four checkers cost more than one, see "Four checkers
+Level isn't faster, and longer series show more than the tables. In 41 interleaved pairs on 16 CPUs with four checkers, at 146c8fb, trpc takes
+1.06 times as long as tsrs to check (95% interval 1.03 to 1.10), and 1.09 on 4 of those CPUs (15 pairs, 1.09 to 1.11). hono takes 1.08 to
+build (1.01 to 1.12). Building trpc (0.96 to 1.08) and checking hono-spec (0.97 to 1.05) are level, and zod is ahead with 0.92 to build (0.90
+to 0.97). `--incremental` adds nothing to that on trpc: its first run takes 4 ms more than a check, and 11 with tsrs. At 43880c7 loading made 4
+of the 34 ms on trpc. The rest is what four checkers cost more than one, see "Four checkers
 cost CPU time because of their threads" in [research/tsrs-gap.md](research/tsrs-gap.md): with one thread, trpc is level.
 
 At 729232e with 41f4610, tsb runs 5.8 billion instructions on zod where tsrs runs 6.0, 4.6 on trpc where tsrs runs 4.4, and 19.8 on effect
@@ -64,12 +67,12 @@ row says otherwise:
 - [ ] A check with four checkers takes less time than tsrs, on 4 CPUs and on 16. Check: `benchmarks/`.
 - [x] `--incremental` when nothing changed takes less time than tsrs: 108 ms against 126 on trpc and 47 against 56 on zod, on 4 CPUs without
       a profile. It only skims declaration files then. Check: the step *no edit* of `benchmarks/run.py --scenario incremental`.
-- [ ] Building. At 43880c7 with four checkers, tsb takes 0.72 times as long as tsrs on typescript-5.9 on 4 CPUs and 0.78 on 16, zod 0.89 and
-      1.01, hono 0.91 and 1.11, query-core 1.02 and 1.05, trpc 1.07 and 1.14.
-- [x] `--incremental` after an edited body: 0.79 to 0.97 times as long as tsrs on the five projects at 43880c7, on 4 CPUs and on 16, because
+- [ ] Building. At 146c8fb with four checkers, tsb takes 0.70 times as long as tsrs on typescript-5.9 on 4 CPUs and 0.80 on 16, zod 0.89 and
+      0.92, hono 0.93 and 1.03, query-core 0.98 and 0.98, trpc 1.06 and 0.99.
+- [x] `--incremental` after an edited body: 0.79 to 0.94 times as long as tsrs on the five projects at 146c8fb, on 4 CPUs and on 16, because
       it only skims what the edit can't reach, see "`--incremental` after an edited body" in `research/tsrs-gap.md`.
-- [ ] `--incremental` for the first time or after an edited export. At 43880c7 first runs take 0.93 to 1.05 times as long as tsrs, except trpc
-      on 4 CPUs with 1.20, where the runs of tsrs vary by 22%. Edited exports take 0.88 to 1.08.
+- [ ] `--incremental` for the first time or after an edited export. At 146c8fb first runs take 0.96 to 1.04 times as long as tsrs, except trpc
+      with 1.14 on 4 CPUs and 1.08 on 16, which is what checking it costs. Edited exports take 0.92 to 1.08.
 
 - [x] Build projects that don't depend on each other at the same time with `-b`. 16 small projects take 1.57 s instead of 2.67 on
       4 CPUs. The TypeScript 5.9 solution is nearly a chain and gains nothing, on 4 CPUs or on 16.
@@ -84,8 +87,8 @@ row says otherwise:
       write what `tsc` does.
 - [ ] Less CPU time for `-b`. With 5 arenas the first build of the TypeScript 5.9 solution takes 5.2 s on 16 CPUs at 0f34301, where tsrs takes
       3.7. The early start is a part of that: at d2f8caf it took 4.9 s with it and 4.1 without.
-- [ ] Less memory with several checkers. Check: on 16 CPUs, no project over what `tsc` takes. At 43880c7 5 of 17 are, all of them below 180 MiB.
-      effect takes 706 MiB where tsrs takes 625, and trpc 374 where tsrs takes 271.
+- [ ] Less memory with several checkers. Check: on 16 CPUs, no project over what `tsc` takes. At 146c8fb 5 of 17 are, all of them below 180 MiB.
+      effect takes 684 MiB where tsrs takes 620, and trpc 372 where tsrs takes 272.
 
 ## 2. Editors
 

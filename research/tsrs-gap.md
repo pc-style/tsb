@@ -708,6 +708,10 @@ After loading, the main thread clears the module and file system caches (8539494
 parallel parts didn't make trpc faster: 519.4 ms with it and 518.6 without, plain builds, 198 pairs, median ratio 1.002 without to with
 (0.991 to 1.013). It was dropped.
 
+Clearing them on another thread while the checkers run gained nothing we could measure either: 61 pairs on 16 CPUs with four checkers gave
+0.975 on trpc (0.912 to 1.034), 1.009 on hono-spec, 0.992 on hono, 0.995 on zod and 0.982 on react-query, and every interval includes 1. The
+peak rose by 1 to 11 MB, because the checkers start before that memory is free. It was dropped too.
+
 ## Printing on free threads, and what moving the transforms would take
 
 Since 9f17707 a thread that no checker needs prints JavaScript and its map, as in tsrs. The transforms still run on the thread of the
@@ -729,6 +733,19 @@ types into decorator metadata. To run them on another thread:
 
 Marking the used imports would stay on the checker's thread. It's most of what the transforms ask: 156 of 180 ms of CPU, over four
 threads, on typescript-5.9.
+
+### Handing over files one at a time woke too many threads
+
+The checkers hand transformed files to the printing threads through a channel, and Blood's channel wakes every thread that waits for it on
+each send. On 16 CPUs up to 12 threads waited, and `print_file` spent 56 ms of CPU time on that over the four checkers of trpc, 28 of them in
+the checker that takes longest. **Since 146c8fb a checker sends 8 files or 64 KiB of source at once**, there are only as many printing threads
+as checkers, and a checker that finds four groups waiting prints its group itself.
+
+Building with four checkers on 16 CPUs, plain builds, 41 pairs, after to before: trpc 0.933 (0.918 to 0.956), hono 0.944 (0.919 to 0.971), zod
+0.965 (0.943 to 0.988), typescript-5.9 0.983 (0.968 to 1.004), query-core 0.991 (0.932 to 1.063). Memory didn't change.
+
+Little is left to gain in building itself. Of the 520 ms that the longest checker of trpc works, checking takes 391, all output 40, and
+printing declarations 5 of those.
 
 ## How to repeat it
 

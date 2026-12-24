@@ -8,8 +8,8 @@ ROADMAP.md has the order of the remaining work, and COMPATIBILITY.md has the mea
   source maps, and runs `-b`, `--incremental`, `--watch`, `--generateTrace` and content mappers. `--lsp` serves editors, and
   `ts.api` is a library for linters and codemods. "Missing" below has what isn't there.
 - COMPATIBILITY.md has the results of TypeScript's own tests for the compiler and the command line: no case fails. 53 have no answer
-  for one kind of output, because `tsc`'s binary can't tell us the right one. Of TypeScript's 4,726 editor tests, 4,254 pass and the reference skips 408. The other 64 are unsupported, and `tests/conformance/editor/failing.txt` lists them. BENCHMARKS.md has the times: faster than `tsc` in every row; against tsrs ahead in 35 of 119, level in 82 and behind in 2.
-- The binaries that were timed are from 43880c7.
+  for one kind of output, because `tsc`'s binary can't tell us the right one. Of TypeScript's 4,726 editor tests, 4,254 pass and the reference skips 408. The other 64 are unsupported, and `tests/conformance/editor/failing.txt` lists them. BENCHMARKS.md has the times: faster than `tsc` in every row; against tsrs ahead in 28 of 119, level in 87 and behind in 4.
+- The binaries that were timed are from 146c8fb.
 - What else we compared with `tsc` 7.1.2, on December 23 and 24:
 
 | Compared | Result |
@@ -41,12 +41,12 @@ error and needs a message to go on.
 
 ## Who owns what
 
-A finished thread keeps its context, so ask the one that wrote the code. As of 2026-12-24T14:50Z only the lead has work:
+A finished thread keeps its context, so ask the one that wrote the code. As of 2026-12-24T18:25Z only the lead has work:
 
 **The goal since 15:00Z is to be faster than tsrs.** The table under "Speed" in ROADMAP.md says which thread has which part of the work.
 
-- Lead: timings of release builds. On 16 CPUs with four checkers, checking trpc takes 1.09 times as long as tsrs and building it 1.12 (41
-  pairs at 43880c7); hono-spec is level. Four trials on its tables gained nothing (`research/tsrs-gap.md`). The first completion after a pause no longer waits (5d649e2).
+- Lead: timings of release builds. On 16 CPUs with four checkers, checking trpc takes 1.06 times as long as tsrs (41
+  pairs at 146c8fb); building it and checking hono-spec are level. Files go to the printing threads in groups (146c8fb), which took 7% off building trpc. The first completion after a pause no longer waits (5d649e2).
 - 01: nothing at the moment. The memory of `-b` is done (c4035ff): its first build of the TypeScript 5.9 solution takes 412 MiB on 16 CPUs, where
   `tsc` takes 416.
 - 07: nothing at the moment. All loading threads fill one store (064ff6f), and there are no huge pages before 0.5 MiB of text is read (b75aa49).
@@ -61,7 +61,7 @@ A finished thread keeps its context, so ask the one that wrote the code. As of 2
   speed of control flow (79ba6a9) and of symbols and names (bf0e2bf) is done, and so are config, command line and `--watch` on Linux.
 - 17: nothing at the moment. After an edited body, `--incremental` skims the files that the edit can't reach: 0.79 to 0.97 times
   as long as tsrs on five projects at 43880c7. First runs and edited exports are as before. Giving back the pages of files that nobody imports doesn't pay (3a7c075).
-- 19: nothing at the moment. BENCHMARKS.md is at 43880c7, for 4 and 16 CPUs (f2e8c4c, 3260def). From 0ec00c2 on, a plain build takes 8 to 17%
+- 19: nothing at the moment. BENCHMARKS.md is at 146c8fb, for 4 and 16 CPUs (4ce9522). From 0ec00c2 on, a plain build takes 8 to 17%
   longer in the lexer benchmark, though that commit doesn't touch the lexer. Parsing is as fast as before. The release build wasn't measured.
 - 20: nothing at the moment. Reducing intersections (88f799a) and listing their properties (6ade9ab) are done.
 - 21: nothing at the moment. Snapshot updates in `--api` replace the file that changed (36042fb), but not yet where an editor or a client
