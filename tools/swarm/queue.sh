@@ -77,11 +77,20 @@ attempt() {
   attempt "${ids[@]:half}"
 }
 
-# Builds the test runner and runs every case of passing.txt. An old database can make a build hang.
+# Builds the test runner and runs every case of passing.txt, then the unit tests. An old database can make a build hang.
 run_tests() {
   tests/conformance/editor/build.sh && tools/port/stubs.sh && rm -rf /tmp/queue-test-db || return 2
   timeout 900 blood --db /tmp/queue-test-db build tsb_test.main -o build/tsb-test --dev --opt 2 || return 2
-  timeout 1800 build/tsb-test check --scratch /tmp/queue-tests
+  local code=0
+  timeout 1800 build/tsb-test check --scratch /tmp/queue-tests || code=$?
+  timeout 900 blood --db /tmp/queue-test-db test >/tmp/queue-units.log 2>&1 && return $code
+  # The line before "fail" has the name of the test. Without one, the tests didn't build or didn't end.
+  if ! awk '/^  fail/ { print "REGRESSED unit test: " name; n++ } { name = $0 } END { exit !n }' /tmp/queue-units.log; then
+    tail -15 /tmp/queue-units.log
+    return 2
+  fi
+  [ $code = 0 ] && code=1
+  return $code
 }
 
 next_test=0 tested=""
@@ -100,7 +109,7 @@ test_main() {
   if [ $code = 0 ]; then
     word=passed
     git -C "$bare" update-ref refs/results/good "$tested"
-    echo "passed: every case of passing.txt, on $at"
+    echo "passed: every case of passing.txt and every unit test, on $at"
   else
     if grep -aq '^REGRESSED ' $log; then
       word=failed
