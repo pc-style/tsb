@@ -70,8 +70,8 @@ row says otherwise:
       instead of 1,178 on 4 CPUs without a profile, where tsrs takes 1,031. It needs 4% more CPU time and 347 MiB instead of 305. **Only
       solutions that set the option gain**, and only projects without a usable `.tsbuildinfo` file. Check: `tests/model/run.sh early`.
 - [ ] Less memory and CPU time for `-b`. Check: the first build of the TypeScript 5.9 solution on 16 CPUs takes less than the 416 MiB of `tsc`. At 0f34301
-      it takes 509 MiB, 760 ms and 5.0 s of CPU time, where tsrs takes 169 MiB, 1,189 ms and 3.7 s. With 5 malloc arenas instead of 17 it
-      would take 427 MiB, as fast.
+      it takes 509 MiB, 760 ms and 5.0 s of CPU time, where tsrs takes 169 MiB, 1,189 ms and 3.7 s. With 5 malloc arenas instead of 17,
+      which `-b` has now, it takes 427 MiB and the same time. `tools/repro/wide_solution.py` writes a solution whose projects load at the same time.
 - [ ] Less memory with several checkers. Check: on 16 CPUs at 976fde0, no project over what `tsc` takes (8 of 17 are, all of them small), and
       effect at 954 MiB where tsrs takes 622.
 
