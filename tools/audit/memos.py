@@ -58,10 +58,14 @@ RENAMED = [
 ROW = r"c\.value_symbol_links\.rows\[((?:[^\[\]]|\[[^\]]*\])+)\]\.(write_type|name_type|containing_type)"
 MOVED = [(re.compile(rf"^(\s*){ROW} = (.*)$", re.M), r"\1{ let value = \4; c.set_links_\3(\2, value) }"),
          (re.compile(ROW), r"{ let row = \1; c.links_\2(row) }")]
-# Functions of BASE that only old versions call, and what they call in its old version.
+# Functions of BASE that only old versions call, and what they call in its old version. Without those of `is_context_sensitive`, both versions
+# would run both again for each level of a nested literal, which takes twice as long with every level.
 HELPERS = {
     "get_normalized_union_or_intersection_type": [], "map_type_with_composite_mapper": [],
     "some_contains_type_parameter_reference": ["contains_type_parameter_reference"],
+    **{name: ["is_context_sensitive"] for name in """
+    any_context_sensitive is_context_sensitive_function_like_declaration has_context_sensitive_return_expression
+    has_context_sensitive_yield_expression has_context_sensitive_yield""".split()},
 }
 
 exec((Path(__file__).with_name("places.py")).read_text())
@@ -116,8 +120,9 @@ def word(kind, value):
 
 
 class Copy:
-    def __init__(self, folder):
+    def __init__(self, folder, wrapped):
         self.folder = folder / "src/check"
+        self.helpers = {name: called for name, called in HELPERS.items() if all(f in wrapped for f in called)}
         self.texts = {f.name: f.read_text() for f in self.folder.glob("*.blood")}
         self.others = {}
         self.names = []
@@ -159,7 +164,7 @@ class Copy:
         for old, new in MOVED:
             text = old.sub(new, text)
         text = re.sub(r"^(pub |priv )?fn Checker\.\w+\(", f"fn Checker.{name}_before(", text)
-        for own, new in [(base, name), (name, name), *((h, h) for h in [*HELPERS, *HELPERS.get(base, [])])]:
+        for own, new in [(base, name), (name, name), *((h, h) for h in [*self.helpers, *self.helpers.get(base, [])])]:
             text = re.sub(rf"\b(c|Checker)\.{own}\b", rf"\1.{new}_before", text)
         return text
 
@@ -266,16 +271,17 @@ def make(folder, half):
             shutil.copytree(source, folder / name, symlinks=True)
         elif source.exists():
             shutil.copy(source, folder / name)
-    copy = Copy(folder)
+    wrapped = {"1": WRAPPED, "2": WRAPPED_TOO, "all": WRAPPED | WRAPPED_TOO}[half]
+    copy = Copy(folder, wrapped)
     # The first items of EDITS belong to the audits themselves.
     for file, old, new in EDITS if half != "2" else [e for e in EDITS if "starts_audit" not in e[2] and "plan_audit" not in e[2] and "audit_" not in e[2] and "is_audit" not in e[2]]:
         copy.edit(file, old, new)
-    for name in HELPERS:
+    for name in copy.helpers:
         copy.texts["utilities.blood"] += "\n" + copy.base_version(name, name) + "\n"
     for name in VISIBLE:
         file = copy.file_of(name)
         copy.texts[file] = re.sub(rf"^priv fn Checker\.{name}\(", f"fn Checker.{name}(", copy.texts[file], flags=re.M)
-    for name, options in {"1": WRAPPED, "2": WRAPPED_TOO, "all": WRAPPED | WRAPPED_TOO}[half].items():
+    for name, options in wrapped.items():
         copy.wrap(name, **options)
     copy.write()
     print(f"{len(copy.names)} audits in {folder}")
