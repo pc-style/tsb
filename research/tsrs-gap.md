@@ -96,6 +96,18 @@ interleaved, in MB. tsrs is 7.1.0 from npm, tsb a release build without a profil
 | trpc | 209, 177 | 296, 219 | 333, 268 |
 | effect | 287, 224 | 640, 550 | 652, 632 |
 
+Finding the rows of sparse link tables by hash, which 6acb776 brought, takes no more time on 16 CPUs. Four checkers, tsb alone, against
+its parent c2a7045, medians of interleaved runs (41 each on zod and trpc, 15 on effect):
+
+| | c2a7045 | 6acb776 |
+|---|---:|---:|
+| zod | 0.59 s, 407 MB | 0.59 s, 399 MB |
+| trpc | 0.51 s, 392 MB | 0.51 s, 375 MB |
+| effect | 2.01 s, 746 MB | 1.93 s, 697 MB |
+
+The 0.08 s on effect count as noise, because the best runs took 1.80 and 1.83 s. The times on 4 CPUs are in `research/blood.md`, under
+"Sparse tables by hash".
+
 What tsb's memory holds when malloc's blocks take the most, with four checkers, in MB. Each number is the median of three runs of
 `tools/profile/blocks.py`, so a column doesn't add up to its total. Runs differ: the holes on zod took 37, 40 and 83.
 
