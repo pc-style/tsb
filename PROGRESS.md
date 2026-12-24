@@ -52,8 +52,9 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
   imports are done; `src/ls/format*.blood` and `src/ls/organize_imports.blood` stay with 08.
 - 10: nothing at the moment. At f2b5331 the errors of all 777 repository configs with four checkers and of 742 npm packages with one are those of
   `tsc`. Later commits haven't been compared this way: do it before the next copy to GitHub. Binding is done (1a9f9b4).
-- 15: what completions miss of a new file that was saved and closed (`tests/lsp/findings/file-saved-then-closed.json`). The two that differed after
-  an edit of a module augmentation are fixed (8e78e7c, 9a18a5e).
+- 15: two answers of completions that differ from `tsc` after edits in trpc (`tests/lsp/findings/augmented-by-other-name.json` and
+  `reexported-from-itself.json`). What a new file exports after it was saved and closed is fixed (5fad961), and so are the two that
+  differed after an edit of a module augmentation (8e78e7c, 9a18a5e).
 - 15b: nothing at the moment. Finding, reading and resolving files takes 7 to 9% fewer instructions than before (81b2c62), but still 1.2 to
   1.6 times those of tsrs. What is left is spread over copies of short paths and lookups by path. The loading time hardly changed. The
   speed of control flow (79ba6a9) and of symbols and names (bf0e2bf) is done, and so are config, command line and `--watch` on Linux.
@@ -74,8 +75,7 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 26: how long a search takes to start the projects it needs, about 0.75 s each in effect. The editor's answers on zod, trpc, effect and VS Code are those of `tsc --lsp`, also after canceled requests, and
   most come sooner (`tests/lsp/latency.mjs`). Two take longer. In effect with its packages installed, references of what `packages/effect`
   exports take 6 to 7 s, because nearly all of the 70 projects have to be started again; for other names, those that have none of the files
-  are left out. The first completion of a session takes 0.2 to 0.4 s in trpc, where `tsc` takes 0.05 s because it lists what can be imported
-  while the user pauses. Random edits (`random.mjs`) need more than 8 GB on effect and VS Code, so they haven't run there. The language server
+  are left out. Random edits (`random.mjs`) need more than 8 GB on effect and VS Code, so they haven't run there. The language server
   no longer hangs on projects with 32 directories on one level (a6d9e23), and sorting and comparing is done (41f4610).
 - 27: nothing at the moment. trpc with four checkers takes 1.09 times as long as tsrs on 4 CPUs at e49164e, and 1.02 to 1.04 on 16. Copying each
   thread's trees into the program costs 58 ms of CPU time; avoiding it is a large change for at most 14 ms. Relations are done (9b65708).

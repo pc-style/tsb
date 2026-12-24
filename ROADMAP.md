@@ -97,8 +97,10 @@ row says otherwise:
       find each other, a search takes 0.02 s (median), as in `tsc`. With all installed, nearly every project has the files of
       `packages/effect`. A search for a name from there takes 6 to 7 s, where `tsc` takes 0.16 s (median) and holds 4.6 GB instead of 3.
       So does the first one after a file came or went or a config file changed. Check: `tests/lsp/latency.mjs`.
-- [ ] List what can be imported while the user pauses, as `tsc` does. The first completion of a session takes 0.2 to 0.4 s in trpc, where
-      `tsc` takes 0.05 s after a pause and 0.16 to 0.3 s without one.
+- [x] List what can be imported while the user pauses, as `tsc` does. The first completion of a session takes 26 ms in trpc after a pause of
+      0.6 s, and 105 ms in VS Code after one of 1 s. `tsc` takes 24 and 74, and tsb took 300 and 360 before (dev builds, 16 CPUs). Until
+      the list exists, another request can come while a part of it is made and has to wait: 70 to 110 ms on 16 CPUs, 115 to 200 on 4.
+      Check: `src/ls/autoimport_tests.blood`.
 
 ## 3. JavaScript tools
 

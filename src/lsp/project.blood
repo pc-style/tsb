@@ -49,6 +49,8 @@ pub struct Project {
     edited: Vec<ts.FileId> = []
     /// The path keys of files that changed since the last completion looked for names to import.
     changed_paths: Vec<str> = []
+    /// The path key of the file that the user typed in last, until it is known what can be imported there, or "".
+    typed_in: str = ""
 }
 
 /// Answers requests from `input` until it ends.
@@ -101,7 +103,7 @@ pub fn Project.answer_messages(mut p: Project, libs: view ts.ParsedLibs, message
     let config_files = ts.DiagFileList {}
     let config = p.parse_config(mut config_files)
     p.documents.were_listed = true
-    let next = p.next_request(messages, interrupt, .None, output) ?? return
+    let next = p.next_request(.None, messages, interrupt, .None, output) ?? return
     let kept = ts.KeptProgram { is_wanted: true }
     let registry = ts.ls.AutoImportRegistry {}
     loop {
@@ -174,9 +176,10 @@ fn Project.serve(
                         p.answer_with(loaded, reported, mut for_diagnostics, mut errors, mut registry, next)
                     } else { p.answer_with(loaded, reported, mut c, mut errors, mut registry, next) }
                 if !write_frame(output, answer) { return false }
+                let early = p.find_imports_in_pause(loaded.program, mut c, mut registry, next, messages)
                 if c.was_canceled { c = ts.Checker.interruptible(loaded.program, interrupt) }
                 if for_diagnostics.was_canceled { for_diagnostics = ts.Checker.interruptible(loaded.program, interrupt) }
-                next = p.next_request(messages, interrupt, .Some(loaded.program), output) ?? return false
+                next = p.next_request(move early, messages, interrupt, .Some(loaded.program), output) ?? return false
             }
             if !p.replace_edited_files(mut loaded) { break }
         }
@@ -206,12 +209,43 @@ fn Project.text_of(p: Project, path: str, file_name: str) -> Option<str> needs {
     if p.documents.find(path) is .Some(i) { .Some(p.documents.open[i].text.clone()) } else { ts.vfs.Fs.read_file(file_name) }
 }
 
-/// Takes in messages up to the next request. `.None` when the server is gone.
+/// How long nothing must come before the project looks for what can be imported.
+priv const PAUSE_NS: u64 = 50_000_000
+
+/// Looks for what can be imported into the file that the user types in, so that the first completion there needn't:
+/// `warmAutoImportCache` in internal/project/session.go. It begins in a pause after a request in that file, and ends with the next
+/// message, which it returns. Only a part that is at work by then is finished first.
+fn Project.find_imports_in_pause(
+    mut p: Project, program: ts.Program, mut c: ts.Checker, mut registry: ts.ls.AutoImportRegistry, asked: Message,
+    messages: view std.sync.Channel<Message>,
+) -> Option<Message> needs { ts.vfs.Fs, ts.contentmapper.Tools, std.tasks.Tasks } {
+    if p.typed_in == "" || ts.path_key(file_name_of_request(asked), p.documents.case_sensitive) != p.typed_in { return .None }
+    let .Some(file) = program.get_source_file_by_path(p.typed_in) else { return .None }
+    let preferences = p.client.completion_options().imports
+    if preferences.completes_exports == .False { return .None }
+    let pause = PAUSE_NS
+    loop {
+        let got = messages.recv_timeout(pause)
+        if got is .Err(.Closed) { return .None }
+        if move got is .Ok(m) { return .Some(move m) }
+        let open = p.documents.open_files()
+        let is_all = provide { ts.vfs.Fs.Editor(open), ts.module.Cache.Live } {
+            ts.ls.prepare_part_of_auto_imports(program, mut c, file, preferences, mut registry)
+        }
+        if is_all {
+            p.typed_in = ""
+            return .None
+        }
+        pause = 0
+    }
+}
+
+/// Takes in messages, `early` before those that wait, up to the next request. `.None` when the server is gone.
 fn Project.next_request(
-    mut p: Project, messages: view std.sync.Channel<Message>, interrupt: view ts.Interrupt, program: Option<view ts.Program>, output: i32,
+    mut p: Project, move early: Option<Message>, messages: view std.sync.Channel<Message>, interrupt: view ts.Interrupt, program: Option<view ts.Program>, output: i32,
 ) -> Option<Message> needs { std.os.Libc, ts.vfs.Fs, ts.contentmapper.Tools } {
     loop {
-        let m = try { messages.recv()? } catch { std.sync.ChannelClosed { .. } => return .None }
+        let m = std.mem.take(mut early) ?? try { messages.recv()? } catch { std.sync.ChannelClosed { .. } => return .None }
         if !m.id.is_empty() {
             interrupt.start_next()
             return .Some(m)
@@ -285,6 +319,7 @@ fn Project.notice(mut p: Project, m: Message, program: Option<view ts.Program>) 
                 p.documents.open[p.documents.open.len() - 1].was_read = is_known && ts.vfs.Fs.file_exists(file_name)
             }
             if event is .None | .Saved { return }
+            if event == .Changed { p.typed_in = path.clone() }
             if !p.changed_paths.contains(path) { p.changed_paths.push(path.clone()) }
             if p.stale && p.config_is_stale { return }
             if program is .Some(known) && known.get_source_file_by_path(path) is .Some(file) {
