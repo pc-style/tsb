@@ -23,8 +23,8 @@ were the same as `tsc`'s. "Level" means that the lead is at most 5%, or no large
 
 On type-fest, tsb and tsrs can't be compared, because tsrs created 37% of `tsc`'s types there.
 
-**Many of these verdicts are close.** Checking and building on 4 CPUs were timed twice, because `tsc` and tsrs took unusually
-long in the first runs. With those first runs, tsb would be ahead in 31 rows, level in 85 and behind in 3.
+**Many of these verdicts are close.** Six of the ten lines above were timed again, because `tsc` or tsrs took unusually long
+in the first runs. With those first runs, tsb would be ahead in 34 rows, level in 82 and behind in 3.
 
 Both machines timed the same tsb, which `tools/release.sh` built from `43880c7`. **Its profile was recorded on TypeScript's
 own compiler, so TypeScript 5.9 was also timed with the plain build of README.md, which has no profile.** On that project the
@@ -118,11 +118,11 @@ disk, except for `-b`.
   thread too.
 - The machines are virtual and have no hardware counters, so there are no instruction counts. "±" is above 25% in five places,
   all below 0.2 seconds and up to 65% on `hello`. A row with a large "±" counts as level more easily, whoever leads.
-- **Four of the eight sets of times are second runs**, because `tsc` or tsrs took much longer in the first than when `e49164e` was
-  timed: checking and building with 4 CPUs, checking and `-b` with 16. With 4 CPUs the first runs gave tsb 5 leads and 1 row behind in
-  35, and the second ones 9 and none. They are kept as `benchmarks/results/20261224T07*-first-try.json`. With 16 CPUs the first
-  runs gave tsb two leads more; they aren't in the repository (`3e79e65`). In the second run of `-b` there, `tsc` and tsrs still
-  took 1.3x as long without an edit as at `e49164e`.
+- **Checking on both machines, building with 4 CPUs and `-b` with 16 are second runs**, because `tsc` or tsrs took much longer in
+  the first than when `e49164e` was timed. The first runs are kept as `benchmarks/results/20261224T07*-first-try.json`. With 4 CPUs
+  they gave tsb 5 leads and 1 row behind, where the second ones give 9 and none. With 16 CPUs they gave it 8 leads, and the second
+  ones 5; `hono-spec` with four checkers is behind in both. In the second run of `-b` with 16 CPUs, `tsc` and tsrs still took 1.3x
+  as long without an edit as at `e49164e`.
 
 ## Checking
 
