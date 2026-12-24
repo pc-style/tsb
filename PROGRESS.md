@@ -59,7 +59,7 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
 - 17: `--incremental` against tsrs: the first build, and after an edit. Giving back the pages of files that nobody imports doesn't pay (3a7c075).
 - 19: nothing at the moment. BENCHMARKS.md is at e49164e, for 4 and 16 CPUs (60a6a6e).
 - 20: nothing at the moment. Reducing intersections (88f799a) and listing their properties (6ade9ab) are done.
-- 21: code that nothing calls in `src/ls`. Snapshot updates in `--api` replace the file that changed, but not yet where an editor or a client
+- 21: nothing at the moment. Snapshot updates in `--api` replace the file that changed (36042fb), but not yet where an editor or a client
   supplies files.
 - 22: nothing at the moment. The extra data cache misses on query-core and hono-spec come from tables that grow, and room for them doesn't make a
   check faster (e8f19d4). effect is below tsrs in instructions (a094a4e).
@@ -212,10 +212,11 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   that comes back has its old number, and `tsc` forgets the number with the last snapshot. After a change of `importModuleSpecifierEnding`,
   `tsc` offers prepared imports with the old ending. The hash of a file that a content mapper translated is another one. For the type `[a:
   { value: V }]` of an argument, `typeToTypeNode` can name the place of `V` in the source in `tsc`, and no place in `tsb`. An update takes
-  `tsb` longer than `tsc`: 6 ms on zod and 17 on effect when the text of one file has changed, which a copy of the project's process takes
-  in, and 100 and 400 when the program is loaded again. That happens after edits of imports or of several files, and always for files that
-  a client or an editor supplies. The errors or outputs asked for next take longer than either, and there `tsb` is faster. A copy has no
-  threads, so another process loads a large program to emit it. Check: `node tests/api/updates.mjs`.
+  `tsb` longer than `tsc`: when the text of one file has changed, 6 ms on zod and 22 on effect, and 20 and 33 once errors were asked for,
+  where `tsc` takes 1 to 3. A copy of the project's process takes in the text. When the program is loaded again, it is 100 and 400. That
+  happens after edits of imports or of several files, and always for files that a client or an editor supplies. The errors or outputs asked
+  for next take longer than either, and there `tsb` is faster. A copy has no threads, so another process loads a large program to emit it.
+  Check: `node tests/api/updates.mjs`.
 
 - Connections that extensions open to `tsb --lsp` with `custom/initializeAPISession`: their snapshots have the editor's projects in
   processes of their own, so a project takes its memory twice while an extension uses it. As in `tsc`, a snapshot has the text of the user's
