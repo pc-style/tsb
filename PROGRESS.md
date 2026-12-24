@@ -81,6 +81,9 @@ A finished thread keeps its context, so ask the one that wrote the code. As of 2
   (`src/lsp/program_files.blood`; `tests/lsp/many_projects.mjs` compares the answers). Not certain in theory: a project counts as searched by
   one with more global declarations, and those could change what is inferred. 1,451 projects left out in random searches had nothing new.
   Projects also tell which names they looked for, so a script that comes or goes only concerns those that looked for its name or include it.
+  The project of an open file resolves its imports again only when a script comes that one of them missed, or in the files that import one
+  that went (`Fs.forget_file`, `LoadedProgram.importers_of`). That follows the links of packages: an import that had missed a file in a
+  linked package stayed missing until this, as it does in `tsc`.
   They find that out when a search over many projects asks them, not on each load: it made import edits in trpc 1.6 times as slow.
   Since then an edit that changes a file's imports in VS Code takes 190 ms instead of 319 on 16 CPUs (`tsc` 267), because the names of the
   program's files stay in one table that the requests for them refer to (`KeptProgram.ahead`).
@@ -267,8 +270,6 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   has itself. It doesn't in Visual Studio Code for source files above the folder but below the project's own config file, or for a solution's
   `tsconfig.json` above it: it asks for them by patterns that count only in the workspace, as `tsc` does. Watching a whole repository would
   help, but costs the editor a recursive watch.
-- When a `jsconfig.json` appears beside `tsconfig.json` while a file is open that isn't saved yet, `tsb` also searches its project, so
-  `_vs_references` lists a symbol once for each of the two. `tsc` and a new `tsb` list it once (`symbols-twice-after-jsconfig.json`).
 - After a change of settings in the editor, inlay hints and code lenses stay old until the editor asks again. `tsb` doesn't notice a
   package that is installed outside the workspace, where it looked for a name before and didn't find it. `tests/lsp/findings/` has the
   steps for other differences from `tsc --lsp`.

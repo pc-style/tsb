@@ -48,8 +48,12 @@ pub struct Project {
     config_is_stale: bool = false
     /// Imports may lead elsewhere.
     imports_are_stale: bool = false
+    /// With `imports_are_stale`: whether names that were only looked for in `node_modules` must look again, too.
+    packages_are_stale: bool = false
     /// Files that weren't there before or aren't there any more, which the config file may include.
     come_or_gone: Vec<str> = []
+    /// The paths by which someone found files that are gone. Only those who import them must look again.
+    gone: Vec<str> = []
     /// The path keys of the files that the tools of content mappers read, and what the server was told about the mappers.
     watched_files: Vec<str> = []
     reported_mappers: str = ""
@@ -122,6 +126,7 @@ pub fn Project.answer_messages(mut p: Project, libs: view ts.ParsedLibs, message
             config = move new
             p.config_is_stale = false
             p.imports_are_stale = false
+            p.packages_are_stale = false
             p.come_or_gone = []
         }
         let goes_on = provide { ts.module.Cache.Live } {
@@ -146,10 +151,11 @@ fn Project.serve(
         }
         if p.imports_are_stale {
             // A package can lead to the sources of a referenced project.
-            let but_in_packages = config.project_references.is_none() && !come_or_gone.any({ name => name.contains("/node_modules/") })
+            let but_in_packages = config.project_references.is_none() && !p.packages_are_stale && !come_or_gone.any({ name => is_in_package(name) })
             kept.resolve_again(but_in_packages)
             ts.module.forget_modules(but_in_packages)
             p.imports_are_stale = false
+            p.packages_are_stale = false
         }
         p.stale = false
         p.edited = []
@@ -204,7 +210,17 @@ fn Project.serve(
             }
             if !p.replace_edited_files(mut loaded) { break }
         }
-        kept = ts.LoadedProgram.into_kept(move loaded, p.edited)
+        let gone = std.mem.take(mut p.gone)
+        let importers: Vec<ts.FileId> = []
+        if gone.any({ name => is_in_package(name) }) { p.packages_are_stale = true }
+        if !gone.is_empty() && !p.imports_are_stale {
+            if loaded.importers_of(gone) is .Some(found) {
+                importers = found
+                ts.module.forget_modules(!p.packages_are_stale)
+                p.packages_are_stale = false
+            } else { p.imports_are_stale = true }
+        }
+        kept = ts.LoadedProgram.into_kept(move loaded, p.edited, importers)
         // The output of a referenced project counts as there when its source is.
         if !p.come_or_gone.is_empty() && config.project_references.is_some() { p.imports_are_stale = true }
         if p.config_is_stale { return true }
@@ -383,7 +399,11 @@ fn Project.notice_text(mut p: Project, program: ts.Program, id: ts.FileId) -> bo
 }
 
 /// What happened to a file on disk, whether or not it is open.
-struct ChangeOnDisk { file_name: str, has_come_or_gone: bool, is_gone: bool }
+struct ChangeOnDisk { file_name: str, has_come_or_gone: bool, is_gone: bool, is_one_of_many: bool = false }
+
+/// When more files than this come and go at once, as when another branch is checked out, everything is looked for again. To find out who
+/// has looked for a file, all that was looked at is compared with its name.
+priv const FEW_CHANGES: u64 = 16
 
 fn changes_on_disk(m: Message) -> Vec<ChangeOnDisk> {
     let out: Vec<ChangeOnDisk> = []
@@ -391,22 +411,43 @@ fn changes_on_disk(m: Message) -> Vec<ChangeOnDisk> {
         let kind = number_at(change, "type")
         out.push(ChangeOnDisk { file_name: file_name_of_uri(string_at(change, "uri") ?? ""), has_come_or_gone: kind != .Some(2), is_gone: kind == .Some(3) })
     }
+    let come_or_gone: u64 = 0
+    for c in out { if c.has_come_or_gone { come_or_gone += 1 } }
+    if come_or_gone > FEW_CHANGES { for c in mut out { c.is_one_of_many = true } }
     out
 }
 
 fn ChangeOnDisk.is_new_text(c: ChangeOnDisk) -> bool { is_script(c.file_name) && !c.has_come_or_gone }
 
+/// `Fs.forget_file` for a script that has come or gone.
+fn ChangeOnDisk.forget(c: ChangeOnDisk) -> Option<Vec<str>> needs { ts.vfs.Fs } {
+    if !c.has_come_or_gone || c.is_one_of_many || !is_script(c.file_name) || is_in_package(c.file_name) { return .None }
+    ts.vfs.Fs.forget_file(c.file_name)
+}
+
 fn Project.notice_change_on_disk(mut p: Project, change: ChangeOnDisk, program: Option<view ts.Program>) needs { ts.vfs.Fs } {
     let path = ts.path_key(change.file_name, p.documents.case_sensitive)
     if !p.changed_paths.contains(path) { p.changed_paths.push(path.clone()) }
-    if !change.is_new_text() { ts.vfs.Fs.clear_cache() }
+    // Nothing that was found out depends on a file that nobody looked for. When one goes, the program knows who found it, but nobody
+    // notes who missed one that comes.
+    let looked_for = change.forget()
+    let is_contained = if looked_for is .Some(names) { names.is_empty() || change.is_gone } else { false }
+    if !change.is_new_text() && !is_contained { ts.vfs.Fs.clear_cache() }
     if !is_script(change.file_name) {
         p.stale = true
         p.config_is_stale = true
         return
     }
     // Names that looked for the file must look again, so that `Fs.may_have_looked_at` knows of them.
-    if change.has_come_or_gone { p.imports_are_stale = true }
+    if change.has_come_or_gone && !is_contained {
+        p.imports_are_stale = true
+        // The link of a package can lead to the file.
+        let is_in_packages = if looked_for is .Some(names) { names.any({ name => is_in_package(name) }) } else { true }
+        if is_in_packages { p.packages_are_stale = true }
+    } else if looked_for is .Some(names) && !names.is_empty() {
+        p.gone.push(path.clone())
+        for name in names { p.gone.push(name.clone()) }
+    }
     // The text of an open file is the client's, and it is there for as long as it's open. But a program may have looked for it before it
     // came, and one that gets to it through the link of a package only finds it on disk.
     if p.documents.find(path).is_some() && (change.is_gone || !change.has_come_or_gone) { return }
@@ -440,6 +481,8 @@ fn look_again_for(file_name: str) needs { ts.vfs.Fs } {
     if ts.vfs.Fs.file_exists(file_name) && !is_new_on_disk(file_name) { return }
     if ts.vfs.Fs.stat_now(file_name).is_some() { ts.vfs.Fs.clear_cache() }
 }
+
+fn is_in_package(file_name: str) -> bool { file_name.contains("/node_modules/") }
 
 fn is_script(file_name: str) -> bool { ts.has_ts_file_extension(file_name) || ts.has_js_file_extension(file_name) }
 

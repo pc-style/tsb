@@ -2,7 +2,7 @@
 // for more while a search needs all processes, and one that opens a new file before the file system tells of it. Also ends processes.
 //   node tests/lsp/timing.mjs [--tsb PATH]
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { capabilities, Client, uriOf } from "./client.mjs";
@@ -328,6 +328,33 @@ reader.open(inWide(3), readFileSync(inWide(3), "utf8"));
 const wideErrors = await Promise.race([reader.request("textDocument/diagnostic", { textDocument: { uri: uriOf(inWide(3)) } }), wait(10000)]);
 check("a project with many directories answers", wideErrors.result?.items.map(d => d.code).join() === "2322");
 reader.process.kill("SIGKILL");
+
+// When a file comes or goes on disk, only what is known of it is forgotten. Those who import it must notice, also through a link, even that of a
+// package, and also when a file with the same name is somewhere else.
+const disk = join(root, "disk"), main = join(disk, "main.ts"), mainText = 'import "./one";\nimport "./link/two";\nimport "./other/one";\nimport "./later/three";\nimport "linked/four";\nimport "linked/new/five";\n';
+for (const name of ["real", "other", "node_modules"]) mkdirSync(join(disk, name), { recursive: true });
+for (const name of ["link", "node_modules/linked"]) symlinkSync(join(disk, "real"), join(disk, name));
+for (const name of ["main.ts", "one.ts", "other/one.ts", "real/two.ts"]) writeFileSync(join(disk, name), name === "main.ts" ? mainText : "export {};\n");
+writeFileSync(join(disk, "tsconfig.json"), JSON.stringify({ include: ["*.ts", "real", "other", "later"] }));
+const diskClient = await start();
+diskClient.open(main, mainText);
+const missing = async () => (await diskClient.request("textDocument/diagnostic", { textDocument: { uri: uriOf(main) } })).result?.items.map(d => d.range.start.line).join();
+check(`the last three imports are missing, not ${await missing()}`, await missing() === "3,4,5");
+for (const [changes, wanted] of [
+    [["-one.ts"], "0,3,4,5"], [["+one.ts"], "3,4,5"], [["-real/two.ts"], "1,3,4,5"], [["+real/two.ts"], "3,4,5"], [["+real/four.ts"], "3,5"],
+    [["-real/four.ts"], "3,4,5"], [["+later/three.ts"], "4,5"], [["+real/new/five.ts"], "4"], [["-other/one.ts", "+real/four.ts"], "2"],
+    [["-one.ts", "+other/one.ts", "+real/new.ts"], "0"], [["+one.ts", "-real/new.ts"], ""], [["-one.ts", "+one.ts"], ""], [["-later/three.ts"], "3"],
+]) {
+    for (const change of changes) {
+        const path = join(disk, change.slice(1));
+        if (change[0] === "-") rmSync(path);
+        else { mkdirSync(join(path, ".."), { recursive: true }); writeFileSync(path, "export {};\n"); }
+    }
+    diskClient.notify("workspace/didChangeWatchedFiles", { changes: changes.map(c => ({ uri: uriOf(join(disk, c.slice(1))), type: c[0] === "-" ? 3 : 1 })) });
+    const found = await missing();
+    check(`after ${changes.join(" ")} the imports on lines ${found} are missing, not ${wanted}`, found === wanted);
+}
+diskClient.process.kill("SIGKILL");
 
 // The implementations of a module are its imports. One search finds them all, so they take about as long as its references, not 1500 times.
 const imported = join(root, "imported"), importer = `import { one } from "./main";\none;\n${"// no import\n".repeat(200)}`;

@@ -91,6 +91,10 @@ row says otherwise:
 
 - [x] After a new import, keep the files that didn't change. It takes 14 to 16 ms in zod and 15 to 18 in tRPC at 86a8f27, where `tsc`
       takes 13 to 15 and 20 to 27. Check: `tests/lsp/edits.mjs`.
+- [x] After a script comes or goes on the disk, look again only for the imports it can change. In VS Code the next hover takes 279 ms after a
+      file came and 293 after it went, where it took 728 and 727 (`tsc` 264 and 278), in effect 15 and 16 instead of 29 (`tsc` 22 and 24),
+      in tRPC 11 and 12 instead of 16 and 15 (`tsc` 14 and 15; medians on 16 CPUs). When an import missed the file before, all are looked
+      for again, because nobody notes who missed what. Check: `tests/lsp/timing.mjs`.
 - [x] Stop requests that nobody waits for, and follow the user's `locale`.
 - [x] Pass TypeScript's own editor tests: 4,254 of 4,726 do, and the reference skips 408. The 64 left look inside the reference's
       server. Check: `tests/conformance/editor/failing.txt`.
