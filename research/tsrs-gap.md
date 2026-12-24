@@ -390,6 +390,27 @@ Two things make up the 29 ms on trpc:
 The rest is small. One thread runs alone for 16 ms in tsb and for 15 in tsrs. Apart from page faults, the kernel takes 37 ms of the
 threads' time in tsb and 21 in tsrs, though both make about 22,100 file system calls. We don't know why.
 
+### Room for the small stores makes loading slower
+
+The store that each thread fills starts empty and grows while it parses. With four threads, growing blocks copy 37 MB while query-core loads
+and 74 while trpc loads, and on trpc `Parser.new` and `bind_source_file` make 24 MB of that. **We gave each of these stores room for 32,768
+nodes at the start, about 1.6 MB, and loading took 6 to 18% longer.** Plain builds on 4 CPUs, medians of 60 interleaved `--noCheck` runs:
+
+| | f2b5331 | with room | page faults |
+|---|---:|---:|---:|
+| zod | 58 ms | 68 ms | 2,400 to 4,200 |
+| hono | 75 ms | 86 ms | 2,500 to 4,600 |
+| query-core | 91 ms | 102 ms | 2,600 to 4,200 |
+| effect | 164 ms | 182 ms | 3,000 to 5,700 |
+| trpc | 218 ms | 231 ms | 6,400 to 7,700 |
+
+There was little to gain: copying 24 MB takes 4.5 ms of processor time, which four threads share. And only 5 MB of the copies went away,
+because `realloc` copies a whole block, used or not, when a large file needs more than the room. The time went up by 19 ms in the system and
+16 in tsb on zod, over all threads. That fits memory that is touched for the first time, where small blocks are used again while the
+processor's cache still has them, but we didn't prove it.
+
+This says nothing about one thread, which keeps all trees in one store.
+
 ### Moving field slots without a branch gains nothing
 
 `shift_slots` branches on the class of every slot, which a processor can't predict. We tried a version without that branch: it writes
