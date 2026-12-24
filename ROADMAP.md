@@ -93,11 +93,13 @@ row says otherwise:
       server. Check: `tests/conformance/editor/failing.txt`.
 - [ ] Answers that agree with `tsc --lsp`, and with a freshly started `tsb --lsp`, after random edits of real projects. On zod, trpc and hono
       they do. effect and VS Code need a machine with more than 8 GB. Check: `tests/lsp/random.mjs`.
-- [ ] References in effect as fast as in `tsc --lsp`, also with its packages installed (`pnpm install`). The solution has about 70 projects and
-      `tsb` keeps 12 processes. Projects known to have none of the files aren't started again, so in our copy, where most packages don't
-      find each other, a search takes 0.02 s (median), as in `tsc`. With all installed, nearly every project has the files of
-      `packages/effect`. A search for a name from there takes 6 to 7 s, where `tsc` takes 0.16 s (median) and holds 4.6 GB instead of 3.
-      So does the first one after a file came or went or a config file changed. Check: `tests/lsp/latency.mjs`.
+- [ ] References in effect as fast as in `tsc --lsp`, also with its packages installed (`pnpm install`). The solution has 72 projects and `tsb`
+      keeps 12 processes. In our copy, where most packages don't find each other, a search takes 0.03 s (median), as in `tsc`. With all
+      installed, nearly every project has the files of `packages/effect`. A search for a name from there takes 1.5 s (median of 15 names;
+      `tsc` 0.13 s) and at most 5 s (`tsc` 3.4 s), because only projects with a file that no other has searched are started: 5 to 20 of
+      them, and nearly 50 for one of the 15. After a file came or went, a config file changed or an edit changed imports, all are asked
+      again, which takes 4 to 6 s. Starting a project takes 0.37 s of CPU time, most of it to parse 540 files on average, of which 206 are in
+      most projects. The rest of the way to `tsc` would take trees that projects share. Check: `tests/lsp/latency.mjs`.
 - [x] List what can be imported while the user pauses, as `tsc` does. The first completion of a session takes 26 ms in trpc after a pause of
       0.6 s, and 105 ms in VS Code after one of 1 s. `tsc` takes 24 and 74, and tsb took 300 and 360 before (dev builds, 16 CPUs). Until
       the list exists, another request can come while a part of it is made and has to wait: 70 to 110 ms on 16 CPUs, 115 to 200 on 4.

@@ -1,14 +1,22 @@
 // What the server remembers of the files that each project's program has.
 //
 // Not all projects can have a process at the same time. Without this, a search would start most of them again only to hear that they
-// have none of its files.
+// have none of its files. A project that has some isn't asked either when others have already searched each file that can have a reference.
 namespace ts.lsp
 
-/// What a project tells the server each time it has loaded its program: `number_of_path` of every file.
+/// What a project tells the server each time it has loaded its program: `number_of_path` of every file. When many projects are searched,
+/// it also tells what the files mean there.
 pub const PROGRAM_FILES: str = "$/programFiles"
 
 /// The files of a program, by `number_of_path` and sorted. When two paths have the same number, a project is asked for nothing.
-struct ProgramFiles { version: u64, paths: Vec<u32> }
+struct ProgramFiles {
+    version: u64
+    paths: Vec<u32>
+    /// What `Checker.meanings_of_files` says about each, or 0 for one whose text isn't the one on disk. Empty until a search asks for it.
+    meanings: Vec<u64>
+    /// `FileMeanings.additions`
+    additions: Vec<u64>
+}
 
 /// What may have changed which files a program has, by the version since which it has them.
 struct FileChanges {
@@ -30,28 +38,49 @@ struct ScriptText { text: str, kind: u32 }
 
 fn number_of_path(path: str) -> u32 { (std.hash.wyhash(path, 0) & 0xffff_ffff).to_u32() }
 
-fn ProgramFiles.has(f: ProgramFiles, path: u32) -> bool {
+fn ProgramFiles.has(f: ProgramFiles, path: u32) -> bool { f.row_of(path).is_some() }
+
+fn ProgramFiles.row_of(f: ProgramFiles, path: u32) -> Option<u64> {
     let low: u64 = 0
     let high = f.paths.len()
     while low < high {
         let middle = (low + high) / 2
         if f.paths[middle] < path { low = middle + 1 } else { high = middle }
     }
-    low < f.paths.len() && f.paths[low] == path
+    if low < f.paths.len() && f.paths[low] == path { .Some(low) } else { .None }
 }
 
 // ---- In a project
 
-fn Project.tell_files(p: Project, program: view ts.Program, output: i32) needs { std.os.Libc } {
+fn Project.tell_files(mut p: Project, program: view ts.Program, m: ts.FileMeanings, output: i32) needs { std.os.Libc } {
     // The files of the project without a config file depend on what is open.
     if p.config_name == "" { return }
-    let paths: Vec<u32> = []
-    program.files_by_path.for_each { path, _ => paths.push(number_of_path(path)) }
-    paths.sort()
+    let files: Vec<(u32, u64)> = []
+    let paths: Vec<str> = []
+    program.files_by_path.for_each { path, id =>
+        files.push((number_of_path(path), id.i.to_u64()))
+        if !m.files.is_empty() { paths.push(path.clone()) }
+    }
+    files.sort()
+    p.told_meanings = !m.files.is_empty()
     let w = JsonWriter.new()
+    w.open('{')
+    w.key("files")
     w.open('[')
-    for path in paths { w.raw("$path") }
+    for (path, _) in files { w.raw("$path") }
     w.close(']')
+    if p.told_meanings {
+        w.key("meanings")
+        w.open('[')
+        for (_, i) in files { w.raw(if program.files[i].content_mapper.is_empty() { "${m.files[i]}" } else { "0" }) }
+        w.close(']')
+        w.key("additions")
+        w.open('[')
+        for x in m.additions { w.raw("$x") }
+        w.close(']')
+        w.push_strings("paths", paths)
+    }
+    w.close('}')
     let _ = write_frame(output, call_message("", PROGRAM_FILES, w.out))
 }
 
@@ -59,14 +88,22 @@ fn Project.tell_files(p: Project, program: view ts.Program, output: i32) needs {
 
 /// Takes in what a project says while it is at work on a request, so its program is of the version that it was last told of.
 fn Server.take_program_files(mut s: Server, i: u64, params: [u8]) {
+    for told in elements(field(params, "paths") ?? b"[]") {
+        let path = std.json.Cursor.new(told).as_str() ?? continue
+        s.known_paths.insert(number_of_path(path), path)
+    }
     let version = s.workers[i].version
     if s.program_files.get_view(s.workers[i].config_name) is .Some(known) && known.version > version { return }
     // Between two edits, the script may have had other imports than before and after them.
     for e in s.file_changes.edits { if e.first <= version { s.file_changes.scripts.insert(number_of_path(e.path), e.last) } }
     s.file_changes.edits.retain { e => e.first > version }
     let paths: Vec<u32> = []
-    for number in elements(params) { paths.push(std.num.parse_u32(number) ?? continue) }
-    s.program_files.insert(s.workers[i].config_name.clone(), ProgramFiles { version, paths })
+    let meanings: Vec<u64> = []
+    for number in elements(field(params, "files") ?? b"[]") { paths.push(std.num.parse_u32(number) ?? continue) }
+    for number in elements(field(params, "meanings") ?? b"[]") { meanings.push(std.num.parse_u64(number) ?? 0) }
+    let additions: Vec<u64> = []
+    for number in elements(field(params, "additions") ?? b"[]") { additions.push(std.num.parse_u64(number) ?? 0) }
+    s.program_files.insert(s.workers[i].config_name.clone(), ProgramFiles { version, paths, meanings, additions })
 }
 
 /// Any program can have other files from this version on.
@@ -129,16 +166,146 @@ fn Server.compare_edits(mut s: Server) needs { ts.vfs.Fs } {
 
 fn EditedScript.hash_of_imports(e: EditedScript, t: ScriptText) -> u64 { ts.hash_of_imports(e.file_name, e.path, t.text, t.kind) }
 
-/// Whether it's known that a loaded project has none of the files, so that asking it would change nothing.
-fn Server.has_none_of(s: Server, config_name: str, places: [(str, SearchReason)]) -> bool {
-    let .Some(known) = s.program_files.get_view(config_name) else { return false }
+/// The files that a loaded project is known to have now.
+fn Server.files_of(s: Server, config_name: str) -> Option<view ProgramFiles> {
+    let known = s.program_files.get_view(config_name)?
     let since = std.num.min(known.version, s.version)
-    if s.file_changes.any > since || !s.is_loaded(config_name) { return false }
-    for (place, _) in places {
-        let uri = string_at(place, "uri") ?? return false
-        if known.has(number_of_path(ts.path_key(file_name_of_uri(uri), s.documents.case_sensitive))) { return false }
-    }
+    if s.file_changes.any > since || !s.is_loaded(config_name) { return .None }
     let is_current = true
     s.file_changes.scripts.for_each { path, version => if version > since && known.has(path) { is_current = false } }
-    is_current
+    if is_current { .Some(known) } else { .None }
+}
+
+/// The row of the first place whose file a project has, which is the one that it searches from. `.None` when it has none of the files.
+fn Server.place_in(s: Server, files: view ProgramFiles, places: [(str, SearchReason)]) -> Option<u64> {
+    for i in 0..places.len() { if files.has(s.number_of_place(places[i].0) ?? return .Some(i)) { return .Some(i) } }
+    .None
+}
+
+/// The number of a place's file. Some searches aren't about a place.
+fn Server.number_of_place(s: Server, place: str) -> Option<u32> {
+    .Some(number_of_path(ts.path_key(file_name_of_uri(string_at(place, "uri")?), s.documents.case_sensitive)))
+}
+
+// ---- Projects that would find nothing new
+
+/// One of the projects that a search has asked, by its row, and where it searches from.
+struct Searcher {
+    project: u64
+    place: str
+    /// The project was asked from another place, but found all that a search from its definition finds.
+    from_definition: bool = false
+}
+
+/// What the projects that a search has asked have between them.
+struct SearchedFiles {
+    /// The first 64, each of which has a bit below.
+    searchers: Vec<Searcher> = []
+    /// Who has a file, by its meaning.
+    files: Map<u64, u64> = Map.new()
+}
+
+/// Whether to ask a project, going by its files.
+@derive(Copy, Eq)
+enum Worth { Ask, Wait, Nothing }
+
+/// Whether a search in all files of a project says which names it looked for.
+fn tells_names(method: str) -> bool {
+    method is "callHierarchy/incomingCalls" | "codeLens/resolve" | "textDocument/references" | "textDocument/rename"
+}
+
+fn SearchedFiles.add(mut f: SearchedFiles, move searcher: Searcher, meanings: [u64]) {
+    let row = f.searchers.len()
+    if row == 64 { return }
+    f.searchers.push(move searcher)
+    for meaning in meanings { if meaning != 0 { f.files.insert(meaning, (f.files.lookup(meaning) ?? 0) | 1 << row) } }
+}
+
+/// Notes what a project has that was asked, once that is known.
+fn Server.note_searcher(mut s: Server, k: u64, project: u64) {
+    if s.searches[k].searched.searchers.any({ x => x.project == project && !x.from_definition }) { return }
+    let .Some(files) = s.files_of(s.searches[k].projects[project].config_name) else { return }
+    if files.meanings.is_empty() { return }
+    let at = s.place_in(files, s.searches[k].projects[project].places) ?? return
+    let meanings = files.meanings.clone()
+    let place = s.searches[k].projects[project].places[at].0.clone()
+    s.searches[k].searched.add(Searcher { project, place }, meanings)
+}
+
+/// Notes that the search from the definition has nothing for the first project that it hasn't found from its own place.
+fn Server.note_definition_searched(mut s: Server, k: u64) {
+    let .Some(files) = s.files_of(s.searches[k].projects[0].config_name) else { return }
+    if s.searches[k].definition.is_empty() { return }
+    let meanings = files.meanings.clone()
+    let place = s.searches[k].definition[0].clone()
+    s.searches[k].searched.add(Searcher { project: 0, place, from_definition: true }, meanings)
+}
+
+/// Whether both lists are sorted and `all` has everything that `some` has.
+fn has_all(all: [u64], some: [u64]) -> bool {
+    let at: u64 = 0
+    for x in some {
+        while at < all.len() && all[at] < x { at += 1 }
+        if at == all.len() || all[at] != x { return false }
+    }
+    true
+}
+
+/// Whether the project at row `i` of a search can find anything new. A file that means the same in another project has the same references
+/// there, and other files need one of the names to have any.
+fn Server.worth_asking(mut s: Server, k: u64, i: u64) -> Worth needs { ts.vfs.Fs } {
+    let with_names = std.mem.take(mut s.searches[k].with_names)
+    let out = s.compare_files(s.searches[k], i, mut with_names)
+    s.searches[k].with_names = move with_names
+    out
+}
+
+/// `with_names` is `Search.with_names`, which this adds to.
+fn Server.compare_files(s: Server, q: Search, i: u64, mut with_names: Map<u32, bool>) -> Worth needs { ts.vfs.Fs } {
+    if !tells_names(q.method) { return .Ask }
+    let .Some(files) = s.files_of(q.projects[i].config_name) else { return .Ask }
+    if files.meanings.is_empty() { return .Ask }
+    let .Some(at) = s.place_in(files, q.projects[i].places) else { return .Ask }
+    // The first project says what the names are.
+    let .Some(names) = q.names else { return if q.projects[0].is_busy { .Wait } else { .Ask } }
+    // Those that have answered with the names they looked for, and those that are at work and may still say that other files can have
+    // references.
+    let of_place = files.meanings[files.row_of(s.number_of_place(q.projects[i].places[at].0) ?? return .Ask) ?? return .Ask]
+    let (done, later): (u64, u64) = (0, 0)
+    for row in 0..q.searched.searchers.len() {
+        let x: view Searcher = q.searched.searchers[row]
+        let p: view SearchedProject = q.projects[x.project]
+        if x.place != q.projects[i].places[at].0 || !x.from_definition && !p.is_busy && p.names.is_none() { continue }
+        let .Some(known) = s.program_files.get_view(p.config_name) else { continue }
+        if !has_all(known.additions, files.additions) || of_place & 1 == 1 && known.additions.len() != files.additions.len() { continue }
+        if p.is_busy { later |= 1 << row } else { done |= 1 << row }
+    }
+    let with_place = if of_place == 0 { 0 } else { q.searched.files.lookup(of_place) ?? 0 }
+    if with_place & done == 0 { return if with_place & later != 0 { .Wait } else { .Ask } }
+    let out: Worth = .Nothing
+    for j in 0..files.paths.len() {
+        let who = if files.meanings[j] == 0 { 0 } else { q.searched.files.lookup(files.meanings[j]) ?? 0 }
+        if who & done != 0 || out == .Wait && who & later != 0 { continue }
+        if files.meanings[j] != 0 {
+            let path = files.paths[j]
+            let has = with_names.lookup(path) ?? s.has_name(path, names)
+            with_names.insert(path, has)
+            if !has { continue }
+        }
+        if who & later == 0 { return .Ask }
+        out = .Wait
+    }
+    out
+}
+
+/// Whether a file, or one that isn't known, has one of the names.
+fn Server.has_name(s: Server, path: u32, names: [str]) -> bool needs { ts.vfs.Fs } {
+    let name = s.known_paths.get_cloned(path) ?? return true
+    if s.documents.find(name) is .Some(i) { return has_any_word(s.documents.open[i].text, names) }
+    has_any_word(ts.vfs.Fs.read_file(name) ?? return true, names)
+}
+
+fn has_any_word(text: str, words: [str]) -> bool {
+    for word in words { if ts.ls.has_word(text, word) { return true } }
+    false
 }

@@ -9,6 +9,10 @@
 //   hover, definition, references     of a name, while nothing changes
 // --files is how many files are open, and --each how many questions of a kind each of them gets. --slow lists the slowest questions, and
 // those where tsb is behind the most.
+// Effect's 72 projects only find each other when its packages are installed, which our copy leaves out. To measure that, copy the
+// directory without its node_modules and .git, and there run
+//   CI=1 pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile     (17 s, 2.7 GB)
+// Then give it the copy's packages/effect. The first search loads all projects and takes 10 s, in tsc 5 s.
 import { readdirSync, readFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { canonical, capabilities, Client, uriOf } from "./client.mjs";

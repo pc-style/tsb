@@ -103,7 +103,7 @@ def emit_enum(out: list[str], src: str, name: str):
 
 
 def emit_struct(out: list[str], src: str, name: str, doc: str):
-    out += ["", f"/// {doc}", "@derive(Eq)", f"pub struct {name} {{"]
+    out += ["", f"/// {doc}", "@derive(Eq, Hash)", f"pub struct {name} {{"]
     for item in struct_fields(src, name):
         if item[0] == "comment":
             out.append(f"    /// {item[1]}" if item[1] != "Internal fields" else "\n    // Internal fields\n")
@@ -131,7 +131,7 @@ def main():
     for name in ENUM_TYPES:
         emit_enum(out, src, name)
     emit_struct(out, src, "PluginImport", "One entry of `plugins`.")
-    out += ["", "/// One entry of `paths`, in source order.", "@derive(Eq)", "pub struct PathMapping {",
+    out += ["", "/// One entry of `paths`, in source order.", "@derive(Eq, Hash)", "pub struct PathMapping {",
             "    pub pattern: str", "    pub substitutions: Vec<str>",
             "    /// False when the value was no list, which is an error of its own.", "    pub is_list: bool = true", "}"]
     emit_struct(out, src, "CompilerOptions", "Every compiler option, as resolved from the command line and tsconfig.json.")

@@ -31,6 +31,8 @@ struct SearchedProject {
     /// The JSON of what it found. `.None` as long as it has none of the files.
     answer: Option<str> = .None
     reason: SearchReason = .HasFile
+    /// The names that it searched all its files for. `.None` when files without them can have references, too.
+    names: Option<Vec<str>> = .None
 }
 
 /// What the server knows of the client's files. A search goes on with what was known when it began, whatever the client edits
@@ -66,6 +68,11 @@ struct Search {
     declarations: Option<Vec<str>> = .None
     /// The callers of each declaration so far.
     callers: Vec<Vec<str>> = []
+    /// The names that projects searched all their files for, once one has said.
+    names: Option<Vec<str>> = .None
+    /// Whether a file has one of them, by `number_of_path`.
+    with_names: Map<u32, bool> = Map.new()
+    searched: SearchedFiles = SearchedFiles {}
 }
 
 /// What a project said to a `SEARCH_PROJECT`. Without a body, its process has ended.
@@ -101,6 +108,9 @@ fn Server.look_at(mut s: Server, version: u64) {
 fn Server.may_be_asked(s: Server, config_name: str, version: u64) -> bool {
     s.searches.any { q => q.version < version && q.may_ask(config_name) }
 }
+
+/// Whether not all of its projects can keep a process.
+fn Search.is_wide(q: Search) -> bool { q.projects.len() > MAX_PROJECTS }
 
 fn Search.may_ask(q: Search, config_name: str) -> bool {
     // The callers of the next declaration are looked for in all projects again.
@@ -178,6 +188,9 @@ fn Server.look_for_next_declaration(mut s: Server, k: u64) -> bool {
     s.searches[k].definition = []
     s.searches[k].originals = Set.new()
     s.searches[k].looked_after = 0
+    s.searches[k].names = .None
+    s.searches[k].with_names.clear()
+    s.searches[k].searched = SearchedFiles {}
     s.search_from(k, home, next)
     true
 }
@@ -257,25 +270,52 @@ fn Server.ask_projects(mut s: Server, k: u64, libs: view ts.ParsedLibs) -> bool
     needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
     let waits = false
+    let left: Vec<(u64, u64)> = []
     for i in 0..s.searches[k].projects.len() {
         if s.searches[k].projects[i].is_busy { waits = true }
         if s.searches[k].projects[i].is_busy || s.searches[k].projects[i].answer.is_some() { continue }
         let told = s.searches[k].projects[i].places.len()
         if s.searches[k].projects[i].told == told { continue }
         let name = s.searches[k].projects[i].config_name.clone()
-        if i > 0 && s.has_none_of(name, s.searches[k].projects[i].places) {
+        let count: u64 = 0
+        let has_none = false
+        if s.files_of(name) is .Some(files) {
+            count = files.paths.len()
+            has_none = s.place_in(files, s.searches[k].projects[i].places).is_none()
+        }
+        if i > 0 && has_none {
             s.searches[k].projects[i].told = told
             s.count_as_loaded(name)
             continue
         }
+        // The file's own project comes first, then those with a process, and then those with the most files, which can spare the others.
+        left.push((if i == 0 { 0 } else if s.row_of(name).is_some() { 1 } else { 0xffff_ffff - count }, i))
+    }
+    left.sort()
+    for (_, i) in left {
+        let name = s.searches[k].projects[i].config_name.clone()
+        let told = s.searches[k].projects[i].places.len()
+        if !s.has_room_for(name) {
+            waits = true
+            continue
+        }
+        let worth: Worth = if i == 0 { .Ask } else { s.worth_asking(k, i) }
+        if worth == .Nothing {
+            s.searches[k].projects[i].told = told
+            // For what refers to it, it has answered.
+            s.searches[k].projects[i].answer = .Some("null")
+            s.count_as_loaded(name)
+            continue
+        }
         waits = true
-        if !s.has_room_for(name) { continue }
+        if worth == .Wait { continue }
         let id = search_id(s.searches[k].number)
         let body = call_message(id, SEARCH_PROJECT, s.searches[k].question(i))
         s.searches[k].projects[i].told = told
         s.searches[k].projects[i].is_busy = true
         let row = s.worker_for(name, libs)
         s.give(row, Queued { id, method: SEARCH_PROJECT.clone(), version: s.version, body })
+        s.note_searcher(k, i)
     }
     waits
 }
@@ -286,6 +326,8 @@ fn Search.question(q: Search, i: u64) -> std.bytes.Bytes {
     w.string_field("method", if q.method == "callHierarchy/incomingCalls" && q.declarations.is_none() { FIND_DECLARATIONS } else { q.method })
     w.raw_field("params", q.params)
     w.raw_field("isDefault", if i == 0 { "true" } else { "false" })
+    // When all can keep a process, none has to be spared.
+    w.raw_field("tellsMeanings", if q.is_wide() && tells_names(q.method) { "true" } else { "false" })
     w.key("places")
     w.open('[')
     for (place, _) in q.projects[i].places { w.raw(place) }
@@ -335,14 +377,26 @@ fn Server.take_search_answer(mut s: Server, a: SearchAnswer, libs: view ts.Parse
     s.searches[k].projects[at].answer = .Some("null")
     if at == 0 { s.searches[k].definition = [] }
     let originals: Vec<str> = []
+    let found_from_definition: Option<Vec<str>> = .None
     for (name, value) in move members(found) {
         match name {
             "answer" => s.searches[k].projects[at].answer = .Some(value),
             "declarations" => s.searches[k].declarations = .Some(elements(value)),
             "definition" => if at == 0 { s.searches[k].definition = elements(value) },
             "originals" => originals = elements(value),
+            "names" => {
+                let names = strings(value)
+                s.searches[k].note_names(names)
+                s.searches[k].projects[at].names = .Some(names)
+            }
+            "namesFromDefinition" => found_from_definition = .Some(strings(value)),
             _ => {}
         }
+    }
+    s.note_searcher(k, at)
+    if at == 0 && found_from_definition is .Some(names) {
+        s.searches[k].note_names(names)
+        s.note_definition_searched(k)
     }
     for original in originals {
         if !s.searches[k].originals.insert(original.clone()) { continue }
@@ -352,6 +406,14 @@ fn Server.take_search_answer(mut s: Server, a: SearchAnswer, libs: view ts.Parse
         if s.documents.find(path).is_none() { let _ = s.search_upwards(file_name, path, false, libs) }
         for name in s.projects_known_to(k) { s.searches[k].add_place(name, original, .HasOriginal) }
     }
+}
+
+fn Search.note_names(mut q: Search, names: [str]) {
+    let known = std.mem.take(mut q.names) ?? []
+    let count = known.len()
+    for name in names { if !known.contains(name) { known.push(name.clone()) } }
+    if known.len() > count { q.with_names.clear() }
+    q.names = .Some(known)
 }
 
 /// The projects that the reference has loaded. The one without a config file exists only for open files.
@@ -720,6 +782,10 @@ fn Project.search(p: Project, loaded: ts.LoadedProgram, files: ts.ReportedFiles,
             else if program.references.has_source(f.path) && ts.ls.get_original_start(program, d) is .Some(start) { w.raw(v.place_of_range(start)) }
         }
         w.close(']')
+        // The first project searches from where the lens was made, which can be another place by now.
+        if tells_names(method) && !of_lens && !(is_default && method == "codeLens/resolve") && names_of_all(found) is .Some(names) {
+            w.push_strings("names", names)
+        }
         if is_default && ts.ls.get_non_local_definition(mut c, found) is .Some(d) {
             w.key("definition")
             w.open('[')
@@ -727,11 +793,32 @@ fn Project.search(p: Project, loaded: ts.LoadedProgram, files: ts.ReportedFiles,
             if v.source_of_range(d) is .Some(source) { w.raw(source) }
             if v.output_of_range(program, d) is .Some(output) { w.raw(output) }
             w.close(']')
+            // The other projects are asked from there, unless it's clear that they have nothing new.
+            if tells_names(method) && !of_lens && true_at(m.params(), "tellsMeanings") {
+                let again = ts.ls.find_symbols_and_entries_at(loaded, mut c, [ts.ls.MappedPosition { file: d.file, pos: d.pos }], options)
+                if names_of_all(again) is .Some(names) && has_all_entries(found, again) { w.push_strings("namesFromDefinition", names) }
+            }
         }
         w.close('}')
         return result_message(m.id, w.out)
     }
     result_message(m.id, "null")
+}
+
+/// The names that all files were searched for, unless files without them can have references.
+fn names_of_all(found: [ts.ls.SymbolAndEntries]) -> Option<Vec<str>> {
+    if found.is_empty() { return .None }
+    let out: Vec<str> = []
+    for f in found { for name in f.names? { if !out.contains(name) { out.push(name.clone()) } } }
+    .Some(out)
+}
+
+/// Whether every place in `some` is also in `all`.
+fn has_all_entries(all: [ts.ls.SymbolAndEntries], some: [ts.ls.SymbolAndEntries]) -> bool {
+    let places: Set<ts.ls.FileRange> = Set.new()
+    for f in all { for e in f.references { places.insert(e.place) } }
+    for f in some { for e in f.references { if !places.contains(e.place) { return false } } }
+    true
 }
 
 fn renamed_files_json(old_uri: str, new_uri: str) -> str {

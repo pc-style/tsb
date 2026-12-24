@@ -73,10 +73,12 @@ A finished thread keeps its context, so ask the one that wrote the code. 17, 26 
   of 0.91. The others load as fast as before.
   Every remembered answer in `src/check` was worked out again (`tools/audit`, 413e3ec), which found two mistakes: an error lost after
   `export type *` (23232ca) and one instantiation too many in vue (7179841). Inference and conditional types are done (22c6cd2).
-- 26: how long a search takes to start the projects it needs, about 0.75 s each in effect. The editor's answers on zod, trpc, effect and VS Code are those of `tsc --lsp`, also after canceled requests, and
-  most come sooner (`tests/lsp/latency.mjs`). Two take longer. In effect with its packages installed, references of what `packages/effect`
-  exports take 6 to 7 s, because nearly all of the 70 projects have to be started again; for other names, those that have none of the files
-  are left out. Random edits (`random.mjs`) need more than 8 GB on effect and VS Code, so they haven't run there. The language server
+- 26: nothing at the moment. The editor's answers on zod, trpc, effect and VS Code are those of `tsc --lsp`, also after canceled requests, and
+  most come sooner (`tests/lsp/latency.mjs`). In effect with its packages installed, references of what `packages/effect` exports take 1.5 s
+  (`tsc` 0.13 s): projects are only started when they have a file with the name that no other project has searched
+  (`src/lsp/program_files.blood`; `tests/lsp/many_projects.mjs` compares the answers). Not certain in theory: a project counts as searched by
+  one with more global declarations, and those could change what is inferred. 1,451 projects left out in random searches had nothing new.
+  Random edits (`random.mjs`) need more than 8 GB on effect and VS Code, so they haven't run there. The language server
   no longer hangs on projects with 32 directories on one level (a6d9e23), and sorting and comparing is done (41f4610).
 - 27: nothing at the moment. trpc with four checkers takes 1.09 times as long as tsrs on 4 CPUs at e49164e, and 1.02 to 1.04 on 16. Copying each
   thread's trees into the program costs 58 ms of CPU time; avoiding it is a large change for at most 14 ms. Relations are done (9b65708).
