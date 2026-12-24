@@ -9,10 +9,11 @@ the 15 projects in our benchmarks, on VS Code (12,834 files), on 777 configs of 
 same as well. [COMPATIBILITY.md](COMPATIBILITY.md) has the results of TypeScript's own test suite, with every test in the total,
 and [PROGRESS.md](PROGRESS.md) lists what is missing or different.
 
-On 16 projects and VS Code, the binary that `tools/release.sh` builds checks 1.4 to 4.1 times as fast as `tsc`, Microsoft's compiler
-in Go. The plain build below is slower; on TypeScript 5.9 it was 1.8 to 2.4 times as fast as `tsc`. tsrs, a port of the same
-compiler to Rust, is level with `tsb` in 36 of 61 comparisons when checking, and up to 1.3 times as fast in the other 25. It also
-needs less memory: `tsb` took 1.2 to 2.5 times as much. [BENCHMARKS.md](BENCHMARKS.md) has every measurement and how to repeat it.
+On 16 projects and VS Code, the binary that `tools/release.sh` builds checks 1.6 to 4.8 times as fast as `tsc`, Microsoft's compiler
+in Go. The plain build below is slower; on TypeScript 5.9 it was 1.9 to 2.5 times as fast as `tsc`. Compared with tsrs, a port of the
+same compiler to Rust, `tsb` is ahead in 5 of 61 comparisons when checking, level in 53 and behind in 3, one of them VS Code, by at
+most 1.12 times. tsrs needs less memory: `tsb` took up to 2.3 times as much. [BENCHMARKS.md](BENCHMARKS.md) has every measurement
+and how to repeat it.
 
 One of the errors in [examples/mistakes](examples/mistakes/orders.ts):
 
