@@ -364,12 +364,12 @@ fn FilesParser.parse(mut w: FilesParser, l: FileLoader, config: ParsedCommandLin
     // Requests with the depth to visit them at.
     let waiting: Vec<(u32, u32)> = []
     for t in 0..w.root_tasks { waiting.push((t, 0)) }
-    // A content mapper makes a file's text before it loads, and which files are mapped is only known round by round. When most
-    // files are current, there is little to load.
-    if !w.mapping.has_mappers() && !w.kept.is_current { w.load_ahead(l, store, shared) }
     // A single thread of the reference goes on with what was asked for last. That decides which request stands for a file, and
     // which lookup of a package.json is the first.
     let one_by_one = l.options.single_threaded.is_true()
+    // When most files are current, there is little to load. With a single thread, the order of the files also decides which ones a
+    // content mapper fails on before it's given up.
+    if !w.kept.is_current && !(one_by_one && w.mapping.has_mappers()) { w.load_ahead(l, config, store, shared) }
     if one_by_one { for t in 0..w.root_tasks { w.register(t) } }
     let found: Vec<u32> = []
     let visits: Vec<Visited> = []
@@ -560,46 +560,57 @@ struct LoadQueue {
     next_lib: u64 = 0
     files: Vec<u32> = []
     next_file: u64 = 0
+    /// Files that a content mapper makes the text of. One worker at a time asks the mappers, which answer one request after the other.
+    mapped: Vec<u32> = []
+    asking_mappers: u32 = 0
     /// How many wait or are being loaded.
     unfinished: u64 = 0
 }
 
 /// The row of the file that a task asks for, which waits in the queue if it's new. `key` is the task's, or "" when that is its path.
 /// The names of a new file move from the task to the queue.
-fn LoadQueue.ask(mut q: LoadQueue, mut task: ParseTask, move key: str) -> u32 {
+fn LoadQueue.ask(mut q: LoadQueue, mut task: ParseTask, move key: str, is_mapped: bool) -> u32 {
     let known = if key.is_empty() { q.rows.lookup(task.names().path) } else { q.rows.lookup(key) }
     if known is .Some(row) { return row }
     let row = q.rows.len().to_u32()
     let .Some(details) = std.mem.take(mut task.details) else { return unreachable("a request without names") }
-    let TaskDetails { file_name, path, .. } = details.take()
+    let TaskDetails { file_name, path, mapped, .. } = details.take()
     q.rows.insert(if key.is_empty() { path.clone() } else { key }, row)
     q.unfinished += 1
-    if task.is_lib_file { q.libs.push(row) } else { q.files.push(row) }
+    if task.is_lib_file { q.libs.push(row) } else if is_mapped { q.mapped.push(row) } else { q.files.push(row) }
     q.jobs.push(LoadJob {
         row, file_name, path, is_lib_file: task.is_lib_file, is_for_automatic_type_directive: task.is_for_automatic_type_directive,
+        mapped: if move mapped is .Some(source) { .Some([source.take()]) } else { .None },
     })
     row
 }
 
-fn LoadQueue.pop(mut q: LoadQueue) -> Option<LoadJob> {
+/// The next file to load, and whether it goes to a content mapper first. The mappers are never idle while files wait for them.
+fn LoadQueue.pop(mut q: LoadQueue) -> Option<(LoadJob, bool)> {
+    if !q.mapped.is_empty() && (q.asking_mappers == 0 || q.next_lib == q.libs.len() && q.next_file == q.files.len()) {
+        q.asking_mappers += 1
+        return .Some((q.jobs[q.mapped.pop() ?? 0].clone(), true))
+    }
     if q.next_lib < q.libs.len() {
         q.next_lib += 1
-        return .Some(q.jobs[q.libs[q.next_lib - 1]].clone())
+        return .Some((q.jobs[q.libs[q.next_lib - 1]].clone(), false))
     }
     if q.next_file == q.files.len() { return .None }
     q.next_file += 1
-    .Some(q.jobs[q.files[q.next_file - 1]].clone())
+    .Some((q.jobs[q.files[q.next_file - 1]].clone(), false))
 }
 
 /// Loads the files of the root tasks and every file they lead to, as many at once as there are threads.
-fn FilesParser.load_ahead(mut w: FilesParser, l: FileLoader, store: Ast, shared: Option<[Mutex<SharedFiles>]>)
-    needs { ts.vfs.Fs, ts.module.Cache, std.tasks.Tasks }
+fn FilesParser.load_ahead(mut w: FilesParser, l: FileLoader, config: ParsedCommandLine, store: Ast, shared: Option<[Mutex<SharedFiles>]>)
+    needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools, std.tasks.Tasks }
 {
+    let maps: Option<view ParsedCommandLine> = if w.mapping.has_mappers() { .Some(config) } else { .None }
     let q = LoadQueue {}
     for t in 0..w.root_tasks {
         if w.tasks[t].failed_lookup { continue }
         let key = w.tasks[t].key()
-        w.tasks[t].row = q.ask(mut w.tasks[t], move key)
+        let is_mapped = l.is_mapped(maps, w.tasks[t])
+        w.tasks[t].row = q.ask(mut w.tasks[t], move key, is_mapped)
     }
     let ready = q.unfinished
     if ready == 0 { return }
@@ -611,9 +622,11 @@ fn FilesParser.load_ahead(mut w: FilesParser, l: FileLoader, store: Ast, shared:
     let in_place = !w.extends_store
     let shares = in_place && workers.len() > 1
     let together = SharedStore.new(shares)
+    let mapping = std.sync.Mutex.new(std.mem.take(mut w.mapping))
     let done = std.tasks.par_map_dynamic(workers, 1) { row =>
-        l.load_from_queue(queue, waiting, workers.len(), store, w.loaded, shared, row, in_place, together, shares)
+        l.load_from_queue(queue, waiting, workers.len(), store, w.loaded, shared, row, in_place, together, shares, mapping, maps)
     }
+    w.mapping = std.sync.Mutex.into_inner(move mapping)
     let (parts, moves) = together.finish()
     if shares { w.together = .Some(move parts) }
     w.moves = move moves
@@ -638,7 +651,8 @@ fn FilesParser.load_ahead(mut w: FilesParser, l: FileLoader, store: Ast, shared:
 fn FileLoader.load_from_queue(
     l: FileLoader, queue: view std.sync.Mutex<LoadQueue>, waiting: view std.sync.Semaphore, workers: u64, store: Ast,
     known: LoadedFiles, shared: Option<[Mutex<SharedFiles>]>, worker: u32, in_place: bool, together: SharedStore, shares: bool,
-) -> (Vec<(u32, Box<LoadedFile>)>, Option<WorkerStore>) needs { ts.vfs.Fs, ts.module.Cache } {
+    mapping: view std.sync.Mutex<ContentMapping>, maps: Option<view ParsedCommandLine>,
+) -> (Vec<(u32, Box<LoadedFile>)>, Option<WorkerStore>) needs { ts.vfs.Fs, ts.module.Cache, ts.contentmapper.Tools } {
     let files: Vec<(u32, Box<LoadedFile>)> = []
     let own: Option<WorkerStore> = if in_place {
         .Some(WorkerStore { row: if shares { NOT_SHARED_YET } else { worker }, parts: Ast.into_parts(Ast.new()) })
@@ -649,18 +663,26 @@ fn FileLoader.load_from_queue(
     loop {
         waiting.acquire(1)
         let next = queue.with { mut q => q.pop() }
-        let .Some(job) = move next else { break }
+        let .Some((job, is_mapped)) = move next else { break }
         let key = job.key()
         let before = known.find(key)
         let holds = known.holds_of(key)
+        if is_mapped {
+            if holds != .Everything && maps is .Some(config) && l.find_mapping(config, job.path, job.file_name) is .Some((row, mapper)) {
+                job.mapped = mapping.with { mut m => m.transform_source(l, config, row, mapper, job.file_name.clone(), job.path.clone()) }
+            }
+            queue.with { mut q => q.asking_mappers -= 1 }
+        }
         if holds == .Everything && before is .Some(kept) {
             // `load_rest` takes it from there.
             let refs = kept.view().refs.clone()
-            let _ = finish_job(queue, waiting, workers, job, kept.view().redirect.clone(), mut refs)
+            let _ = l.finish_job(queue, waiting, workers, job, kept.view().redirect.clone(), mut refs, kept.view().supplemental, maps)
             continue
         }
         let loaded = l.load(job, true, store, before, holds, shared, mut own)
-        let rows = finish_job(queue, waiting, workers, job, loaded.redirect.clone(), mut loaded.refs)
+        // `load_rest` loads it again, for which it needs the text.
+        if loaded.too_deep && is_mapped { queue.with { mut q => q.jobs[job.row].mapped = job.mapped.clone() } }
+        let rows = l.finish_job(queue, waiting, workers, job, loaded.redirect.clone(), mut loaded.refs, loaded.supplemental, maps)
         for i in 0..rows.len() {
             if rows[i] == NO_TASK { continue }
             loaded.refs[i].row = rows[i]
@@ -697,30 +719,52 @@ fn add_to_shared_store(together: SharedStore, mut own: Option<WorkerStore>, mut 
     own = .Some(WorkerStore { row, parts })
 }
 
-/// Lets the workers have the files that a file asks for in `refs`, or its `redirect`, or lets them end after the last one. Answers the
-/// row of each request, or `NO_TASK` for those that depend on how deep in packages the file is.
-fn finish_job(
-    queue: view std.sync.Mutex<LoadQueue>, waiting: view std.sync.Semaphore, workers: u64, job: LoadJob,
-    move redirect: Option<(str, str)>, mut refs: Vec<ParseTask>,
+/// Lets the workers have the files that a file asks for in `refs`, its `supplemental` files, or its `redirect`, or lets them end after the
+/// last one. Answers the row of each request, or `NO_TASK` for those that depend on how deep in packages the file is.
+fn FileLoader.finish_job(
+    l: FileLoader, queue: view std.sync.Mutex<LoadQueue>, waiting: view std.sync.Semaphore, workers: u64, job: LoadJob,
+    move redirect: Option<(str, str)>, mut refs: Vec<ParseTask>, supplemental: [MappedSource], maps: Option<view ParsedCommandLine>,
 ) -> Vec<u32> {
     // The other workers wait for the queue, so the keys are ready before.
     let keys: Vec<str> = Vec.with_capacity(refs.len())
     for r in refs { keys.push(if r.has_path_as_key() { "" } else { r.key() }) }
+    let mapped: Vec<bool> = []
+    if maps.is_some() { for r in refs { mapped.push(l.is_mapped(maps, r)) } }
+    let made: Vec<ParseTask> = []
+    for source in supplemental { made.push(supplemental_task(source, l.case_sensitive)) }
     let rows: Vec<u32> = Vec.filled(refs.len(), NO_TASK)
     let (new, all_done) = queue.with { mut q =>
         let before = q.unfinished
         if redirect is .Some((file_name, path)) {
             let output = ParseTask { is_lib_file: job.is_lib_file, ..ParseTask.new(file_name.clone(), path.clone()) }
             let key = output.key()
-            let _ = q.ask(mut output, move key)
+            let _ = q.ask(mut output, move key, false)
         }
-        for i in 0..refs.len() { if !refs[i].elide_on_depth { rows[i] = q.ask(mut refs[i], std.mem.take(mut keys[i])) } }
+        for i in 0..refs.len() {
+            if !refs[i].elide_on_depth { rows[i] = q.ask(mut refs[i], std.mem.take(mut keys[i]), !mapped.is_empty() && mapped[i]) }
+        }
+        for i in 0..made.len() {
+            let key = made[i].key()
+            let _ = q.ask(mut made[i], move key, false)
+        }
         let new = q.unfinished - before
         q.unfinished -= 1
         (new, q.unfinished == 0)
     }
     waiting.release(if all_done { workers } else { new })
     rows
+}
+
+/// Whether a content mapper makes the text of the file. `maps` is the program's config if it has content mappers.
+@inline
+fn FileLoader.is_mapped(l: FileLoader, maps: Option<view ParsedCommandLine>, task: ParseTask) -> bool {
+    if maps is .Some(config) { !task.is_for_automatic_type_directive && l.find_mapping(config, task.names().path, task.names().file_name).is_some() } else { false }
+}
+
+fn supplemental_task(source: MappedSource, case_sensitive: bool) -> ParseTask {
+    let file_name = source.info.virtual_file_name.clone()
+    let details = TaskDetails { path: path_key(file_name, case_sensitive), file_name, mapped: .Some(Box.new(source.clone())) }
+    ParseTask { details: .Some(Box.new(move details)) }
 }
 
 /// Lets the first request for a path stand for it, before its turn to load comes: `taskDataByPath.LoadOrStore` in `start`.
@@ -836,13 +880,12 @@ fn FilesParser.finish(mut w: FilesParser, t: u32, case_sensitive: bool) {
     w.tasks.append_move(move refs)
     w.includes.reasons.append_move(move reasons)
     for source in std.mem.take(mut loaded.slot[0].supplemental) {
-        let file_name = source.info.virtual_file_name.clone()
+        let task = supplemental_task(source, case_sensitive)
         w.includes.paths.push(source.info.canonical_path.clone())
-        let include_reason = w.includes.add_reason(FileIncludeReason {
+        task.include_reason = w.includes.add_reason(FileIncludeReason {
             kind: .ContentMapperSupplemental, file: (w.includes.paths.len() - 1).to_u32(),
         })
-        let details = TaskDetails { path: path_key(file_name, case_sensitive), file_name, mapped: .Some(Box.new(source.clone())) }
-        w.tasks.push(ParseTask { include_reason, details: .Some(Box.new(move details)) })
+        w.tasks.push(move task)
     }
     w.tasks[t].sub_tasks_end = w.tasks.len().to_u32()
     w.libs.append_move(move libs)
