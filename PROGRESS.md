@@ -75,15 +75,16 @@ A finished thread keeps its context, so ask the one that wrote the code. As of 2
   of 0.91. The others load as fast as before.
   Every remembered answer in `src/check` was worked out again (`tools/audit`, 413e3ec), which found two mistakes: an error lost after
   `export type *` (23232ca) and one instantiation too many in vue (7179841). Inference and conditional types are done (22c6cd2).
-- 26: import edits got slower with 7a363e0 (trpc 14.6 to 22.9 ms, VS Code 349 to 394, on 16 CPUs), because each load lists what it looked
-  for before the answer. The editor's answers on zod, trpc, effect and VS Code are those of `tsc --lsp`, also after canceled requests, and
+- 26: nothing at the moment. The editor's answers on zod, trpc, effect and VS Code are those of `tsc --lsp`, also after canceled requests, and
   most come sooner (`tests/lsp/latency.mjs`). In effect with its packages installed, references of what `packages/effect` exports take 1.5 s
   (`tsc` 0.13 s): projects are only started when they have a file with the name that no other project has searched
   (`src/lsp/program_files.blood`; `tests/lsp/many_projects.mjs` compares the answers). Not certain in theory: a project counts as searched by
   one with more global declarations, and those could change what is inferred. 1,451 projects left out in random searches had nothing new.
   Projects also tell which names they looked for, so a script that comes or goes only concerns those that looked for its name or include it.
+  They find that out when a search over many projects asks them, not on each load: it made import edits in trpc 1.6 times as slow.
   Projects with `typeRoots`, content mappers or a link that leads to nothing are asked again after any of them, and all projects after one in
   `node_modules`. Of 102,488 projects left out while files came and went at random, one had the file: it was written during the search.
+  With hovers in between, none of 102,753 had it.
   Random edits (`random.mjs`) ran on effect at 43880c7, on the lead's orb: 704 edits and 3,798 questions. They found that `tsb` wasn't told of
   edits to a config file above the opened folder (fixed in 17b672a) and one open difference, `errors-of-other-configs.json`. They haven't run on
   VS Code. The language server
@@ -258,6 +259,8 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   has itself. It doesn't in Visual Studio Code for source files above the folder but below the project's own config file, or for a solution's
   `tsconfig.json` above it: it asks for them by patterns that count only in the workspace, as `tsc` does. Watching a whole repository would
   help, but costs the editor a recursive watch.
+- When a `jsconfig.json` appears beside `tsconfig.json` while a file is open that isn't saved yet, `tsb` also searches its project, so
+  `_vs_references` lists a symbol once for each of the two. `tsc` and a new `tsb` list it once (`symbols-twice-after-jsconfig.json`).
 - After a change of settings in the editor, inlay hints and code lenses stay old until the editor asks again. `tsb` doesn't notice a
   package that is installed outside the workspace, where it looked for a name before and didn't find it. `tests/lsp/findings/` has the
   steps for other differences from `tsc --lsp`.

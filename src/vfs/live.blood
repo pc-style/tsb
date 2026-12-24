@@ -60,12 +60,15 @@ pub layer Fs.Live: Fs needs { std.sys.Fs } {
         }
     }
     fn may_have_looked_at(path: str) -> bool { shard_of(cache, path).with { mut s => s.stats.contains(path) } }
-    fn lookups() -> Option<Vec<LookedAt>> { .Some(live_lookups(cache)) }
-    fn forget_lookups() {
+    fn start_lookups() {
         for i in 0..cache.len() { cache[i].with { mut shard =>
             shard.changes += 1
-            shard.stats = Map.new()
+            shard.stats_before = std.mem.take(mut shard.stats)
+            shard.keeps_stats = true
         } }
+    }
+    fn lookups() -> Option<Vec<LookedAt>> {
+        if cache[0].with({ mut shard => shard.keeps_stats }) { .Some(live_lookups(cache)) } else { .None }
     }
 }
 
@@ -74,6 +77,12 @@ pub layer Fs.Live: Fs needs { std.sys.Fs } {
 @derive(Default)
 priv struct CacheShard {
     stats: Map<str, Option<FileInfo>> = Map.new()
+    /// With `keeps_stats`, the `stats` before each `clear`. Where a directory was only once, they say what else was there.
+    earlier_stats: Map<str, Option<FileInfo>> = Map.new()
+    /// Whether `start_lookups` was called.
+    keeps_stats: bool = false
+    /// The `stats` before `start_lookups`. They hold until the next `clear`, but nobody has looked at them since.
+    stats_before: Map<str, Option<FileInfo>> = Map.new()
     entries: Map<str, Entries> = Map.new()
     /// The `entries` before the last `clear`.
     earlier_entries: Map<str, Entries> = Map.new()
@@ -103,7 +112,14 @@ priv fn clear(cache: [Mutex<CacheShard>]) {
         let earlier_entries = std.mem.take(mut shard.earlier_entries)
         if earlier_entries.is_empty() { earlier_entries = std.mem.take(mut shard.entries) }
         else { shard.entries.for_each { path, entries => let _ = earlier_entries.insert(path.clone(), entries.clone()) } }
-        shard = CacheShard { changes: shard.changes + 1, earlier_entries }
+        let earlier_stats = std.mem.take(mut shard.earlier_stats)
+        if shard.keeps_stats {
+            if earlier_stats.is_empty() { earlier_stats = std.mem.take(mut shard.stats) }
+            else { shard.stats.for_each { path, found =>
+                if !is_directory(found) && (found.is_none() || !earlier_stats.contains(path)) { let _ = earlier_stats.insert(path.clone(), found) }
+            } }
+        }
+        shard = CacheShard { changes: shard.changes + 1, earlier_entries, earlier_stats, keeps_stats: shard.keeps_stats }
     } }
 }
 
@@ -111,6 +127,7 @@ priv fn forget(cache: [Mutex<CacheShard>], path: str) {
     shard_of(cache, path).with { mut shard =>
         shard.changes += 1
         let _ = shard.stats.remove(path)
+        let _ = shard.stats_before.remove(path)
         let _ = shard.entries.remove(path)
         let _ = shard.realpaths.remove(path)
     }
@@ -119,7 +136,14 @@ priv fn forget(cache: [Mutex<CacheShard>], path: str) {
 priv fn live_stat(cache: [Mutex<CacheShard>], path: str) -> Option<FileInfo> needs { std.sys.Fs } {
     if is_network_path(path) { return .None }
     let shard = shard_of(cache, path)
-    let (known, changes) = shard.with { mut s => (s.stats.get_cloned(path), s.changes) }
+    let (known, changes) = shard.with { mut s =>
+        let known = s.stats.get_cloned(path)
+        if known.is_none() && s.stats_before.get_cloned(path) is .Some(found) {
+            s.stats.insert(path.clone(), found)
+            known = .Some(found)
+        }
+        (known, s.changes)
+    }
     if known is .Some(found) { return found }
     let found = stat_of_system(path)
     shard.with { mut s => if s.changes == changes { s.stats.insert(path.clone(), found) } }
@@ -129,10 +153,9 @@ priv fn live_stat(cache: [Mutex<CacheShard>], path: str) -> Option<FileInfo> nee
 priv fn live_lookups(cache: [Mutex<CacheShard>]) -> Vec<LookedAt> needs { std.sys.Fs } {
     let out: Vec<LookedAt> = []
     for i in 0..cache.len() {
-        let stats = cache[i].with { mut s => s.stats.clone() }
-        stats.for_each { path, known =>
-            let is_directory = if known is .Some(info) { info.is_dir } else { false }
-            if !is_directory { out.push(LookedAt { path: path.clone(), found: if known.is_some() { .File } else { .Nothing } }) }
+        cache[i].with { mut s =>
+            s.stats.for_each { path, found => if !is_directory(found) { out.push(LookedAt.new(path, found)) } }
+            s.earlier_stats.for_each { path, found => if !is_directory(found) { out.push(LookedAt.new(path, found)) } }
         }
     }
     let directories: Map<str, Option<str>> = Map.new()
@@ -152,6 +175,10 @@ priv fn live_lookups(cache: [Mutex<CacheShard>]) -> Vec<LookedAt> needs { std.sy
     out.retain { l => l.path != "" }
     out
 }
+
+priv fn is_directory(found: Option<FileInfo>) -> bool { if found is .Some(info) { info.is_dir } else { false } }
+
+priv fn LookedAt.new(path: str, found: Option<FileInfo>) -> LookedAt { LookedAt { path: path.clone(), found: if found.is_some() { .File } else { .Nothing } } }
 
 /// Where `directory` is without links, or would be if it were there. `.None` when a link on the way leads to nothing.
 priv fn follow_links(cache: [Mutex<CacheShard>], directory: str) -> Option<str> needs { std.sys.Fs } {
