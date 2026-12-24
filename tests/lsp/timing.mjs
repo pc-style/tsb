@@ -172,6 +172,23 @@ for (const [name, text] of Object.entries(come)) {
 }
 await teller.close();
 
+// A folder of a repository is open by itself, and its config file extends one above it. Visual Studio Code only tells of a file outside the
+// workspace when a pattern with a base there asks for it.
+const subfolder = join(root, "subfolder");
+mkdirSync(subfolder);
+writeFileSync(join(root, "shared.json"), "{}");
+writeFileSync(join(subfolder, "tsconfig.json"), JSON.stringify({ extends: "../shared.json", files: ["main.ts"] }));
+writeFileSync(join(subfolder, "main.ts"), texts.a);
+const lone = new Client(tsb, ["--lsp", "--stdio"], subfolder);
+await lone.initialize(subfolder, { capabilities: { ...capabilities, workspace: { didChangeWatchedFiles: { dynamicRegistration: true, relativePatternSupport: true } } } });
+lone.open(join(subfolder, "main.ts"), texts.a);
+await lone.request("textDocument/diagnostic", { textDocument: { uri: uriOf(join(subfolder, "main.ts")) } });
+const patterns = () => lone.requests.filter(r => r.method === "client/registerCapability").flatMap(r => r.params.registrations).flatMap(r => r.registerOptions.watchers ?? []).map(w => w.globPattern);
+const isShared = p => p.baseUri === uriOf(root) && p.pattern === "shared.json";
+for (const end = Date.now() + 5000; !patterns().some(isShared) && Date.now() < end;) await new Promise(done => setTimeout(done, 10));
+check(`the server asks to watch the config file above the workspace: ${JSON.stringify(patterns())}`, patterns().some(isShared));
+await lone.close();
+
 // Its own config file doesn't include the file any more, and two loaded projects import it. The solution names the older one first.
 const homes = join(root, "homes"), inHomes = name => join(homes, name, "main.ts");
 const home = (name, text, ...references) => {

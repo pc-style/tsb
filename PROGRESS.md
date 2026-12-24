@@ -248,6 +248,10 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
 - When a file outside the workspace changes on the disk while its project is being loaded, `tsb --lsp` keeps the old text until the file
   changes again, because it asks the editor to watch such places only afterwards. `tsc --lsp` asks that late for all files: it missed
   every edit in the workspace that came 10 to 40 ms after a file was opened.
+- When only a folder of a repository is open, `tsb --lsp` hears of edits on the disk to the config files above it that a project extends or
+  has itself. It doesn't in Visual Studio Code for source files above the folder but below the project's own config file, or for a solution's
+  `tsconfig.json` above it: it asks for them by patterns that count only in the workspace, as `tsc` does. Watching a whole repository would
+  help, but costs the editor a recursive watch.
 - After a change of settings in the editor, inlay hints and code lenses stay old until the editor asks again. `tsb` doesn't notice a
   package that is installed outside the workspace, where it looked for a name before and didn't find it. `tests/lsp/findings/` has the
   steps for other differences from `tsc --lsp`.
