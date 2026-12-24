@@ -92,8 +92,11 @@ row says otherwise:
       server. Check: `tests/conformance/editor/failing.txt`.
 - [ ] Answers that agree with `tsc --lsp`, and with a freshly started `tsb --lsp`, after random edits of real projects. On zod, trpc and hono
       they do. effect and VS Code need a machine with more than 8 GB. Check: `tests/lsp/random.mjs`.
-- [ ] References in effect as fast as in `tsc --lsp`: 1.6 s at dae5d97, where `tsc` takes 0.03 s after the first search. The solution has about
-      70 projects and `tsb` keeps 12 processes, so each search starts the others again. Check: `tests/lsp/latency.mjs`.
+- [ ] References in effect as fast as in `tsc --lsp`, also with its packages installed (`pnpm install`). The solution has about 70 projects and
+      `tsb` keeps 12 processes. Projects known to have none of the files aren't started again, so in our copy, where most packages don't
+      find each other, a search takes 0.02 s (median), as in `tsc`. With all installed, nearly every project has the files of
+      `packages/effect`. A search for a name from there takes 6 to 7 s, where `tsc` takes 0.16 s (median) and holds 4.6 GB instead of 3.
+      So does the first one after a file came or went or a config file changed. Check: `tests/lsp/latency.mjs`.
 - [ ] List what can be imported while the user pauses, as `tsc` does. The first completion of a session takes 0.2 to 0.4 s in trpc, where
       `tsc` takes 0.05 s after a pause and 0.16 to 0.3 s without one.
 

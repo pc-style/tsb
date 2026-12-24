@@ -71,12 +71,12 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
   of 0.91. The others load as fast as before.
   Every remembered answer in `src/check` was worked out again (`tools/audit`, 413e3ec), which found two mistakes: an error lost after
   `export type *` (23232ca) and one instantiation too many in vue (7179841). Inference and conditional types are done (22c6cd2).
-- 26: references in effect, below: which of the projects needn't be searched. After the changes to the checker, the editor's answers on zod,
-  trpc, effect and VS Code are those of `tsc --lsp`, also after canceled requests, and most come sooner (`tests/lsp/latency.mjs`). Two take
-  longer. References in effect take 1.6 s, where `tsc` takes 0.03 s after the first search, because each search starts the processes of
-  about 65 projects again. The first completion of a session takes 0.2 to 0.4 s in trpc, where `tsc` takes 0.05 s because it lists what can
-  be imported while the user pauses. Random edits (`random.mjs`) need more than 8 GB on effect and VS Code, so they haven't run there. The
-  language server no longer hangs on projects with 32 directories on one level (a6d9e23), and sorting and comparing is done (41f4610).
+- 26: nothing at the moment. The editor's answers on zod, trpc, effect and VS Code are those of `tsc --lsp`, also after canceled requests, and
+  most come sooner (`tests/lsp/latency.mjs`). Two take longer. In effect with its packages installed, references of what `packages/effect`
+  exports take 6 to 7 s, because nearly all of the 70 projects have to be started again; for other names, those that have none of the files
+  are left out. The first completion of a session takes 0.2 to 0.4 s in trpc, where `tsc` takes 0.05 s because it lists what can be imported
+  while the user pauses. Random edits (`random.mjs`) need more than 8 GB on effect and VS Code, so they haven't run there. The language server
+  no longer hangs on projects with 32 directories on one level (a6d9e23), and sorting and comparing is done (41f4610).
 - 27: nothing at the moment. trpc with four checkers takes 1.09 times as long as tsrs on 4 CPUs at e49164e, and 1.02 to 1.04 on 16. Copying each
   thread's trees into the program costs 58 ms of CPU time; avoiding it is a large change for at most 14 ms. Relations are done (9b65708).
 - 28: smaller hot code, for fewer instruction cache misses. Node fields are read by one function now (39d7c41), which takes 1% off a check. Member resolution (a1cfe43), unions and intersections (7fcfaa1) are done.

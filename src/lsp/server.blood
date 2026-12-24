@@ -105,6 +105,9 @@ pub struct Server {
     searches: Vec<Search> = []
     /// What the projects said since `continue_searches` last ran.
     search_answers: Vec<SearchAnswer> = []
+    /// By config file.
+    program_files: Map<str, ProgramFiles> = Map.new()
+    file_changes: FileChanges = FileChanges {}
     /// The options of files without a config file.
     inferred: ts.CompilerOptions
     mapper_registrations: MapperRegistrations = MapperRegistrations {}
@@ -216,6 +219,7 @@ fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.Parse
                 for name in SETTINGS_SECTIONS { sections.push(std.text.from_utf8_lossy(field(settings, name) ?? b"null")) }
                 s.api.take_settings(sections)
                 s.begin_version()
+                s.note_any_change()
                 s.tell_all(m)
             }
         }
@@ -231,9 +235,13 @@ fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.Parse
             if m.method != "textDocument/didSave" { s.begin_version() }
             let file_name = file_name_of_uri(string_at(params, "textDocument.uri") ?? "")
             if m.method != "textDocument/didSave" { s.api.keep(s.documents, ts.path_key(file_name, s.documents.case_sensitive)) }
+            let path = ts.path_key(file_name, s.documents.case_sensitive)
+            let before: Option<ScriptText> = if m.method == "textDocument/didSave" { .None } else { s.script_text(path, file_name) }
             let event = s.documents.apply(m.method, params)
+            if event == .Saved { s.file_changes.saved.insert(path.clone()) }
             if event == .Opened { s.api.note_question(file_name) }
             if event is .None | .Saved { return }
+            s.note_edit(event, path, file_name, before)
             s.asked_since_edit = []
             s.newest_file = ""
             if event == .Changed { s.give_up_outdated(string_at(params, "textDocument.uri") ?? "") }
@@ -245,7 +253,6 @@ fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.Parse
             if event != .Changed && !ts.vfs.Fs.file_exists(file_name) || event == .Opened && is_new_on_disk(file_name) { s.forget_configs() }
             s.tell_all(m)
             if event == .Changed { return s.refresh_after_change(file_name) }
-            let path = ts.path_key(file_name, s.documents.case_sensitive)
             s.homes.remove(path)
             s.searched_configs.remove(path)
             if event == .Closed { return s.update_roots() }
@@ -262,8 +269,11 @@ fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.Parse
             let is_only_text = changes_on_disk(m).all({ c => c.is_new_text() })
             if !is_only_text { ts.vfs.Fs.clear_cache() }
             let changes = s.changes_that_matter(params)
-            if changes.is_empty() { return }
+            let behind_client = s.changed_behind_client(m)
+            if changes.is_empty() && behind_client.is_empty() { return }
             s.begin_version()
+            for path in behind_client { s.file_changes.scripts.insert(number_of_path(path), s.version) }
+            if changes.is_empty() { return }
             if !is_only_text && changes.any({ change => s.may_move_files(change) }) {
                 s.forget_configs()
                 let changed: Vec<str> = []
@@ -274,6 +284,7 @@ fn Server.receive(mut s: Server, move body: std.bytes.Bytes, libs: view ts.Parse
             s.newest_file = ""
             let body = call_message("", m.method, "{\"changes\":[${std.text.join(changes, ",")}]}")
             let told = Message { id: "", method: m.method.clone(), body }
+            s.note_changes_on_disk(told)
             s.api.note_changes(told, s.documents)
             s.tell_all(told)
         }
@@ -488,9 +499,10 @@ fn Server.pump(mut s: Server, i: u64) needs { std.os.Libc } {
 
 /// Takes in what a project says on its own.
 fn Server.take_notice(mut s: Server, i: u64, body: [u8]) {
-    if s.workers[i].is_extra { return }
     let method = string_at(body, "method") ?? ""
     let params = field(body, "params") ?? b"[]"
+    if method == PROGRAM_FILES { return s.take_program_files(i, params) }
+    if s.workers[i].is_extra { return }
     if method == PROJECT_ERRORS { s.workers[i].errors = std.text.from_utf8_lossy(params) }
     if method == OPEN_FILES {
         s.workers[i].open_files = []
@@ -593,13 +605,16 @@ fn Server.recover(mut s: Server, i: u64, libs: view ts.ParsedLibs)
 fn Server.worker_for(mut s: Server, config_name: str, libs: view ts.ParsedLibs) -> u64
     needs { std.os.Libc, std.sys.Process, std.test.TrapChild, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
 {
-    if config_name != "" {
-        if !s.is_loaded(config_name) { s.loaded.push(config_name.clone()) }
-        for i in 0..s.others.len() {
-            if s.others[i].version > s.version && !s.others[i].loaded.contains(config_name) { s.others[i].loaded.push(config_name.clone()) }
-        }
-    }
+    s.count_as_loaded(config_name)
     s.process_for(config_name, libs)
+}
+
+fn Server.count_as_loaded(mut s: Server, config_name: str) {
+    if config_name == "" { return }
+    if !s.is_loaded(config_name) { s.loaded.push(config_name.clone()) }
+    for i in 0..s.others.len() {
+        if s.others[i].version > s.version && !s.others[i].loaded.contains(config_name) { s.others[i].loaded.push(config_name.clone()) }
+    }
 }
 
 /// `worker_for`, for a project that doesn't count as loaded yet.
