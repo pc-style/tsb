@@ -3,6 +3,9 @@
 A TypeScript compiler written in [Blood](https://blood-lang.org). It follows TypeScript 7.1.2: the same options, the same
 errors and the same output.
 
+**It is new, and runs on Linux only.** AI agents wrote it in about two days in December 2026, so try it beside `tsc` before you rely on it.
+It isn't affiliated with Microsoft or with the TypeScript or Blood projects.
+
 It checks types, writes JavaScript, declaration files and source maps, builds projects with `-b` and `--incremental`, watches
 files, runs content mappers, and serves editors with `--lsp`. The errors it reports equal those of `tsc` 7.1.2, byte for byte, on
 the 15 projects in our benchmarks, on VS Code (12,834 files), on 777 configs of 16 other repositories, and on 371 npm packages. Every file it writes for VS Code is the
@@ -48,7 +51,7 @@ has small projects to try, and a linter and a codemod written with tsb as a libr
 `tools/release.sh` builds the faster binary that the benchmarks use. On 4 CPUs it took 46 minutes, and the build above takes 7.
 It records an instrumented tsb while that compiles TypeScript's own source and tests, and builds again with the profile. On Linux
 it then records and builds once more, because the first profile changes which functions are inlined. It needs the source that
-`tools/swarm/setup.sh` installs, and `llvm-profdata` (`sudo apt-get install llvm`). On Linux its crash reports name only the
+`tools/setup.sh` installs, and `llvm-profdata` (`sudo apt-get install llvm`). On Linux its crash reports name only the
 function that crashed, because it also leaves out the frame pointers that a longer report needs.
 
 Use an empty `--db` directory for each full build. In Blood 0.0.19 an incremental build of a package this size is several
@@ -56,7 +59,7 @@ times slower than a fresh one.
 
 ## Test
 
-`tools/swarm/setup.sh` installs the TypeScript source and `tsc` 7.1.2 for comparison, in `~/ref`. The compiler never uses them.
+`tools/setup.sh` installs the TypeScript source and `tsc` 7.1.2 for comparison, in `~/ref`. The compiler never uses them.
 
 ```
 blood --db /tmp/tsb-db build tsb_test.main -o build/tsb-test --dev --opt 2
@@ -70,7 +73,7 @@ python3 -I benchmarks/run.py zod --compilers tsc,tsb            # a real project
 | Page | What it answers |
 |---|---|
 | [ARCHITECTURE.md](ARCHITECTURE.md) | How the compiler stores a program, and why |
-| [PROGRESS.md](PROGRESS.md) | What works, who is on what, what was decided |
+| [PROGRESS.md](PROGRESS.md) | What works, what differs from `tsc`, what is missing |
 | [ROADMAP.md](ROADMAP.md) | What comes next, and how each step is checked |
 | [COMPATIBILITY.md](COMPATIBILITY.md) | How many of TypeScript's tests pass |
 | [BENCHMARKS.md](BENCHMARKS.md) | How fast it is, and how that is measured |
@@ -84,4 +87,4 @@ run comparisons. The reference compilers are used to test `tsb`, never to do its
 ## License
 
 Apache License 2.0; see [LICENSE](LICENSE). Most of `src/` is a port of TypeScript's Go code, Copyright (c) Microsoft Corporation;
-[NOTICE](NOTICE) says what comes from where.
+[NOTICE](NOTICE) says what comes from where, and what the binary contains.

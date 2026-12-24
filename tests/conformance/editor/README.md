@@ -28,7 +28,7 @@ first thing it asks the server for, and its Go code is in `~/ref/ts/tsc/internal
 
 ## A fresh machine
 
-`build.sh` needs the reference checkout that `tools/swarm/setup.sh` makes, `python3`, `curl` and the network. It downloads Go to `~/ref/go` if that
+`build.sh` needs the reference checkout that `tools/setup.sh` makes, `python3`, `curl` and the network. It downloads Go to `~/ref/go` if that
 is missing, and the reference's Go modules to `~/go`. The first build takes 4 to 5 minutes on 4 cores and 3 GB, of which 2.5 GB are Go's cache
 in `~/.cache/go-build` and can go afterwards. The reference checkout stays as it is. Run it again when a file in this folder changes;
 `tsb-test` refuses to run with an older build.
@@ -43,7 +43,7 @@ in `~/.cache/go-build` and can go afterwards. The reference checkout stays as it
   harness is right: `build/tsb-test run --kind fourslash --engine oracle`. With `--mapper NAME` it is one of the content mappers that 66 tests
   use, which are Go code too. `src/testrunner/editor_server.blood` makes tsb start it in place of the command that the test names.
 - `../fourslash.txt` lists the tests, and says why the reference skips some. `tsb-test write-answers --kind fourslash` writes it.
-- `failing.py` writes `failing.txt` from the last run of all tests. Thread 18 does that when it refreshes `passing.txt`.
+- `failing.py` writes `failing.txt` from the last run of all tests. Run it when you refresh `passing.txt`.
 
 ## What this can't run
 

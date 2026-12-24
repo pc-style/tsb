@@ -4,7 +4,7 @@
 #
 #   tools/release.sh [OUTPUT]     # default build/tsb
 #
-# The recorded runs compile TypeScript's own source and tests, which tools/swarm/setup.sh puts in ~/ref/ts. Set TSB_REF to use
+# The recorded runs compile TypeScript's own source and tests, which tools/setup.sh puts in ~/ref/ts. Set TSB_REF to use
 # another checkout, and LLVM_PROFDATA to choose the llvm-profdata. It took 46 minutes on 4 CPUs, and the README's
 # plain build takes 7.
 set -euo pipefail
@@ -16,8 +16,8 @@ out=${1:-build/tsb}
 testdata=${TSB_REF:-$HOME/ref/ts}/tsc/testdata
 compiler=$testdata/fixtures/compiler
 types=$testdata/tests/cases/conformance/types
-command -v blood >/dev/null || fail "blood is not installed; run tools/swarm/setup.sh"
-[ -f "$compiler/tsconfig.json" ] && [ -d "$types" ] || fail "no TypeScript source in $testdata; run tools/swarm/setup.sh"
+command -v blood >/dev/null || fail "blood is not installed; run tools/setup.sh"
+[ -f "$compiler/tsconfig.json" ] && [ -d "$types" ] || fail "no TypeScript source in $testdata; run tools/setup.sh"
 
 # The llvm-profdata of clang's own version reads the profile for sure, so it goes first; then the newest.
 find_profdata() {

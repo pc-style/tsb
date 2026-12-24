@@ -2,7 +2,7 @@
 # Binds every file of the reference's test corpus with the reference compiler and with tsb, and compares the results.
 # usage: tests/bind/run.sh [compare.py options]
 # REBUILD=1 rebuilds the oracle, its corpus and its dump. DEV=1 builds tsb without optimization, which is quicker.
-# Needs tools/swarm/setup.sh and Go under ~/ref/go. Everything it generates is under /tmp/tsb-bind.
+# Needs tools/setup.sh and Go under ~/ref/go. Everything it generates is under /tmp/tsb-bind.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 ref=$HOME/ref/ts/tsc out=/tmp/tsb-bind jobs=$(nproc)

@@ -31,7 +31,7 @@ handle that the overlay doesn't own is an index underflow, which traps.
 
 ## Files marked "contract"
 
-The lead owns these. Additions are welcome; changes to what exists go through the lead.
+Much code relies on these. Additions are welcome; explain a change to what exists.
 
 | File | What it fixes |
 |---|---|

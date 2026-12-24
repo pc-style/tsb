@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Finds the ownership errors that `blood check` misses: lowers every function of the given files, called or not.
-# usage: tools/swarm/lower.sh src/check/flow.blood ...      (run it before you land; the tree must pass `blood check`)
+# usage: tools/lower.sh src/check/flow.blood ...      (run it before you land; the tree must pass `blood check`)
 # The files must have one namespace.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"

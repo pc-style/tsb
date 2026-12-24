@@ -21,7 +21,7 @@ build/tsb-test reduce 'compiler/foo(strict=true).ts' --kind errors --code 2322
 Every run lists the codes most often missing and extra, and what stopped the cases without an answer. Cases run in worker
 processes: a trap, a stack overflow or a case over `--timeout` costs that case only.
 
-- `passing.txt`: the kinds each case passes. Written by `accept`. Thread 18 updates it and `COMPATIBILITY.md` on `main`: both
+- `passing.txt`: the kinds each case passes. Written by `accept`. Update it and `COMPATIBILITY.md` on `main` only: both
   change in many lines at once, so updates from several branches would always conflict.
 - `syntax.txt`: what the 7.1.2 binary's parser reports for each file. The reference has no such baseline. Written by
   `write-answers --kind syntax`. Options don't count here, and only `import` and `export` make a file a module.

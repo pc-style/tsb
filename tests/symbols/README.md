@@ -10,7 +10,7 @@ tests/symbols/run.sh --case compiler/alias --show 20    # print more differences
 ```
 
 `REBUILD=1` makes the reference's answers again, after a change to `oracle/` or `corpus.py`. Run
-`tools/swarm/setup.sh` and `tools/port/stubs.sh` first. Everything generated is under `/tmp/tsb-symbols`.
+`tools/setup.sh` and `tools/port/stubs.sh` first. Everything generated is under `/tmp/tsb-symbols`.
 
 `-` is the reference's line and `+` is tsb's; `oracle/dump.go` explains them. The exit code is 1 when a case differs. A case that
 stops at a `todo` or a trap counts as `match until tsb stops` if every line before it is the same.

@@ -2,7 +2,7 @@
 # Asks the reference's language service and src/ls the same questions about every file of the reference's test corpus, at up to
 # 10,000 positions of each, and compares the answers.
 # usage: tests/ls/run.sh [tokens|utilities|ranges|all] [FILE...]
-# Needs tools/swarm/setup.sh and Go under ~/go. Everything it generates is under /tmp/tsb-ls.
+# Needs tools/setup.sh and Go under ~/go. Everything it generates is under /tmp/tsb-ls.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 ref=$HOME/ref/ts/tsc out=/tmp/tsb-ls mode=${1:-all}

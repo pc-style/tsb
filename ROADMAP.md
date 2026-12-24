@@ -35,33 +35,26 @@ of the 34 ms on trpc. The rest is what four checkers cost more than one, see "Fo
 cost CPU time because of their threads" in [research/tsrs-gap.md](research/tsrs-gap.md): with one thread, trpc is level.
 
 At 729232e with 41f4610, tsb runs 5.8 billion instructions on zod where tsrs runs 6.0, 4.6 on trpc where tsrs runs 4.4, and 19.8 on effect
-where tsrs runs 20.4. It still takes longer, because it fetches more code and uses more memory. No function takes more than 3% by itself, so
-the work is split by the rows of
+where tsrs runs 20.4. It still takes longer, because it fetches more code and uses more memory. No function takes more than 3% by itself.
+The rows are those of
 [research/tsrs-gap.md](research/tsrs-gap.md). In millions of instructions, on one thread and without a profile, at 4d115b7 except where a
 row says otherwise:
 
-| Part | Thread | zod: tsb, tsrs | trpc: tsb, tsrs | effect: tsb, tsrs |
-|---|---|---|---|---|
-| Member resolution: done, before 6ade9ab | 28, 20 | 966, 1037 | 569, 529 | 3196, 3457 |
-| Instantiation | 22 | 980, 1048 | 517, 561 | 3382, 3116 |
-| Symbols, names: done, at bf0e2bf | 15b | 421, 455 | 290, 260 | 1579, 1769 |
-| Sorting, comparing: done, counted on 729232e | 26 | 58, 63 | 40, 45 | 311, 314 |
-| Relations: done, at 9b65708 | 27 | 773, 783 | 348, 321 | 2149, 2112 |
-| Unions and intersections: done, at 7fcfaa1 | 28 | 204, 170 | 141, 108 | 936, 721 |
-| Expressions, statements, contextual types, calls | 23 | 584, 585 | 329, 297 | 2200, 1950 |
-| Control flow; binding | 15b; 10 | 395, 431 | 506, 590 | 1642, 1859 |
-| Parsing and scanning: done, counted before the last merge of a1dd6e2 | 08 | 381, 405 | 845, 912 | 1320, 1433 |
-| Inference, conditional types | 25 | 315, 314 | 168, 162 | 1750, 1448 |
-| Indexed and property access | 26 | 161, 178 | 97, 96 | 614, 619 |
-| Start, loading files, output: at 8539494 | 15b | 81, 51 | 309, 257 | 218, 145 |
-| Instruction fetch: the build, done; the code | 23; 28 | | | |
-| trpc with four checkers: done, 1.09 times tsrs on 4 CPUs | 27 | | | |
-| Data cache misses, by table: done, nothing to gain | 22 | | | |
-| Loading with several threads: done, at de1635e | 31 | | | |
-| Memory: huge pages; rows, done; columns, done | 07; 29; 08 | | | |
-| `-b`: memory done, at c4035ff | 01 | | | |
-| `--incremental` | 17 | | | |
-| Writing files: what building adds to a check, at 57d3222 | 24 | 1611, 2266 | | |
+| Part | zod: tsb, tsrs | trpc: tsb, tsrs | effect: tsb, tsrs |
+|---|---|---|---|
+| Member resolution: done, before 6ade9ab | 966, 1037 | 569, 529 | 3196, 3457 |
+| Instantiation | 980, 1048 | 517, 561 | 3382, 3116 |
+| Symbols, names: done, at bf0e2bf | 421, 455 | 290, 260 | 1579, 1769 |
+| Sorting, comparing: done, counted on 729232e | 58, 63 | 40, 45 | 311, 314 |
+| Relations: done, at 9b65708 | 773, 783 | 348, 321 | 2149, 2112 |
+| Unions and intersections: done, at 7fcfaa1 | 204, 170 | 141, 108 | 936, 721 |
+| Expressions, statements, contextual types, calls | 584, 585 | 329, 297 | 2200, 1950 |
+| Control flow; binding | 395, 431 | 506, 590 | 1642, 1859 |
+| Parsing and scanning: done, counted before the last merge of a1dd6e2 | 381, 405 | 845, 912 | 1320, 1433 |
+| Inference, conditional types | 315, 314 | 168, 162 | 1750, 1448 |
+| Indexed and property access | 161, 178 | 97, 96 | 614, 619 |
+| Start, loading files, output: at 8539494 | 81, 51 | 309, 257 | 218, 145 |
+| Writing files: what building adds to a check, at 57d3222 | 1611, 2266 | | |
 
 - [ ] A check on one thread needs fewer instructions than tsrs, both without a profile. Check: `tools/profile/count.sh` on zod, trpc and effect.
 - [ ] A check with four checkers takes less time than tsrs, on 4 CPUs and on 16. Check: `benchmarks/`.
