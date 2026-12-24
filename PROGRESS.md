@@ -231,8 +231,9 @@ macOS and Windows wait: testing on a Mac needs a machine that costs money.
   steps for other differences from `tsc --lsp`.
 - To find the project of a file that no config file includes, the server loads each project of the solution that isn't composite, in a
   process of its own. It looks again when a config file above the file changes. In effect that are 17 projects: 0.7 s and 1.2 GB for each
-  edit to a `tsconfig.json` that is itself open, where `tsc` takes 0.2 s and 0.6 GB. Visual Studio Code doesn't open config files in the
-  server, and saving one there takes 0.06 s.
+  edit to a `tsconfig.json` that is itself open, where `tsc` takes 0.2 s and 0.6 GB. `tsc` loads the same 17 again, but in one process
+  that keeps each file once. In `tsb` each process parses the library and the types of packages itself, which in `examples/ui/counter`
+  are 255 of 260 files. Visual Studio Code doesn't open config files in the server, and saving one there takes 0.06 s.
 - `--watch` works on Linux only. Nothing has run on macOS or Windows.
 - `ts.api` never starts a content mapper.
 - Limits that stop `tsb` with a message: a program with 2^28 syntax nodes, about 100 times effect. Files over 4 GiB are untested.
