@@ -73,7 +73,7 @@ A finished thread keeps its context, so ask the one that wrote the code. These h
   about 65 projects again. The first completion of a session takes 0.2 to 0.4 s in trpc, where `tsc` takes 0.05 s because it lists what can
   be imported while the user pauses. Random edits (`random.mjs`) need more than 8 GB on effect and VS Code, so they haven't run there. The
   language server no longer hangs on projects with 32 directories on one level (a6d9e23), and sorting and comparing is done (41f4610).
-- 27: where trpc loses its time with four checkers: 1.11 times that of tsrs at f2b5331, and 1.05 with one. Relations are done (9b65708).
+- 27: where trpc loses its time with four checkers: 1.11 times that of tsrs at f2b5331 and 1.02 at e49164e, on 16 CPUs. Relations are done (9b65708).
 - 28: smaller hot code, for fewer instruction cache misses. Member resolution (a1cfe43), unions and intersections (7fcfaa1) are done.
 - 29: nothing at the moment. The memory of the checkers' rows and link tables is done (6acb776).
 - 31: nothing at the moment. Loading with several threads (de1635e) and the memory of `U64Map`, `KeyTable` and `ListPool` (e8a2760) are done.
