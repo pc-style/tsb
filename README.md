@@ -28,6 +28,18 @@ examples/mistakes/orders.ts:10:55 - error TS2551: Property 'prize' does not exis
                                                          ~~~~~
 ```
 
+## Download
+
+For x86-64 Linux with glibc 2.38 or newer, such as Ubuntu 24.04:
+
+```
+curl -fsSLO https://github.com/pc-style/tsb/releases/download/v0.1.0/tsb-v0.1.0-linux-x64.tar.gz
+tar -xzf tsb-v0.1.0-linux-x64.tar.gz
+tsb-v0.1.0-linux-x64/tsb --noEmit -p PROJECT
+```
+
+This is the binary that BENCHMARKS.md timed. `tsb --version` prints 7.1.2, the version of TypeScript that it follows.
+
 ## Build
 
 You need Blood 0.0.19, which links with clang and lld, and a machine with more than 8 GB of memory. On Debian or Ubuntu:
