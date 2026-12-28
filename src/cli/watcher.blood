@@ -1,8 +1,6 @@
 // `tsc --watch`: internal/execute/watcher.go.
 //
-// Every build reads all files and resolves all imports. What makes the second one fast is that it goes on with the store of the
-// first, which has the trees of the files that didn't change, and with what the first one found out about files that aren't
-// affected. The reference also has a way to exchange a single file of a program, which prints the same.
+// A single edited source can take its place in the last program. Otherwise load again, keeping the trees of unchanged files.
 namespace ts.cli
 
 struct Watcher {
@@ -28,7 +26,7 @@ struct Watcher {
     snapshot: Option<ts.incremental.Snapshot> = .None
     /// Which files it checked. For tests.
     program_state: std.bytes.Bytes = std.bytes.Bytes.new()
-    kept: ts.KeptProgram = ts.KeptProgram { is_wanted: true }
+    kept: ts.KeptProgram = ts.KeptProgram {}
     /// The files that the tools of content mappers read.
     content_mapper_files: Vec<str> = []
     /// The path keys of everything that the last build looked at, and of the directories above.
@@ -60,27 +58,38 @@ fn start_watcher(
     times.build_info_read = time
     w.sys.log_watch("using ${ts.vfs.WATCH_BACKEND} backend", mut out)
     w.report_status(.Starting_compilation_in_watch_mode, [], mut out)
-    w.build(earlier, times, [], mut out)
+    w.sys.flush(mut out)
+    let loaded = w.build(earlier, times, [], mut out)
+    w.kept = ts.LoadedProgram.into_kept(move loaded, [], [])
     w
 }
 
-/// Builds again if any of the changes matters: `DoCycle`.
-fn Watcher.do_cycle(mut w: Watcher, changes: ts.vfs.Changes, mut out: std.bytes.Bytes)
+/// Starts another build if any of the changes matters: `DoCycle`.
+fn Watcher.start_cycle(mut w: Watcher, changes: ts.vfs.Changes, mut out: std.bytes.Bytes) -> bool
     needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools, Memory }
 {
     ts.vfs.Fs.clear_cache()
     w.unwatched = Unwatched {}
-    if w.recheck_tsconfig(w.config_file_changed(changes) || w.content_mapper_manifest_changed(changes), mut out) { return }
+    if w.recheck_tsconfig(w.config_file_changed(changes) || w.content_mapper_manifest_changed(changes), mut out) { return false }
     if !changes.overflow && !w.config_modified && !changes.list.any({ c => w.is_relevant(c) }) {
         w.sys.log_watch("DoCycle: ${changes.list.len()} event(s) not relevant to compilation, skipping rebuild", mut out)
         out.push_bytes(w.program_state.view_of())
-        return
+        return false
     }
     if w.content_mapper_files.any({ file => changes.list.any({ c => w.key(c.path) == w.key(file) }) }) {
         ts.contentmapper.refresh_project(w.config.config_name())
     }
     w.report_status(.File_change_detected_Starting_incremental_compilation, [], mut out)
-    w.build(Earlier { snapshot: std.mem.take(mut w.snapshot) }, CompileTimes { start: std.sys.Clock.now() }, changes.ended, mut out)
+    w.sys.flush(mut out)
+    true
+}
+
+fn Watcher.rebuild(mut w: Watcher, changes: ts.vfs.Changes, mut out: std.bytes.Bytes) -> ts.LoadedProgram
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools, Memory }
+{
+    let times = CompileTimes { start: std.sys.Clock.now() }
+    let earlier = Earlier { snapshot: std.mem.take(mut w.snapshot) }
+    w.build(earlier, times, changes.ended, mut out)
 }
 
 fn Watcher.report_status(w: Watcher, msg: ts.Msg, move args: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Clock } {
@@ -177,16 +186,43 @@ fn Watcher.has_supported_extension(w: Watcher, key: str) -> bool {
 
 // ---- Building
 
-/// `ended` has the watched directories that are gone.
-fn Watcher.build(mut w: Watcher, move earlier: Earlier, move times: CompileTimes, ended: Vec<str>, mut out: std.bytes.Bytes)
+/// `tryUpdateProgram`. Only a single source edit can leave the file set, resolutions and watches intact.
+fn Watcher.try_update_program(mut w: Watcher, changes: ts.vfs.Changes, mut loaded: ts.LoadedProgram, mut out: std.bytes.Bytes) -> bool
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools }
+{
+    if changes.overflow || changes.list.len() != 1 || changes.list[0].is_removed || w.config_modified
+        || w.config.project_references.is_some() || !w.config.content_mappers.is_empty() || !loaded.traces.is_empty()
+        || w.config.options.preserve_symlinks.is_true() { return false }
+    let path = changes.list[0].path.clone()
+    let id = loaded.program.get_source_file_by_path(w.key(path)) ?? return false
+    let file: view ts.SourceFile = loaded.program.files[id.i.to_u64()]
+    if file.file_name != path || file.script_kind == ts.ScriptKindJSON || ts.vfs.Fs.realpath(path) != path { return false }
+    let times = CompileTimes { start: std.sys.Clock.now() }
+    let text = ts.vfs.Fs.read_file(path) ?? return false
+    if !loaded.replace_file(id, move text, false) { return false }
+    times.parse = std.sys.Clock.now() - times.start
+    let tracing = ts.Tracing {}
+    let summary = Reporter.new(loaded.program.options, w.sys, w.reporter.json)
+    let c = provide { ts.module.Cache.Live } {
+        emit_and_report(loaded, w.config_files, w.snapshot, w.sys, w.reporter, .Some(summary), times, mut tracing, mut out)
+            ?? ts.unreachable("a whole program")
+    }
+    c.report_statistics(loaded.program.options, w.sys, mut out)
+    w.note_emitted_files(loaded.program, c)
+    w.finish_build(loaded.program, move c, mut out)
+    true
+}
+
+fn Watcher.build(mut w: Watcher, move earlier: Earlier, move times: CompileTimes, ended: Vec<str>, mut out: std.bytes.Bytes) -> ts.LoadedProgram
     needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, ts.vfs.Fs, ts.contentmapper.Tools, Memory }
 {
-    w.sys.flush(mut out)
     let since = std.sys.Clock.wall()
+    earlier.kept = std.mem.take(mut w.kept)
+    earlier.kept.is_wanted = true
+    earlier.kept.read_again()
     if !w.config.wildcard_directories().is_empty() { w.config.reload_file_names() }
     let files = w.config_files.clone()
     let seen: Shared<Mutex<Set<str>>> = Shared.new_mutex(Set.new())
-    earlier.kept = std.mem.take(mut w.kept)
     let (loaded, c) = provide { ts.vfs.Fs.Tracking(seen.share()), ts.module.Cache.Live } {
         compile(w.config.clone(), mut files, mut earlier, w.sys, w.reporter, times, mut out)
     }
@@ -207,16 +243,18 @@ fn Watcher.build(mut w: Watcher, move earlier: Earlier, move times: CompileTimes
     w.sys.log_watches(w.directories, directories, ended, mut out)
     w.directories = move directories
     w.config_modified = false
+    w.finish_build(loaded.program, move c, mut out)
+    loaded
+}
 
+fn Watcher.finish_build(mut w: Watcher, program: ts.Program, move c: Compiled, mut out: std.bytes.Bytes) needs { std.sys.Clock } {
     w.program_state.clear()
-    c.describe_for_tests(loaded.program, w.sys, mut w.program_state)
+    c.describe_for_tests(program, w.sys, mut w.program_state)
     let count = c.errors.len()
     w.snapshot = move c.snapshot
     if count == 1 { w.report_status(.Found_1_error_Watching_for_file_changes, [], mut out) }
     else { w.report_status(.Found_0_errors_Watching_for_file_changes, ["$count"], mut out) }
     out.push_bytes(w.program_state.view_of())
-    w.kept = ts.LoadedProgram.into_kept(move loaded, [], [])
-    w.kept.read_again()
 }
 
 /// Notes what the build read or looked for since `since` where nobody watched.
