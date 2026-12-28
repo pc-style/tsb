@@ -76,8 +76,7 @@ fn push_semantic_token(mut out: Vec<SemanticToken>, program: ts.Program, mut c: 
     if symbol.nil() { return }
     // Resolve aliases
     if c.a.sym_flags(symbol) & ts.SymbolFlagsAlias != 0 { symbol = c.resolve_alias(symbol) }
-    let meaning = get_meaning_from_location(mut c, source, node)
-    let .Some(type_index) = classify_symbol(c.a, symbol, meaning) else { return }
+    let .Some(type_index) = classify_symbol(mut c, source, node, symbol) else { return }
 
     let modifiers: u32 = 0
     // Check if this is a declaration
@@ -98,10 +97,11 @@ fn push_semantic_token(mut out: Vec<SemanticToken>, program: ts.Program, mut c: 
         if type_index != TOKEN_CLASS && type_index != TOKEN_INTERFACE && (flags & ts.ModifierFlagsReadonly != 0
             || c.a.get_combined_node_flags(declaration) & ts.NodeFlagsConst != 0
             || c.a.sym_flags(symbol) & ts.SymbolFlagsEnumMember != 0) { modifiers |= MODIFIER_READONLY }
-        if (type_index == TOKEN_VARIABLE || type_index == TOKEN_FUNCTION) && is_local_declaration(program, c.a, declaration, file) {
+        let owner = program.file_of(declaration)
+        if (type_index == TOKEN_VARIABLE || type_index == TOKEN_FUNCTION) && owner == file && is_local_declaration(c.a, declaration) {
             modifiers |= MODIFIER_LOCAL
         }
-        if program.is_source_file_default_library(program.file_of(declaration)) { modifiers |= MODIFIER_DEFAULT_LIBRARY }
+        if program.is_source_file_default_library(owner) { modifiers |= MODIFIER_DEFAULT_LIBRARY }
     } else {
         let declarations = c.a.sym_declarations(symbol)
         for i in 0..c.a.len(declarations) {
@@ -114,14 +114,17 @@ fn push_semantic_token(mut out: Vec<SemanticToken>, program: ts.Program, mut c: 
     out.push(SemanticToken { pos: get_start_of_node(c.a, source, node, false), end: c.a.end(node), type_index, modifiers })
 }
 
-fn classify_symbol(a: ts.Ast, symbol: ts.Symbol, meaning: u32) -> Option<u32> {
-    let flags = a.sym_flags(symbol)
+fn classify_symbol(mut c: ts.Checker, source: ts.SourceFile, node: ts.Node, symbol: ts.Symbol) -> Option<u32> {
+    let flags = c.a.sym_flags(symbol)
     if flags & ts.SymbolFlagsClass != 0 { return .Some(TOKEN_CLASS) }
     if flags & ts.SymbolFlagsEnum != 0 { return .Some(TOKEN_ENUM) }
     if flags & ts.SymbolFlagsTypeAlias != 0 { return .Some(TOKEN_TYPE) }
-    if flags & ts.SymbolFlagsInterface != 0 && meaning & ts.SemanticMeaningType != 0 { return .Some(TOKEN_INTERFACE) }
+    if flags & ts.SymbolFlagsInterface != 0 && get_meaning_from_location(mut c, source, node) & ts.SemanticMeaningType != 0 {
+        return .Some(TOKEN_INTERFACE)
+    }
     if flags & ts.SymbolFlagsTypeParameter != 0 { return .Some(TOKEN_TYPE_PARAMETER) }
     // Check the value declaration
+    let a: view ts.Ast = c.a
     let declaration = a.sym_value_declaration(symbol)
     if declaration.nil() && a.len(a.sym_declarations(symbol)) > 0 { declaration = a.at(a.sym_declarations(symbol), 0) }
     token_from_declaration_mapping(a.kind(a.get_root_declaration(declaration)))
@@ -152,50 +155,42 @@ fn reclassify_by_type(mut c: ts.Checker, node: ts.Node, type_index: u32) -> u32 
     if type_index != TOKEN_VARIABLE && type_index != TOKEN_PROPERTY && type_index != TOKEN_PARAMETER { return type_index }
     let t = c.get_type_at_location(node)
     if t.nil() { return type_index }
-    let candidates: Vec<ts.Type> = [t]
-    if c.type_flags(t) & ts.TypeFlagsUnion != 0 {
-        let types = c.union_types(t)
-        for i in 0..c.len(types) { candidates.push(c.at(types, i)) }
-    }
+    let types: ts.List<ts.Type> = if c.type_flags(t) & ts.TypeFlagsUnion != 0 { c.union_types(t) } else { ts.List { i: 0 } }
     // Check for constructor signatures (class-like)
-    if type_index != TOKEN_PARAMETER {
-        for x in candidates { if has_signatures(mut c, x, ts.SignatureKindConstruct) { return TOKEN_CLASS } }
-    }
+    if type_index != TOKEN_PARAMETER && has_signatures(mut c, t, types, ts.SignatureKindConstruct) { return TOKEN_CLASS }
     // Check for call signatures (function-like)
     // Must have call signatures AND (no properties OR be used in call context)
-    let callable = false
-    for x in candidates {
-        if has_signatures(mut c, x, ts.SignatureKindCall) {
-            callable = true
+    if !has_signatures(mut c, t, types, ts.SignatureKindCall) { return type_index }
+    for i in 0..=c.len(types) {
+        let x = if i == 0 { t } else { c.at(types, i - 1) }
+        let kind = c.type_kind(x)
+        if kind >= ts.TypeKindObject && kind <= ts.TypeKindEvolvingArray && c.structured_has_properties(x) {
+            if !is_expression_in_call_expression(c.a, node) { return type_index }
             break
         }
     }
-    if !callable { return type_index }
-    let has_properties = false
-    for x in candidates {
-        let kind = c.type_kind(x)
-        if kind >= ts.TypeKindObject && kind <= ts.TypeKindEvolvingArray && c.structured_has_properties(x) { has_properties = true }
-    }
-    if has_properties && !is_expression_in_call_expression(c.a, node) { return type_index }
     if type_index == TOKEN_PROPERTY { TOKEN_METHOD } else { TOKEN_FUNCTION }
 }
 
-fn has_signatures(mut c: ts.Checker, t: ts.Type, kind: u32) -> bool {
-    let signatures = c.get_signatures_of_type(t, kind)
-    c.len(signatures) > 0
+fn has_signatures(mut c: ts.Checker, t: ts.Type, types: ts.List<ts.Type>, kind: u32) -> bool {
+    for i in 0..=c.len(types) {
+        let x = if i == 0 { t } else { c.at(types, i - 1) }
+        let signatures = c.get_signatures_of_type(x, kind)
+        if c.len(signatures) > 0 { return true }
+    }
+    false
 }
 
-fn is_local_declaration(program: ts.Program, a: ts.Ast, declaration: ts.Node, file: ts.FileId) -> bool {
+fn is_local_declaration(a: ts.Ast, declaration: ts.Node) -> bool {
     let declaration = a.get_root_declaration(declaration)
     let parent = a.parent(declaration)
-    let local = if a.is_variable_declaration(declaration) {
+    if a.is_variable_declaration(declaration) {
         // Check if this is a catch clause parameter
         a.is_catch_clause(parent) || a.is_variable_declaration_list(parent)
             && (!a.is_source_file(a.parent(a.parent(parent))) || a.is_catch_clause(a.parent(parent)))
     } else {
         a.is_function_declaration(declaration) && !a.is_source_file(parent)
     }
-    local && program.file_of(declaration) == file
 }
 
 fn is_expression_in_call_expression(a: ts.Ast, node: ts.Node) -> bool {
